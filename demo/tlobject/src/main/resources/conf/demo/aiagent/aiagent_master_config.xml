@@ -353,6 +353,14 @@
                statup="true"
                maxExecutionTime="30"
                maxShotHeight="0"/>
+        <!-- 通用翻译出书：docx 提取段落、合并硬折行、按书籍规格导出纯中文版或中英对照版 Word。脚本在 skills/tlbook/scripts。 -->
+        <skill name="tlbook"
+               sameClassAs="scriptExecutionSkill"
+               statup="true"
+               interpreter="python"
+               maxExecutionTime="600"
+               allowedScriptDir="skills/tlbook/scripts"
+               skillName="tlbook"/>
     </skills>
     <!-- ===== msgTools: LLM 可调用的预定义消息 =====
 
