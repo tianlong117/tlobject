@@ -147,7 +147,7 @@ A 电脑登录 WebUI 并运行多任务会话；B 在另一浏览器（同账号
    - `setBusy(true, sid)`；`view.attach = AbortController`，切会话继续后台收流（与 chatStream 一致）；停止按钮 abort + stopChat；
    - 已 attach 中不重复接入。
 4. **失败回退**：`no_running_round` / 网络错误 → 用 continue 拿到的 history **全量**重渲染（去掉 skipOpen）+ toast；不递归重试 attach。
-5. **触发时机**：登录自动接续、会话切换补载、「接管」菜单、页面刷新都走 `continueSession` → 自动 attach；已打开页面由 `/api/events` 的 `streamStarted` 事件触发自动 attach；不新增按钮。mobile 复用同一 app.js，零改动。
+5. **触发时机**：登录自动接续、会话切换补载、「接管」菜单、页面刷新都走 `continueSession` → 自动 attach；已打开页面由 `/api/events` 的 `streamStarted` 事件触发自动 attach（非当前会话只打 `view.dirty` 标记）；切回会话时若盒子为空或 `dirty`，走 silent `continue` 刷新历史并按 `running` 接入。不新增按钮。mobile 复用同一 app.js，零改动。
 6. **输入/忙碌态**：attach 期间本地 busy（禁发送）；发送权仍由服务端 sessionLogin 决定。接管操作不影响已建立的 attach。
 
 ## 帧协议汇总

@@ -32,7 +32,7 @@ function viewOf(sid) {
     state.sessions[sid] = {
       box: box,
       uploads: [],           // 已上传文件名（本会话草稿区，切会话各带各的）
-      busy: false, abort: null, attach: null, unread: 0, tasks: {}, draft: '',
+      busy: false, abort: null, attach: null, dirty: false, unread: 0, tasks: {}, draft: '',
       kicked: false,         // 被其他设备接管 → 本会话禁输入（切回来也不解锁；点「接管」夺回后清除）
       todo: null,            // 最近一次任务清单事件（todo 技能推送；null=无清单 → 清单条隐藏）
       todoExpanded: false    // 清单条展开态（按会话记忆，切回来保持）
@@ -2820,6 +2820,7 @@ function scheduleRenderSessionList() {
 function renderHistoryInto(sid, history, opts) {
   opts = opts || {};
   clearSessionBox(sid);           // 重建该会话视图：避免与上次浏览时渲染的旧内容重复
+  viewOf(sid).dirty = false;      // 已按服务端历史重建：脏标记清除
   appendSysMsg('已恢复会话 ' + sid + ' (' + (opts.count || 0) + ' 条历史)');
   let list = history || [];
   const skip = opts.skipOpen || 0;
@@ -3010,12 +3011,13 @@ async function attachStream(sid) {
   }
 }
 
-/** 新一轮流开始（按用户广播）：已停留在该会话的页面自动只读接入；发起方/已接入的忽略 */
+/** 新一轮流开始（按用户广播）：当前会话自动只读接入；其他会话打脏标记，切回时刷新+接入 */
 function onStreamStarted(evt) {
   const sid = evt && evt.sessionId ? evt.sessionId : '';
-  if (!sid || sid !== state.sessionId) return;   // 只接当前正在看的会话（换过去时 continue 会接入）
-  if (!state.userId) return;
+  if (!sid) return;
   const v = viewOf(sid);
+  if (sid !== state.sessionId) { v.dirty = true; return; }   // 不在当前会话：切回时 continue 刷新并接入
+  if (!state.userId) return;
   if (v.busy || v.attach) return;                // 发起方自身流式中 / 已在接入
   attachStream(sid);
 }
@@ -3054,9 +3056,9 @@ async function claimSession(sid, force, silent) {
 async function switchSession(sid) {
   try {
     const v = viewOf(sid);
-    // 该会话从未载入过历史（空白盒）：走"继续"链路把历史补上——
-    // 此前「切换」只换视图不载历史，切过去是空白页（登录后仅第一条会话被自动继续，其余全空）
-    if (v.box.childNodes.length === 0 && !v.busy) {
+    // 空白盒（从未载入）或脏标记（期间有新一轮开始）：走"继续"链路刷新历史并接入实时流——
+    // 此前「切换」只换视图不载历史，切过去是空白页；多浏览器下别的登录跑了新轮次也看不到
+    if ((v.box.childNodes.length === 0 || v.dirty) && !v.busy) {
       const res = await continueSession(sid, true);   // silent：不弹成功提示；被占用只提示、不强夺
       if (!res.ok) toast(res.error || '载入会话历史失败', 'err');
       restoreTaskCards(sid);
