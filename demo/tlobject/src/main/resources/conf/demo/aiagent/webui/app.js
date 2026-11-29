@@ -34,6 +34,7 @@ function viewOf(sid) {
       uploads: [],           // 已上传文件名（本会话草稿区，切会话各带各的）
       busy: false, abort: null, attach: null, dirty: false, unread: 0, tasks: {}, draft: '',
       kicked: false,         // 被其他设备接管 → 本会话禁输入（切回来也不解锁；点「接管」夺回后清除）
+      canSend: true,         // 当前登录是否有发送权（continue 返回；false=只读，接管后置 true）
       todo: null,            // 最近一次任务清单事件（todo 技能推送；null=无清单 → 清单条隐藏）
       todoExpanded: false    // 清单条展开态（按会话记忆，切回来保持）
     };
@@ -64,7 +65,7 @@ function switchSessionView(sid) {
   $('#chatInput').value = v.draft || '';
   // 被接管的会话保持禁输入（旧版无条件启用 → 切回被接管会话仍可输入）；点「接管」后由 claimSession 清除
   $('#chatInput').disabled = !!v.kicked;
-  $('#sendBtn').disabled = !!v.kicked;
+  applySendState(v);      // 发送/插话按钮可用性（kicked / canSend）
   setBusy(v.busy);
   renderUploadBar();                // 附件条随会话切换（各会话草稿区附件独立）
   renderTodoBar();                  // 任务清单条同理（各会话各看各的清单/展开态）
@@ -1232,6 +1233,10 @@ function applyStreamEvt(holder, evt, st) {
     keepAnswerLast(holder);
   }
   if (evt.narration) applyNarration(holder, evt);
+  if (evt.userSteer) {   // 插话气泡（attach 端/发送方 hub 帧；按 steerId 去重）
+    appendSteerBubble(holder.sid || state.sessionId, evt.message, evt.steerId);
+    keepAnswerLast(holder);
+  }
   if (evt.reasoning) st.reasoningBuf = evt.reasoning;
   if (evt.done) {
     evt.ms = Date.now() - st.t0;
@@ -1362,8 +1367,10 @@ async function sendMessage() {
   const msg = input.value.trim();
   const sid = state.sessionId;
   const view = viewOf(sid);
-  if (!msg || view.busy) return;   // per-session 守卫：本会话在跑就不重发（其他会话不受影响）
+  if (!msg) return;
   if (view.kicked) { toast('该会话正被其他设备使用，请开新会话，或点该会话的「接管」夺回', 'err'); return; }
+  if (view.canSend === false) { toast('该会话为只读（其他登录正在使用），点该会话「接管」后可发送', 'err'); return; }
+  if (view.busy) return steerMessage(msg);   // 轮内插话：不新开一轮，等安全点注入
   // 后台执行开关：本条消息不阻塞对话，挂到后台任务（结果稍后以事件/卡片回本会话）。
   // 在这个位置处理：输入已校验、kicked 守卫已过，尚未渲染用户气泡（后台任务不走对话流）。
   // 注意：本分支忽略本会话已上传的附件（附件与后台开关互斥，先不做混合语义）
@@ -1394,6 +1401,48 @@ async function sendMessage() {
   // 按发送时会话清（等待期间可能已切走）；renderUploadBar 只渲染当前视图，不受影响
   viewOf(sid).uploads = [];
   renderUploadBar();
+}
+/** 轮内插话：本轮运行中发送，不取消在途调用；接受后在气泡里标「已插话」。 */
+async function steerMessage(msg) {
+  const sid = state.sessionId;
+  try {
+    const r = await apiJson('/api/steer', {
+      message: msg, sessionId: sid, loginId: state.loginId || ''
+    });
+    if (r && r.success && r.accepted) {
+      $('#chatInput').value = '';
+      appendSteerBubble(sid, msg, r.steerId);
+      toast('已插话，当前步骤完成后生效', 'ok');
+      return;
+    }
+    const code = (r && r.errorCode) || '';
+    if (code === 'not_running') { toast('本轮已结束，请重新发送', 'err'); return; }   // 输入保留
+    if (code === 'occupied') { toast('该会话正被另一登录使用，点该会话「接管」后再插话', 'err'); return; }
+    if (code === 'pending_approval') { toast(r.error || '会话有待处理审批，请先处理', 'err'); return; }
+    toast((r && r.error) || '插话失败', 'err');
+  } catch (e) {
+    toast('插话失败：' + e.message, 'err');
+  }
+}
+/** 插话用户气泡（发送方本地渲染 / attach 帧共用）：按 steerId 去重，并保持助手气泡在最后。 */
+function appendSteerBubble(sid, text, steerId) {
+  if (!text) return null;
+  const box = viewOf(sid).box;
+  if (steerId) {
+    const dup = Array.from(box.querySelectorAll('.msg.user[data-steer-id]'))
+        .find(el => el.dataset.steerId === steerId);
+    if (dup) return dup;
+  }
+  const el = appendMsg('user', text, box);
+  if (steerId) el.dataset.steerId = steerId;
+  const meta = document.createElement('div');
+  meta.className = 'steer-meta';
+  meta.textContent = '已插话 · 当前步骤完成后生效';
+  el.appendChild(meta);
+  const holder = viewOf(sid).currentHolder;
+  if (holder && holder.el && holder.el.parentNode === box) box.appendChild(holder.el);
+  scrollChat(box);
+  return el;
 }
 async function plainChat(msg) {
   let sid = state.sessionId;   // 发送时总是当前会话（服务端纠正归属时会更新）
@@ -1563,8 +1612,17 @@ function setBusy(b, sid) {
   scheduleRenderSessionList();                  // 侧栏 ● 运行中刷新（节流合并，后台会话也要更新）
   if (!b) ensureSessionListed(sid);             // 轮次结束：会话不在侧栏缓存（新会话首轮）→ 拉一次列表
   if (sid !== state.sessionId) return;          // 后台会话只记状态，不动当前 UI
-  $('#sendBtn').classList.toggle('hidden', b);
+  // 运行中发送按钮不隐藏：文案改「插话」，旁边保留「停止」
+  $('#sendBtn').classList.remove('hidden');
+  $('#sendBtn').textContent = b ? '插话' : '发送';
   $('#stopBtn').classList.toggle('hidden', !b);
+  applySendState(v);
+}
+/** 发送按钮可用性：被接管或只读观看（canSend=false）时禁用；文案与忙碌态由 setBusy 管。 */
+function applySendState(v) {
+  const canSend = !v.kicked && v.canSend !== false;
+  $('#sendBtn').disabled = !canSend;
+  $('#sendBtn').title = canSend ? '' : '只读（接管后可插话）';
 }
 /** 该会话不在侧栏缓存列表里时拉一次列表（否则它会一直不出现，直到手动刷新） */
 function ensureSessionListed(sid) {
@@ -2886,9 +2944,12 @@ function renderHistoryInto(sid, history, opts) {
 /** 接管/恢复历史会话：恢复 sessionId + 加载历史到聊天窗。silent=true 时（登录自动接续/切换自动补载）不弹 toast、不强制接管。返回 {ok, error} */
 async function continueSession(sid, silent) {
   try {
-    const r = await apiCommand('continue', { userId: state.userId, sessionId: sid });
+    const r = await apiCommand('continue', {
+      userId: state.userId, sessionId: sid, loginId: state.loginId || ''
+    });
     if (r.success && r.data) {
       const target = r.data.sessionId || sid;
+      if (r.data.canSend !== undefined) viewOf(target).canSend = r.data.canSend !== false;
       switchSessionView(target);         // 切到目标会话视图（恢复输入/忙碌态/自动运行开关态由它统一处理）
       if (viewOf(target).busy) {
         // 该会话正在流式：清屏重放会让进行中的回复变成孤儿节点（用户永远看不到），保留现场
@@ -3045,12 +3106,14 @@ async function claimSession(sid, force, silent) {
     appendSysMsg('⚠ 该会话正被另一登录使用（历史可查看，发消息将被拒绝；点该会话『接管』可直接夺回）');
     return;
   }
-  // 接管成功（force 且本机成为 owner）→ 清除本会话的 kicked 标记并恢复输入
+  // 接管成功（force 且本机成为 owner）→ 清除 kicked、恢复发送权与输入
   const v = viewOf(sid);
+  v.canSend = true;
   if (v.kicked) {
     v.kicked = false;
-    if (sid === state.sessionId) { $('#chatInput').disabled = false; $('#sendBtn').disabled = false; }
+    if (sid === state.sessionId) { $('#chatInput').disabled = false; }
   }
+  if (sid === state.sessionId) applySendState(v);
   if (r.data.kicked) {
     appendSysMsg('💡 已接管会话，对方已下线');
   }

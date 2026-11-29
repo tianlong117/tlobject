@@ -150,6 +150,7 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             }
             iteration++;
 
+            drainSteeringIntoHistory();   // 安全点 1：上一次工具批次已完整落史，下一次 LLM 请求前
             deps.committer.checkpoint(record());
             List<TLConversationHistory> sendList =
                     deps.viewBuilder.build(history, memoryContext, msgStartIdx, transientSystems);
@@ -201,9 +202,19 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                     (List<TLToolCall>) llmResponse.getListParam(AI_P_TOOLCALLS, null);
 
             if (!hasToolCalls || toolCalls == null || toolCalls.isEmpty()) {
-                finalAnswerStreamed = isStreaming();
                 String turnFinish = llmResponse.getStringParam(AI_P_FINISH_REASON, "");
                 String rawResponse = llmResponse.getStringParam(AI_P_RESPONSE, "");
+                // 轮内插话：用户最新指令优先于即将输出的终答 → 本轮继续，不在这里收尾。
+                if (drainSteeringIntoHistory() > 0) {
+                    if (isStreaming() && seed.sink != null) {
+                        String seal = rawResponse.isEmpty() ? seed.sink.collectedText() : rawResponse;
+                        if (seal != null && !seal.isEmpty())
+                            seed.sink.onNarration(seal, true, iteration);
+                    }
+                    deps.committer.checkpoint(record());
+                    continue;
+                }
+                finalAnswerStreamed = isStreaming();
                 if (rawResponse.isEmpty() && seed.streaming() && seed.sink != null) {
                     // Provider 的 done 契约未强制携带完整正文：缺失时回退到 UI 已收到的 chunk，
                     // 否则历史落「（无输出）」且 streamReplace 会把 UI 正文整体覆盖成占位符。
@@ -443,6 +454,12 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 List<TLToolExecutor.ToolResult> execResultsF =
                         (List<TLToolExecutor.ToolResult>) execResult.getListParam("results", null);
                 String finalResponse = execResult.getStringParam("finalResponse", "");
+                // 轮内插话：直出也不能吞掉用户刚发的新要求 → 回注工具结果后继续。
+                if (drainSteeringIntoHistory() > 0) {
+                    appendToolResults(tasks, execResultsF);
+                    deps.committer.checkpoint(record());
+                    continue;
+                }
                 // 清单门禁：directOutput 工具/子工作流（如 poemWorkflow）不能在清单未完成时
                 // 把整轮短路成直出——否则 master 计划里的后续步骤（如生成 docx）永远不会执行。
                 // 2026-11-22 webchat_tianlong_1795259265324：写诗直出后停在第 1 项，Word 未生成。
@@ -930,6 +947,40 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
 
     private boolean isCancelled() {
         return seed.cancel != null && seed.cancel.isCancelled();
+    }
+
+    /**
+     * 取会话插话队列，逐条以 user 消息追加到本轮 history。
+     * 只在安全点调用（迭代顶部 / 终答收尾前 / 直出收尾前），保证 tool_calls 与 tool 结果配对不被拆开。
+     * @return 注入条数（0=无插话）
+     */
+    private int drainSteeringIntoHistory() {
+        if (deps.steering == null) return 0;
+        List<SteerMessage> items;
+        try {
+            items = deps.steering.drainSteering(seed.sessionId);
+        } catch (Exception e) {
+            putLog("[turn:" + seed.roundId + "] drainSteering failed: " + e, LogLevel.WARN);
+            return 0;
+        }
+        if (items == null || items.isEmpty()) return 0;
+        int n = 0;
+        for (SteerMessage s : items) {
+            if (s == null || s.text == null || s.text.trim().isEmpty()) continue;
+            history.add(new TLConversationHistory(
+                    TLConversationHistory.Role.user, wrapSteering(s.text)));
+            n++;
+            putLog("[turn:" + seed.roundId + "] steering applied: " + s.steerId, LogLevel.INFO);
+        }
+        return n;
+    }
+
+    /** 插话包装：明确"不是新任务、不重做、先更新清单"；包级可见供自测。 */
+    static String wrapSteering(String text) {
+        return "【用户插话·当前任务执行中】\n" + text.trim() + "\n\n"
+                + "（这是用户在本轮执行过程中的补充/修改，不是新任务。不要重做已完成步骤；"
+                + "按新要求调整后续计划；如涉及任务清单，先调用 todo(operation=write) "
+                + "更新对应项（其余项状态保持不变），再继续执行。）";
     }
 
     private boolean isStreaming() {

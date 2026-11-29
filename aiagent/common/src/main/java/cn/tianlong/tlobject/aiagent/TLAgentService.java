@@ -48,6 +48,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         ACTION_REGISTRY.put("chat", "发送消息，获取AI回复（阻塞式）");
         ACTION_REGISTRY.put("chatStream", "流式对话，chunk 实时推送");
         ACTION_REGISTRY.put("stopChat", "中断当前对话");
+        ACTION_REGISTRY.put("steerChat", "轮内插话（当前轮运行中补充/修改指令，安全点生效）");
         ACTION_REGISTRY.put("install", "安装 Skill/Agent/BaseSkill");
         ACTION_REGISTRY.put("uninstall", "卸载 Skill/Agent/BaseSkill");
         ACTION_REGISTRY.put("reload", "重载 Skill/Agent/BaseSkill");
@@ -140,6 +141,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             case "chat":            return doChat(fromWho, msg);
             case "chatStream":      return doChatStream(fromWho, msg);
             case "stopChat":        return doStopChat(fromWho, msg);
+            case "steerChat":       return doSteerChat(fromWho, msg);
 
             // ── 安装/卸载/重载 ──
             case "install":         return doInstall(fromWho, msg);
@@ -520,6 +522,20 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         putSafe(targetAgent(msg), createMsg().setAction(AGENT_STOPCHAT)
                 .setParam(AI_P_SESSIONID, sessionId));
         return ok("已发送停止信号");
+    }
+
+    /** 轮内插话：转发给目标 Agent 的会话级队列；接受与否由 Agent 判定（空闲返回 not_running）。 */
+    private TLMsg doSteerChat(Object fromWho, TLMsg msg) {
+        String sessionId = msg.getStringParam(AI_P_SESSIONID, "default");
+        String text = msg.getStringParam("steerText", "");
+        String userId = msg.getStringParam("userId", "console_user");
+        String loginId = msg.getStringParam("loginId", "");
+        TLMsg steerMsg = createMsg().setAction(AGENT_STEERCHAT)
+                .setParam(AI_P_SESSIONID, sessionId)
+                .setParam("steerText", text)
+                .setParam("userId", userId)
+                .setParam("loginId", loginId);
+        return putSafe(targetAgent(msg), steerMsg);
     }
 
     // ======================== 安装/卸载/重载 ========================

@@ -182,6 +182,14 @@ public class TLAiAgent extends TLBaseModule
     /** 待注入父会话的任务结果（父会话忙时排队，轮末 flush）；key=父会话 sessionId */
     private final Map<String, List<TLMsg>> pendingTaskInjections = new ConcurrentHashMap<>();
 
+    /** 轮内插话队列：ChatTurn 安全点取走；轮末未消费留到下一轮。 */
+    private static final int STEER_QUEUE_MAX = 20;
+    private static final int STEER_TEXT_MAX = 8000;
+    private final Map<String, List<SteerMessage>> pendingSteering = new ConcurrentHashMap<>();
+    /** 插话 steerId 唯一序号（防同毫秒重复） */
+    private final java.util.concurrent.atomic.AtomicLong steerSeq =
+            new java.util.concurrent.atomic.AtomicLong();
+
     /** 注入轮 roundId 唯一序号（防同毫秒两条互相覆盖） */
     private final java.util.concurrent.atomic.AtomicLong injectSeq = new java.util.concurrent.atomic.AtomicLong();
 
@@ -291,6 +299,50 @@ public class TLAiAgent extends TLBaseModule
                     + " taskId=" + item.getStringParam("taskId", ""), LogLevel.DEBUG);
         } catch (Exception e) {
             putLog("注入任务结果失败: " + e, LogLevel.WARN);
+        }
+    }
+
+    /**
+     * 轮内插话：会话运行中才接受，入队等 ChatTurn 在安全点注入；空闲返回 not_running。
+     * 队列与 runCount 判定同锁，避免"刚入队轮已结束"的可见性缝隙（即便漏检，消息也在下一轮生效）。
+     */
+    protected TLMsg steerChat(Object fromWho, TLMsg msg) {
+        String sessionId = msg.getStringParam(AI_P_SESSIONID,
+                String.valueOf(msg.getSystemParam(AI_P_SESSIONID, "")));
+        String text = msg.getStringParam("steerText", "");
+        if (sessionId.isEmpty())
+            return createMsg().setParam(RESULT, false).setParam("errorCode", "missing_session")
+                    .setParam("error", "missing sessionId");
+        if (text == null || text.trim().isEmpty())
+            return createMsg().setParam(RESULT, false).setParam("errorCode", "empty_message")
+                    .setParam("error", "插话内容不能为空");
+        if (text.length() > STEER_TEXT_MAX)
+            return createMsg().setParam(RESULT, false).setParam("errorCode", "too_long")
+                    .setParam("error", "插话内容过长（上限 " + STEER_TEXT_MAX + " 字）");
+        String steerId = "steer_" + System.currentTimeMillis() + "_" + steerSeq.incrementAndGet();
+        SteerMessage item = new SteerMessage(steerId, text.trim(),
+                msg.getStringParam(AI_P_USERID, "default"),
+                msg.getStringParam("loginId", ""));
+        synchronized (sessionLock(sessionId)) {
+            if (getSessionRunCount(sessionId) == 0)
+                return createMsg().setParam(RESULT, true).setParam("accepted", false)
+                        .setParam("errorCode", "not_running");
+            List<SteerMessage> q = pendingSteering.computeIfAbsent(sessionId, k -> new ArrayList<>());
+            if (q.size() >= STEER_QUEUE_MAX) {
+                q.remove(0);
+                putLog("插话队列超限，丢弃最旧一条: sessionId=" + sessionId, LogLevel.WARN);
+            }
+            q.add(item);
+        }
+        putLog("Steering queued: sessionId=" + sessionId + " steerId=" + steerId, LogLevel.INFO);
+        return createMsg().setParam(RESULT, true).setParam("accepted", true).setParam("steerId", steerId);
+    }
+
+    /** ChatTurn 安全点取走全部插话（持会话锁，与 runCount 变更互斥）。 */
+    List<SteerMessage> drainSteering(String sessionId) {
+        synchronized (sessionLock(sessionId)) {
+            List<SteerMessage> q = pendingSteering.remove(sessionId);
+            return q == null ? new ArrayList<>() : q;
         }
     }
 
@@ -1105,6 +1157,9 @@ public class TLAiAgent extends TLBaseModule
             case AGENT_STOPCHAT:
                 returnMsg = stopChat(fromWho, msg);
                 break;
+            case AGENT_STEERCHAT:
+                returnMsg = steerChat(fromWho, msg);
+                break;
             case "msgTool":
                 returnMsg = executeMsgTool(fromWho, msg);
                 break;
@@ -1726,7 +1781,7 @@ public class TLAiAgent extends TLBaseModule
             TurnRoles roles = new TurnRoles(ctx);
             TurnDeps turnDeps = new TurnDeps(getFactory(), this, llmProvider,
                     toolManager, toolExecutor, roles, roles, roles,
-                    attachments, toolResultAppender, roles);
+                    attachments, toolResultAppender, roles, roles);
             ChatTurn turn = new ChatTurn("turn:" + name + ":" + ctx.roundId,
                     getFactory(), seed, turnDeps);
             turn.setConvergenceConfig(convergenceGateEnabled,
@@ -1775,7 +1830,7 @@ public class TLAiAgent extends TLBaseModule
      * 只服务当前这一轮（持有 ChatRunContext，用于 fromWho 等上下文）。
      */
     private final class TurnRoles implements TurnCommitter, TurnObserver,
-            TurnViewBuilder, StreamHandleRegistry {
+            TurnViewBuilder, StreamHandleRegistry, TurnSteering {
 
         private final ChatRunContext ctx;
 
@@ -1829,6 +1884,12 @@ public class TLAiAgent extends TLBaseModule
         public void reportTokenUsage(String sessionId, String rootSid, String userId,
                                      long[] usage, long[] cache) {
             reportProcessTokenUsage(usage, cache, sessionId, rootSid, userId);
+        }
+
+        // ===== TurnSteering =====
+        @Override
+        public List<SteerMessage> drainSteering(String sessionId) {
+            return TLAiAgent.this.drainSteering(sessionId);
         }
 
         // ===== StreamHandleRegistry =====
@@ -2394,6 +2455,7 @@ public class TLAiAgent extends TLBaseModule
             if (cancelFlags.remove(sid) != null) any = true;
             if (sessionTokenUsage.remove(sid) != null) any = true;
             if (pendingTaskInjections.remove(sid) != null) any = true;
+            if (pendingSteering.remove(sid) != null) any = true;
             if (streamHandles.remove(sid) != null) any = true;
             Thread th = chatThreads.get(sid);
             if (th != null && !th.isAlive()) {

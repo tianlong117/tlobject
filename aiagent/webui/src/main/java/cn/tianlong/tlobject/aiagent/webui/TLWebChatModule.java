@@ -121,7 +121,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
      * 真正的用户入口 events/chatStream 已被门禁，无需重复校验。
      */
     private static final java.util.Set<String> REQUIRES_ACTIVE_USER = java.util.Set.of(
-            "command", "chat", "stopChat", "upload", "image", "download",
+            "command", "chat", "stopChat", "steerChat", "upload", "image", "download",
             "workspaceList", "workspaceDelete", "workspaceMkdir", "workspaceUpload",
             "chatStream", "events", "streamAttach",
             "profile", "profileUpdate", "changePassword", "avatar",
@@ -131,7 +131,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
     /** 需要 CSRF 防护的状态变更 web action（读接口/SSE 不在内）。 */
     private static final java.util.Set<String> CSRF_PROTECTED_ACTIONS = java.util.Set.of(
             "login", "logout", "register",
-            "command", "chat", "stopChat", "chatStream",
+            "command", "chat", "stopChat", "steerChat", "chatStream",
             "upload", "workspaceDelete", "workspaceMkdir", "workspaceUpload",
             "profileUpdate", "changePassword",
             "usersCreate", "usersUpdate", "usersDelete", "usersResetPassword",
@@ -329,6 +329,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
                 return doChat(msg);
             case "stopChat":
                 return doStopChat(msg);
+            case "steerChat":
+                return doSteerChat(msg);
             case "upload":
                 return doUpload();
             case "image":
@@ -565,7 +567,9 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             Map<String, Object> data = (Map<String, Object>) out.get("data");
             String sid = String.valueOf(data.getOrDefault("sessionId", ""));
             TLWebStreamHub hub = sid.isEmpty() ? null : streamHubs.get(streamKey(userId, sid));
-            enrichContinueData(data, hub);
+            String loginId = params != null && params.get("loginId") != null
+                    ? String.valueOf(params.get("loginId")) : "";
+            enrichContinueData(data, hub, canSend(sessionLogin.get(sid), loginId));
         }
         return out;
     }
@@ -1410,6 +1414,83 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         if (userId == null) return notLogin();
         String sessionId = msg.getParam("sessionId") != null ? String.valueOf(msg.getParam("sessionId")) : "";
         return outJson(stopChat(userId, sessionId), null);
+    }
+
+    /**
+     * 轮内插话：转发 agent 队列，接受后向 hub 广播插话帧（primary + 只读 attach + replay 缓冲）。
+     * 发送权与 chat/chatStream 同规则：被另一 login 占用直接拒绝，空闲/同 login 放行。
+     */
+    private TLMsg doSteerChat(TLMsg msg) {
+        String userId = currentUserId();
+        if (userId == null) return notLogin();
+        String sessionId = msg.getStringParam("sessionId", "");
+        String text = msg.getStringParam("message", "");
+        String loginId = msg.getStringParam("loginId", "");
+        if (sessionId.isEmpty()) return outJson(failMap("missing sessionId"), null);
+        if (text == null || text.trim().isEmpty()) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("success", false);
+            out.put("errorCode", "empty_message");
+            out.put("error", "插话内容不能为空");
+            return outJson(out, null);
+        }
+        sessionId = ensureSessionOwner(sessionId, userId);
+        if (hasPendingApproval(userId, sessionId)) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("success", false);
+            out.put("errorCode", "pending_approval");
+            out.put("error", PENDING_APPROVAL_BLOCK_MSG);
+            return outJson(out, null);
+        }
+        String owner = sessionLogin.get(sessionId);
+        if (!canSend(owner, loginId)) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("success", false);
+            out.put("errorCode", "occupied");
+            out.put("error", "会话正被另一登录使用。请在左侧『会话』栏该会话行点击『接管』夺回，或开启新会话");
+            return outJson(out, null);
+        }
+        TLMsg r;
+        try {
+            r = putMsg(serviceModule, createMsg().setAction("steerChat")
+                    .setParam("sessionId", sessionId)
+                    .setParam("steerText", text)
+                    .setParam("userId", userId)
+                    .setParam("loginId", loginId));
+        } catch (Exception e) {
+            return outJson(failMap("插话转发异常: " + e.getMessage()), null);
+        }
+        if (r == null) return outJson(failMap("agentService 无响应"), null);
+        if (!r.parseBoolean(RESULT, false)) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("success", false);
+            out.put("errorCode", r.getStringParam("errorCode", "steer_failed"));
+            out.put("error", r.getStringParam("error", "插话提交失败"));
+            return outJson(out, null);
+        }
+        boolean accepted = r.parseBoolean("accepted", false);
+        if (!accepted) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("success", true);
+            out.put("accepted", false);
+            out.put("errorCode", r.getStringParam("errorCode", "not_running"));
+            return outJson(out, null);
+        }
+        if (!loginId.isEmpty()) sessionLogin.put(sessionId, loginId);
+        String steerId = r.getStringParam("steerId", "");
+        TLWebStreamHub hub = streamHubs.get(streamKey(userId, sessionId));
+        if (hub != null && !hub.isClosed()) {
+            Map<String, Object> evt = new LinkedHashMap<>();
+            evt.put("userSteer", true);
+            evt.put("steerId", steerId);
+            evt.put("message", text);
+            hub.publish(evt);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("success", true);
+        out.put("accepted", true);
+        out.put("steerId", steerId);
+        return outJson(out, null);
     }
 
     /** 上传：multipart 由 uploadFile 模块解析（TLServletDispatch 已绑定请求线程），此处仅包装输出 */
@@ -2896,10 +2977,22 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         return out;
     }
 
-    /** continue 响应富化：running + attachMode（replay/live），供前端决定是否跳过历史尾部半轮 */
+    /** continue 响应富化：running + attachMode（replay/live），供前端决定是否跳过历史尾部半轮。 */
     static void enrichContinueData(Map<String, Object> data, TLWebStreamHub hub) {
+        enrichContinueData(data, hub, true);   // 兼容旧调用：无 loginId 信息时按可发送
+    }
+
+    /** 带发送权富化：canSend=false 时前端 busy 态显示只读、不提供可用「插话」。 */
+    static void enrichContinueData(Map<String, Object> data, TLWebStreamHub hub, boolean canSend) {
         if (data == null || hub == null || hub.isClosed()) return;
         data.put("running", true);
         data.put("attachMode", hub.attachMode());
+        data.put("canSend", canSend);
+    }
+
+    /** 当前登录是否有该会话的发送权（null/空 loginId 兼容旧前端，与 chat 校验一致）。 */
+    static boolean canSend(String ownerLoginId, String loginId) {
+        return ownerLoginId == null || loginId == null || loginId.isEmpty()
+                || ownerLoginId.equals(loginId);
     }
 }

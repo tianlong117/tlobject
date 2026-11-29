@@ -100,6 +100,8 @@ public interface TLAiAgentParamString extends TLParamString {
     String AGENT_UPDATEAGENT = "updateAgent";
     /** 中断指定 session 正在进行的 chat（协作式取消） */
     String AGENT_STOPCHAT = "stopChat";
+    /** 轮内插话：当前轮运行中补充/修改指令，安全点注入（不新开一轮） */
+    String AGENT_STEERCHAT = "steerChat";
 
     // ======================== ToolExecutor 动作 ========================
     /** 批量执行工具调用（带审批、并行、取消支持） */

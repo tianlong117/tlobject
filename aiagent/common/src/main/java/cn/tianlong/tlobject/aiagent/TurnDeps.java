@@ -3,7 +3,7 @@ package cn.tianlong.tlobject.aiagent;
 import cn.tianlong.tlobject.base.IObject;
 import cn.tianlong.tlobject.base.TLObjectFactory;
 
-/** 一轮执行所需的服务引用；全部由 Agent 注入，Turn 不创建模块。 */
+/** ChatTurn 的外部依赖（生产由 TLAiAgent.TurnRoles 提供，测试用替身）。 */
 final class TurnDeps {
 
     final TLObjectFactory factory;
@@ -18,12 +18,23 @@ final class TurnDeps {
     final AttachmentPipeline attachments;
     final ToolResultAppender appender;
     final StreamHandleRegistry streams;
+    /** 轮内插话队列（null=不支持，旧测试兼容） */
+    final TurnSteering steering;
 
     TurnDeps(TLObjectFactory factory, IObject parentAgent,
              IObject llmProvider, IObject toolManager, IObject toolExecutor,
              TurnViewBuilder viewBuilder, TurnCommitter committer, TurnObserver observer,
              AttachmentPipeline attachments, ToolResultAppender appender,
              StreamHandleRegistry streams) {
+        this(factory, parentAgent, llmProvider, toolManager, toolExecutor,
+                viewBuilder, committer, observer, attachments, appender, streams, null);
+    }
+
+    TurnDeps(TLObjectFactory factory, IObject parentAgent,
+             IObject llmProvider, IObject toolManager, IObject toolExecutor,
+             TurnViewBuilder viewBuilder, TurnCommitter committer, TurnObserver observer,
+             AttachmentPipeline attachments, ToolResultAppender appender,
+             StreamHandleRegistry streams, TurnSteering steering) {
         this.factory = factory;
         this.parentAgent = parentAgent;
         this.llmProvider = llmProvider;
@@ -35,5 +46,6 @@ final class TurnDeps {
         this.attachments = attachments;
         this.appender = appender;
         this.streams = streams;
+        this.steering = steering;
     }
 }

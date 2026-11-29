@@ -111,6 +111,10 @@
         <url  value="/chatStream">
             <msg action="chatStream" destination="webui" clientType="sseClient" clientVars="*"/>
         </url>
+        <!-- 轮内插话：本轮运行中补充/修改指令（JSON；安全点注入，不新开一轮） -->
+        <url  value="/steer">
+            <msg action="steerChat" destination="webui" clientType="jsonClient"/>
+        </url>
         <!-- 只读接入运行中会话的流（多客户端；只读，不做 CSRF） -->
         <url  value="/streamAttach">
             <msg action="streamAttach" destination="webui" clientType="sseClient" clientVars="*"/>
