@@ -853,7 +853,9 @@ function pickDeliverableFiles(paths, answerText, inputSet) {
   let m;
   while ((m = nameRe.exec(answerText || ''))) mentioned.add(m[1]);
   const isNoise = p => /\.(py|js|bat|cmd|sh|bak|broken)$/i.test(p)
-      || /^_tmp/i.test(baseOf(p)) || /^_build/i.test(baseOf(p));
+      || /^_tmp/i.test(baseOf(p)) || /^_build/i.test(baseOf(p))
+      || /[*?]/.test(p)                              // 通配符（* / ?）不是真实文件路径
+      || /(^|[\\/])uploads[\\/]/i.test(p);           // uploads 是用户上传件（输入），不进“生成文件”
   const isInput = p => inputSet instanceof Set && inputSet.has(normPathKey(p));
   let out = uniq.filter(p => isWorkspacePath(p) && !isNoise(p) && !isInput(p)
       && (!mentioned.size || mentioned.has(baseOf(p))));
