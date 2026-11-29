@@ -1141,11 +1141,22 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 .setParam(AI_P_MESSAGEHISTORY, history));
 
         int count = result.getIntParam("count", 0);
+        String state = result.getStringParam("state", "");
         Map<String, Object> data = new HashMap<>();
         data.put("sessionId", targetId);
         data.put("count", count);
         data.put("history", history);
+        data.put("state", state);
+        data.put("openRoundCount",
+                computeOpenRoundCount(state, result.getParam("stateRoundMessages")));
         return ok("已恢复会话 " + targetId + " (" + count + " 条)", data);
+    }
+
+    /** 历史尾部半轮条数：仅开态轮（checkpoint/pending_approval）需要前端跳过重渲染 */
+    static int computeOpenRoundCount(String state, Object stateRoundMessages) {
+        if (!SESSION_STATE_CHECKPOINT.equals(state) && !SESSION_STATE_PENDING_APPROVAL.equals(state))
+            return 0;
+        return stateRoundMessages instanceof java.util.List ? ((java.util.List<?>) stateRoundMessages).size() : 0;
     }
 
     /** 恢复断点会话 → SessionManager */

@@ -1,0 +1,256 @@
+package cn.tianlong.tlobject.aiagent.webui;
+
+import cn.tianlong.tlobject.servletutils.clientinterface.TLWebChannel;
+import com.google.gson.Gson;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
+
+/**
+ * 单轮流式分发中心：primary 通道 + 晚接入 attaches + 有界全帧缓冲 + 当前气泡快照。
+ *
+ * <p>生命周期 = 一轮：提交 chatStream 时创建，done/error/stop/purge 时 closeAll 并回调摘除。
+ * 不缓存历史会话——历史由 sessionManager 唯一提供。</p>
+ */
+class TLWebStreamHub {
+
+    static final String MODE_REPLAY = "replay";
+    static final String MODE_LIVE = "live";
+
+    private static final Gson GSON = new Gson();
+
+    private final String userId;
+    private final String sessionId;
+    private final String loginId;
+    private final boolean resume;
+    private final String userMessage;
+    private final List<Object> attachments;
+    private final long maxBytes;
+    private final int maxClients;
+    private final Consumer<TLWebStreamHub> onClosed;
+
+    private final Object lock = new Object();
+    private final ArrayDeque<String> frames = new ArrayDeque<>();
+    private final List<TLWebChannel> attaches = new CopyOnWriteArrayList<>();
+    private final StringBuilder currentBody = new StringBuilder();
+
+    private TLWebChannel primary;
+    private long bufferedBytes;
+    private boolean truncated;
+    private boolean bodySealed;
+    private volatile boolean closed;
+
+    TLWebStreamHub(String userId, String sessionId, String loginId, boolean resume,
+                   String userMessage, List<Object> attachments,
+                   long maxBytes, int maxClients, Consumer<TLWebStreamHub> onClosed) {
+        this.userId = userId;
+        this.sessionId = sessionId;
+        this.loginId = loginId != null ? loginId : "";
+        this.resume = resume;
+        this.userMessage = userMessage != null ? userMessage : "";
+        this.attachments = attachments != null ? new ArrayList<>(attachments) : new ArrayList<>();
+        this.maxBytes = Math.max(0L, maxBytes);
+        this.maxClients = maxClients > 0 ? maxClients : 1;
+        this.onClosed = onClosed;
+    }
+
+    String getUserId() { return userId; }
+    String getSessionId() { return sessionId; }
+    String getLoginId() { return loginId; }
+    boolean isResume() { return resume; }
+    boolean isClosed() { return closed; }
+
+    /** replay=缓冲完整且非 resume 轮；live=resume 轮或缓冲已截断（只能给快照） */
+    String attachMode() {
+        synchronized (lock) {
+            return (resume || truncated) ? MODE_LIVE : MODE_REPLAY;
+        }
+    }
+
+    /** 挂 primary；已有存活 primary / 已关闭时返回 false */
+    boolean setPrimary(TLWebChannel channel) {
+        synchronized (lock) {
+            if (closed) return false;
+            if (primary != null && primary.isOpen()) return false;
+            primary = channel;
+            return true;
+        }
+    }
+
+    /** agent 线程回调：更新快照 → 缓冲 → 分发；结束帧广播后关闭全部通道并回调摘除 */
+    void publish(Map<String, Object> evt) {
+        String json = GSON.toJson(evt);
+        boolean done = Boolean.TRUE.equals(evt.get("done"));
+        List<TLWebChannel> toClose = null;
+        synchronized (lock) {
+            if (closed) return;
+            if (!done) {
+                updateSnapshot(evt);
+                buffer(json);
+            }
+            write(primary, json, false);
+            for (TLWebChannel ch : attaches) write(ch, json, true);
+            if (done) {
+                toClose = new ArrayList<>();
+                if (primary != null) toClose.add(primary);
+                toClose.addAll(attaches);
+                primary = null;
+                attaches.clear();
+                frames.clear();
+                closed = true;
+            }
+        }
+        if (done) {
+            closeQuietly(toClose);
+            if (onClosed != null) onClosed.accept(this);
+        }
+    }
+
+    /** 接入前预检（用于在创建 SSE 通道前拒绝，避免已提交 SSE 响应后再写 JSON） */
+    boolean canAttach() {
+        synchronized (lock) {
+            return !closed && attaches.size() < maxClients;
+        }
+    }
+
+    /** 只读接入；返回 null=成功，否则错误码（attach_limit / attach_write_failed / no_running_round） */
+    String attach(TLWebChannel channel) {
+        synchronized (lock) {
+            if (closed) return "no_running_round";
+            if (attaches.size() >= maxClients) return "attach_limit";
+            String mode = (resume || truncated) ? MODE_LIVE : MODE_REPLAY;
+            Map<String, Object> first = new LinkedHashMap<>();
+            first.put("attach", true);
+            first.put("mode", mode);
+            first.put("sessionId", sessionId);
+            if (MODE_REPLAY.equals(mode)) {
+                first.put("userMessage", userMessage);
+                if (!attachments.isEmpty()) first.put("attachments", attachments);
+            }
+            try {
+                channel.write(GSON.toJson(first));
+                if (MODE_REPLAY.equals(mode)) {
+                    for (String f : frames) channel.write(f);
+                } else if (currentBody.length() > 0) {
+                    Map<String, Object> snap = new LinkedHashMap<>();
+                    snap.put("replace", currentBody.toString());
+                    channel.write(GSON.toJson(snap));
+                }
+            } catch (Exception e) {
+                closeQuietly(List.of(channel));
+                return "attach_write_failed";
+            }
+            attaches.add(channel);
+            return null;
+        }
+    }
+
+    void detach(TLWebChannel channel) {
+        attaches.remove(channel);
+    }
+
+    /** 停止/关闭：写 stopped 收尾帧（能写则写）→ 关闭全部通道 → 回调摘除 */
+    void closeAll(String reason) {
+        List<TLWebChannel> toClose;
+        synchronized (lock) {
+            if (closed) return;
+            closed = true;
+            Map<String, Object> end = new LinkedHashMap<>();
+            end.put("done", true);
+            end.put("stopped", true);
+            end.put("reason", reason);
+            String json = GSON.toJson(end);
+            toClose = new ArrayList<>();
+            if (primary != null) {
+                toClose.add(primary);
+                write(primary, json, false);
+            }
+            for (TLWebChannel ch : attaches) {
+                toClose.add(ch);
+                write(ch, json, true);
+            }
+            primary = null;
+            attaches.clear();
+            frames.clear();
+        }
+        closeQuietly(toClose);
+        if (onClosed != null) onClosed.accept(this);
+    }
+
+    /** 写失败/通道已关只摘引用，不影响其他客户端 */
+    private void write(TLWebChannel ch, String json, boolean attach) {
+        if (ch == null) return;
+        try {
+            if (ch.isOpen()) {
+                ch.write(json);
+                return;
+            }
+        } catch (Exception ignored) {
+        }
+        if (attach) attaches.remove(ch);
+        else if (primary == ch) primary = null;
+    }
+
+    /**
+     * 当前气泡正文快照（live 模式接入时下发）：
+     * replace 覆盖；narrationStreamed 封印当前气泡；封印后的首个 chunk 开新气泡。
+     */
+    private void updateSnapshot(Map<String, Object> evt) {
+        Object replace = evt.get("replace");
+        if (replace != null) {
+            currentBody.setLength(0);
+            currentBody.append(replace);
+            bodySealed = false;
+            return;
+        }
+        Object narration = evt.get("narration");
+        if (narration != null) {
+            if (Boolean.TRUE.equals(evt.get("narrationStreamed"))) {
+                currentBody.setLength(0);
+                currentBody.append(narration);
+                bodySealed = true;
+            }
+            return;
+        }
+        Object chunk = evt.get("chunk");
+        if (chunk != null) {
+            if (bodySealed) {
+                currentBody.setLength(0);
+                bodySealed = false;
+            }
+            currentBody.append(chunk);
+        }
+    }
+
+    /** 有界全帧缓冲：超限（含单帧超限）→ truncated、清空并停止缓冲 */
+    private void buffer(String json) {
+        if (truncated) return;
+        if (maxBytes <= 0) {
+            truncated = true;
+            return;
+        }
+        int bytes = json.getBytes(StandardCharsets.UTF_8).length;
+        if (bufferedBytes + bytes > maxBytes) {
+            truncated = true;
+            frames.clear();
+            bufferedBytes = 0;
+            return;
+        }
+        frames.addLast(json);
+        bufferedBytes += bytes;
+    }
+
+    private static void closeQuietly(List<TLWebChannel> channels) {
+        if (channels == null) return;
+        for (TLWebChannel ch : channels) {
+            if (ch == null) continue;
+            try { ch.close(); } catch (Exception ignored) { }
+        }
+    }
+}

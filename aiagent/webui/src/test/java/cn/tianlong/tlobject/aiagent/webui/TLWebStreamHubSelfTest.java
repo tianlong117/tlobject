@@ -1,0 +1,218 @@
+package cn.tianlong.tlobject.aiagent.webui;
+
+import cn.tianlong.tlobject.servletutils.clientinterface.TLWebChannel;
+
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** TLWebStreamHub 自测（runnable main，无 JUnit）。守护：单轮流式分发的缓冲/重放/快照/清理。 */
+public class TLWebStreamHubSelfTest {
+
+    static int pass = 0, fail = 0;
+
+    static class FakeChannel implements TLWebChannel {
+        final List<String> frames = new CopyOnWriteArrayList<>();
+        volatile boolean open = true;
+        @Override public void write(String data) {
+            if (!open) throw new IllegalStateException("closed");
+            frames.add(data);
+        }
+        @Override public boolean isOpen() { return open; }
+        @Override public void close() { open = false; }
+        @Override public void awaitClosed() { }
+    }
+
+    static TLWebStreamHub hub(boolean resume, long maxBytes, int maxClients,
+                              AtomicInteger closedCounter) {
+        return new TLWebStreamHub("u1", "s1", "login1", resume, "本轮提问", null,
+                maxBytes, maxClients, h -> closedCounter.incrementAndGet());
+    }
+
+    static Map<String, Object> chunk(String text) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("chunk", text);
+        return m;
+    }
+
+    static Map<String, Object> done() {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("done", true);
+        return m;
+    }
+
+    public static void main(String[] args) {
+        // 1) 晚接入 replay：首帧 attach + userMessage，随后按序重放缓冲帧
+        AtomicInteger closed = new AtomicInteger();
+        TLWebStreamHub h1 = hub(false, 1024 * 1024, 5, closed);
+        FakeChannel primary = new FakeChannel();
+        h1.setPrimary(primary);
+        h1.publish(chunk("你"));
+        h1.publish(chunk("好"));
+        FakeChannel a1 = new FakeChannel();
+        check("1a replay 接入成功", h1.attach(a1) == null);
+        check("1b 首帧 attach+mode+userMessage", a1.frames.size() == 3
+                && a1.frames.get(0).contains("\"attach\":true")
+                && a1.frames.get(0).contains("\"mode\":\"replay\"")
+                && a1.frames.get(0).contains("本轮提问"));
+        check("1c 缓冲按序重放", a1.frames.get(1).contains("你") && a1.frames.get(2).contains("好"));
+        check("1d primary 同步收到", primary.frames.size() == 2);
+
+        // 2) primary 死亡：hub 存活，attach 仍能收到后续帧
+        primary.close();
+        h1.publish(chunk("续"));
+        check("2a primary 死后 attach 仍收帧", a1.frames.get(3).contains("续"));
+
+        // 3) 缓冲溢出 → truncated → live 模式：首帧不再带 userMessage，快照以 replace 下发
+        AtomicInteger closed2 = new AtomicInteger();
+        TLWebStreamHub h2 = hub(false, 8, 5, closed2);
+        h2.publish(chunk("一二三四"));
+        h2.publish(chunk("五六七八"));
+        FakeChannel a2 = new FakeChannel();
+        check("3a 截断后 live 接入", h2.attach(a2) == null);
+        check("3b live 首帧", a2.frames.get(0).contains("\"mode\":\"live\"")
+                && !a2.frames.get(0).contains("\"userMessage\""));
+        check("3c live 快照 replace", a2.frames.get(1).contains("\"replace\":\"一二三四五六七八\""));
+
+        // 4) resume 轮恒 live
+        AtomicInteger closed3 = new AtomicInteger();
+        TLWebStreamHub h3 = hub(true, 1024 * 1024, 5, closed3);
+        h3.publish(chunk("恢复中"));
+        FakeChannel a3 = new FakeChannel();
+        h3.attach(a3);
+        check("4 resume 轮 live 模式", a3.frames.get(0).contains("\"mode\":\"live\"")
+                && a3.frames.get(1).contains("\"replace\":\"恢复中\""));
+
+        // 5) narrationStreamed 封印当前气泡：快照从新气泡重新累计
+        AtomicInteger closed4 = new AtomicInteger();
+        TLWebStreamHub h4 = hub(false, 0, 5, closed4);   // maxBytes=0 → 不缓冲，恒 live
+        h4.publish(chunk("旁白正文"));
+        Map<String, Object> nar = new LinkedHashMap<>();
+        nar.put("narration", "旁白正文");
+        nar.put("narrationStreamed", true);
+        h4.publish(nar);
+        h4.publish(chunk("终答"));
+        FakeChannel a4 = new FakeChannel();
+        h4.attach(a4);
+        check("5 封印后快照只含新气泡", a4.frames.size() == 2
+                && a4.frames.get(1).contains("\"replace\":\"终答\""));
+
+        // 6) attach 上限
+        AtomicInteger closed5 = new AtomicInteger();
+        TLWebStreamHub h5 = hub(false, 1024 * 1024, 1, closed5);
+        check("6a 首个 attach 成功", h5.attach(new FakeChannel()) == null);
+        check("6b 超上限拒绝", "attach_limit".equals(h5.attach(new FakeChannel())));
+        check("6c canAttach 预检同步拒绝", !h5.canAttach());
+
+        // 7) done：广播收尾帧 → 关闭 primary/attaches → onClosed 恰好一次
+        AtomicInteger closed6 = new AtomicInteger();
+        TLWebStreamHub h6 = hub(false, 1024 * 1024, 5, closed6);
+        FakeChannel p6 = new FakeChannel();
+        FakeChannel a6 = new FakeChannel();
+        h6.setPrimary(p6);
+        h6.attach(a6);
+        h6.publish(done());
+        check("7a done 广播到 primary", p6.frames.get(p6.frames.size() - 1).contains("\"done\":true"));
+        check("7b done 广播到 attach", a6.frames.get(a6.frames.size() - 1).contains("\"done\":true"));
+        check("7c 通道全部关闭", !p6.isOpen() && !a6.isOpen());
+        check("7d onClosed 一次", closed6.get() == 1);
+        h6.publish(chunk("迟到帧"));
+        check("7e 关闭后 publish 无副作用", closed6.get() == 1 && !a6.isOpen());
+
+        // 8) stop：closeAll 写 stopped 帧并关闭
+        AtomicInteger closed7 = new AtomicInteger();
+        TLWebStreamHub h7 = hub(false, 1024 * 1024, 5, closed7);
+        FakeChannel a7 = new FakeChannel();
+        h7.attach(a7);
+        h7.closeAll("stopped");
+        check("8a stop 帧", a7.frames.get(a7.frames.size() - 1).contains("\"stopped\":true"));
+        check("8b stop 关闭", !a7.isOpen() && closed7.get() == 1);
+
+        // 9) continue 富化契约（webui 静态方法）：running + attachMode，已关闭 hub 不富化
+        Map<String, Object> d1 = new LinkedHashMap<>();
+        TLWebChatModule.enrichContinueData(d1, h1);
+        check("9a replay 富化", Boolean.TRUE.equals(d1.get("running"))
+                && "replay".equals(d1.get("attachMode")));
+        Map<String, Object> d2 = new LinkedHashMap<>();
+        TLWebChatModule.enrichContinueData(d2, h3);
+        check("9b resume 轮 live 富化", "live".equals(d2.get("attachMode")));
+        Map<String, Object> d3 = new LinkedHashMap<>();
+        h5.closeAll("test");
+        TLWebChatModule.enrichContinueData(d3, h5);
+        check("9c 已关闭 hub 不富化", d3.isEmpty());
+
+        // 10) onRegisterSseChannel 契约：stream 回调挂 primary（doChatStream 不再二次挂载）、第二次拒绝、
+        //     attach 回调直接放行不占 primary
+        try {
+            TLWebChatModule mod = new TLWebChatModule("hubSelftest");
+            java.lang.reflect.Field f = TLWebChatModule.class.getDeclaredField("streamHubs");
+            f.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<String, TLWebStreamHub> hubs = (Map<String, TLWebStreamHub>) f.get(mod);
+            AtomicInteger closed10 = new AtomicInteger();
+            TLWebStreamHub h8 = hub(false, 1024 * 1024, 5, closed10);
+            hubs.put("u1:s1", h8);
+            java.lang.reflect.Method reg = TLWebChatModule.class
+                    .getDeclaredMethod("onRegisterSseChannel", cn.tianlong.tlobject.base.TLMsg.class);
+            reg.setAccessible(true);
+            FakeChannel p1 = new FakeChannel();
+            cn.tianlong.tlobject.base.TLMsg r1 = (cn.tianlong.tlobject.base.TLMsg) reg.invoke(mod,
+                    new cn.tianlong.tlobject.base.TLMsg().setParam("sseKey", "u1:s1")
+                            .setParam("sseType", "stream").setParam("channel", p1));
+            check("10a stream 回调挂 primary", r1 != null && r1.parseBoolean("result", false));
+            FakeChannel p2 = new FakeChannel();
+            cn.tianlong.tlobject.base.TLMsg r2 = (cn.tianlong.tlobject.base.TLMsg) reg.invoke(mod,
+                    new cn.tianlong.tlobject.base.TLMsg().setParam("sseKey", "u1:s1")
+                            .setParam("sseType", "stream").setParam("channel", p2));
+            check("10b 第二个 primary 被拒", r2 != null && !r2.parseBoolean("result", false));
+            cn.tianlong.tlobject.base.TLMsg r3 = (cn.tianlong.tlobject.base.TLMsg) reg.invoke(mod,
+                    new cn.tianlong.tlobject.base.TLMsg().setParam("sseKey", "u1:s1#attach1")
+                            .setParam("sseType", "attach").setParam("channel", new FakeChannel()));
+            check("10c attach 回调不占 primary", r3 != null && r3.parseBoolean("result", false));
+            h8.publish(chunk("x"));
+            check("10d primary 收到帧", p1.frames.size() == 1);
+        } catch (Exception e) {
+            check("10 反射自测异常", false);
+            e.printStackTrace();
+        }
+
+        // 11) pushStreamStarted：按 userId 的事件通道收到 streamStarted（含 sessionId/attachMode）
+        try {
+            TLWebChatModule mod2 = new TLWebChatModule("hubSelftest2");
+            java.lang.reflect.Field ef = TLWebChatModule.class.getDeclaredField("eventChannels");
+            ef.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<String, java.util.concurrent.CopyOnWriteArrayList<TLWebChannel>> evts =
+                    (Map<String, java.util.concurrent.CopyOnWriteArrayList<TLWebChannel>>) ef.get(mod2);
+            FakeChannel ec = new FakeChannel();
+            java.util.concurrent.CopyOnWriteArrayList<TLWebChannel> list =
+                    new java.util.concurrent.CopyOnWriteArrayList<>();
+            list.add(ec);
+            evts.put("u1", list);
+            java.lang.reflect.Method push = TLWebChatModule.class
+                    .getDeclaredMethod("pushStreamStarted", String.class, String.class,
+                            String.class, TLWebStreamHub.class);
+            push.setAccessible(true);
+            AtomicInteger closed11 = new AtomicInteger();
+            TLWebStreamHub h11 = hub(false, 1024 * 1024, 5, closed11);
+            push.invoke(mod2, "u1", "s1", "login1", h11);
+            check("11 streamStarted 事件广播", ec.frames.size() == 1
+                    && ec.frames.get(0).contains("\"type\":\"streamStarted\"")
+                    && ec.frames.get(0).contains("\"sessionId\":\"s1\"")
+                    && ec.frames.get(0).contains("\"attachMode\":\"replay\""));
+        } catch (Exception e) {
+            check("11 广播反射自测异常", false);
+            e.printStackTrace();
+        }
+
+        System.out.println("[TLWebStreamHubSelfTest] pass=" + pass + " fail=" + fail);
+        if (fail > 0) System.exit(1);
+    }
+
+    static void check(String name, boolean ok) {
+        System.out.println((ok ? "[PASS] " : "[FAIL] ") + name);
+        if (ok) pass++; else fail++;
+    }
+}

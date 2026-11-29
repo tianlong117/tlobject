@@ -111,6 +111,10 @@
         <url  value="/chatStream">
             <msg action="chatStream" destination="webui" clientType="sseClient" clientVars="*"/>
         </url>
+        <!-- 只读接入运行中会话的流（多客户端；只读，不做 CSRF） -->
+        <url  value="/streamAttach">
+            <msg action="streamAttach" destination="webui" clientType="sseClient" clientVars="*"/>
+        </url>
         <!-- SSE 审批事件推送：GET 无 body，不配 clientVars（不读 body） -->
         <url  value="/events">
             <msg action="events" destination="webui" clientType="sseClient"/>

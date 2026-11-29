@@ -663,11 +663,16 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
 
         List<TLConversationHistory> history =
                 (List<TLConversationHistory>) assembled.getParam("history");
-        return createMsg()
+        TLMsg result = createMsg()
                 .setParam(RESULT, true)
                 .setParam("sessionId", targetId)
                 .setParam("count", history != null ? history.size() : 0)
                 .setParam("history", history);
+        // assembleSession 的状态与状态轮消息块：AgentService 据此算 openRoundCount
+        if (assembled.containsParam("state")) result.setParam("state", assembled.getParam("state"));
+        if (assembled.containsParam("stateRoundMessages"))
+            result.setParam("stateRoundMessages", assembled.getParam("stateRoundMessages"));
+        return result;
     }
 
     /** 删除会话（先校验存在性，避免删除不存在的会话也返回成功） */

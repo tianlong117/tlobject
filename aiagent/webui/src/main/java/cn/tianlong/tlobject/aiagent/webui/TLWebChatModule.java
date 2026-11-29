@@ -123,7 +123,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
     private static final java.util.Set<String> REQUIRES_ACTIVE_USER = java.util.Set.of(
             "command", "chat", "stopChat", "upload", "image", "download",
             "workspaceList", "workspaceDelete", "workspaceMkdir", "workspaceUpload",
-            "chatStream", "events",
+            "chatStream", "events", "streamAttach",
             "profile", "profileUpdate", "changePassword", "avatar",
             "users", "usersCreate", "usersUpdate", "usersDelete", "usersResetPassword",
             "usersPurge",
@@ -138,8 +138,12 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             "usersPurge",
             "registerSettingsUpdate",
             "setCurrentSession", "inboxAdd", "inboxRead", "inboxDelete");
-    /** userId:sessionId → 流式 writer */
-    private final Map<String, TLWebChannel> streamWriters = new ConcurrentHashMap<>();
+    /** userId:sessionId → 单轮流式分发中心（替代旧 streamWriters 单通道） */
+    private final Map<String, TLWebStreamHub> streamHubs = new ConcurrentHashMap<>();
+    /** 单轮重放缓冲字节上限（0=不缓冲，等价 live 快照模式） */
+    private long streamReplayMaxBytes = 1024 * 1024;
+    /** 单轮 attach 客户端上限（<=0 按 1 处理） */
+    private int streamAttachMaxClients = 5;
     /** userId → 事件通道列表（多标签页并存，全部收到推送） */
     private final Map<String, java.util.concurrent.CopyOnWriteArrayList<TLWebChannel>> eventChannels = new ConcurrentHashMap<>();
     /*
@@ -202,6 +206,12 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         }
         if (params.get("uploadMaxFiles") != null) {
             try { uploadMaxFiles = Integer.parseInt(params.get("uploadMaxFiles").trim()); } catch (NumberFormatException ignored) {}
+        }
+        if (params.get("streamReplayMaxBytes") != null) {
+            try { streamReplayMaxBytes = Long.parseLong(params.get("streamReplayMaxBytes").trim()); } catch (NumberFormatException ignored) {}
+        }
+        if (params.get("streamAttachMaxClients") != null) {
+            try { streamAttachMaxClients = Integer.parseInt(params.get("streamAttachMaxClients").trim()); } catch (NumberFormatException ignored) {}
         }
         if (params.get("captchaTtlSeconds") != null) {
             try { captchaTtlSeconds = Integer.parseInt(params.get("captchaTtlSeconds").trim()); }
@@ -335,6 +345,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
                 return doWorkspaceUpload();
             case "chatStream":
                 return doChatStream(msg);
+            case "streamAttach":
+                return doStreamAttach(msg);
             case "events":
                 return doEvents();
             case "registerSseChannel":
@@ -547,6 +559,14 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         }
         // 透传最终回答（如 traceReplay 重放结果），供前端直接展示
         if (result.containsParam(AI_P_RESPONSE)) out.put("response", result.getStringParam(AI_P_RESPONSE, ""));
+        // 会话正在跑：告诉前端可接入实时流（只读，不要求接管）
+        if ("continue".equals(action) && out.get("data") instanceof Map) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> data = (Map<String, Object>) out.get("data");
+            String sid = String.valueOf(data.getOrDefault("sessionId", ""));
+            TLWebStreamHub hub = sid.isEmpty() ? null : streamHubs.get(streamKey(userId, sid));
+            enrichContinueData(data, hub);
+        }
         return out;
     }
 
@@ -605,18 +625,27 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         return out;
     }
 
-    /** 流式聊天：注册 writer → 提交 chatStream。resume=true 时从断点恢复（消息 = 断点时的用户消息）。
-     *  失败时关闭 writer 并返回错误 */
+    /** 流式聊天：创建一轮 hub → 挂 primary → 提交 chatStream。失败时关闭并摘除 hub */
     public Map<String, Object> beginChatStream(String userId, String sessionId, String message,
                                                String reasoningMode, boolean resume,
                                                List<Object> attachments, TLWebChannel channel) {
         String key = streamKey(userId, sessionId);
-        TLWebChannel existing = streamWriters.get(key);
-        if (existing != null && existing.isOpen()) {
+        List<Object> norm = (attachments != null && !attachments.isEmpty())
+                ? normalizeAttachments(attachments, userId) : null;
+        TLWebStreamHub hub = new TLWebStreamHub(userId, sessionId, "", resume, message, norm,
+                streamReplayMaxBytes, streamAttachMaxClients,
+                h -> { streamHubs.remove(key, h); sessionOwner.remove(sessionId, userId); });
+        TLWebStreamHub existing = streamHubs.putIfAbsent(key, hub);
+        if (existing != null && !existing.isClosed()) {
             channel.close();
             return failMap("该会话已有进行中的对话，请先停止");
         }
-        streamWriters.put(key, channel);
+        if (existing != null) streamHubs.put(key, hub);   // 旧 hub 已关闭：显式覆盖
+        if (!hub.setPrimary(channel)) {
+            channel.close();
+            streamHubs.remove(key, hub);
+            return failMap("该会话已有进行中的对话，请先停止");
+        }
         sessionOwner.put(sessionId, userId);
         try {
             TLMsg msg = createMsg().setAction("chatStream")
@@ -627,30 +656,30 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
                     .setParam("streamAction", STREAM_ONCHUNK);
             if (reasoningMode != null && !reasoningMode.isEmpty()) msg.setParam(AI_P_REASONING_MODE, reasoningMode);
             if (resume) msg.setParam("resume", true);
-            if (attachments != null && !attachments.isEmpty()) msg.setParam(AI_P_ATTACHMENTS, normalizeAttachments(attachments, userId));
+            if (norm != null) msg.setParam(AI_P_ATTACHMENTS, norm);
             TLMsg result = putMsg(serviceModule, msg);
             if (result == null || !result.parseBoolean("success", false)) {
-                streamWriters.remove(key);
-                channel.close();
+                hub.closeAll("submit_failed");
                 return failMap(result != null ? result.getStringParam("error", "") : "agentService 无响应");
             }
+            // 新一轮已启动：通知该用户所有打开的页面自动只读接入
+            pushStreamStarted(userId, sessionId, "", hub);
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("success", true);
             return out;
         } catch (Exception e) {
-            streamWriters.remove(key);
-            channel.close();
+            hub.closeAll("submit_failed");
             return failMap("流式提交异常: " + e.getMessage());
         }
     }
 
-    /** 停止对话：发给 agentService + 清理流 writer */
+    /** 停止对话：发给 agentService + 关闭本轮 hub（primary+attaches 一并收尾） */
     public Map<String, Object> stopChat(String userId, String sessionId) {
         try {
             putMsg(serviceModule, createMsg().setAction("stopChat").setParam(AI_P_SESSIONID, sessionId));
         } catch (Exception ignored) {}
-        TLWebChannel c = streamWriters.remove(streamKey(userId, sessionId));
-        if (c != null) c.close();
+        TLWebStreamHub hub = streamHubs.get(streamKey(userId, sessionId));
+        if (hub != null) hub.closeAll("stopped");   // onClosed 负责摘除 map + sessionOwner
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("success", true);
         out.put("message", "已发送停止信号");
@@ -1237,9 +1266,12 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             purgingUsers.add(userId);
             closeEventsChannel(userId);
             java.util.List<String> streamKeys = new java.util.ArrayList<>();
-            for (String k : streamWriters.keySet())
+            for (String k : streamHubs.keySet())
                 if (k.startsWith(userId + ":")) streamKeys.add(k);
-            for (String k : streamKeys) streamWriters.remove(k);
+            for (String k : streamKeys) {
+                TLWebStreamHub h = streamHubs.get(k);
+                if (h != null) h.closeAll("purge");
+            }
             java.util.List<String> owned = new java.util.ArrayList<>();
             for (Map.Entry<String, String> e : sessionOwner.entrySet())
                 if (userId.equals(e.getValue())) owned.add(e.getKey());
@@ -1263,7 +1295,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             for (String exec : execs) {
                 taskSessions.remove(exec);
                 sessionOwner.remove(exec);
-                streamWriters.remove(userId + ":" + exec);
+                TLWebStreamHub h = streamHubs.remove(userId + ":" + exec);
+                if (h != null) h.closeAll("purge");
             }
             java.util.List<String> owned = new java.util.ArrayList<>();
             for (Map.Entry<String, String> e : sessionOwner.entrySet())
@@ -1639,12 +1672,26 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         @SuppressWarnings("unchecked")
         List<Object> attachments = msg.getParam("attachments") instanceof List
                 ? (List<Object>) msg.getParam("attachments") : null;
+        List<Object> norm = (attachments != null && !attachments.isEmpty())
+                ? normalizeAttachments(attachments, userId) : null;
+        boolean resume = msg.parseBoolean("resume", false);
         String key = streamKey(userId, sessionId);
+        final String streamSid = sessionId;   // lambda 捕获：sessionId 前面被 ensureSessionOwner 重赋过，不是 effectively final
+        TLWebStreamHub hub = new TLWebStreamHub(userId, streamSid, loginId, resume, message, norm,
+                streamReplayMaxBytes, streamAttachMaxClients,
+                h -> { streamHubs.remove(key, h); sessionOwner.remove(streamSid, userId); });
+        TLWebStreamHub existing = streamHubs.putIfAbsent(key, hub);
+        if (existing != null && !existing.isClosed()) {
+            return outJson(failMap("该会话已有进行中的对话，请先停止"), null);
+        }
+        if (existing != null) streamHubs.put(key, hub);   // 旧 hub 已关闭：显式覆盖
         TLMsg reg = openSseChannel(getName(), key, "stream");
         if (reg == null || !reg.parseBoolean(RESULT, false)) {
+            streamHubs.remove(key, hub);
             String err = reg != null ? reg.getStringParam("error", "SSE 通道注册失败") : "SSE 通道注册失败";
             return outJson(failMap(err), null);
         }
+        // primary 已由 onRegisterSseChannel 回调挂到 hub（openSseChannel 同步完成），此处不要再挂一次
         TLWebChannel channel = (TLWebChannel) reg.getParam("channel");
         sessionOwner.put(sessionId, userId);
         try {
@@ -1656,20 +1703,74 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
                     .setParam("streamAction", STREAM_ONCHUNK);
             if (reasoningMode != null && !reasoningMode.isEmpty()) submit.setParam(AI_P_REASONING_MODE, reasoningMode);
             // 断点恢复透传（framework 路由路径此前漏了这行——resume 请求会被当成新对话重跑）
-            if (msg.parseBoolean("resume", false)) submit.setParam("resume", true);
-            if (attachments != null && !attachments.isEmpty()) submit.setParam(AI_P_ATTACHMENTS, normalizeAttachments(attachments, userId));
+            if (resume) submit.setParam("resume", true);
+            if (norm != null) submit.setParam(AI_P_ATTACHMENTS, norm);
             TLMsg result = putMsg(serviceModule, submit);
             if (result == null || !result.parseBoolean("success", false)) {
-                closeStreamChannel(key);
+                hub.closeAll("submit_failed");
                 return outJson(failMap(result != null ? result.getStringParam("error", "") : "agentService 无响应"), null);
             }
+            // 新一轮已启动：通知该用户所有打开的页面（同账号其他浏览器/标签）自动只读接入
+            pushStreamStarted(userId, streamSid, loginId, hub);
         } catch (Exception e) {
-            closeStreamChannel(key);
+            hub.closeAll("submit_failed");
             return outJson(failMap("流式提交异常: " + e.getMessage()), null);
         }
         // 请求线程挂起等待流结束（done 帧 → onStreamChunk close 通道 → latch 释放），
         // 保持 HTTP 连接不提交；期间 SSE 帧由 agent 线程经 STREAM_ONCHUNK 写入
         if (channel != null) channel.awaitClosed();
+        return null;
+    }
+
+    private static final java.util.concurrent.atomic.AtomicLong ATTACH_SEQ =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    /**
+     * 只读接入运行中会话：按登录用户找 hub（key 含 userId，天然跨用户隔离），
+     * 首帧告诉前端 replay/live，之后复用流式帧。无 hub 返回 JSON（前端回退完整历史）。
+     */
+    private TLMsg doStreamAttach(TLMsg msg) {
+        String userId = currentUserId();
+        if (userId == null) return notLogin();
+        String sessionId = msg.getStringParam("sessionId", "");
+        if (sessionId.isEmpty()) return outJson(failMap("sessionId 必填"), null);
+        String key = streamKey(userId, sessionId);
+        TLWebStreamHub hub = streamHubs.get(key);
+        if (hub == null || hub.isClosed()) {
+            Map<String, Object> out = failMap("本轮已结束或未在运行");
+            out.put("errorCode", "no_running_round");
+            return outJson(out, null);
+        }
+        if (!hub.canAttach()) {   // 先拒绝再建 SSE：避免响应已提交后写不了 JSON
+            Map<String, Object> out = failMap("该会话观看连接数已达上限");
+            out.put("errorCode", "attach_limit");
+            return outJson(out, null);
+        }
+        String attachKey = key + "#attach" + ATTACH_SEQ.incrementAndGet();
+        TLMsg reg = openSseChannel(getName(), attachKey, "attach");
+        if (reg == null || !reg.parseBoolean(RESULT, false)) {
+            return outJson(failMap("SSE 通道注册失败"), null);
+        }
+        TLWebChannel channel = (TLWebChannel) reg.getParam("channel");
+        String err = hub.attach(channel);
+        if (err != null) {
+            // SSE 可能已建立：先写一帧错误让前端识别（JSON 此时可能已写不进响应流）
+            try {
+                Map<String, Object> e = new LinkedHashMap<>();
+                e.put("attachError", err);
+                channel.write(GSON.toJson(e));
+            } catch (Exception ignored) {}
+            try { channel.close(); } catch (Exception ignored) {}
+            Map<String, Object> out = failMap("attach_limit".equals(err)
+                    ? "该会话观看连接数已达上限" : err);
+            out.put("errorCode", err);
+            return outJson(out, null);
+        }
+        try {
+            channel.awaitClosed();
+        } finally {
+            hub.detach(channel);
+        }
         return null;
     }
 
@@ -1844,25 +1945,22 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         String type = (String) msg.getParam("sseType");
         if ("event".equals(type)) {
             addEventChannel(key, channel);
-        } else {
-            // 同 key 已有 open 的流通道 → 拒绝新通道（覆盖会让旧请求的 awaitClosed 挂死到超时）
-            TLWebChannel existing = streamWriters.putIfAbsent(key, channel);
-            if (existing != null && existing.isOpen()) {
-                channel.close();
-                return createMsg().setParam(RESULT, false)
-                        .setParam("error", "该会话已有进行中的对话，请先停止");
-            }
-            if (existing != null) {
-                // 旧通道已关闭：putIfAbsent 不会替换，显式覆盖
-                streamWriters.put(key, channel);
-            }
+            return createMsg().setParam(RESULT, true).setParam("channel", channel);
+        }
+        if ("attach".equals(type)) {
+            // attach 通道由 doStreamAttach 直接挂到 hub（多客户端，不参与同 key 去重）
+            return createMsg().setParam(RESULT, true).setParam("channel", channel);
+        }
+        TLWebStreamHub hub = streamHubs.get(key);
+        if (hub == null || hub.isClosed()) {
+            channel.close();
+            return createMsg().setParam(RESULT, false).setParam("error", "会话没有进行中的对话");
+        }
+        if (!hub.setPrimary(channel)) {
+            channel.close();
+            return createMsg().setParam(RESULT, false).setParam("error", "该会话已有进行中的对话，请先停止");
         }
         return createMsg().setParam(RESULT, true).setParam("channel", channel);
-    }
-
-    private void closeStreamChannel(String key) {
-        TLWebChannel c = streamWriters.remove(key);
-        if (c != null) c.close();
     }
 
     /**
@@ -1899,10 +1997,10 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         }
         toolProgressWriter.shutdownNow();
         workflowProgressWriter.shutdownNow();
-        for (TLWebChannel c : streamWriters.values()) {
-            try { c.close(); } catch (Exception ignored) {}
+        for (TLWebStreamHub hub : streamHubs.values()) {
+            try { hub.closeAll("shutdown"); } catch (Exception ignored) {}
         }
-        streamWriters.clear();
+        streamHubs.clear();
         for (java.util.concurrent.CopyOnWriteArrayList<TLWebChannel> list : eventChannels.values()) {
             if (list == null) continue;
             for (TLWebChannel c : list) {
@@ -1998,6 +2096,19 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
     }
 
     /**
+     * 新一轮流启动：按 userId 通知所有打开的页面。已停留在该会话的页面据此只读接入
+     * （发起方自身本地 busy=true 会忽略）；attach 失败前端静默回退，不影响发起方。
+     */
+    private void pushStreamStarted(String userId, String sessionId, String loginId, TLWebStreamHub hub) {
+        Map<String, Object> evt = new LinkedHashMap<>();
+        evt.put("type", "streamStarted");
+        evt.put("sessionId", sessionId);
+        evt.put("loginId", loginId != null ? loginId : "");
+        evt.put("attachMode", hub.attachMode());
+        broadcastToUser(userId, GSON.toJson(evt));
+    }
+
+    /**
      * 踢下线通知：会话被其他登录接管时推送 kicked 事件。
      * 事件通道按 userId 聚合（多浏览器共享），故事件携带被踢的 loginId——
      * 前端只有 loginId 匹配自己时才响应（禁用输入），接管方不受影响。
@@ -2016,7 +2127,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         return userId + ":" + sessionId;
     }
 
-    /** 流式 chunk 回调（agent 线程）：查 writer 写 SSE 帧；结束/错误时带 token 汇总收尾 */
+    /** 流式 chunk 回调（agent 线程）：统一交给本轮 hub 分发（缓冲/快照/primary+attaches） */
     private void onStreamChunk(TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, "default");
         // 帧自带 userId 优先（ForwardStreamSink 每帧都带）；旧路径 fallback 到 sessionOwner
@@ -2024,17 +2135,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         if (userId == null || userId.isEmpty()) {
             userId = sessionOwner.getOrDefault(sessionId, "");
         }
-        String key = streamKey(userId, sessionId);
-        TLWebChannel channel = streamWriters.get(key);
-        if (channel == null) return;
-        if (!channel.isOpen()) {
-            // 浏览器已断开：清掉死通道，避免 streamWriters/sessionOwner 泄漏、awaitClosed 挂死
-            if (streamWriters.remove(key, channel)) {
-                sessionOwner.remove(sessionId, userId);
-                channel.close();
-            }
-            return;
-        }
+        TLWebStreamHub hub = streamHubs.get(streamKey(userId, sessionId));
+        if (hub == null || hub.isClosed()) return;
 
         boolean done = msg.parseBoolean(AI_P_STREAMDONE, false);
         boolean hasErr = msg.containsParam(AI_P_STREAMERROR);
@@ -2065,17 +2167,10 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             tokens.put("sessionTotal", querySessionTokenTotal(sessionId));
             tokens.put("processTotal", queryProcessTokenTotal());
             evt.put("tokens", tokens);
-            try {
-                channel.write(GSON.toJson(evt));
-            } finally {
-                // write 抛异常也要清理并唤醒 awaitClosed，否则请求线程挂到超时
-                streamWriters.remove(key, channel);
-                sessionOwner.remove(sessionId, userId);
-                channel.close();
-            }
+            hub.publish(evt);   // done：广播收尾帧 → 关闭 primary/attaches → onClosed 摘除
             return;
         }
-        if (!evt.isEmpty()) channel.write(GSON.toJson(evt));
+        if (!evt.isEmpty()) hub.publish(evt);
     }
 
     /**
@@ -2799,5 +2894,12 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         out.put("success", false);
         out.put("error", error);
         return out;
+    }
+
+    /** continue 响应富化：running + attachMode（replay/live），供前端决定是否跳过历史尾部半轮 */
+    static void enrichContinueData(Map<String, Object> data, TLWebStreamHub hub) {
+        if (data == null || hub == null || hub.isClosed()) return;
+        data.put("running", true);
+        data.put("attachMode", hub.attachMode());
     }
 }

@@ -32,7 +32,7 @@ function viewOf(sid) {
     state.sessions[sid] = {
       box: box,
       uploads: [],           // 已上传文件名（本会话草稿区，切会话各带各的）
-      busy: false, abort: null, unread: 0, tasks: {}, draft: '',
+      busy: false, abort: null, attach: null, unread: 0, tasks: {}, draft: '',
       kicked: false,         // 被其他设备接管 → 本会话禁输入（切回来也不解锁；点「接管」夺回后清除）
       todo: null,            // 最近一次任务清单事件（todo 技能推送；null=无清单 → 清单条隐藏）
       todoExpanded: false    // 清单条展开态（按会话记忆，切回来保持）
@@ -1197,6 +1197,49 @@ function applyAnswerReplace(holder, text) {
   if (holder.md) holder.md.textContent = holder.raw;
   scrollChat(holder.box);
 }
+/** 空闲提示（4s 无帧显示"⏳ 思考中"）：chatStream 与 attachStream 共用 */
+function makeIdle(holder) {
+  let timer = null, span = null;
+  const show = () => {
+    if (!span && holder.el.parentNode) {
+      span = document.createElement('span');
+      span.className = 'thinking';
+      span.textContent = ' ⏳ 思考中';
+      holder.el.appendChild(span);
+      scrollChat(holder.box);
+    }
+  };
+  const clear = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (span) { span.remove(); span = null; }
+  };
+  const arm = () => { clear(); timer = setTimeout(show, 4000); };
+  return { show, clear, arm };
+}
+/** 处理一帧流事件；返回 true=done（调用方应结束收流） */
+function applyStreamEvt(holder, evt, st) {
+  if (!evt || evt.hb) return false;
+  if (evt.replace) {
+    applyAnswerReplace(holder, evt.replace);
+  } else if (evt.chunk) {
+    applyAnswerChunk(holder, evt.chunk);
+  }
+  if (evt.toolEvent) {
+    collectTurnFiles(holder.sid, evt.toolOutput, evt.toolName);
+    renderToolResult(evt.toolName, evt.toolOutput, holder.box);
+    keepAnswerLast(holder);
+  }
+  if (evt.narration) applyNarration(holder, evt);
+  if (evt.reasoning) st.reasoningBuf = evt.reasoning;
+  if (evt.done) {
+    evt.ms = Date.now() - st.t0;
+    if (!evt.reasoning && st.reasoningBuf) evt.reasoning = st.reasoningBuf;
+    finishAssistantMsg(holder, evt);
+    if (evt.error) appendMsg('system', '[流式错误] ' + evt.error, holder.box);
+    return true;
+  }
+  return false;
+}
 /** 过程旁白：持久留在聊天流里的"正在…"行（纯文本，不生成下载链接） */
 function appendNarration(text, box) {
   if (!text) return null;
@@ -1416,28 +1459,9 @@ async function streamChat(msg, opts) {
   setBusy(true, sid);
   const ctrl = new AbortController();
   viewOf(sid).abort = ctrl;
-  // 空闲检测：长时间无 chunk（LLM 思考 / 工具调用循环）时显示"⏳ 思考中"。
-  // 放在 try 外：catch/finally 才能 clearIdle，避免用户停止后"思考中"残留。
-  let idleTimer = null;
-  let idleSpan = null;
-  const showIdle = () => {
-    // 判 parentNode 而非 isConnected：box 脱离 DOM 的后台会话也要能挂"思考中"（切回来能看到）
-    if (!idleSpan && holder.el.parentNode) {
-      idleSpan = document.createElement('span');
-      idleSpan.className = 'thinking';
-      idleSpan.textContent = ' ⏳ 思考中';
-      holder.el.appendChild(idleSpan);
-      scrollChat(holder.box);
-    }
-  };
-  const clearIdle = () => {
-    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
-    if (idleSpan) { idleSpan.remove(); idleSpan = null; }
-  };
-  const armIdle = () => {
-    clearIdle();
-    idleTimer = setTimeout(showIdle, 4000);
-  };
+  // 空闲检测（4s 无帧显示"⏳ 思考中"）与帧处理与 attachStream 共用
+  const idle = makeIdle(holder);
+  const st = { reasoningBuf: '', t0: Date.now() };
   try {
     const resp = await fetch('/api/chatStream', {
       method: 'POST',
@@ -1474,11 +1498,9 @@ async function streamChat(msg, opts) {
     const reader = resp.body.getReader();
     const dec = new TextDecoder('utf-8');
     let buf = '';
-    let reasoningBuf = '';
-    let t0 = Date.now();
     // 提交后立即显示"思考中"（不等 4 秒），chunk 到来时消失；长等待（>4s 无 chunk）再次出现
-    showIdle();
-    armIdle();
+    idle.show();
+    idle.arm();
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -1492,46 +1514,16 @@ async function streamChat(msg, opts) {
           let evt;
           try { evt = JSON.parse(line.slice(6)); } catch (e) { continue; }
           if (evt.hb) continue;
-          // 输出护栏改写：用净化后的全文替换当前终答气泡（不是追加）
-          if (evt.replace) {
-            clearIdle();
-            applyAnswerReplace(holder, evt.replace);
-            armIdle();
-          } else if (evt.chunk) {
-            // 与 replace 互斥：replace 是整段覆盖，chunk 是追加（同帧时 replace 优先）
-            clearIdle();
-            applyAnswerChunk(holder, evt.chunk);
-            armIdle();
-          }
-          if (evt.toolEvent) {
-            clearIdle();
-            collectTurnFiles(sid, evt.toolOutput, evt.toolName);   // 收尾时在答复下方生成下载框
-            renderToolResult(evt.toolName, evt.toolOutput, holder.box);
-            keepAnswerLast(holder);   // 终答气泡始终在最新工具卡片之后
-            armIdle();
-          }
-          if (evt.narration) {
-            // 工具轮过程旁白：持久留在聊天流；首轮流式的正文会被"封印"成旁白，终答另起气泡
-            clearIdle();
-            applyNarration(holder, evt);
-            armIdle();
-          }
-          if (evt.reasoning) reasoningBuf = evt.reasoning;
-          if (evt.done) {
-            clearIdle();
-            evt.ms = Date.now() - t0;
-            if (!evt.reasoning && reasoningBuf) evt.reasoning = reasoningBuf;
-            finishAssistantMsg(holder, evt);
-            if (evt.error) appendMsg('system', '[流式错误] ' + evt.error, holder.box);
-            return;
-          }
+          idle.clear();
+          if (applyStreamEvt(holder, evt, st)) return;
+          idle.arm();
         }
       }
     }
     // 流意外结束
-    clearIdle();
+    idle.clear();
     buf += dec.decode();  // 冲刷流尾可能残留的半字符
-    finishAssistantMsg(holder, { ms: Date.now() - t0 });
+    finishAssistantMsg(holder, { ms: Date.now() - st.t0 });
   } catch (e) {
     if (e.name === 'AbortError') {
       if (holder.cursor && holder.cursor.parentNode) holder.cursor.remove();
@@ -1547,7 +1539,7 @@ async function streamChat(msg, opts) {
       appendMsg('system', '[错误] ' + e.message, holder.box);
     }
   } finally {
-    clearIdle();   // AbortError/异常路径也要清"思考中"，否则停止后残留
+    idle.clear();   // AbortError/异常路径也要清"思考中"，否则停止后残留
     clearToolProgress(sid);
     // 工作流节点面板不清：它是聊天内容的一部分，保留在滚动流里（清上下文/重建视图时才清）
     setBusy(false, sid);
@@ -1559,6 +1551,7 @@ async function stopChat() {
   try { await apiJson('/api/stopChat', { sessionId: sid }); } catch (e) { /* ignore */ }
   const v = viewOf(sid);
   if (v.abort) v.abort.abort();
+  if (v.attach) v.attach.abort();   // 只读观看也能停（服务端 stopChat 关 hub，所有客户端收 stopped）
   setBusy(false, sid);
 }
 function setBusy(b, sid) {
@@ -1833,6 +1826,7 @@ function openEvents() {
     if (evt.type === 'todo') { applyTodoEvent(evt); }   // 任务清单变更（输入区上方清单条）
     if (evt.type === 'toolProgress') { applyToolProgress(evt); }   // 工具执行状态（无 output）
     if (evt.type === 'workflowProgress') { applyWorkflowProgress(evt); }   // 工作流节点状态
+    if (evt.type === 'streamStarted') { onStreamStarted(evt); }   // 新一轮开始：已打开的页面自动只读接入
     if (evt.type === 'sessionTitle') {
       // 首轮完成后模型自动起名推送：命中缓存行则就地更新标题并节流重渲染。
       // 未命中（新会话首轮刚完成、侧栏缓存里还没有它）→ 拉一次列表让该行出现
@@ -2819,6 +2813,73 @@ function scheduleRenderSessionList() {
   if (renderListTimer) return;
   renderListTimer = setTimeout(() => { renderListTimer = null; renderSessionList(); }, 300);
 }
+/**
+ * 渲染会话历史到该会话盒子。opts.skipOpen>0 时跳过尾部 N 条（正在跑的本轮半成品，
+ * 内容由 attach replay 重建；提问气泡由 attach 首帧 userMessage 渲染）。
+ */
+function renderHistoryInto(sid, history, opts) {
+  opts = opts || {};
+  clearSessionBox(sid);           // 重建该会话视图：避免与上次浏览时渲染的旧内容重复
+  appendSysMsg('已恢复会话 ' + sid + ' (' + (opts.count || 0) + ' 条历史)');
+  let list = history || [];
+  const skip = opts.skipOpen || 0;
+  if (skip > 0) list = list.slice(0, Math.max(0, list.length - skip));
+  // 历史回放：工具结果里的文件路径按轮收集，下载框落在该轮最后一条 assistant 下面
+  let replayFiles = [];
+  let replayInputs = new Set();
+  let lastAiEl = null;
+  const flushReplayFiles = () => {
+    const files = pickDeliverableFiles(replayFiles, lastAiEl ? lastAiEl.textContent : '',
+        replayInputs);
+    replayFiles = [];
+    replayInputs = new Set();   // 输入图片也按轮清空
+    // 与实时一致：行内下载链接只加在每轮终答上；中间过程气泡不链，
+    // 且已进下载框的文件不再链行内链接（避免同一文件两个下载入口）
+    if (lastAiEl) linkifyDownloads(lastAiEl, new Set(files.map(normPathKey)));
+    if (files.length && lastAiEl) renderDownloadBox(lastAiEl, files);
+  };
+  list.forEach(h => {
+    const hasAtts = !!(h && h.attachments && h.attachments.length);
+    if (!h || h.role === 'system') return;
+    // 工具轮中间说明 → 过程旁白（不参与终答/下载框路径归集）
+    if (h.role === 'assistant' && h.toolRound) {
+      const t = h.narration || h.content;
+      if (t) appendNarration(t, state.currentBox);
+      return;
+    }
+    if (!h.content && !hasAtts) return;
+    if (h.role === 'tool') {   // 工具结果消息（截图不渲染）；文件路径参与下载框
+      if (h.name === 'view_image') {   // 看图是输入：路径不进下载框
+        const p = declaredImagePath(h.content);
+        if (p) replayInputs.add(normPathKey(p));
+        extractFilePaths(h.content).forEach(x => replayInputs.add(normPathKey(x)));
+      } else {
+        const declared = declaredImagePath(h.content);
+        if (declared) replayInputs.add(normPathKey(declared));
+        else replayFiles.push(...extractFilePaths(h.content));
+      }
+      renderToolResult(h.name || 'tool', h.content);   // 回放也显示工具名（toJsonable 已带 name）
+      return;
+    }
+    const isToolImage = h.role === 'user'
+        && String(h.content || '').startsWith('[工具结果：图片]');
+    if (h.role === 'user' && !isToolImage) {   // 真正的用户消息 = 新一轮边界
+      flushReplayFiles();
+      lastAiEl = null;
+    }
+    // 回放先不链下载：每轮结束只链终答（和实时一致，避免中间过程气泡与下载框重复）；
+    // 助手终答按 Markdown 渲染，用户消息保持纯文本
+    const el = appendMsg(h.role === 'user' ? 'user' : 'ai', h.content, null, false,
+        h.role !== 'user');
+    if (h.role === 'user') appendAttachmentThumbs(el, h.attachments);   // 历史回放：附件缩略图
+    else {
+      replayFiles.push(...extractFilePaths(h.content));
+      lastAiEl = el;
+    }
+  });
+  flushReplayFiles();
+}
+
 /** 接管/恢复历史会话：恢复 sessionId + 加载历史到聊天窗。silent=true 时（登录自动接续/切换自动补载）不弹 toast、不强制接管。返回 {ok, error} */
 async function continueSession(sid, silent) {
   try {
@@ -2832,64 +2893,20 @@ async function continueSession(sid, silent) {
         restoreTaskCards(target);          // 现场保留但 box 可能是新页面的空盒：卡片仍需恢复
         return { ok: true, error: null, busy: true };
       }
-      clearSessionBox(target);           // 重建该会话视图：避免与上次浏览时渲染的旧内容重复
-      appendSysMsg('已恢复会话 ' + target + ' (' + (r.data.count || 0) + ' 条历史)');
-      // 历史回放：工具结果里的文件路径按轮收集，下载框落在该轮最后一条 assistant 下面
-      let replayFiles = [];
-      let replayInputs = new Set();
-      let lastAiEl = null;
-      const flushReplayFiles = () => {
-        const files = pickDeliverableFiles(replayFiles, lastAiEl ? lastAiEl.textContent : '',
-            replayInputs);
-        replayFiles = [];
-        replayInputs = new Set();   // 输入图片也按轮清空
-        // 与实时一致：行内下载链接只加在每轮终答上；中间过程气泡不链，
-        // 且已进下载框的文件不再链行内链接（避免同一文件两个下载入口）
-        if (lastAiEl) linkifyDownloads(lastAiEl, new Set(files.map(normPathKey)));
-        if (files.length && lastAiEl) renderDownloadBox(lastAiEl, files);
-      };
-      (r.data.history || []).forEach(h => {
-        const hasAtts = !!(h && h.attachments && h.attachments.length);
-        if (!h || h.role === 'system') return;
-        // 工具轮中间说明 → 过程旁白（不参与终答/下载框路径归集）
-        if (h.role === 'assistant' && h.toolRound) {
-          const t = h.narration || h.content;
-          if (t) appendNarration(t, state.currentBox);
-          return;
-        }
-        if (!h.content && !hasAtts) return;
-        if (h.role === 'tool') {   // 工具结果消息（截图不渲染）；文件路径参与下载框
-          if (h.name === 'view_image') {   // 看图是输入：路径不进下载框
-            const p = declaredImagePath(h.content);
-            if (p) replayInputs.add(normPathKey(p));
-            extractFilePaths(h.content).forEach(x => replayInputs.add(normPathKey(x)));
-          } else {
-            const declared = declaredImagePath(h.content);
-            if (declared) replayInputs.add(normPathKey(declared));
-            else replayFiles.push(...extractFilePaths(h.content));
-          }
-          renderToolResult(h.name || 'tool', h.content);   // 回放也显示工具名（toJsonable 已带 name）
-          return;
-        }
-        const isToolImage = h.role === 'user'
-            && String(h.content || '').startsWith('[工具结果：图片]');
-        if (h.role === 'user' && !isToolImage) {   // 真正的用户消息 = 新一轮边界
-          flushReplayFiles();
-          lastAiEl = null;
-        }
-        // 回放先不链下载：每轮结束只链终答（和实时一致，避免中间过程气泡与下载框重复）；
-        // 助手终答按 Markdown 渲染，用户消息保持纯文本
-        const el = appendMsg(h.role === 'user' ? 'user' : 'ai', h.content, null, false,
-            h.role !== 'user');
-        if (h.role === 'user') appendAttachmentThumbs(el, h.attachments);   // 历史回放：附件缩略图
-        else {
-          replayFiles.push(...extractFilePaths(h.content));
-          lastAiEl = el;
-        }
-      });
-      flushReplayFiles();
+      const running = !!r.data.running;
+      const attachMode = r.data.attachMode || '';
+      const skipOpen = (running && attachMode === 'replay') ? (r.data.openRoundCount || 0) : 0;
+      renderHistoryInto(target, r.data.history || [], { count: r.data.count || 0, skipOpen });
       restoreTaskCards(target);          // 历史渲染完再补该会话的后台任务卡片（清屏时被一并清掉）
-
+      if (running) {
+        const res = await attachStream(target);
+        if (res && res.failed) {
+          // 接入失败（本轮刚结束/网络异常）：回退完整历史，不静默丢内容
+          renderHistoryInto(target, r.data.history || [], { count: r.data.count || 0, skipOpen: 0 });
+          restoreTaskCards(target);
+          if (!silent) toast('实时流接入失败（' + (res.error || '未知原因') + '），已显示完整历史', 'err');
+        }
+      }
       // 会话占用声明（登录级互斥）：
       // silent（登录自动接续）→ 静默登记，被占用仅提示不接管；
       // 非 silent（面板"接管"按钮=明确接管意图）→ 直接 force 接管（踢对方下线），不弹窗
@@ -2901,6 +2918,106 @@ async function continueSession(sid, silent) {
     if (!silent) toast(e.message, 'err');
     return { ok: false, error: e.message };
   }
+}
+
+/**
+ * 只读接入运行中会话的流：POST /api/streamAttach 拿 SSE。
+ * 首帧 attach 声明 replay/live；replay 时渲染提问气泡，之后复用流式帧。
+ * 返回 {failed:false} / {failed:true, error}（调用方回退完整历史）。
+ */
+async function attachStream(sid) {
+  const v = viewOf(sid);
+  if (v.attach) return { failed: false };      // 已在接入
+  if (sid !== state.sessionId) switchSessionView(sid);
+  const ctrl = new AbortController();
+  v.attach = ctrl;
+  let holder = null;
+  let idle = null;
+  const st = { reasoningBuf: '', t0: Date.now() };
+  try {
+    const resp = await fetch('/api/streamAttach', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(state.csrfToken ? { 'X-CSRF-Token': state.csrfToken } : {})
+      },
+      body: JSON.stringify({ sessionId: sid }),
+      signal: ctrl.signal
+    });
+    if (resp.status === 401) { showLogin(); return { failed: true, error: '未登录' }; }
+    const ct = resp.headers.get('content-type') || '';
+    if (!ct.includes('text/event-stream')) {   // 无 hub / 超上限等 JSON 错误
+      let err = 'HTTP ' + resp.status, code = '';
+      try { const j = await resp.json(); err = j.error || err; code = j.errorCode || ''; } catch (e) { /* ignore */ }
+      return { failed: true, error: code || err };
+    }
+    setBusy(true, sid);
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder('utf-8');
+    let buf = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) >= 0) {
+        const frame = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        for (const line of frame.split('\n')) {
+          if (!line.startsWith('data: ')) continue;
+          let evt;
+          try { evt = JSON.parse(line.slice(6)); } catch (e) { continue; }
+          if (evt.hb) continue;
+          if (evt.attachError) return { failed: true, error: evt.attachError };
+          if (evt.attach) {
+            if (evt.mode === 'replay' && evt.userMessage !== undefined) {
+              const ue = appendMsg('user', evt.userMessage, null, false);
+              // 请求侧附件只有 path/name（历史附件是 TLAttachmentRef 带 url）：补出图片地址
+              const atts = (evt.attachments || []).map(a => (!a || a.url || !a.path) ? a
+                  : Object.assign({}, a, { url: '/api/image?path=' + encodeURIComponent(a.path) }));
+              appendAttachmentThumbs(ue, atts);
+            }
+            holder = startAssistantMsg();
+            holder.sid = sid;
+            idle = makeIdle(holder);
+            idle.arm();
+            continue;
+          }
+          if (!holder) {   // 防御：首帧缺失时首个内容帧兜底建气泡
+            holder = startAssistantMsg();
+            holder.sid = sid;
+            idle = makeIdle(holder);
+            idle.arm();
+          }
+          idle.clear();
+          if (applyStreamEvt(holder, evt, st)) return { failed: false };
+          idle.arm();
+        }
+      }
+    }
+    // 流意外结束（服务端崩溃/网络断开）
+    if (idle) idle.clear();
+    if (holder) finishAssistantMsg(holder, { ms: Date.now() - st.t0 });
+    return { failed: false };
+  } catch (e) {
+    if (e.name === 'AbortError') return { failed: false, aborted: true };
+    if (holder) holder.el.remove();
+    return { failed: true, error: e.message };
+  } finally {
+    if (idle) idle.clear();
+    v.attach = null;
+    setBusy(false, sid);
+  }
+}
+
+/** 新一轮流开始（按用户广播）：已停留在该会话的页面自动只读接入；发起方/已接入的忽略 */
+function onStreamStarted(evt) {
+  const sid = evt && evt.sessionId ? evt.sessionId : '';
+  if (!sid || sid !== state.sessionId) return;   // 只接当前正在看的会话（换过去时 continue 会接入）
+  if (!state.userId) return;
+  const v = viewOf(sid);
+  if (v.busy || v.attach) return;                // 发起方自身流式中 / 已在接入
+  attachStream(sid);
 }
 /**
  * 声明会话占用：
