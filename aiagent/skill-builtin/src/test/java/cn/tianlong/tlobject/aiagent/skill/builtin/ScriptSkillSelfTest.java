@@ -159,6 +159,53 @@ public class ScriptSkillSelfTest extends TLScriptExecutionSkill {
             check("9 目录当脚本报 not a file", false, e.toString());
         }
 
+        // ---- 10 被 /stop interrupt：子进程必须被强杀 ----
+        // 回归：原实现 catch (InterruptedException) 直接 return，无 finally → 脚本变孤儿继续跑；
+        // ThreadTask.interrupt 只打断 waitFor，杀不掉子进程。修复见 executeScript 的 finally。
+        try {
+            Path pidFile = tempDir.resolve("sleeper.pid");
+            String py = "import os,time\n"
+                    + "open(r'" + pidFile + "','w').write(str(os.getpid()))\n"
+                    + "time.sleep(60)\n";
+            Files.write(tempDir.resolve("sleeper.py"), py.getBytes(StandardCharsets.UTF_8));
+            final TLMsg[] holder = new TLMsg[1];
+            Thread runner = new Thread(() -> holder[0] = call(s, "script_path", "sleeper.py"),
+                    "script-interrupt-test");
+            runner.start();
+            long pid = -1;
+            long deadline = System.currentTimeMillis() + 10000;
+            while (System.currentTimeMillis() < deadline) {
+                if (Files.exists(pidFile)) {
+                    try {
+                        pid = Long.parseLong(new String(Files.readAllBytes(pidFile),
+                                StandardCharsets.UTF_8).trim());
+                        break;
+                    } catch (Exception ignored) { }
+                }
+                Thread.sleep(50);
+            }
+            check("10 子进程已启动（pid 文件）", pid > 0, "pid=" + pid);
+            runner.interrupt();
+            runner.join(5000);
+            check("10 interrupt 后技能线程退出", !runner.isAlive(), "still alive");
+            check("10 interrupt 返回 interrupted", holder[0] != null
+                    && out(holder[0]).contains("interrupted"), holder[0] == null ? "null" : out(holder[0]));
+            // destroyForcibly 在 Windows 上是异步的：轮询到进程消失
+            boolean dead = false;
+            long ddl = System.currentTimeMillis() + 5000;
+            while (System.currentTimeMillis() < ddl) {
+                if (pid > 0 && ProcessHandle.of(pid).map(ProcessHandle::isAlive)
+                        .orElse(false) == false) {
+                    dead = true;
+                    break;
+                }
+                Thread.sleep(50);
+            }
+            check("10 interrupt 后子进程被强杀", dead, "process " + pid + " still alive");
+        } catch (Throwable e) {
+            check("10 interrupt 后子进程被强杀", false, e.toString());
+        }
+
         System.out.println("\n== " + passed + " passed, " + failed + " failed ==");
         deleteRecursively(tempDir);
         System.exit(failed == 0 ? 0 : 1);

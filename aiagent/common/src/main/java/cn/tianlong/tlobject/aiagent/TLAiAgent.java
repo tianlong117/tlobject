@@ -1070,10 +1070,7 @@ public class TLAiAgent extends TLBaseModule
                 returnMsg = chatStream(fromWho, msg);
                 break;
             case "getSessionRunState":
-                returnMsg = createMsg().setParam(RESULT, true)
-                        .setParam("running", getSessionRunCount(
-                                msg.getStringParam(AI_P_SESSIONID,
-                                        String.valueOf(msg.getSystemParam(AI_P_SESSIONID, "default")))));
+                returnMsg = getSessionRunState(fromWho, msg);
                 break;
             case "injectTaskResult":
                 returnMsg = injectTaskResult(fromWho, msg);
@@ -1092,6 +1089,9 @@ public class TLAiAgent extends TLBaseModule
                 break;
             case AGENT_CLEARCONTEXT:
                 returnMsg = clearAgentContext(fromWho, msg);
+                break;
+            case AGENT_CLEARSESSIONRUNTIME:
+                returnMsg = clearSessionRuntime(fromWho, msg);
                 break;
             case "loadHistory":
                 returnMsg = loadHistory(fromWho, msg);
@@ -1252,9 +1252,11 @@ public class TLAiAgent extends TLBaseModule
         String sid = resolveSessionId(msg, "default");
         boolean cascade = msg.parseBoolean("cascade", false);
         cancelFlags.computeIfAbsent(sid, k -> new java.util.concurrent.atomic.AtomicBoolean()).set(true);
-        // 1) 取消在途 LLM HTTP（级联模式跳过：子 agent 共享 provider，误杀会波及其他会话）
-        // 带上 sessionId：provider 跨会话共享，不指定的话 cancel 会把别的会话在途调用一起打断
-        if (!cascade && llmProvider != null) {
+        // 1) 取消在途 LLM HTTP。cascade 也发：provider 的 cancel 已按 sessionId tag 精确匹配
+        //    （TLLlmProvider.cancel），按各 sid 逐个取消不会再误杀其他会话；跳过反而会让
+        //    组/工作流派生 sid 的非流式调用只能等 interrupt——interrupt 打不断 OkHttp 阻塞读，
+        //    停止要等到本次 HTTP 返回/超时。
+        if (llmProvider != null) {
             putMsg(llmProvider, createMsg().setAction(LLM_CANCEL).setParam(AI_P_SESSIONID, sid));
         }
         // 2) C：杀掉该会话 worker 线程派生的外部进程
@@ -2046,7 +2048,11 @@ public class TLAiAgent extends TLBaseModule
         traceStage(sid, r.id.rootSessionId(), rid, "roundEnd", roundOutcome, 0,
                 raw != null ? raw : "", null);
 
-        if (!pending) {
+        // noHistory 任务（工作流节点/独立任务子 agent）不写长期记忆：它们每次白纸执行，
+        // 产出的“提问 → 回答”碎片对用户记忆无价值；且派生 sid 与父会话不同，
+        // 下次父会话召回时会被当成“过往记忆”注入（嵌套子 agent 共享父 sid 时会被
+        // isCurrentSessionChatHistory 过滤，但工作流节点不会）。
+        if (!pending && !r.noHistory) {
             try {
                 TLMsg saveMsg = createMsg().setAction(AGENT_SAVEMEMORY)
                         .setParam(AI_P_SESSIONID, sid)
@@ -2392,6 +2398,51 @@ public class TLAiAgent extends TLBaseModule
             llmProvider.clearSessionCacheStats(sessionId);
         }
         return putMsg(contextModuleName, ctxMsg);
+    }
+
+    /**
+     * 会话运行态快照：running 之外带各会话 map 的残留标志（/runstate 诊断用，排障/验收
+     * deleteSession 清理是否生效）。只读，不创建任何条目。
+     */
+    protected TLMsg getSessionRunState(Object fromWho, TLMsg msg) {
+        String runSid = resolveSessionId(msg, "default");
+        return createMsg().setParam(RESULT, true)
+                .setParam("running", getSessionRunCount(runSid))
+                .setParam("hasCancelFlag", cancelFlags.containsKey(runSid))
+                .setParam("hasTokenUsage", sessionTokenUsage.containsKey(runSid))
+                .setParam("hasRoundLock", sessionRoundLocks.containsKey(runSid))
+                .setParam("hasPendingInjection", pendingTaskInjections.containsKey(runSid))
+                .setParam("hasPendingSteering", pendingSteering.containsKey(runSid))
+                .setParam("hasStreamHandle", streamHandles.containsKey(runSid));
+    }
+
+    /**
+     * 删除会话后的运行态清理（agentService.deleteSession 广播给所有已注册 agent）。
+     * 只清空闲会话：在跑（runCount>0 或仍持有 chat 线程）返回 busy，避免误删活跃状态。
+     * 与彻底删用户的 purgeSessionRuntime 同口径：先判空闲，再清 map/缓存统计。
+     * <p>sessionRoundLocks 也清——只在确认空闲后执行；若将来改成有界淘汰（LRU）则不行：
+     * 锁对象被并发方持有时淘汰会让同一会话出现两把锁，互斥失效。</p>
+     */
+    protected TLMsg clearSessionRuntime(Object fromWho, TLMsg msg) {
+        String sessionId = resolveSessionId(msg, "");
+        if (sessionId.isEmpty())
+            return createMsg().setParam(RESULT, false).setParam("error", "missing sessionId");
+        if (getSessionRunCount(sessionId) > 0 || chatThreads.containsKey(sessionId))
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "busy").setParam(AI_P_SESSIONID, sessionId);
+        boolean cleared = false;
+        if (cancelFlags.remove(sessionId) != null) cleared = true;
+        if (sessionTokenUsage.remove(sessionId) != null) cleared = true;
+        if (pendingTaskInjections.remove(sessionId) != null) cleared = true;
+        if (pendingSteering.remove(sessionId) != null) cleared = true;
+        if (streamHandles.remove(sessionId) != null) cleared = true;
+        if (sessionRunCounts.remove(sessionId) != null) cleared = true;
+        if (sessionRoundLocks.remove(sessionId) != null) cleared = true;
+        if (llmProvider != null) {
+            try { llmProvider.clearSessionCacheStats(sessionId); } catch (Exception ignored) { }
+        }
+        return createMsg().setParam(RESULT, true)
+                .setParam(AI_P_SESSIONID, sessionId).setParam("cleared", cleared);
     }
 
     // ======================== 彻底删除用户：运行态清理 ========================

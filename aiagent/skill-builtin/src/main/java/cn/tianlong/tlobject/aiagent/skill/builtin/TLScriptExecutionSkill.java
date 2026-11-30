@@ -294,59 +294,65 @@ public class TLScriptExecutionSkill extends TLBaseSkill {
             putLog("Executing script: " + String.join(" ", cmdList), LogLevel.DEBUG);
 
             Process process = pb.start();
-            StringBuilder output = new StringBuilder();
+            try {
+                StringBuilder output = new StringBuilder();
 
-            // 死锁防护：后台线程持续排空 stdout，防止子进程输出超过管道缓冲(Windows 64KB)
-            // 时阻塞在 write() 上——waitFor 等不到进程退出，进程等不到管道被读。
-            // （如 browser navigate 返回 base64 截图，单次输出可达 90KB+）
-            Thread drainer = new Thread(() -> {
-                try (BufferedReader reader = new BufferedReader(
-                        new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-                    String line;
-                    int totalBytes = 0;
-                    boolean truncated = false;
-                    while ((line = reader.readLine()) != null) {
-                        if (truncated) continue; // 超上限后继续排空管道，但不再累积内存
-                        totalBytes += line.getBytes(StandardCharsets.UTF_8).length + 1;
-                        if (totalBytes > maxOutputSize) {
-                            truncated = true;
-                            output.append("\n...(output truncated)");
-                        } else {
-                            output.append(line).append("\n");
+                // 死锁防护：后台线程持续排空 stdout，防止子进程输出超过管道缓冲(Windows 64KB)
+                // 时阻塞在 write() 上——waitFor 等不到进程退出，进程等不到管道被读。
+                // （如 browser navigate 返回 base64 截图，单次输出可达 90KB+）
+                Thread drainer = new Thread(() -> {
+                    try (BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        int totalBytes = 0;
+                        boolean truncated = false;
+                        while ((line = reader.readLine()) != null) {
+                            if (truncated) continue; // 超上限后继续排空管道，但不再累积内存
+                            totalBytes += line.getBytes(StandardCharsets.UTF_8).length + 1;
+                            if (totalBytes > maxOutputSize) {
+                                truncated = true;
+                                output.append("\n...(output truncated)");
+                            } else {
+                                output.append(line).append("\n");
+                            }
                         }
+                    } catch (IOException ignored) {
                     }
-                } catch (IOException ignored) {
+                }, "script-output-drainer");
+                drainer.setDaemon(true);
+                drainer.start();
+
+                boolean finished = process.waitFor(maxExecutionTime, TimeUnit.SECONDS);
+                if (!finished) {
+                    process.destroyForcibly();
+                    drainer.join(2000); // 给排空线程收尾时间，避免管道残留
+                    return createMsg().setParam(RESULT, false)
+                            .setParam(AI_P_SKILLOUTPUT, "Script execution timeout (" + maxExecutionTime + "s)");
                 }
-            }, "script-output-drainer");
-            drainer.setDaemon(true);
-            drainer.start();
+                drainer.join(2000); // 等排空线程读完剩余输出（进程已退出，管道会 EOF，不会死等）
 
-            boolean finished = process.waitFor(maxExecutionTime, TimeUnit.SECONDS);
-            if (!finished) {
-                process.destroyForcibly();
-                drainer.join(2000); // 给排空线程收尾时间，避免管道残留
-                return createMsg().setParam(RESULT, false)
-                        .setParam(AI_P_SKILLOUTPUT, "Script execution timeout (" + maxExecutionTime + "s)");
+                int exitCode = process.exitValue();
+
+                String result = output.length() > 0 ? output.toString() : "(no output)";
+                putLog("Script exited with code: " + exitCode, LogLevel.DEBUG);
+
+                TLMsg resultMsg = createMsg()
+                        .setParam(RESULT, exitCode == 0)
+                        .setParam(AI_P_SKILLOUTPUT, result)
+                        .setParam("exitCode", exitCode)
+                        .setParam("script", scriptPath.toString());
+
+                if (exitCode != 0) {
+                    resultMsg.setParam(AI_P_SKILLOUTPUT,
+                            "Script failed with exit code " + exitCode + "\n" + result);
+                }
+
+                return resultMsg;
+            } finally {
+                // 超时 / 被 /stop interrupt（ThreadTask interrupt 打断 waitFor）/ 任意异常：
+                // 进程仍存活则强杀，避免脚本变孤儿继续跑（与 TLCodeExecutionSkill 同款兜底）。
+                if (process.isAlive()) process.destroyForcibly();
             }
-            drainer.join(2000); // 等排空线程读完剩余输出（进程已退出，管道会 EOF，不会死等）
-
-            int exitCode = process.exitValue();
-
-            String result = output.length() > 0 ? output.toString() : "(no output)";
-            putLog("Script exited with code: " + exitCode, LogLevel.DEBUG);
-
-            TLMsg resultMsg = createMsg()
-                    .setParam(RESULT, exitCode == 0)
-                    .setParam(AI_P_SKILLOUTPUT, result)
-                    .setParam("exitCode", exitCode)
-                    .setParam("script", scriptPath.toString());
-
-            if (exitCode != 0) {
-                resultMsg.setParam(AI_P_SKILLOUTPUT,
-                        "Script failed with exit code " + exitCode + "\n" + result);
-            }
-
-            return resultMsg;
 
         } catch (IOException e) {
             return createMsg().setParam(RESULT, false)

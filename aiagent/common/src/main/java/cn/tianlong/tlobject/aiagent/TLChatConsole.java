@@ -1430,6 +1430,16 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                         .setParam("userId", userId);
                 break;
 
+            case "runstate":
+            case "rs":
+                // 只读诊断：会话运行态 + agent 侧 map 残留标志（验证 deleteSession 清理）
+                if (parts.length < 2) {
+                    System.out.println("用法: /runstate <会话ID>（别名 /rs；查 running 与 map 残留）");
+                    return null;
+                }
+                msg.setAction("sessionRuntime").setParam(AI_P_SESSIONID, parts[1]);
+                break;
+
             case "agents":
                 msg.setAction("agents");
                 if (parts.length > 1) msg.setParam("filter", parts[1]);
@@ -1966,6 +1976,13 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                     break;
                 case "sessions":
                     printSessionList(data);
+                    break;
+                case "sessionRuntime":
+                    System.out.println(message);
+                    if (data instanceof Map) {
+                        for (Map.Entry<?, ?> e : ((Map<?, ?>) data).entrySet())
+                            System.out.println("  " + e.getKey() + " = " + e.getValue());
+                    }
                     break;
                 case "continue":
                     printContinueResult(data);

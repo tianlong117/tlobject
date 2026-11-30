@@ -66,6 +66,8 @@ public interface TLAiAgentParamString extends TLParamString {
     String AGENT_GETCONTEXT = "getAgentContext";
     /** 清除会话上下文 */
     String AGENT_CLEARCONTEXT = "clearAgentContext";
+    /** 删除会话后清理该会话的运行态 map（只清空闲会话；agentService 广播给所有已注册 agent） */
+    String AGENT_CLEARSESSIONRUNTIME = "clearSessionRuntime";
     /** 持久化记忆 */
     String AGENT_SAVEMEMORY = "saveAgentMemory";
     /** 召回记忆 */

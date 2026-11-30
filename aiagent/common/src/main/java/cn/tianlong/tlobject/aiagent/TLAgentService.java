@@ -195,6 +195,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
 
             // ── 状态查询 ──
             case "getTokenUsage":   return doGetTokenUsage(fromWho, msg);
+            case "sessionRuntime":  return doSessionRuntime(fromWho, msg);
             case "getTurnMetrics":  return doGetTurnMetrics(fromWho, msg);
             case "getCacheStats":   return doGetCacheStats(fromWho, msg);
             case "checkProvider":   return doCheckProvider(fromWho, msg);
@@ -1214,9 +1215,37 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 .setParam("sessionId", sessionId)
                 .setParam("userId", userId));
         if (result != null && result.parseBoolean(RESULT, false)) {
+            // 3. 广播所有 Agent 清理该会话的运行态 map。子 agent 与父共享 sid，各实例都留了一份
+            //    cancelFlags/sessionTokenUsage/...；只在“彻底删用户”清会让普通删会话长期残留
+            //    （会话数 × agent 数）。Agent 侧只清空闲会话，在跑返回 busy 不动。
+            clearAgentsSessionRuntime(sessionId);
             return ok("会话已删除: " + sessionId);
         }
         return fail(result != null ? result.getStringParam("error", "删除失败") : "sessionManager 无响应");
+    }
+
+    /**
+     * 删会话后通知所有已注册 Agent 清理该会话运行态。
+     * Agent 侧只清空闲会话（在跑返回 busy）；Group/Workflow 无此动作，跳过。
+     */
+    @SuppressWarnings("unchecked")
+    private void clearAgentsSessionRuntime(String sessionId) {
+        TLMsg list = putMsgToRegistry(createMsg().setAction(REGISTRY_LIST));
+        Object raw = list == null ? null : list.getParam(RESULT);
+        if (!(raw instanceof java.util.List)) return;
+        for (Object o : (java.util.List<?>) raw) {
+            if (!(o instanceof Map)) continue;
+            Object inst = ((Map<String, Object>) o).get(INSTANCE);
+            if (!(inst instanceof TLAiAgent)) continue;
+            try {
+                putMsg((TLAiAgent) inst, createMsg()
+                        .setAction(AGENT_CLEARSESSIONRUNTIME)
+                        .setParam(AI_P_SESSIONID, sessionId));
+            } catch (Exception e) {
+                putLog("clearSessionRuntime failed: sessionId=" + sessionId + " " + e,
+                        LogLevel.WARN);
+            }
+        }
     }
 
     /** 会话改名（手动）：转发 SessionManager setSessionTitle（onlyIfEmpty=false，覆盖已有标题） */
@@ -2093,6 +2122,28 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         data.put(AI_P_COMPLETIONTOKENS_TOTAL, result.getIntParam(AI_P_COMPLETIONTOKENS_TOTAL, 0));
         data.put(AI_P_TOTALTOKENS_TOTAL, result.getIntParam(AI_P_TOTALTOKENS_TOTAL, 0));
         return ok("Token 用量", data);
+    }
+
+    /**
+     * 会话运行态快照（/runstate）：running + 各会话 map 是否有残留条目。
+     * 只读诊断，用于排障和验证 deleteSession 的运行态清理。
+     */
+    private TLMsg doSessionRuntime(Object fromWho, TLMsg msg) {
+        String sessionId = msg.getStringParam(AI_P_SESSIONID, null);
+        if (sessionId == null || sessionId.isEmpty()) return fail("sessionId 参数必填");
+        TLMsg result = putSafe(targetAgent(msg), createMsg().setAction("getSessionRunState")
+                .setParam(AI_P_SESSIONID, sessionId));
+        if (result == null) return fail("Agent 无响应");
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("sessionId", sessionId);
+        data.put("running", result.getParam("running"));
+        data.put("hasCancelFlag", result.parseBoolean("hasCancelFlag", false));
+        data.put("hasTokenUsage", result.parseBoolean("hasTokenUsage", false));
+        data.put("hasRoundLock", result.parseBoolean("hasRoundLock", false));
+        data.put("hasPendingInjection", result.parseBoolean("hasPendingInjection", false));
+        data.put("hasPendingSteering", result.parseBoolean("hasPendingSteering", false));
+        data.put("hasStreamHandle", result.parseBoolean("hasStreamHandle", false));
+        return ok("运行态: " + sessionId, data);
     }
 
     @SuppressWarnings("unchecked")
