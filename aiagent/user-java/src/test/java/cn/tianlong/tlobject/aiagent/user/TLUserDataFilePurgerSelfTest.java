@@ -23,6 +23,7 @@ public class TLUserDataFilePurgerSelfTest {
         try {
             testMainPurge(ws, data, docs);
             testReservedNames(ws, data, docs);
+            testReservedNamesCaseInsensitive(ws, data, docs);
             testSymlinkInsideTree(base, ws, data, docs);
             testUserRootSymlink(base, ws, data, docs);
         } finally {
@@ -77,6 +78,26 @@ public class TLUserDataFilePurgerSelfTest {
         check("11 保留名 traces 拒绝且全局 trace 保留", !tracesReserved.ok
                 && tracesReserved.errors.contains("ambiguous_user_id")
                 && Files.exists(data.resolve("traces/keep.jsonl")));
+    }
+
+    /** Windows 文件系统大小写不敏感：Documents/DOCUMENTS 等必须与 documents 同等拒绝，
+     *  否则 data/Documents 命中全局共享目录 data/documents，递归清空所有用户数据。 */
+    static void testReservedNamesCaseInsensitive(Path ws, Path data, Path docs) throws Exception {
+        write(data.resolve("documents/shared-sentinel.txt"), "keep");
+        write(ws.resolve("DOCUMENTS/keep.txt"), "keep");
+        TLUserDataFilePurger.Result upper = TLUserDataFilePurger.purgeUser(
+                "Documents", ws, data, docs);
+        check("14 保留名大小写变体 Documents 拒绝", !upper.ok
+                && upper.errors.contains("ambiguous_user_id"));
+        check("15 Documents 未删除任何共享/全局数据",
+                Files.exists(data.resolve("documents/shared-sentinel.txt"))
+                        && Files.exists(ws.resolve("DOCUMENTS/keep.txt")));
+
+        TLUserDataFilePurger.Result allUpper = TLUserDataFilePurger.purgeUser(
+                "DOCUMENTS", ws, data, docs);
+        check("16 保留名全大写 DOCUMENTS 拒绝", !allUpper.ok
+                && allUpper.errors.contains("ambiguous_user_id")
+                && Files.exists(data.resolve("documents/shared-sentinel.txt")));
     }
 
     static void testSymlinkInsideTree(Path base, Path ws, Path data, Path docs) throws Exception {

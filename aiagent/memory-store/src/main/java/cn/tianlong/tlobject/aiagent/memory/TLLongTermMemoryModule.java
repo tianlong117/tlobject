@@ -421,13 +421,15 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
     }
 
     @Override
-    protected TLMsg delete(Object fromWho, TLMsg msg) {
+    protected synchronized TLMsg delete(Object fromWho, TLMsg msg) {
         String key = msg.getStringParam(AI_P_MEMORYKEY, "");
         String userId = msg.getStringParam("userId", msg.getStringParam(AI_P_SESSIONID, "global"));
         String tag = msg.getStringParam(AI_P_MEMORYTAG, null);
 
         String scopedKey = buildScopedKey(userId + ":" + (tag != null ? tag + ":" : "") + key);
         TLMemoryEntry removed = cache.remove(scopedKey);
+        // 已入队但未写盘的条目也要撤销，否则 persistPending 会把刚删的条目追加回磁盘
+        if (pendingWrites != null) pendingWrites.removeIf(e -> scopedKey.equals(e.getKey()));
         if (removed != null) {
             deletedKeys.add(scopedKey);
             // 删除必须落盘：persistPending 只追加新条目，不能表达"删除"。
@@ -440,21 +442,27 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
     }
 
     @Override
-    protected TLMsg clearAll(Object fromWho, TLMsg msg) {
+    protected synchronized TLMsg clearAll(Object fromWho, TLMsg msg) {
         String userId = msg.getStringParam("userId", msg.getStringParam(AI_P_SESSIONID, ""));
         if (userId.isEmpty()) {
             int size = cache.size();
             cache.clear();
-            deletedKeys.clear();
-            // 全量清除：compact时重写空文件
+            // 未写盘的条目同样要清，否则清空后异步 append 会把旧记忆写回
+            if (pendingWrites != null) pendingWrites.clear();
+            // deletedKeys 由 compact 写盘成功后统一清（失败时留待下次重试）
             scheduleCompact();
             putLog("All long-term memory cleared: " + size + " entries", LogLevel.DEBUG);
             return createMsg().setParam(RESULT, true).setParam("cleared", size);
         } else {
+            // 用 extractUserId（会剥掉 agentNamespace 前缀），不能裸拼 userId:——
+            // 配了 namespace 时 cache key 是 "ns:userId:..."，裸前缀匹配不到，清空会静默失效
             List<String> toRemove = cache.keySet().stream()
-                    .filter(k -> k.startsWith(userId + ":"))
+                    .filter(k -> userId.equals(extractUserId(k)))
                     .collect(Collectors.toList());
             toRemove.forEach(k -> { cache.remove(k); deletedKeys.add(k); });
+            if (pendingWrites != null) {
+                pendingWrites.removeIf(e -> userId.equals(extractUserId(e.getKey())));
+            }
             scheduleCompact();
             putLog("Long-term memory cleared for user: " + userId + " (" + toRemove.size() + " entries)", LogLevel.DEBUG);
             return createMsg().setParam(RESULT, true).setParam("cleared", toRemove.size());
@@ -642,6 +650,7 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
      */
     protected synchronized void compact() {
         if (!loaded) return;
+        boolean allOk = true;
         try {
             // 清理过期条目
             cache.values().removeIf(TLMemoryEntry::isExpired);
@@ -653,23 +662,50 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
                 userEntries.computeIfAbsent(uid, k -> new ArrayList<>()).add(e);
             }
 
-            for (Map.Entry<String, List<TLMemoryEntry>> ue : userEntries.entrySet()) {
-                List<TLMemoryEntry> sorted = ue.getValue();
-                sorted.sort((a, b) -> Long.compare(a.getCreatedAt(), b.getCreatedAt()));
-                List<String> lines = new ArrayList<>();
-                for (TLMemoryEntry e : sorted) lines.add(gson.toJson(e));
-
-                Path filePath = getUserStorePath(ue.getKey());
-                Files.createDirectories(filePath.getParent());
-                Files.write(filePath, lines, StandardCharsets.UTF_8,
-                        StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            // 以磁盘为基准：cache 中已无条目的用户（clearAll / delete 最后一条）也必须在
+            // 本轮重写——条目为空则删除文件。只遍历 cache 会让旧 JSONL 原样保留，
+            // 重启 loadFromDisk 时已删除/已清空的记忆全部复活。
+            for (Path storeFile : listAllStoreFiles()) {
+                String uid = storeFileUserId(storeFile);
+                if (uid != null) userEntries.computeIfAbsent(uid, k -> new ArrayList<>());
             }
 
-            deletedKeys.clear();
+            for (Map.Entry<String, List<TLMemoryEntry>> ue : userEntries.entrySet()) {
+                Path filePath = getUserStorePath(ue.getKey());
+                try {
+                    List<TLMemoryEntry> sorted = ue.getValue();
+                    if (sorted.isEmpty()) {
+                        Files.deleteIfExists(filePath);
+                        continue;
+                    }
+                    sorted.sort((a, b) -> Long.compare(a.getCreatedAt(), b.getCreatedAt()));
+                    List<String> lines = new ArrayList<>();
+                    for (TLMemoryEntry e : sorted) lines.add(gson.toJson(e));
+
+                    Files.createDirectories(filePath.getParent());
+                    Files.write(filePath, lines, StandardCharsets.UTF_8,
+                            StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+                } catch (IOException e) {
+                    // 单个用户失败不影响其他用户；deletedKeys 不 clear，留待下次 compact 重试
+                    allOk = false;
+                    putLog("Failed to compact memory for user " + ue.getKey() + ": " + e.getMessage(),
+                            LogLevel.ERROR);
+                }
+            }
+
+            if (allOk) deletedKeys.clear();
             putLog("Memory store compacted: " + cache.size() + " entries, " + userEntries.size() + " user(s)", LogLevel.DEBUG);
-        } catch (IOException e) {
+        } catch (Exception e) {
             putLog("Failed to compact memory: " + e.getMessage(), LogLevel.ERROR);
         }
+    }
+
+    /** 从 store 文件路径反推用户目录名（storagePath/{uid}/longterm_memory/memory_store.jsonl） */
+    private static String storeFileUserId(Path storeFile) {
+        if (storeFile == null || storeFile.getParent() == null
+                || storeFile.getParent().getParent() == null) return null;
+        Path userDir = storeFile.getParent().getParent().getFileName();
+        return userDir == null ? null : userDir.toString();
     }
 
     /**

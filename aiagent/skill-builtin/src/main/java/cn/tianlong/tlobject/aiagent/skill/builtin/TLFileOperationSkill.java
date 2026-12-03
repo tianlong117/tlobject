@@ -177,28 +177,34 @@ public class TLFileOperationSkill extends TLBaseSkill {
             if (workspaceMode) {
                 // 按需建用户 workspace；建不出来不在这里报错——真正读/写时会给出准确错误
                 allowedRoot = TLUserWorkspace.ensureUserRoot(msg);
-                resolvedPath = TLUserWorkspace.resolveInput(msg, path);
+                // 真实路径解析：workspace 内 symlink 指向外部时，实际读写目标必须与
+                // 执行器路径守卫（evaluate）看到的一致，否则审批展示与实际操作脱节。
+                resolvedPath = TLUserWorkspace.resolveInputReal(msg, path);
             } else {
                 allowedRoot = Paths.get(allowedRootPath).toAbsolutePath().normalize();
-                resolvedPath = allowedRoot.resolve(path).normalize().toAbsolutePath();
+                Path realRoot = TLUserWorkspace.realPath(allowedRoot);
+                resolvedPath = TLUserWorkspace.realPath(
+                        allowedRoot.resolve(path).normalize().toAbsolutePath());
                 // 越界必须显式失败：绝不能"改用文件名"静默改投——那会让 write/edit/delete
                 // 操作到用户以为之外的另一个文件，而且回执看起来成功（比直接报错更危险）。
-                if (!resolvedPath.startsWith(allowedRoot)) {
+                // 用真实路径比较：根内 symlink 指向根外同样按越界拒绝。
+                if (!resolvedPath.startsWith(realRoot)) {
                     return createMsg().setParam(RESULT, false)
                             .setParam(AI_P_SKILLOUTPUT, "Error: path is outside allowed root: " + resolvedPath
-                                    + " (allowed root: " + allowedRoot
+                                    + " (allowed root: " + realRoot
                                     + "). Pass a path relative to the allowed root.");
                 }
             }
+            Path realAllowedRoot = TLUserWorkspace.realPath(allowedRoot);
 
             switch (op) {
                 case "search":
-                    return doSearch(allowedRoot,
+                    return doSearch(realAllowedRoot,
                             asString(input.getOrDefault("pattern", ""), ""),
                             asString(input.getOrDefault("glob", "*"), "*"),
                             toInt(input.get("max_results"), 50));
                 case "glob":
-                    return doGlob(allowedRoot,
+                    return doGlob(realAllowedRoot,
                             asString(input.getOrDefault("pattern", ""), ""),
                             toInt(input.get("max_results"), 200));
                 case "read": {
@@ -495,6 +501,7 @@ public class TLFileOperationSkill extends TLBaseSkill {
     private TLMsg doSearch(Path rootDir, String pattern, String globFilter, int maxResults) {
         try {
             if (pattern.isEmpty()) return err("pattern is required for search");
+            Path realRoot = TLUserWorkspace.realPath(rootDir);
             Pattern re = Pattern.compile(pattern);
             String gf = (globFilter == null || globFilter.isEmpty()) ? "*" : globFilter;
             PathMatcher pm = FileSystems.getDefault().getPathMatcher("glob:" + gf);
@@ -509,6 +516,12 @@ public class TLFileOperationSkill extends TLBaseSkill {
                     Path p = it.next();
                     if (!Files.isRegularFile(p)) continue;
                     if (p.getFileName().toString().endsWith(".bak")) continue;
+                    // walk 默认不跟随目录链接，但会把链接文件当普通文件；读取前必须
+                    // 解析真实路径并确认仍在根内，否则根内 symlink 可把外部文件内容读给模型
+                    Path realP;
+                    try { realP = TLUserWorkspace.realPath(p); }
+                    catch (Exception e) { continue; }
+                    if (!realP.startsWith(realRoot)) continue;
                     for (Path seg : rootDir.relativize(p))
                         if (excludes.contains(seg.toString())) continue outer;
                     if (!pm.matches(p.getFileName())) continue;

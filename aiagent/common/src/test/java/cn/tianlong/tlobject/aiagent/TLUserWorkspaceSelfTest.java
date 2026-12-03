@@ -159,9 +159,9 @@ public class TLUserWorkspaceSelfTest implements TLAiAgentParamString {
                     bobDirDeny.error.contains("无权访问其他用户目录"));
             check("evaluate: 跨用户 DENY 携带路径",
                     bobDirDeny.paths.size() == 1
-                            && bobDirDeny.paths.get(0).equals(bobDir.toAbsolutePath().normalize())
+                            && bobDirDeny.paths.get(0).equals(TLUserWorkspace.realPath(bobDir))
                             && bobDirDeny.outsidePaths.size() == 1
-                            && bobDirDeny.outsidePaths.get(0).equals(bobDir.toAbsolutePath().normalize()));
+                            && bobDirDeny.outsidePaths.get(0).equals(TLUserWorkspace.realPath(bobDir)));
             check("evaluate: 外部 NEED_APPROVAL",
                     TLUserWorkspace.evaluate("file_operation",
                             Map.of("operation", "write", "path", wsRoot.toString()), alice).kind
@@ -193,7 +193,8 @@ public class TLUserWorkspaceSelfTest implements TLAiAgentParamString {
                     wordOut.kind == TLUserWorkspace.Decision.Kind.NEED_APPROVAL);
             check("evaluate: word 外部 output outsidePaths 唯一", wordOut.outsidePaths.size() == 1);
             check("evaluate: word 外部 output 路径结构化返回",
-                    wordOut.outsidePaths.size() == 1 && wordOut.outsidePaths.get(0).equals(external));
+                    wordOut.outsidePaths.size() == 1
+                            && wordOut.outsidePaths.get(0).equals(TLUserWorkspace.realPath(external)));
 
             TLMsg traversalUser = new TLMsg().setSystemParam(AI_P_USERID, "../bob");
             check("userId 路径段净化：../bob -> .._bob",

@@ -55,6 +55,7 @@ public class TLBaseSessionManagerSearchHistorySelfTest implements TLAiAgentParam
         searchUserIsolationAndNoMatch();
         readDefaultAndIndexed();
         readTruncationAndErrors();
+        readDuplicateRoundIdLastWins();
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
@@ -135,6 +136,29 @@ public class TLBaseSessionManagerSearchHistorySelfTest implements TLAiAgentParam
 
         TLMsg badIndex = read(sm, "s1", "u1", "r1", -1, 99, 2000);
         check("messageIndex 越界报错", !badIndex.parseBoolean(RESULT, true));
+    }
+
+    /** 同 roundId 多行（storeRound APPEND / last-wins 语义）：read 必须取最后一条快照，
+     *  与 doLoadRound/assembleSession 同口径；旧实现 break 取第一行（未完成快照）。 */
+    private static void readDuplicateRoundIdLastWins() {
+        List<Map<String, Object>> rounds = new ArrayList<>();
+        rounds.add(round("s1", "u1", 1, "r1", "重复轮的问题",
+                msg(TLConversationHistory.Role.user, "重复轮的问题"),
+                msg(TLConversationHistory.Role.assistant, "旧快照（未完成）")));
+        rounds.add(round("s1", "u1", 1, "r1", "重复轮的问题",
+                msg(TLConversationHistory.Role.user, "重复轮的问题"),
+                msg(TLConversationHistory.Role.assistant, "最终答案（last-wins）")));
+        FakeSessionManager sm = new FakeSessionManager("fakeSessionManager", rounds);
+
+        TLMsg byRoundId = read(sm, "s1", "u1", "r1", -1, -1, 20000);
+        check("同 roundId 多行按 last-wins 读取（roundId）",
+                byRoundId.parseBoolean(RESULT, false)
+                        && byRoundId.getStringParam("content", "").contains("最终答案"));
+
+        TLMsg bySeq = read(sm, "s1", "u1", "", 1, -1, 20000);
+        check("同 roundId 多行按 last-wins 读取（roundSeq）",
+                bySeq.parseBoolean(RESULT, false)
+                        && bySeq.getStringParam("content", "").contains("最终答案"));
     }
 
     // ======================== 数据与辅助 ========================

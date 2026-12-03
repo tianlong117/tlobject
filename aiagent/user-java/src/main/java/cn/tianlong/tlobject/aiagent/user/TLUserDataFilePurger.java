@@ -13,6 +13,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -37,7 +38,12 @@ public final class TLUserDataFilePurger {
     private TLUserDataFilePurger() { }
 
     public static boolean isReservedUserName(String userId) {
-        return userId != null && RESERVED_USER_NAMES.contains(userId);
+        // 大小写不敏感：Windows 文件系统不区分大小写，"Documents" 与 "documents"
+        // 落到同一目录（data/Documents == data/documents 全局共享目录）。
+        // USER_ID_PATTERN 允许大写、safeSegment 保留原大小写，此处必须与
+        // TLUserWorkspace.sameSegment 的平台语义保持一致。
+        return userId != null
+                && RESERVED_USER_NAMES.contains(userId.toLowerCase(Locale.ROOT));
     }
 
     public static final class Result {
@@ -102,6 +108,14 @@ public final class TLUserDataFilePurger {
             Path realTarget = normalized.toRealPath();
             if (!realTarget.startsWith(realRoot) || realTarget.equals(realRoot)) {
                 result.error(label + "_realpath_escape");
+                return;
+            }
+            // 兜底：即使调用方绕过 isReservedUserName（大小写变体/未来新入口），
+            // 真实路径若是 data 根下的共享目录本身，也拒绝递归删除。
+            Path realParent = realTarget.getParent();
+            if (realParent != null && realParent.equals(realRoot)
+                    && isReservedUserName(realTarget.getFileName().toString())) {
+                result.error(label + "_reserved_dir");
                 return;
             }
         } catch (IOException e) {

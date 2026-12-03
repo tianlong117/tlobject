@@ -157,6 +157,36 @@ public class TLApprovalModuleForcedSelfTest implements TLAiAgentParamString {
                 TLApprovalRequest.REJECTED.equals(r.getStringParam(AI_P_APPROVAL_STATE, "")));
         check("拒绝记忆不重复弹框", TLTestApprovalReviewer.count() == 1);
 
+        // 4b) 授权覆盖拒绝记忆：先拒绝同一 rule+operation 的另一个参数，再对本会话批准
+        //     （session 范围）→ 原被拒参数应被授权放行，而不是永久自动拒绝
+        TLTestApprovalReviewer.reset();
+        gate = new TestGate().boot();
+        String rejectedPath = "/tmp/outside/covered.txt";
+        r = gate.getMsg(null, request(true, "path_access",
+                args("operation", "delete", "path", rejectedPath),
+                "path_access", "delete", "d", "sess-grant-over-reject"));
+        approvalId = r.getStringParam(AI_P_APPROVAL_ID, "");
+        gate.getMsg(null, new TLMsg().setAction(APPROVAL_REJECT)
+                .setParam(AI_P_APPROVAL_ID, approvalId)
+                .setParam(AI_P_APPROVAL_REJECTREASON, "先拒绝"));
+
+        r = gate.getMsg(null, request(true, "path_access",
+                args("operation", "delete", "path", "/tmp/outside/other.txt"),
+                "path_access", "delete", "d", "sess-grant-over-reject"));
+        approvalId = r.getStringParam(AI_P_APPROVAL_ID, "");
+        check("授权覆盖拒绝：另一路径先 pending",
+                TLApprovalRequest.PENDING.equals(r.getStringParam(AI_P_APPROVAL_STATE, ""))
+                        && !approvalId.isEmpty());
+        gate.getMsg(null, new TLMsg().setAction(APPROVAL_APPROVE)
+                .setParam(AI_P_APPROVAL_ID, approvalId)
+                .setParam(AI_P_APPROVAL_SCOPE, "session"));
+
+        r = gate.getMsg(null, request(true, "path_access",
+                args("operation", "delete", "path", rejectedPath),
+                "path_access", "delete", "d", "sess-grant-over-reject"));
+        check("授权存在时原拒绝参数不再被拒绝记忆压过",
+                TLApprovalRequest.APPROVED.equals(r.getStringParam(AI_P_APPROVAL_STATE, "")));
+
         System.out.println("TLApprovalModuleForcedSelfTest: " + passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);
     }

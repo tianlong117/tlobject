@@ -90,6 +90,15 @@ public class ViewImagePathSelfTest extends TLViewImageSkill implements TLAiAgent
             Files.write(outside, new byte[]{5});
             check("外部图片拒绝", !ok(call(s, "alice", outside.toString())));
 
+            // workspace 内的 symlink 指向外部图片：真实路径判定必须拒绝（P0-3）
+            Path linkImg = tmp.resolve("alice/uploads/link-out.png");
+            if (symlink(linkImg, outside)) {
+                check("workspace 内 symlink 指向外部图片拒绝",
+                        !ok(call(s, "alice", linkImg.toString())));
+            } else {
+                System.out.println("[SKIP] symlink（无权限创建）");
+            }
+
             // 裸文件名兜底：管理页可把图片传到任意子目录，用户/模型只报文件名
             Path deepImg = tmp.resolve("alice/docs/deep/only.png");
             Files.createDirectories(deepImg.getParent());
@@ -111,6 +120,24 @@ public class ViewImagePathSelfTest extends TLViewImageSkill implements TLAiAgent
         }
         System.out.println("ViewImagePathSelfTest: " + passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);
+    }
+
+    static boolean symlink(Path link, Path target) {
+        try {
+            Files.deleteIfExists(link);
+            Files.createSymbolicLink(link, target.toAbsolutePath());
+            return Files.exists(link);
+        } catch (Exception e) {
+            try {
+                Files.deleteIfExists(link);
+                Process p = new ProcessBuilder("cmd", "/c", "mklink", link.toString(),
+                        target.toAbsolutePath().toString()).redirectErrorStream(true).start();
+                p.waitFor();
+                return Files.exists(link);
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
     }
 
     private static void check(String name, boolean ok) {

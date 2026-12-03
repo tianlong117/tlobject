@@ -78,6 +78,23 @@ public class TLMcpAgentPathScopeSelfTest {
                         e.getMessage() != null && e.getMessage().contains("file_operation"));
             }
 
+            // workspace 内 symlink 指向 root 外：真实路径判定必须拒绝（P0-3 同族）
+            Path outsideSecret = tmp.resolve("outside-secret.txt");
+            Files.write(outsideSecret, new byte[]{1});
+            Path link = root.resolve("alice/link-out.txt");
+            if (symlink(link, outsideSecret)) {
+                try {
+                    TLMcpAgent.scopeArguments(new LinkedHashMap<>(Map.of("path", link.toString())),
+                            "alice", root);
+                    check("workspace 内 symlink 指向 root 外 → 拒绝", false);
+                } catch (Exception e) {
+                    check("workspace 内 symlink 指向 root 外 → 拒绝",
+                            e.getMessage() != null && e.getMessage().contains("file_operation"));
+                }
+            } else {
+                System.out.println("[SKIP] symlink（无权限创建）");
+            }
+
             // source/destination（move_file 用）：两个键都要被作用域改写，否则可绕过工作区隔离
             Map<String, Object> move = TLMcpAgent.scopeArguments(
                     new LinkedHashMap<>(Map.of(
@@ -155,6 +172,24 @@ public class TLMcpAgentPathScopeSelfTest {
     /** 文件系统是否大小写不敏感（用 Path.equals 实际探测，不猜平台名） */
     private static boolean isCaseInsensitiveFs() {
         return java.nio.file.Paths.get("ALICE").equals(java.nio.file.Paths.get("alice"));
+    }
+
+    static boolean symlink(Path link, Path target) {
+        try {
+            Files.deleteIfExists(link);
+            Files.createSymbolicLink(link, target.toAbsolutePath());
+            return Files.exists(link);
+        } catch (Exception e) {
+            try {
+                Files.deleteIfExists(link);
+                Process p = new ProcessBuilder("cmd", "/c", "mklink", link.toString(),
+                        target.toAbsolutePath().toString()).redirectErrorStream(true).start();
+                p.waitFor();
+                return Files.exists(link);
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
     }
 
     private static void check(String name, boolean ok) {

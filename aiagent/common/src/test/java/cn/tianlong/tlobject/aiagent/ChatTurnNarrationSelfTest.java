@@ -35,6 +35,7 @@ public class ChatTurnNarrationSelfTest implements TLAiAgentParamString {
         runConvergenceChangingResultCase();
         runSchemaFailureBudgetCase();
         runSchemaFailureDisabledCase();
+        runThinkingBlocksPersistedCase();
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
@@ -414,6 +415,54 @@ public class ChatTurnNarrationSelfTest implements TLAiAgentParamString {
                 (history, memory, roundStartIdx) -> new ArrayList<>(history),
                 committer, new FakeObserver(), attachments,
                 new ToolResultAppender(attachments), null);
+    }
+
+    /** P1-11：Provider 带回的 thinking 原始块必须随 assistant 消息（工具轮与终答轮）入史。 */
+    private static void runThinkingBlocksPersistedCase() {
+        boolean[] toolExecuted = {false};
+        RecordingSink sink = new RecordingSink(toolExecuted);
+
+        TLToolCall tc = new TLToolCall("tc-think", "todo", new LinkedHashMap<>());
+        TLMsg first = toolCallsResponse(tc);
+        Map<String, Object> toolBlock = new LinkedHashMap<>();
+        toolBlock.put("type", "thinking");
+        toolBlock.put("thinking", "plan");
+        toolBlock.put("signature", "sig-1");
+        first.setParam(AI_P_THINKINGBLOCKS, List.of(toolBlock));
+
+        TLMsg finalMsg = finalResponse("完成");
+        Map<String, Object> finalBlock = new LinkedHashMap<>();
+        finalBlock.put("type", "thinking");
+        finalBlock.put("thinking", "final-plan");
+        finalBlock.put("signature", "sig-2");
+        finalMsg.setParam(AI_P_THINKINGBLOCKS, List.of(finalBlock));
+
+        QueueProvider provider = new QueueProvider(first, finalMsg);
+        FakeCommitter committer = new FakeCommitter();
+        new ChatTurn("turn:test:think", seed(sink),
+                deps(provider, committer, toolExecuted)).run();
+
+        List<TLConversationHistory> h = committer.lastRecord != null
+                ? committer.lastRecord.history : List.of();
+        TLConversationHistory toolAsst = h.stream()
+                .filter(TLConversationHistory::isAssistantWithToolCalls).findFirst().orElse(null);
+        TLConversationHistory finalAsst = h.isEmpty() ? null : h.get(h.size() - 1);
+        check("工具轮 assistant 保留 thinking 块",
+                hasBlock(toolAsst, "sig-1"));
+        check("终答轮 assistant 保留 thinking 块",
+                hasBlock(finalAsst, "sig-2"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean hasBlock(TLConversationHistory h, String signature) {
+        if (h == null || h.getMetadata() == null) return false;
+        Object v = h.getMetadata().get(AI_P_THINKINGBLOCKS);
+        if (!(v instanceof List)) return false;
+        for (Object o : (List<?>) v) {
+            if (o instanceof Map && signature.equals(((Map<String, Object>) o).get("signature")))
+                return true;
+        }
+        return false;
     }
 
     private static TLMsg toolCallsResponse(TLToolCall tc) {

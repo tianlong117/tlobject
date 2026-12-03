@@ -394,6 +394,15 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
         return buildHttpRequest(path, jsonBody, extraHeaders, null);
     }
 
+    /**
+     * 非流式 completion 请求：统一用 sessionId 打 tag，保证 {@link #cancel} 能按会话
+     * 取消在途的非流式调用（此前传 null → cancel 按 tag 永远匹配不到）。
+     */
+    protected Request buildCompletionRequest(String jsonBody, TLMsg msg) {
+        String sessionId = msg.getStringParam(AI_P_SESSIONID, null);
+        return buildHttpRequest(getCompletionsPath(), jsonBody, null, sessionId);
+    }
+
     protected Request buildHttpRequest(String path, String jsonBody, Map<String, String> extraHeaders,
                                        String sessionId) {
         String url = joinBaseUrl(apiBaseUrl, path);

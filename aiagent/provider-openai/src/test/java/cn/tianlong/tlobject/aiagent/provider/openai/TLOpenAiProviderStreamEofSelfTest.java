@@ -1,0 +1,146 @@
+package cn.tianlong.tlobject.aiagent.provider.openai;
+
+import cn.tianlong.tlobject.aiagent.TLAiAgentParamString;
+import cn.tianlong.tlobject.aiagent.TLConversationHistory;
+import cn.tianlong.tlobject.base.TLMsg;
+import cn.tianlong.tlobject.modules.LogLevel;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * OpenAI 流式 SSE 收尾自测（runnable main，无 JUnit）。
+ *
+ * <p>背景（2026-12-03 审查 P1-6）：doneMsg 只在收到 {@code data: [DONE]} 时发送；
+ * 服务端/网关正常 EOF 但没发终止标记时，既不 done 也不 error，ChatTurn 侧
+ * StreamHandle.await 只能等满 600s，且累积正文/tool_calls 全丢。
+ *
+ * <p>用本机 ServerSocket 喂一段 SSE（无第三方依赖）。失败退出码 1。
+ */
+public class TLOpenAiProviderStreamEofSelfTest implements TLAiAgentParamString {
+    static int pass = 0, fail = 0;
+
+    public static void main(String[] args) throws Exception {
+        testEofWithoutDoneSendsDone();
+        testDoneSendsExactlyOnce();
+        System.out.println("[TLOpenAiProviderStreamEofSelfTest] pass=" + pass + " fail=" + fail);
+        if (fail > 0) System.exit(1);
+    }
+
+    static void testEofWithoutDoneSendsDone() throws Exception {
+        String sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n";
+        int port = serveOnce(sse);
+        TestProvider p = provider(port);
+        p.completionStream("tester", msg());
+        boolean got = p.doneLatch.await(3, TimeUnit.SECONDS);
+
+        check("EOF 未收到 [DONE] 时仍发 done（不再等 600s）", got);
+        TLMsg done = p.doneEvent();
+        check("done 携带累积正文 hello",
+                done != null && "hello".equals(done.getStringParam(AI_P_RESPONSE, "")));
+        check("done 标记 finish_reason=incomplete",
+                done != null && "incomplete".equals(done.getStringParam(AI_P_FINISH_REASON, "")));
+    }
+
+    static void testDoneSendsExactlyOnce() throws Exception {
+        String sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n"
+                + "data: [DONE]\n\n";
+        int port = serveOnce(sse);
+        TestProvider p = provider(port);
+        p.completionStream("tester", msg());
+        boolean got = p.doneLatch.await(3, TimeUnit.SECONDS);
+        Thread.sleep(200);   // 给 EOF 收尾留时间：doneSent 必须防重复
+
+        check("[DONE] 路径发 done", got);
+        check("[DONE] 后 EOF 不再重复发 done", p.doneCount() == 1);
+        TLMsg done = p.doneEvent();
+        check("[DONE] 路径保留 finish_reason=stop",
+                done != null && "stop".equals(done.getStringParam(AI_P_FINISH_REASON, "")));
+        check("[DONE] 路径正文完整",
+                done != null && "hi".equals(done.getStringParam(AI_P_RESPONSE, "")));
+    }
+
+    static TLMsg msg() {
+        return new TLMsg()
+                .setParam(AI_P_SESSIONID, "sess-eof")
+                .setParam(RESULTFOR, "sink")
+                .setParam(RESULTACTION, "onStreamChunk")
+                .setParam(AI_P_MESSAGEHISTORY, List.of(
+                        new TLConversationHistory(TLConversationHistory.Role.user, "hi")));
+    }
+
+    static TestProvider provider(int port) {
+        TestProvider p = new TestProvider();
+        p.setApiBaseUrl("http://127.0.0.1:" + port);
+        p.setDefaultModel("test-model");
+        p.boot();
+        return p;
+    }
+
+    /** 接受一个连接，读掉请求头，回一段 SSE 后关闭（EOF）。 */
+    static int serveOnce(String body) throws Exception {
+        ServerSocket ss = new ServerSocket(0);
+        Thread t = new Thread(() -> {
+            try (ServerSocket server = ss; Socket s = server.accept()) {
+                BufferedReader in = new BufferedReader(new InputStreamReader(
+                        s.getInputStream(), StandardCharsets.US_ASCII));
+                String line;
+                while ((line = in.readLine()) != null && !line.isEmpty()) { /* drain headers */ }
+                OutputStream out = s.getOutputStream();
+                byte[] payload = body.getBytes(StandardCharsets.UTF_8);
+                String head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                        + "Content-Length: " + payload.length + "\r\nConnection: close\r\n\r\n";
+                out.write(head.getBytes(StandardCharsets.US_ASCII));
+                out.write(payload);
+                out.flush();
+            } catch (Exception ignored) {
+            }
+        }, "sse-test-server");
+        t.setDaemon(true);
+        t.start();
+        return ss.getLocalPort();
+    }
+
+    static class TestProvider extends TLOpenAiProvider {
+        final List<TLMsg> events = new CopyOnWriteArrayList<>();
+        final CountDownLatch doneLatch = new CountDownLatch(1);
+
+        TestProvider() { super("streamEofTest"); }
+
+        void boot() { init(); }
+
+        @Override public TLMsg putMsg(String moduleName, TLMsg msg) {
+            events.add(msg);
+            if (msg != null && msg.parseBoolean(AI_P_STREAMDONE, false)) doneLatch.countDown();
+            return createMsg().setParam(RESULT, true);
+        }
+
+        @Override public void putLog(String content, LogLevel logLevel) { }
+        @Override public void putLog(String content, LogLevel logLevel, String tag) { }
+        @Override public void putLog(Exception e, LogLevel logLevel, String tag) { }
+
+        TLMsg doneEvent() {
+            for (TLMsg m : events)
+                if (m != null && m.parseBoolean(AI_P_STREAMDONE, false)) return m;
+            return null;
+        }
+
+        long doneCount() {
+            return events.stream()
+                    .filter(m -> m != null && m.parseBoolean(AI_P_STREAMDONE, false)).count();
+        }
+    }
+
+    static void check(String name, boolean ok) {
+        System.out.println((ok ? "[PASS] " : "[FAIL] ") + name);
+        if (ok) pass++; else fail++;
+    }
+}

@@ -577,7 +577,11 @@ public class TLWorkflowEngine implements TLParamString {
         if ("skip".equals(strategy) || "timeout(skip)".equals(strategy)) {
             onNodeDone(nid);
         } else if (node.getFallbackNodeId() != null) {
-            cascadeSkip(nid);
+            // 失败节点的出边按"死入边"传播给下游；cascadeSkip(nid) 自身是 no-op
+            // （第一行 failed.contains(nodeId) 直接 return），会让下游入度永不归零、悬挂到工作流结束。
+            for (TLWorkflowEdge edge : outEdges.getOrDefault(nid, Collections.emptyList())) {
+                cascadeSkip(edge.getTo());
+            }
             String fb = node.getFallbackNodeId();
             skipped.remove(fb);
             inDegree.put(fb, 0);

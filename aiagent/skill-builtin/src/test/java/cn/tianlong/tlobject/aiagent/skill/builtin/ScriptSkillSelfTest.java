@@ -53,6 +53,24 @@ public class ScriptSkillSelfTest extends TLScriptExecutionSkill {
 
     static String out(TLMsg r) { return r.getStringParam(AI_P_SKILLOUTPUT, ""); }
 
+    static boolean symlink(Path link, Path target) {
+        try {
+            Files.deleteIfExists(link);
+            Files.createSymbolicLink(link, target.toAbsolutePath());
+            return Files.exists(link);
+        } catch (Exception e) {
+            try {
+                Files.deleteIfExists(link);
+                Process p = new ProcessBuilder("cmd", "/c", "mklink", link.toString(),
+                        target.toAbsolutePath().toString()).redirectErrorStream(true).start();
+                p.waitFor();
+                return Files.exists(link);
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+    }
+
     /** RESULT 参数为 true 才判成功 */
     static boolean isOk(TLMsg r) { return r.parseBoolean(RESULT, false); }
 
@@ -130,6 +148,24 @@ public class ScriptSkillSelfTest extends TLScriptExecutionSkill {
             check("6 越界路径被拒且含 outside", !isOk(r) && out(r).contains("outside"), out(r));
         } catch (Throwable e) {
             check("6 越界路径被拒且含 outside", false, e.toString());
+        }
+
+        // ---- 11 根内 symlink 指向外部脚本：真实路径判定必须拒绝（P0-3）----
+        try {
+            Path outsideDir = Files.createTempDirectory("scriptskillext");
+            Path evil = outsideDir.resolve("evil.py");
+            Files.write(evil, "print('SYMLINK_SECRET')\n".getBytes(StandardCharsets.UTF_8));
+            Path link = tempDir.resolve("link-evil.py");
+            if (symlink(link, evil)) {
+                TLMsg r = call(s, "script_path", "link-evil.py");
+                check("11 根内 symlink 指向外部脚本被拒",
+                        !isOk(r) && out(r).contains("outside"), out(r));
+            } else {
+                System.out.println("SKIP 11 symlink（无权限创建）");
+            }
+            deleteRecursively(outsideDir);
+        } catch (Throwable e) {
+            check("11 根内 symlink 指向外部脚本被拒", false, e.toString());
         }
 
         // ---- 7 非字符串 script_path（Integer；Gson 真实链路为 Double 同类）：

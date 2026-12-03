@@ -518,19 +518,25 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
             Path abs;
             if (p.isAbsolute()) {
                 abs = p.normalize().toAbsolutePath();
-                if (isCrossUserUnderRoot(abs, root, seg))
-                    throw new Exception("无权访问其他用户目录: " + abs);
-                if (!cn.tianlong.tlobject.aiagent.TLUserWorkspace.isInside(abs, own))
-                    throw new Exception("MCP 只允许访问用户工作目录，外部路径请改用 file_operation（会走审批）: " + abs);
             } else {
                 String first = p.normalize().getNameCount() > 0 ? p.normalize().getName(0).toString() : "";
                 // 首段已是自己的 uid（Windows 下可能大小写不同）时直接挂 root，不再重复加 seg
                 abs = sameSegment(first, seg) ? root.resolve(p).normalize() : own.resolve(p).normalize();
-                if (isCrossUserUnderRoot(abs, root, seg))
-                    throw new Exception("无权访问其他用户目录: " + abs);
-                if (!cn.tianlong.tlobject.aiagent.TLUserWorkspace.isInside(abs, own))
-                    throw new Exception("MCP 只允许访问用户工作目录，外部路径请改用 file_operation（会走审批）: " + abs);
             }
+            // 真实路径判定：workspace 内 symlink 指向 root 外/其他用户目录时，
+            // 纯词法 isInside 会放行，MCP Server 读写的是链接目标。
+            Path realAbs, realRoot, realOwn;
+            try {
+                realAbs = cn.tianlong.tlobject.aiagent.TLUserWorkspace.realPath(abs);
+                realRoot = cn.tianlong.tlobject.aiagent.TLUserWorkspace.realPath(root);
+                realOwn = cn.tianlong.tlobject.aiagent.TLUserWorkspace.realPath(own);
+            } catch (java.io.IOException e) {
+                throw new Exception("路径无法解析: " + abs);
+            }
+            if (isCrossUserUnderRoot(realAbs, realRoot, seg))
+                throw new Exception("无权访问其他用户目录: " + realAbs);
+            if (!cn.tianlong.tlobject.aiagent.TLUserWorkspace.isInside(realAbs, realOwn))
+                throw new Exception("MCP 只允许访问用户工作目录，外部路径请改用 file_operation（会走审批）: " + realAbs);
             return root.relativize(abs).toString().replace('\\', '/');
         } catch (java.io.IOError e) {
             // 盘符相对路径（如 "a:b.py"）在 Windows 上 toAbsolutePath 取不到该盘工作目录即抛

@@ -187,15 +187,57 @@ public final class TLUserWorkspace implements TLAiAgentParamString {
         return p.normalize().toAbsolutePath();
     }
 
+    /**
+     * 解析真实路径（消除符号链接）：目标存在时 {@code toRealPath()}；不存在时对最近存在的
+     * 祖先 {@code toRealPath()} 后拼回剩余段（剩余段本身不可能含链接）。
+     *
+     * <p>所有读写前的越界判定必须基于本方法：纯词法 normalize 会把 workspace 内指向
+     * 外部文件/其他用户目录的 symlink 当成可信路径，绕过 path_access 审批与跨用户硬拒绝。</p>
+     *
+     * @throws java.io.IOException 路径无法解析（无存在祖先/权限）——调用方按 fail-closed 处理
+     */
+    public static Path realPath(Path p) throws java.io.IOException {
+        Path abs = p.toAbsolutePath().normalize();
+        Path existing = abs;
+        java.util.ArrayDeque<Path> rest = new java.util.ArrayDeque<>();
+        while (existing != null
+                && !Files.exists(existing, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            Path name = existing.getFileName();
+            if (name != null) rest.addFirst(name);
+            existing = existing.getParent();
+        }
+        if (existing == null) throw new java.io.IOException("no existing ancestor: " + abs);
+        Path real = existing.toRealPath();          // 解析祖先链上的全部链接
+        for (Path name : rest) real = real.resolve(name);
+        return real.normalize();
+    }
+
+    /** {@link #resolveInput} + {@link #realPath}：解析后消除符号链接（失败抛 IOException）。 */
+    public static Path resolveInputReal(TLMsg msg, String raw) throws java.io.IOException {
+        return realPath(resolveInput(msg, raw));
+    }
+
     public static boolean isInside(Path p, Path root) {
         return p.toAbsolutePath().normalize().startsWith(root.toAbsolutePath().normalize());
     }
 
-    /** 自己的 data/{uid} 与 data/documents/{uid} */
+    /** {@link #realPath} 的静默版：解析失败返回 null（调用方按 fail-closed 处理）。 */
+    private static Path realOrNull(Path p) {
+        if (p == null) return null;
+        try { return realPath(p); } catch (Exception e) { return null; }
+    }
+
+    /** 自己的 data/{uid} 与 data/documents/{uid}（按真实路径比较，防 symlink 伪装成自己目录） */
     public static boolean isOwnData(Path p, String userId) {
+        Path abs = realOrNull(p);
+        if (abs == null) return false;
         String seg = TLPathSafety.safeSegment(userId, "default");
-        Path data = Paths.get("data").toAbsolutePath().normalize();
-        return isInside(p, data.resolve(seg)) || isInside(p, data.resolve("documents").resolve(seg));
+        Path data = realOrNull(Paths.get("data").toAbsolutePath().normalize());
+        if (data == null) return false;
+        Path own = realOrNull(data.resolve(seg));
+        Path docs = realOrNull(data.resolve("documents").resolve(seg));
+        return (own != null && isInside(abs, own))
+                || (docs != null && isInside(abs, docs));
     }
 
     /**
@@ -208,9 +250,12 @@ public final class TLUserWorkspace implements TLAiAgentParamString {
      */
     public static boolean isCrossUser(Path p, String userId) {
         String seg = TLPathSafety.safeSegment(userId, "default");
-        Path abs = p.toAbsolutePath().normalize();
+        // 真实路径比较：symlink 指向其他用户目录必须判跨用户；解析失败按跨用户 fail-closed
+        Path abs = realOrNull(p);
+        if (abs == null) return true;
 
-        Path ws = baseRoot();
+        Path ws = realOrNull(baseRoot());
+        if (ws == null) return true;
         if (isInside(abs, ws) && !abs.equals(ws)) {
             Path rel = ws.relativize(abs);
             // 首段不是自己即为跨用户。单段条目按类型区分：已存在的目录
@@ -220,7 +265,8 @@ public final class TLUserWorkspace implements TLAiAgentParamString {
                     && (rel.getNameCount() >= 2 || Files.isDirectory(abs))) return true;
         }
 
-        Path data = Paths.get("data").toAbsolutePath().normalize();
+        Path data = realOrNull(Paths.get("data").toAbsolutePath().normalize());
+        if (data == null) return true;
         if (isInside(abs, data) && !abs.equals(data)) {
             Path rel = data.relativize(abs);
             // 能走进这里说明不是 data 根本身，rel 至少一段
@@ -240,7 +286,10 @@ public final class TLUserWorkspace implements TLAiAgentParamString {
      * 入参应为绝对规范化路径（见 {@link #isCrossUser}）。
      */
     public static boolean isTrusted(Path p, String userId) {
-        return isInside(p, userRoot(userId)) || isOwnData(p, userId);
+        Path abs = realOrNull(p);
+        if (abs == null) return false;                 // 解析失败 fail-closed
+        Path ws = realOrNull(userRoot(userId));
+        return (ws != null && isInside(abs, ws)) || isOwnData(abs, userId);
     }
 
     /** 路径段比较：Windows 大小写不敏感（Path.equals），POSIX 保持敏感 */
@@ -266,6 +315,9 @@ public final class TLUserWorkspace implements TLAiAgentParamString {
      * （fail-open）。{@code view_image} 与 MCP 工具由各自的守卫处理，故意不在此登记；通过
      * {@code skillName} 改名的技能必须按新的函数名登记。详见 {@link #PATH_ARGS}。</p>
      *
+     * <p>路径按真实路径（消除符号链接）解析与比较：{@code Decision.paths/outsidePaths}
+     * 返回真实路径，审批弹框展示的是实际读写目标（workspace 内的 symlink 不再伪装成内部路径）。</p>
+     *
      * <p>非法路径按 DENY 返回，不抛异常：{@link InvalidPathException}（非法字符）与
      * {@link java.io.IOError}（Windows 盘符相对路径如 {@code a:b.py} 取不到该盘工作目录）同样处理。</p>
      */
@@ -282,11 +334,16 @@ public final class TLUserWorkspace implements TLAiAgentParamString {
             if (raw.isEmpty()) continue;
             Path p;
             try {
-                p = resolveInput(msg, raw);
+                // 必须消除符号链接后再判归属：workspace 内的 symlink 可指向外部文件或
+                // 其他用户目录，纯词法判定会把它当可信路径放行（绕过审批/跨用户拒绝）。
+                p = resolveInputReal(msg, raw);
             } catch (InvalidPathException | java.io.IOError e) {
                 // IOError 是 Error 族：Windows 盘符相对路径（a:b.py）的 toAbsolutePath 会抛，
                 // 不在这里转成 DENY 就会穿过执行器的 catch (Exception) 杀死工作线程
                 return Decision.deny("非法路径: " + raw);
+            } catch (java.io.IOException e) {
+                // 无法解析真实路径（无存在祖先/权限）：fail-closed
+                return Decision.deny("路径无法解析: " + raw + " (" + e.getMessage() + ")");
             }
             all.add(p);
             if (isCrossUser(p, uid)) {

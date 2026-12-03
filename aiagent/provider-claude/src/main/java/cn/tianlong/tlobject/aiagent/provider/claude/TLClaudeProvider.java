@@ -105,6 +105,17 @@ public class TLClaudeProvider extends TLLlmProvider {
             // 构建content数组（Anthropic格式）
             JsonArray content = new JsonArray();
 
+            // extended thinking 原始块必须排在最前原样回传（thinking+signature /
+            // redacted_thinking+data）；否则开了 thinking 的工具回合下一轮被 API 拒绝
+            if (h.getRole() == TLConversationHistory.Role.assistant && h.getMetadata() != null) {
+                Object tbRaw = h.getMetadata().get(AI_P_THINKINGBLOCKS);
+                if (tbRaw instanceof List) {
+                    for (Object o : (List<?>) tbRaw) {
+                        if (o instanceof Map) content.add(gson.toJsonTree(o).getAsJsonObject());
+                    }
+                }
+            }
+
             if (h.getContent() != null && !h.getContent().isEmpty()) {
                 JsonObject textBlock = new JsonObject();
                 textBlock.addProperty("type", "text");
@@ -223,6 +234,8 @@ public class TLClaudeProvider extends TLLlmProvider {
                 // 模型硬约束：off/prompt 模式下也发最小 budget
                 budget = Math.min(budget, 1024);
             }
+            // Anthropic 硬约束：budget_tokens 必须小于 max_tokens（否则 400）
+            budget = Math.min(budget, Math.max(1, getEffectiveMaxTokens(msg) - 1));
             thinking.addProperty("budget_tokens", budget);
             body.add("thinking", thinking);
             // Claude thinking 与 temperature/top_p 冲突，移除
@@ -282,6 +295,8 @@ public class TLClaudeProvider extends TLLlmProvider {
             StringBuilder textContent = new StringBuilder();
             StringBuilder reasoningContent = new StringBuilder();
             List<TLToolCall> toolCalls = new ArrayList<>();
+            // extended thinking 原始块：必须随 assistant 历史回传（工具回合不回传会被 API 拒绝）
+            List<Map<String, Object>> thinkingBlocks = new ArrayList<>();
 
             if (content != null) {
                 for (JsonElement block : content) {
@@ -304,15 +319,33 @@ public class TLClaudeProvider extends TLLlmProvider {
                         if (blockObj.has("thinking") && !blockObj.get("thinking").isJsonNull()) {
                             reasoningContent.append(blockObj.get("thinking").getAsString());
                         }
+                        // 原样保留（thinking+signature）：下一轮 assistant 历史必须回传
+                        Map<String, Object> tb = new LinkedHashMap<>();
+                        tb.put("type", "thinking");
+                        tb.put("thinking", blockObj.has("thinking") && !blockObj.get("thinking").isJsonNull()
+                                ? blockObj.get("thinking").getAsString() : "");
+                        if (blockObj.has("signature") && !blockObj.get("signature").isJsonNull()) {
+                            tb.put("signature", blockObj.get("signature").getAsString());
+                            thinkingBlocks.add(tb);
+                        }
                     } else if ("redacted_thinking".equals(type)) {
                         // redacted_thinking.data 是不透明加密数据（安全拦截内容），不是可读推理，
-                        // 不并入 AI_P_REASONING——否则会作为"思考过程"入库/展示
+                        // 不并入 AI_P_REASONING——但必须原样回传，否则 API 拒绝
+                        if (blockObj.has("data") && !blockObj.get("data").isJsonNull()) {
+                            Map<String, Object> tb = new LinkedHashMap<>();
+                            tb.put("type", "redacted_thinking");
+                            tb.put("data", blockObj.get("data").getAsString());
+                            thinkingBlocks.add(tb);
+                        }
                     }
                 }
             }
 
             if (reasoningContent.length() > 0) {
                 result.setParam(AI_P_REASONING, reasoningContent.toString());
+            }
+            if (!thinkingBlocks.isEmpty()) {
+                result.setParam(AI_P_THINKINGBLOCKS, thinkingBlocks);
             }
 
             result.setParam(AI_P_RESPONSE, textContent.toString());
@@ -357,7 +390,7 @@ public class TLClaudeProvider extends TLLlmProvider {
         String jsonBody = buildRequestBody(msg, messages, tools, false);
 
         long traceStart = System.currentTimeMillis();
-        Request request = buildHttpRequest(getCompletionsPath(), jsonBody, null);
+        Request request = buildCompletionRequest(jsonBody, msg);
         putLog("Claude request to: " + request.url(), LogLevel.DEBUG);
 
         TLMsg httpResult = executeHttpRequest(request, fromWho, msg);
@@ -417,6 +450,16 @@ public class TLClaudeProvider extends TLLlmProvider {
         return createMsg().setParam(RESULT, true).setParam("models", models);
     }
 
+    /** tool input JSON 解析失败归类（日志/诊断用，不改变执行决策） */
+    private static String classifyToolArgsFailure(String stopReason, Exception e) {
+        String msg = e == null || e.getMessage() == null ? "" : e.getMessage();
+        if (msg.contains("duplicate key")) return "JSON 非法：重复键";
+        if ("max_tokens".equals(stopReason)) return "被 max_tokens 截断";
+        if (msg.contains("Unterminated") || msg.contains("End of input")
+                || msg.contains("Unexpected end")) return "JSON 不完整（疑似输出中断）";
+        return "JSON 格式错误";
+    }
+
     // ======================== Claude SSE流式回调 ========================
 
     protected class ClaudeStreamCallback implements Callback {
@@ -429,9 +472,17 @@ public class TLClaudeProvider extends TLLlmProvider {
         private final StringBuilder reasoningBuilder = new StringBuilder();
         private final List<TLToolCall> accumulatedToolCalls = new ArrayList<>();
         private final Map<Integer, StringBuilder> toolUseInputBuilders = new LinkedHashMap<>();
+        /** thinking 原始块（按 content block index 排序）：thinking+signature / redacted_thinking+data */
+        private final Map<Integer, Map<String, Object>> thinkingBlocksByIndex = new java.util.TreeMap<>();
         /** 缓存统计（从 message_start 事件提取） */
         private long cacheCreationTokens = 0;
         private long cacheHitTokens = 0;
+        /** message_delta 携带的 stop_reason（end_turn/max_tokens/tool_use/...）与 usage */
+        private String stopReason = null;
+        private long inputTokens = 0;
+        private long outputTokens = 0;
+        /** done 只能发一次：message_stop 与 EOF 收尾共用 */
+        private boolean doneSent = false;
 
         public ClaudeStreamCallback(String resultFor, String resultAction, String sessionId, TLMsg originalMsg) {
             this.resultFor = resultFor;
@@ -446,6 +497,76 @@ public class TLClaudeProvider extends TLLlmProvider {
             TLMsg m = createMsg().setAction(action).setParam(AI_P_SESSIONID, sessionId);
             if (roundId != null && !roundId.isEmpty()) m.setParam(AI_P_ROUNDID, roundId);
             return m;
+        }
+
+        /**
+         * 统一收尾：message_stop 与流正常 EOF 都走这里，done 只发一次。
+         * stop_reason 映射到框架语义：max_tokens→length（截断提示）、tool_use→tool_calls；
+         * EOF 未收到 message_stop 标 incomplete（否则 StreamHandle.await 等满 600s）。
+         */
+        private void finishStream(boolean eofWithoutStop) {
+            if (doneSent) return;
+            doneSent = true;
+
+            TLMsg doneMsg = streamEvent(resultAction)
+                    .setParam(AI_P_STREAMDONE, true)
+                    .setParam(AI_P_RESPONSE, contentBuilder.toString());
+
+            if (reasoningBuilder.length() > 0) {
+                doneMsg.setParam(AI_P_REASONING, reasoningBuilder.toString());
+            }
+            // 只回传可原样复用的块：thinking 必须有 signature，redacted_thinking 必须有 data
+            List<Map<String, Object>> validThinkingBlocks = new ArrayList<>();
+            for (Map<String, Object> tb : thinkingBlocksByIndex.values()) {
+                if ("thinking".equals(tb.get("type")) && tb.get("signature") != null) {
+                    validThinkingBlocks.add(tb);
+                } else if ("redacted_thinking".equals(tb.get("type")) && tb.get("data") != null) {
+                    validThinkingBlocks.add(tb);
+                }
+            }
+            if (!validThinkingBlocks.isEmpty()) {
+                doneMsg.setParam(AI_P_THINKINGBLOCKS, validThinkingBlocks);
+            }
+
+            String mappedFinish = null;
+            if (stopReason != null) {
+                switch (stopReason) {
+                    case "max_tokens": mappedFinish = "length"; break;
+                    case "tool_use":   mappedFinish = "tool_calls"; break;
+                    default:           mappedFinish = "stop"; break;
+                }
+            } else if (eofWithoutStop) {
+                mappedFinish = "incomplete";
+            }
+            if (mappedFinish != null) doneMsg.setParam(AI_P_FINISH_REASON, mappedFinish);
+
+            if (inputTokens > 0 || outputTokens > 0) {
+                if (inputTokens > 0) doneMsg.setParam(AI_P_PROMPTTOKENS, (int) inputTokens);
+                if (outputTokens > 0) doneMsg.setParam(AI_P_COMPLETIONTOKENS, (int) outputTokens);
+                doneMsg.setParam(AI_P_TOTALTOKENS, (int) (inputTokens + outputTokens));
+            }
+
+            // 过滤掉null的tool call
+            List<TLToolCall> validToolCalls = new ArrayList<>();
+            for (TLToolCall tc : accumulatedToolCalls) {
+                if (tc != null) validToolCalls.add(tc);
+            }
+            if (!validToolCalls.isEmpty()) {
+                doneMsg.setParam(AI_P_TOOLCALLS, validToolCalls);
+                doneMsg.setParam("hasToolCalls", true);
+            }
+            // 附加缓存统计
+            if (cacheCreationTokens > 0 || cacheHitTokens > 0) {
+                doneMsg.setParam(AI_P_CACHECREATIONTOKENS, (int) cacheCreationTokens);
+                doneMsg.setParam(AI_P_CACHEHITTOKENS, (int) cacheHitTokens);
+                long[] totals = accumulateCacheStats(sessionId,
+                        cacheCreationTokens, cacheHitTokens, 0);
+                doneMsg.setParam(AI_P_CACHECREATIONTOKENS_TOTAL, (int) totals[0]);
+                doneMsg.setParam(AI_P_CACHEHITTOKENS_TOTAL, (int) totals[1]);
+                logCacheEvent(sessionId, cacheCreationTokens, cacheHitTokens,
+                        0, originalMsg.getStringParam(AI_P_MODEL, defaultModel));
+            }
+            putMsg(resultFor, doneMsg);
         }
 
         @Override
@@ -487,10 +608,31 @@ public class TLClaudeProvider extends TLLlmProvider {
                                     }
                                     String blockType = contentBlock.get("type").getAsString();
                                     if ("thinking".equals(blockType)) {
-                                        // thinking 块开始，后续 thinking_delta 追加内容
-                                        if (contentBlock.has("thinking") && !contentBlock.get("thinking").isJsonNull()) {
-                                            reasoningBuilder.append(contentBlock.get("thinking").getAsString());
+                                        // thinking 块开始，后续 thinking_delta 追加内容；
+                                        // 原始块随 done 返回，ChatTurn 存 metadata 供下一轮回传
+                                        int idx = chunk.has("index")
+                                                ? chunk.get("index").getAsInt() : thinkingBlocksByIndex.size();
+                                        String initial = contentBlock.has("thinking")
+                                                && !contentBlock.get("thinking").isJsonNull()
+                                                ? contentBlock.get("thinking").getAsString() : "";
+                                        Map<String, Object> tb = new LinkedHashMap<>();
+                                        tb.put("type", "thinking");
+                                        tb.put("thinking", initial);
+                                        if (contentBlock.has("signature")
+                                                && !contentBlock.get("signature").isJsonNull()) {
+                                            tb.put("signature", contentBlock.get("signature").getAsString());
                                         }
+                                        thinkingBlocksByIndex.put(idx, tb);
+                                        if (!initial.isEmpty()) reasoningBuilder.append(initial);
+                                    } else if ("redacted_thinking".equals(blockType)) {
+                                        int idx = chunk.has("index")
+                                                ? chunk.get("index").getAsInt() : thinkingBlocksByIndex.size();
+                                        Map<String, Object> tb = new LinkedHashMap<>();
+                                        tb.put("type", "redacted_thinking");
+                                        if (contentBlock.has("data") && !contentBlock.get("data").isJsonNull()) {
+                                            tb.put("data", contentBlock.get("data").getAsString());
+                                        }
+                                        thinkingBlocksByIndex.put(idx, tb);
                                     } else if ("tool_use".equals(blockType)) {
                                         int index = chunk.has("index") ? chunk.get("index").getAsInt() : accumulatedToolCalls.size();
                                         TLToolCall tc = new TLToolCall();
@@ -515,6 +657,25 @@ public class TLClaudeProvider extends TLLlmProvider {
                                         if (usageObj.has("cache_read_input_tokens")) {
                                             cacheHitTokens = usageObj.get("cache_read_input_tokens").getAsLong();
                                         }
+                                        if (usageObj.has("input_tokens")
+                                                && !usageObj.get("input_tokens").isJsonNull()) {
+                                            inputTokens = usageObj.get("input_tokens").getAsLong();
+                                        }
+                                    }
+                                    break;
+
+                                case "message_delta":
+                                    // stop_reason（含 max_tokens 截断）与 output_tokens 只在这里出现；
+                                    // 旧实现不解析 → 截断被当正常完成、用量统计丢失
+                                    JsonObject mdDelta = chunk.getAsJsonObject("delta");
+                                    if (mdDelta != null && mdDelta.has("stop_reason")
+                                            && !mdDelta.get("stop_reason").isJsonNull()) {
+                                        stopReason = mdDelta.get("stop_reason").getAsString();
+                                    }
+                                    JsonObject mdUsage = chunk.getAsJsonObject("usage");
+                                    if (mdUsage != null && mdUsage.has("output_tokens")
+                                            && !mdUsage.get("output_tokens").isJsonNull()) {
+                                        outputTokens = mdUsage.get("output_tokens").getAsLong();
                                     }
                                     break;
 
@@ -528,12 +689,32 @@ public class TLClaudeProvider extends TLLlmProvider {
                                     if ("thinking_delta".equals(deltaType)) {
                                         String thinkingText = delta.get("thinking").getAsString();
                                         reasoningBuilder.append(thinkingText);
+                                        int idx = chunk.has("index") ? chunk.get("index").getAsInt() : 0;
+                                        Map<String, Object> tb = thinkingBlocksByIndex.computeIfAbsent(
+                                                idx, k -> {
+                                                    Map<String, Object> m = new LinkedHashMap<>();
+                                                    m.put("type", "thinking");
+                                                    m.put("thinking", "");
+                                                    return m;
+                                                });
+                                        tb.put("thinking", String.valueOf(tb.get("thinking")) + thinkingText);
                                         TLMsg reasoningChunkMsg = streamEvent(resultAction)
                                                 .setParam(AI_P_REASONING_CHUNK, thinkingText);
                                         putMsg(resultFor, reasoningChunkMsg);
                                     } else if ("signature_delta".equals(deltaType)) {
                                         // signature 是思考块的签名（base64），不是可读推理内容：
-                                        // 不 append、不推送，避免混进 AI_P_REASONING 入库/展示
+                                        // 不 append、不推送，但必须随原始块回传（工具回合 API 要求）
+                                        int idx = chunk.has("index") ? chunk.get("index").getAsInt() : 0;
+                                        Map<String, Object> tb = thinkingBlocksByIndex.computeIfAbsent(
+                                                idx, k -> {
+                                                    Map<String, Object> m = new LinkedHashMap<>();
+                                                    m.put("type", "thinking");
+                                                    m.put("thinking", "");
+                                                    return m;
+                                                });
+                                        if (delta.has("signature") && !delta.get("signature").isJsonNull()) {
+                                            tb.put("signature", delta.get("signature").getAsString());
+                                        }
                                     } else if ("text_delta".equals(deltaType)) {
                                         String text = delta.get("text").getAsString();
                                         contentBuilder.append(text);
@@ -560,43 +741,23 @@ public class TLClaudeProvider extends TLLlmProvider {
                                                 Map<String, Object> args = gson.fromJson(fullInput, Map.class);
                                                 tc.setArguments(args);
                                             } catch (Exception e) {
+                                                // 与非流式/OpenAI 流式同一守卫：参数 JSON 不完整
+                                                //（典型 max_tokens 截断）不能当空参数执行
                                                 tc.setArguments(new LinkedHashMap<>());
+                                                tc.setArgumentsInvalid(true);
+                                                putLog("Claude streamed tool input 解析失败（"
+                                                        + classifyToolArgsFailure(stopReason, e) + "）: function="
+                                                        + tc.getFunctionName() + ", len=" + fullInput.length()
+                                                        + ", stop_reason=" + stopReason + ", error=" + e,
+                                                        LogLevel.WARN);
                                             }
                                         }
                                     }
                                     break;
 
                                 case "message_stop":
-                                    // 消息完成
-                                    TLMsg doneMsg = streamEvent(resultAction)
-                                            .setParam(AI_P_STREAMDONE, true)
-                                            .setParam(AI_P_RESPONSE, contentBuilder.toString());
-
-                                    if (reasoningBuilder.length() > 0) {
-                                        doneMsg.setParam(AI_P_REASONING, reasoningBuilder.toString());
-                                    }
-
-                                    // 过滤掉null的tool call
-                                    List<TLToolCall> validToolCalls = new ArrayList<>();
-                                    for (TLToolCall tc : accumulatedToolCalls) {
-                                        if (tc != null) validToolCalls.add(tc);
-                                    }
-                                    if (!validToolCalls.isEmpty()) {
-                                        doneMsg.setParam(AI_P_TOOLCALLS, validToolCalls);
-                                        doneMsg.setParam("hasToolCalls", true);
-                                    }
-                                    // 附加缓存统计
-                                    if (cacheCreationTokens > 0 || cacheHitTokens > 0) {
-                                        doneMsg.setParam(AI_P_CACHECREATIONTOKENS, (int) cacheCreationTokens);
-                                        doneMsg.setParam(AI_P_CACHEHITTOKENS, (int) cacheHitTokens);
-                                        long[] totals = accumulateCacheStats(sessionId,
-                                                cacheCreationTokens, cacheHitTokens, 0);
-                                        doneMsg.setParam(AI_P_CACHECREATIONTOKENS_TOTAL, (int) totals[0]);
-                                        doneMsg.setParam(AI_P_CACHEHITTOKENS_TOTAL, (int) totals[1]);
-                                        logCacheEvent(sessionId, cacheCreationTokens, cacheHitTokens,
-                                                0, originalMsg.getStringParam(AI_P_MODEL, defaultModel));
-                                    }
-                                    putMsg(resultFor, doneMsg);
+                                    // 消息完成（done 逻辑与 EOF 收尾共用 finishStream）
+                                    finishStream(false);
                                     break;
 
                                 case "error":
@@ -616,6 +777,8 @@ public class TLClaudeProvider extends TLLlmProvider {
                         }
                     }
                 }
+                // 正常 EOF 但没收到 message_stop：收尾发 done（doneSent 保证不重复）
+                finishStream(true);
             }
         }
     }

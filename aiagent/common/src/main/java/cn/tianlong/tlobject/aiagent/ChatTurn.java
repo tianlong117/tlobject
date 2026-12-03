@@ -281,6 +281,7 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                         stored.isEmpty() ? deps.observer.emptyHistoryPlaceholder(turnFinish) : stored);
                 if (assistantReasoning != null && !assistantReasoning.isEmpty())
                     finalMsg.setReasoningContent(assistantReasoning);
+                copyThinkingBlocks(llmResponse, finalMsg);
                 history.add(finalMsg);
                 finalAssistantIdx = history.size() - 1;
                 return finish(new TurnOutcome.Completed(finalResponse, iteration, tokens(),
@@ -295,6 +296,7 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 aMsg.setContent(llmResponse.getStringParam(AI_P_RESPONSE, null));
             if (assistantReasoning != null && !assistantReasoning.isEmpty())
                 aMsg.setReasoningContent(assistantReasoning);
+            copyThinkingBlocks(llmResponse, aMsg);
             history.add(aMsg);
             int aMsgIdx = history.size() - 1;
 
@@ -737,6 +739,19 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                     LogLevel.DEBUG);
         }
         return promptMode ? null : reasoningText;
+    }
+
+    /**
+     * Anthropic extended thinking 原始块（thinking+signature / redacted_thinking+data）
+     * 随 assistant 消息入史：开了 thinking 的工具回合，下一轮请求必须原样回传这些块。
+     */
+    private void copyThinkingBlocks(TLMsg resp, TLConversationHistory target) {
+        Object v = resp.getParam(AI_P_THINKINGBLOCKS);
+        if (!(v instanceof List) || ((List<?>) v).isEmpty()) return;
+        Map<String, Object> meta = target.getMetadata();
+        if (meta == null) meta = new HashMap<>();
+        meta.put(AI_P_THINKINGBLOCKS, v);
+        target.setMetadata(meta);
     }
 
     /**

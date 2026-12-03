@@ -514,12 +514,15 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         List<Map<String, Object>> rounds = loadRoundData(sessionId, userId);
         if (rounds == null) rounds = new ArrayList<>();
         Map<String, Object> target = null;
+        // 同 roundId 多行是常态（文件版 storeRound 追加写，同轮每轮迭代/收尾各写一份），
+        // 读取必须 last-wins，与 doLoadRound / assembleSession 同口径。
+        // 旧实现 break 取第一行 → 读到该轮最早的未完成快照，与已恢复的历史不一致。
         for (Map<String, Object> r : rounds) {
             if (!roundBelongsToUser(r, userId)) continue;
             if (!roundId.isEmpty()) {
-                if (roundId.equals(strOf(r.get("roundId")))) { target = r; break; }
+                if (roundId.equals(strOf(r.get("roundId")))) target = r;
             } else if (roundSeqOf(r) == wantedSeq) {
-                target = r; break;
+                target = r;
             }
         }
         if (target == null)

@@ -473,18 +473,6 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         // 否则主会话里做的"本会话免审/拒绝记忆"对子 agent 永远不命中
         String rootSessionId = String.valueOf(msg.getSystemParam("rootSessionId", sessionId));
 
-        // 0. 会话级拒绝记忆：该（会话+工具+参数）组合已被拒绝过 → 直接返回拒绝，不再弹审批
-        String rejectedKey = rejectionKey(resolveSession(rootSessionId), toolName, toolArgs);
-        String rejectedReason = rejectedOps.get(rejectedKey);
-        if (rejectedReason != null) {
-            putLog("Approval auto-rejected (previously rejected in this session): "
-                    + toolName + " session=" + rootSessionId, LogLevel.INFO);
-            return createMsg().setParam(RESULT, false)
-                    .setParam(AI_P_APPROVAL_STATE, TLApprovalRequest.REJECTED)
-                    .setParam(AI_P_APPROVAL_REJECTREASON, rejectedReason)
-                    .setParam(AI_P_SKILLOUTPUT, buildRejectedOutput(rejectedReason));
-        }
-
         String roundIdStr = String.valueOf(msg.getSystemParam(AI_P_ROUNDID, ""));
         String userId = String.valueOf(msg.getSystemParam("userId", ""));
 
@@ -532,6 +520,20 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
             return createMsg().setParam(RESULT, true).setParam(AI_P_APPROVAL_STATE, "approved")
                     .setParam(AI_P_SKILLOUTPUT, "审批通过（已授权）");
         }
+        // 会话级拒绝记忆：该（会话+工具+参数）组合已被拒绝过 → 直接返回拒绝，不再弹审批。
+        // 必须放在授权命中之后：用户随后对本 rule+operation 明确授权（本会话/本轮）时，
+        // 授权应覆盖旧的拒绝记忆，否则"先拒绝、后授权"仍会被永久自动拒绝。
+        String rejectedKey = rejectionKey(resolveSession(rootSessionId), toolName, toolArgs);
+        String rejectedReason = rejectedOps.get(rejectedKey);
+        if (rejectedReason != null) {
+            putLog("Approval auto-rejected (previously rejected in this session): "
+                    + toolName + " session=" + rootSessionId, LogLevel.INFO);
+            return createMsg().setParam(RESULT, false)
+                    .setParam(AI_P_APPROVAL_STATE, TLApprovalRequest.REJECTED)
+                    .setParam(AI_P_APPROVAL_REJECTREASON, rejectedReason)
+                    .setParam(AI_P_SKILLOUTPUT, buildRejectedOutput(rejectedReason));
+        }
+
         String operation = match.operation;
         String riskLevel = resolveRiskLevel(toolName, operation);
 

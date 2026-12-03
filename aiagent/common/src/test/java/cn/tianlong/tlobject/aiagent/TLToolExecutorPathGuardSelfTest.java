@@ -106,7 +106,7 @@ public class TLToolExecutorPathGuardSelfTest implements TLAiAgentParamString {
             check("审批规则 path_access", "path_access".equals(approval.lastRuleId));
             check("审批操作 write", "write".equals(approval.lastOperation));
             check("description 含越界路径与工具名",
-                    approval.lastDescription.contains(outside.toString())
+                    approval.lastDescription.contains(TLUserWorkspace.realPath(outside).toString())
                             && approval.lastDescription.contains("file_operation"));
             check("pending 结果回传", TLApprovalRequest.PENDING.equals(r.resultState));
 
@@ -207,8 +207,8 @@ public class TLToolExecutorPathGuardSelfTest implements TLAiAgentParamString {
             check("word 双越界只触发一次强制审批",
                     approval.forcedCalls == 1 && approval.calls == 1 && !skill.called);
             check("description 含两个越界路径",
-                    approval.lastDescription.contains(outOne.toString())
-                            && approval.lastDescription.contains(outTwo.toString()));
+                    approval.lastDescription.contains(TLUserWorkspace.realPath(outOne).toString())
+                            && approval.lastDescription.contains(TLUserWorkspace.realPath(outTwo).toString()));
             check("word 审批参数携带真实 path", pathEquals(approval.lastArgs.get("path"), outOne));
             check("word 审批参数携带真实 output", pathEquals(approval.lastArgs.get("output"), outTwo));
             check("word 审批操作按 action=create 归为 write", "write".equals(approval.lastOperation));

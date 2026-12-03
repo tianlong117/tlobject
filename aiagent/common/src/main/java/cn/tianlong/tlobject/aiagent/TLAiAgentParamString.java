@@ -392,6 +392,12 @@ public interface TLAiAgentParamString extends TLParamString {
     String AI_P_REASONING_VISIBLE = "reasoningVisible";
     /** Claude Extended Thinking token预算 */
     String AI_P_THINKING_BUDGET = "thinkingBudget";
+    /**
+     * Anthropic extended thinking 原始块（thinking+signature / redacted_thinking+data）。
+     * Provider 解析响应时带回，ChatTurn 存入 assistant 消息 metadata，下一轮原样回传——
+     * 开了 thinking 的工具回合不回传会被 API 拒绝（400）。
+     */
+    String AI_P_THINKINGBLOCKS = "thinkingBlocks";
     /** 推理文本内容 */
     String AI_P_REASONING = "reasoning";
     /** 流式推理块 */

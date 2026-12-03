@@ -218,12 +218,15 @@ public class TLScriptExecutionSkill extends TLBaseSkill {
         }
 
         try {
-            // 安全检查：解析脚本路径，确保在 allowedScriptDir 内
+            // 安全检查：解析脚本路径，确保在 allowedScriptDir 内。
+            // 用真实路径比较：目录内的 symlink 可指向外部脚本，纯词法 startsWith 会放行并执行。
             Path allowedRoot = Paths.get(resolveScriptDir());
-            Path resolvedScript = allowedRoot.resolve(scriptPath).normalize().toAbsolutePath();
-            if (!resolvedScript.startsWith(allowedRoot)) {
+            Path realRoot = TLUserWorkspace.realPath(allowedRoot);
+            Path resolvedScript = TLUserWorkspace.realPath(
+                    allowedRoot.resolve(scriptPath).normalize().toAbsolutePath());
+            if (!resolvedScript.startsWith(realRoot)) {
                 return createMsg().setParam(RESULT, false)
-                        .setParam(AI_P_SKILLOUTPUT, "Error: script path is outside allowed directory: " + allowedRoot);
+                        .setParam(AI_P_SKILLOUTPUT, "Error: script path is outside allowed directory: " + realRoot);
             }
 
             // 跨用户硬拒绝：codeAgent 的 allowedScriptDir 是共享 workspace 根，仅有目录白名单时
@@ -272,7 +275,11 @@ public class TLScriptExecutionSkill extends TLBaseSkill {
      */
     private TLMsg executeScript(Path scriptPath, String arguments, TLMsg msg) {
         try {
-            Path ws = workspaceMode ? TLUserWorkspace.userRoot(msg) : null;
+            Path ws = null;
+            if (workspaceMode) {
+                try { ws = TLUserWorkspace.realPath(TLUserWorkspace.userRoot(msg)); }
+                catch (IOException ignored) { /* 解析失败不切 CWD，脚本路径本身已校验 */ }
+            }
             // 构建命令：interpreter + script + args
             List<String> cmdList = new ArrayList<>();
             cmdList.add(interpreter);

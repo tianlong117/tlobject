@@ -1470,23 +1470,9 @@ public class TLAiAgent extends TLBaseModule
                 : new ArrayList<>();
 
         // ==== prompt 模式：注入 💭 推理引导到 system prompt ====
-        if ("prompt".equals(ctx.reasoningMode) && ctx.toolDefs != null && !ctx.toolDefs.isEmpty()) {
-            String reasoningPrompt = "\n\n## 推理规则\n"
-                    + "当需要调用工具时，请先用 💭 开头写一行简短推理，说明你为什么要调用这个工具。\n"
-                    + "格式: 💭 <一句话推理>\n"
-                    + "然后正常调用工具。不需要在最终回复中保留 💭 内容。";
-            boolean injected = false;
-            for (TLConversationHistory h : ctx.history) {
-                if (h.getRole() == TLConversationHistory.Role.system && h.getContent() != null) {
-                    h.setContent(h.getContent() + reasoningPrompt);
-                    injected = true;
-                    break;
-                }
-            }
-            if (!injected) {
-                ctx.history.add(0, new TLConversationHistory(TLConversationHistory.Role.system, reasoningPrompt));
-            }
-        }
+        // head 插入时同步后移本轮增量起点（否则本轮落盘多取一条上一轮消息/首轮含 system）
+        ctx.msgStartIdx = injectReasoningPrompt(
+                ctx.history, ctx.reasoningMode, ctx.toolDefs, ctx.msgStartIdx);
     }
 
     /**
@@ -1681,6 +1667,32 @@ public class TLAiAgent extends TLBaseModule
         ctx.temperature = temperature;
         ctx.maxTokens = maxTokens;
         ctx.resumedFromCheckpoint = resumedFromCheckpoint;
+    }
+
+    /**
+     * prompt 模式：把 💭 推理引导注入 system prompt。
+     *
+     * <p>若 history 没有 system，则在头部插入一条；插入会让列表整体后移一位，
+     * 因此本轮增量起点（msgStartIdx）必须同步 +1，否则本轮落盘会多取一条上一轮消息
+     * （首轮则把 system 算入增量），buildSendList 的 roundQuestionAt 也会失去本轮提问锚点。</p>
+     *
+     * @return 调整后的本轮增量起点
+     */
+    static int injectReasoningPrompt(List<TLConversationHistory> history, String reasoningMode,
+                                     List<TLFunctionDefinition> toolDefs, int msgStartIdx) {
+        if (!"prompt".equals(reasoningMode) || toolDefs == null || toolDefs.isEmpty()) return msgStartIdx;
+        String reasoningPrompt = "\n\n## 推理规则\n"
+                + "当需要调用工具时，请先用 💭 开头写一行简短推理，说明你为什么要调用这个工具。\n"
+                + "格式: 💭 <一句话推理>\n"
+                + "然后正常调用工具。不需要在最终回复中保留 💭 内容。";
+        for (TLConversationHistory h : history) {
+            if (h.getRole() == TLConversationHistory.Role.system && h.getContent() != null) {
+                h.setContent(h.getContent() + reasoningPrompt);
+                return msgStartIdx;
+            }
+        }
+        history.add(0, new TLConversationHistory(TLConversationHistory.Role.system, reasoningPrompt));
+        return msgStartIdx + 1;   // 头部插入使列表整体后移，本轮起点同步 +1
     }
 
     /** 生命周期收尾：只清理本上下文真正建立过的资源。 */

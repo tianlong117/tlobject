@@ -34,6 +34,7 @@ public class TLWorkflowNodeTimeoutSelfTest implements TLParamString, TLAiAgentPa
         timeoutRetryThenExhausted();
         completedBeforeTimeoutIsNotFailed();
         workflowTimeoutStillWins();
+        fallbackReleasesDownstream();
 
         System.out.println("\n结果: 通过=" + passed + ", 失败=" + failed);
         if (failed > 0) System.exit(1);
@@ -139,6 +140,27 @@ public class TLWorkflowNodeTimeoutSelfTest implements TLParamString, TLAiAgentPa
         check("工作流级超时仍为 WORKFLOW_TIMEOUT",
                 "WORKFLOW_TIMEOUT".equals(statusOf(result, "n1")));
         check("工作流级超时取消任务", task.cancelCount.get() == 1);
+    }
+
+    /** P1-12：节点失败且有 fallback 时，失败节点自身的 cascadeSkip 是 no-op（failed 已含自身），
+     *  必须把"死入边"传播给它的下游（outEdges 的 to）；否则下游入度永不归零、悬挂到工作流结束。 */
+    private static void fallbackReleasesDownstream() {
+        Map<String, TLWorkflowNode> nodes = nodes("n1", "fb", "n2");
+        nodes.get("n1").setFallbackNodeId("fb");
+        TLWorkflowEngine engine = engine(nodes, edges("n1", "n2"),
+                (node, input) -> {
+                    if ("n1".equals(node.getId())) return null;   // 提交失败 → handleNodeFailure
+                    return new FakeTask(0);
+                });
+
+        TLMsg result = engine.execute();
+
+        check("fallback 节点正常执行", "DONE".equals(statusOf(result, "fb")));
+        check("失败节点的下游被 SKIPPED 收口（不悬挂）",
+                "SKIPPED".equals(statusOf(result, "n2")));
+        check("fallback 场景终态 partial（失败节点仍计入）",
+                !result.parseBoolean(RESULT, true)
+                        && "partial".equals(result.getStringParam("message", "")));
     }
 
     // ======================== 辅助 ========================

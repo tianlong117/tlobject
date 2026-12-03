@@ -428,7 +428,7 @@ public class TLOpenAiProvider extends TLLlmProvider {
 
         // 发送HTTP请求
         long traceStart = System.currentTimeMillis();
-        Request request = buildHttpRequest(getCompletionsPath(), jsonBody, null);
+        Request request = buildCompletionRequest(jsonBody, msg);
         putLog("LLM request to: " + request.url(), LogLevel.DEBUG);
 
         TLMsg httpResult = executeHttpRequest(request, fromWho, msg);
@@ -581,6 +581,8 @@ public class TLOpenAiProvider extends TLLlmProvider {
         private final List<TLToolCall> accumulatedToolCalls = new ArrayList<>();
         /** 末块携带的 finish_reason（stop/tool_calls/length）——判定截断与是否可提升的依据 */
         private String finishReason = null;
+        /** done 只能发一次：{@code [DONE]} 分支与 EOF 收尾共用 */
+        private boolean doneSent = false;
 
         public StreamCallback(String resultFor, String resultAction, String sessionId, TLMsg originalMsg) {
             this.resultFor = resultFor;
@@ -595,6 +597,62 @@ public class TLOpenAiProvider extends TLLlmProvider {
             TLMsg m = createMsg().setAction(action).setParam(AI_P_SESSIONID, sessionId);
             if (roundId != null && !roundId.isEmpty()) m.setParam(AI_P_ROUNDID, roundId);
             return m;
+        }
+
+        /**
+         * 统一收尾：{@code data: [DONE]} 与流正常 EOF 都走这里，保证只发一次 done。
+         * EOF 且未收到终止标记时标记 finish_reason=incomplete——此前不发 done 也不发 error，
+         * ChatTurn 的 StreamHandle.await 只能等满 600s，累积正文/tool_calls 全丢。
+         */
+        private void finishStream(boolean eofWithoutDone) {
+            if (doneSent) return;
+            doneSent = true;
+
+            // 解析流式累积的tool call arguments
+            for (TLToolCall tc : accumulatedToolCalls) {
+                if (tc.getArguments() != null && tc.getArguments().containsKey("_rawArgs")) {
+                    String rawArgs = (String) tc.getArguments().remove("_rawArgs");
+                    if (rawArgs != null && !rawArgs.isEmpty()) {
+                        try {
+                            Map<String, Object> parsed = gson.fromJson(rawArgs, Map.class);
+                            tc.setArguments(parsed != null ? parsed : new LinkedHashMap<>());
+                        } catch (Exception e) {
+                            // 与非流式同一守卫：截断的参数不能当空参数执行
+                            tc.setArguments(new LinkedHashMap<>());
+                            tc.setArgumentsInvalid(true);
+                            putLog("Streamed tool call arguments 解析失败（"
+                                    + classifyToolArgsFailure(finishReason, e) + "）: function="
+                                    + tc.getFunctionName() + ", len=" + rawArgs.length()
+                                    + ", finish_reason=" + finishReason + ", error=" + e, LogLevel.WARN);
+                        }
+                    }
+                }
+            }
+            // 发送完成信号
+            String finalContent = contentBuilder.toString();
+            // 兜底：空正文时把 reasoning 提升为正文——与非流式同一判定
+            //（工具回合/截断回合不提升，防思考冒充成果；见 shouldPromoteReasoning）
+            boolean contentFromReasoning = false;
+            if (shouldPromoteReasoning(finalContent, reasoningBuilder.toString(),
+                    !accumulatedToolCalls.isEmpty(), finishReason)) {
+                finalContent = reasoningBuilder.toString();
+                reasoningBuilder.setLength(0); // 已提升，doneMsg 不再重复携带
+                contentFromReasoning = true;
+            }
+            TLMsg doneMsg = streamEvent(resultAction)
+                    .setParam(AI_P_STREAMDONE, true)
+                    .setParam(AI_P_RESPONSE, finalContent);
+            if (finishReason != null) doneMsg.setParam(AI_P_FINISH_REASON, finishReason);
+            else if (eofWithoutDone) doneMsg.setParam(AI_P_FINISH_REASON, "incomplete");
+            if (contentFromReasoning) doneMsg.setParam(AI_P_CONTENT_FROM_REASONING, true);
+            if (reasoningBuilder.length() > 0) {
+                doneMsg.setParam(AI_P_REASONING, reasoningBuilder.toString());
+            }
+            if (!accumulatedToolCalls.isEmpty()) {
+                doneMsg.setParam(AI_P_TOOLCALLS, accumulatedToolCalls);
+                doneMsg.setParam("hasToolCalls", true);
+            }
+            putMsg(resultFor, doneMsg);
         }
 
         @Override
@@ -623,50 +681,7 @@ public class TLOpenAiProvider extends TLLlmProvider {
                     if (line.startsWith("data: ")) {
                         String data = line.substring(6);
                         if ("[DONE]".equals(data.trim())) {
-                            // 解析流式累积的tool call arguments
-                            for (TLToolCall tc : accumulatedToolCalls) {
-                                if (tc.getArguments() != null && tc.getArguments().containsKey("_rawArgs")) {
-                                    String rawArgs = (String) tc.getArguments().remove("_rawArgs");
-                                    if (rawArgs != null && !rawArgs.isEmpty()) {
-                                        try {
-                                            Map<String, Object> parsed = gson.fromJson(rawArgs, Map.class);
-                                            tc.setArguments(parsed != null ? parsed : new LinkedHashMap<>());
-                                        } catch (Exception e) {
-                                            // 与非流式同一守卫：截断的参数不能当空参数执行
-                                            tc.setArguments(new LinkedHashMap<>());
-                                            tc.setArgumentsInvalid(true);
-                                            putLog("Streamed tool call arguments 解析失败（"
-                                                    + classifyToolArgsFailure(finishReason, e) + "）: function="
-                                                    + tc.getFunctionName() + ", len=" + rawArgs.length()
-                                                    + ", finish_reason=" + finishReason + ", error=" + e, LogLevel.WARN);
-                                        }
-                                    }
-                                }
-                            }
-                            // 发送完成信号
-                            String finalContent = contentBuilder.toString();
-                            // 兜底：空正文时把 reasoning 提升为正文——与非流式同一判定
-                            //（工具回合/截断回合不提升，防思考冒充成果；见 shouldPromoteReasoning）
-                            boolean contentFromReasoning = false;
-                            if (shouldPromoteReasoning(finalContent, reasoningBuilder.toString(),
-                                    !accumulatedToolCalls.isEmpty(), finishReason)) {
-                                finalContent = reasoningBuilder.toString();
-                                reasoningBuilder.setLength(0); // 已提升，doneMsg 不再重复携带
-                                contentFromReasoning = true;
-                            }
-                            TLMsg doneMsg = streamEvent(resultAction)
-                                    .setParam(AI_P_STREAMDONE, true)
-                                    .setParam(AI_P_RESPONSE, finalContent);
-                            if (finishReason != null) doneMsg.setParam(AI_P_FINISH_REASON, finishReason);
-                            if (contentFromReasoning) doneMsg.setParam(AI_P_CONTENT_FROM_REASONING, true);
-                            if (reasoningBuilder.length() > 0) {
-                                doneMsg.setParam(AI_P_REASONING, reasoningBuilder.toString());
-                            }
-                            if (!accumulatedToolCalls.isEmpty()) {
-                                doneMsg.setParam(AI_P_TOOLCALLS, accumulatedToolCalls);
-                                doneMsg.setParam("hasToolCalls", true);
-                            }
-                            putMsg(resultFor, doneMsg);
+                            finishStream(false);
                             continue;
                         }
                         try {
@@ -743,6 +758,8 @@ public class TLOpenAiProvider extends TLLlmProvider {
                         }
                     }
                 }
+                // 正常 EOF 但服务端没发 [DONE]：必须收尾发 done（doneSent 保证 [DONE] 后不重复）
+                finishStream(true);
             }
         }
     }
