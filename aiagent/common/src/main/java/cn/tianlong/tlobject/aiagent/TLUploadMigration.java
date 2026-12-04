@@ -42,13 +42,26 @@ public final class TLUploadMigration {
     public static Result migrateOnce() {
         if (!DONE.compareAndSet(false, true)) return new Result();
         try {
-            return migrate(Paths.get("data"));
+            Result r = migrate(Paths.get("data"));
+            // 单文件失败只记 warning（migrate 不抛异常），旧实现 DONE 保持 true →
+            // 同 JVM 内"下次重试"永远不发生；有可重试告警时复位标记
+            if (hasRetryableFailure(r)) DONE.set(false);
+            return r;
         } catch (Exception e) {
             DONE.set(false);
             Result r = new Result();
             r.warnings.add("迁移失败: " + e);
             return r;
         }
+    }
+
+    /** 是否存在需要下次重试的告警（"目标已存在"是刻意跳过，不算失败）。 */
+    static boolean hasRetryableFailure(Result r) {
+        if (r == null || r.warnings == null) return false;
+        for (String w : r.warnings) {
+            if (w != null && !w.startsWith("跳过（目标已存在）")) return true;
+        }
+        return false;
     }
 
     /**

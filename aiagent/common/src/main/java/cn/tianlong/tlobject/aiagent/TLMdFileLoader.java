@@ -72,7 +72,8 @@ public class TLMdFileLoader {
     public static String parseFrontmatterDescription(String content) {
         if (content == null || !content.startsWith("---")) return null;
         int endIdx = content.indexOf("\n---", 3);
-        if (endIdx <= 0) return null;
+        // "---\n---"（空 frontmatter）时 endIdx=3，substring(4,3) 会越界
+        if (endIdx < 4) return null;
 
         String[] lines = content.substring(4, endIdx).split("\\r?\\n", -1);
         for (int i = 0; i < lines.length; i++) {

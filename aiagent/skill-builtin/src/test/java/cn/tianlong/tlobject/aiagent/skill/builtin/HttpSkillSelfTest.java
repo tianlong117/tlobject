@@ -82,6 +82,13 @@ public class HttpSkillSelfTest extends TLHttpRequestSkill {
             ex.sendResponseHeaders(304, -1);   // 304 无响应体
             ex.close();
         });
+        srv.createContext("/gbk", ex -> {
+            byte[] body = "中文GBK".getBytes(java.nio.charset.Charset.forName("GBK"));
+            ex.getResponseHeaders().set("Content-Type", "text/plain; charset=GBK");
+            ex.sendResponseHeaders(200, body.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(body); }
+            ex.close();
+        });
         srv.start();
         int port = srv.getAddress().getPort();
 
@@ -116,6 +123,10 @@ public class HttpSkillSelfTest extends TLHttpRequestSkill {
             // ---- ⑥ 3xx（304，OkHttp 不会跟随）：旧实现 200<=code<400 当成功 ----
             r = call(s, "url", "http://127.0.0.1:" + port + "/notmodified");
             check("6 3xx（304）按失败返回", !isOk(r) && out(r).contains("\"status\":304"), out(r));
+
+            // ---- ⑦ 响应 charset（Content-Type: charset=GBK）----
+            r = call(s, "url", "http://127.0.0.1:" + port + "/gbk");
+            check("7 响应按 Content-Type charset 解码（GBK）", out(r).contains("中文GBK"), out(r));
 
             // ---- ④ url 传非字符串（Integer；Gson 真实链路为 Double 同类）：asString 防崩回归 ----
             //      （旧实现 (String) 强转 CCE / OkHttp 抛 IllegalArgumentException 都会逃出 execute

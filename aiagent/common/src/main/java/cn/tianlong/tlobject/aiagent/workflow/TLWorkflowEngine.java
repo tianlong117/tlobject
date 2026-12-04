@@ -545,6 +545,14 @@ public class TLWorkflowEngine implements TLParamString {
      */
     private void handleNodeFailure(String nid, TLWorkflowNode node, String reason) {
         boolean isTimeout = reason != null && !reason.isEmpty();
+        // 失败节点也必须落一份 output：普通失败路径在 onAgentNodeDone 已写入任务结果；
+        // 超时/提交失败没有结果，若不留占位，onTimeout=skip 放行后下游 collectUpstreamInput
+        // 拿不到任何输入（不是"失败占位"，而是彻底缺失）。
+        if (context.getOutput(nid) == null) {
+            context.putOutput(nid, new TLMsg().setParam(RESULT, false)
+                    .setParam("aiResponse", isTimeout
+                            ? "（节点超时，未产出结果）" : "（节点失败，未产出结果）"));
+        }
         String strategy = node.getOnFailure() != null ? node.getOnFailure() : "fail";
         if (isTimeout) {
             // onTimeout 只声明 fail|skip；retry 仍由 onFailure=retry 承担

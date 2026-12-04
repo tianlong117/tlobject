@@ -392,7 +392,23 @@ public class TLHttpRequestSkill extends TLBaseSkill {
                 total += n;
             }
             boolean truncated = in.read() != -1;
-            String s = new String(out.toByteArray(), StandardCharsets.UTF_8);
+            byte[] bytes = out.toByteArray();
+            // 按 Content-Type 声明的 charset 解码（缺省 UTF-8），并做 BOM 嗅探：
+            // 旧实现固定 UTF-8，GBK/GB18030 页面直接乱码
+            java.nio.charset.Charset cs = StandardCharsets.UTF_8;
+            if (b.contentType() != null) {
+                java.nio.charset.Charset declared = b.contentType().charset(null);
+                if (declared != null) cs = declared;
+            }
+            if (bytes.length >= 3 && (bytes[0] & 0xff) == 0xEF
+                    && (bytes[1] & 0xff) == 0xBB && (bytes[2] & 0xff) == 0xBF) {
+                cs = StandardCharsets.UTF_8;
+            } else if (bytes.length >= 2 && (bytes[0] & 0xff) == 0xFF && (bytes[1] & 0xff) == 0xFE) {
+                cs = StandardCharsets.UTF_16LE;
+            } else if (bytes.length >= 2 && (bytes[0] & 0xff) == 0xFE && (bytes[1] & 0xff) == 0xFF) {
+                cs = StandardCharsets.UTF_16BE;
+            }
+            String s = new String(bytes, cs);
             if (truncated)
                 s = "...(response body exceeds " + (maxBytes / 1024) + "KB, truncated)\n" + s;   // 标记放头：下游还有一次"输出截 5000 字符"，放尾会被切掉
             return s;

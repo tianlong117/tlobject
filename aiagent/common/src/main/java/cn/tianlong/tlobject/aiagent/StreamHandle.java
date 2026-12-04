@@ -21,7 +21,9 @@ final class StreamHandle {
     private final CountDownLatch latch = new CountDownLatch(1);
     private volatile TLMsg doneMsg;
     private volatile String error;
-    private volatile boolean completed;
+    /** complete/fail 并发只能有一个胜者：check-then-set 非原子会让两者都写、await 误判 */
+    private final java.util.concurrent.atomic.AtomicBoolean completed =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     StreamHandle(TLAiAgent owner, String sessionId, String roundId, StreamSink sink) {
         this.owner = owner;
@@ -30,21 +32,19 @@ final class StreamHandle {
         this.sink = sink;
     }
 
-    boolean isCompleted() { return completed; }
+    boolean isCompleted() { return completed.get(); }
 
     void complete(TLMsg msg) {
-        if (completed) return;
+        if (!completed.compareAndSet(false, true)) return;
         // done 消息本身不一定带 RESULT；这里显式置 true，保证调用方能识别为成功
         msg.setParam(TLAiAgentParamString.RESULT, true);
         doneMsg = msg;
-        completed = true;
         latch.countDown();
     }
 
     void fail(String message) {
-        if (completed) return;
+        if (!completed.compareAndSet(false, true)) return;
         error = message;
-        completed = true;
         latch.countDown();
     }
 
@@ -52,14 +52,14 @@ final class StreamHandle {
         try {
             if (!latch.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                 // 超时后 worker 已按错误收尾；置 completed 挡住迟到的 complete/fail 改写状态
-                completed = true;
+                completed.set(true);
                 return owner.createMsg().setParam(TLAiAgentParamString.RESULT, false)
                         .setParam("timedOut", true)
                         .setParam(TLAiAgentParamString.AI_P_RESPONSE, "流式超时/未完成");
             }
         } catch (InterruptedException e) {
             // 中断（/stop）也标记终态：防迟到的 done 把 doneMsg 写进已放弃的 handle
-            completed = true;
+            completed.set(true);
             throw e;
         }
         if (error != null) {

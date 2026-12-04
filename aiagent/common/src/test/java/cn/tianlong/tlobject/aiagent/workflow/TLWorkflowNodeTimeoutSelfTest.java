@@ -35,6 +35,7 @@ public class TLWorkflowNodeTimeoutSelfTest implements TLParamString, TLAiAgentPa
         completedBeforeTimeoutIsNotFailed();
         workflowTimeoutStillWins();
         fallbackReleasesDownstream();
+        timeoutSkipCarriesFailureOutput();
 
         System.out.println("\n结果: 通过=" + passed + ", 失败=" + failed);
         if (failed > 0) System.exit(1);
@@ -161,6 +162,32 @@ public class TLWorkflowNodeTimeoutSelfTest implements TLParamString, TLAiAgentPa
         check("fallback 场景终态 partial（失败节点仍计入）",
                 !result.parseBoolean(RESULT, true)
                         && "partial".equals(result.getStringParam("message", "")));
+    }
+
+    /** P1-18：onTimeout=skip 放行下游时，下游要拿到"超时失败"占位而不是空输入。 */
+    private static void timeoutSkipCarriesFailureOutput() {
+        Map<String, TLWorkflowNode> nodes = nodes("n1", "n2");
+        nodes.get("n1").setTimeout(50);
+        nodes.get("n1").setOnTimeout("skip");
+        FakeTask n1Task = new FakeTask(-1);
+        final TLMsg[] n2Input = {null};
+        TLWorkflowEngine engine = engine(nodes, edges("n1", "n2"), (node, input) -> {
+            if ("n1".equals(node.getId())) return n1Task;
+            n2Input[0] = input;
+            return new FakeTask(0);
+        });
+
+        TLMsg result = engine.execute();
+
+        check("超时 skip 后下游仍执行", "DONE".equals(statusOf(result, "n2")));
+        Object up = n2Input[0] != null ? n2Input[0].getParam("upstreamResponses") : null;
+        boolean hasTimeoutPlaceholder = false;
+        if (up instanceof List) {
+            for (Object o : (List<?>) up) {
+                if (String.valueOf(o).contains("超时")) { hasTimeoutPlaceholder = true; break; }
+            }
+        }
+        check("下游收到超时失败占位（不是空输入）", hasTimeoutPlaceholder);
     }
 
     // ======================== 辅助 ========================

@@ -26,17 +26,22 @@ public final class TLProcessRegistry {
     /** 登记：某线程启动了一个外部进程。 */
     public static void register(Thread owner, Process process) {
         if (owner == null || process == null) return;
-        BY_THREAD.computeIfAbsent(owner, k -> ConcurrentHashMap.newKeySet()).add(process);
+        // compute 而非 computeIfAbsent+add：与 unregister 的 compute 按 key 串行，
+        // 避免 unregister 在 isEmpty 后 remove 掉刚被登记进来的新进程集合
+        BY_THREAD.compute(owner, (k, set) -> {
+            Set<Process> s = set != null ? set : ConcurrentHashMap.newKeySet();
+            s.add(process);
+            return s;
+        });
     }
 
     /** 注销：进程已正常结束（或已由本方调用方处理）。 */
     public static void unregister(Thread owner, Process process) {
         if (owner == null || process == null) return;
-        Set<Process> set = BY_THREAD.get(owner);
-        if (set != null) {
+        BY_THREAD.computeIfPresent(owner, (k, set) -> {
             set.remove(process);
-            if (set.isEmpty()) BY_THREAD.remove(owner);
-        }
+            return set.isEmpty() ? null : set;
+        });
     }
 
     /**

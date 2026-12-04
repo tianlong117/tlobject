@@ -72,6 +72,9 @@ public class TLMdFileLoaderSelfTest {
 
     static void testMissing() {
         check("无 frontmatter", TLMdFileLoader.parseFrontmatterDescription("plain text") == null);
+        check("空 frontmatter（---\\n---）返回 null 且不越界",
+                TLMdFileLoader.parseFrontmatterDescription("---\n---") == null
+                        && TLMdFileLoader.parseFrontmatterDescription("---\n---\n") == null);
         check("无 description",
                 TLMdFileLoader.parseFrontmatterDescription("---\nname: x\n---\n") == null);
         check("空 description 块",
