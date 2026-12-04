@@ -556,8 +556,9 @@ public class TLEvalsModule extends TLBaseModule implements TLAiAgentParamString 
         return null;
     }
 
-    /** 向目标模块发送消息：实例引用优先（注册表解析），否则按名称查找 */
-    private TLMsg sendToTarget(String targetName, TLMsg msg) {
+    /** 向目标模块发送消息：实例引用优先（注册表解析），否则按名称查找。
+     *  protected 以便自测替换目标响应（不启动工厂/不依赖真实 Agent）。 */
+    protected TLMsg sendToTarget(String targetName, TLMsg msg) {
         Object target = resolveTarget(targetName);
         if (target instanceof IObject) {
             return putMsg((IObject) target, msg);
@@ -631,7 +632,9 @@ public class TLEvalsModule extends TLBaseModule implements TLAiAgentParamString 
             result.totalTokensTotal = response.getIntParam(AI_P_TOTALTOKENS_TOTAL, 0);
 
             boolean success = response.parseBoolean(RESULT, false);
-            if (!success && result.response.isEmpty()) {
+            // 失败必须置 error（不看响应是否为空）：带错误文案的 RESULT=false 若 error 为 null，
+            // 无判据用例会按 passed = error == null 判 PASS（假绿灯）
+            if (!success) {
                 result.error = "Agent chat 返回失败";
             }
 
@@ -708,7 +711,8 @@ public class TLEvalsModule extends TLBaseModule implements TLAiAgentParamString 
             result.response = skillOutput != null ? skillOutput.toString() : "";
 
             boolean success = response.parseBoolean(RESULT, false);
-            if (!success && result.response.isEmpty()) {
+            // 同 runAgentChatCase：失败必须置 error，否则无判据用例假 PASS
+            if (!success) {
                 result.error = "Skill 执行返回失败";
             }
 

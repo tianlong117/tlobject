@@ -152,11 +152,15 @@ public final class WordMarkdown {
     }
 
     /** 表格分隔行 |---|---| 要丢弃 */
+    /**
+     * 分隔行判定：每格必须是 {@code :?---+:?}（GFM 对齐语法）。
+     * 旧实现"去掉 -/: 后为空即分隔行"会把合法的空数据行 {@code |  |  |} 也当分隔行丢弃。
+     */
     private static boolean isSeparatorRow(List<String> cells) {
         if (cells.isEmpty()) return false;
         for (String c : cells) {
-            String t = c.replace("-", "").replace(":", "").trim();
-            if (!t.isEmpty()) return false;
+            String t = c == null ? "" : c.trim();
+            if (!t.matches(":?-+:?")) return false;
         }
         return true;
     }

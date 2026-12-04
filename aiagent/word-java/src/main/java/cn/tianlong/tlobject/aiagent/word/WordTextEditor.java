@@ -310,21 +310,41 @@ public final class WordTextEditor {
                 }
             }
         }
-        // 表格：单元格内也有段落，按表格定位；表格单元格里的不安全 run 同样计数并点名
-        List<XWPFTable> ts = doc.getTables();
-        for (int ti = 0; ti < ts.size(); ti++) {
-            List<XWPFTableRow> rows = ts.get(ti).getRows();
-            for (int ri = 0; ri < rows.size(); ri++) {
-                List<XWPFTableCell> cells = rows.get(ri).getTableCells();
-                for (int ci = 0; ci < cells.size(); ci++) {
-                    for (XWPFParagraph p : cells.get(ci).getParagraphs()) {
-                        int n = replaceInParagraph(p, find, replace);
-                        if (n > 0) rep.replaced += n;
-                        else if (n == SKIPPED_UNSAFE) {
-                            rep.skipped++;
-                            String why = unsafeHitReason(p, find);
-                            rep.skippedReasons.add("table " + ti + " row " + ri + " col " + ci
-                                    + " contains " + (why == null ? "unsafe run" : why) + ", skipped");
+        // 表格：单元格内也有段落。pIndex>=0 表示只处理正文第 N 段——表格段落不在该编号体系内，
+        // 必须跳过（旧实现完全忽略 pIndex，index 限定也会误改表格）。全文模式按与正文相同的
+        // mode 分支处理：rewrite 走整段重写（不安全段落拒绝并点名），preserve 走最小重建。
+        if (pIndex < 0) {
+            List<XWPFTable> ts = doc.getTables();
+            for (int ti = 0; ti < ts.size(); ti++) {
+                List<XWPFTableRow> rows = ts.get(ti).getRows();
+                for (int ri = 0; ri < rows.size(); ri++) {
+                    List<XWPFTableCell> cells = rows.get(ri).getTableCells();
+                    for (int ci = 0; ci < cells.size(); ci++) {
+                        String where = "table " + ti + " row " + ri + " col " + ci;
+                        for (XWPFParagraph p : cells.get(ci).getParagraphs()) {
+                            if (rewrite) {
+                                String t = p.getText();
+                                if (t == null || !t.contains(find)) continue;
+                                String why = paragraphUnsafeReason(p);
+                                if (why != null) {
+                                    rep.skipped++;
+                                    rep.skippedReasons.add(where + " contains " + why + ", skipped");
+                                    continue;
+                                }
+                                String flat = t.replace("\n", " ").replace("\t", " ");
+                                int before = countOccurrences(flat, find);
+                                rewriteParagraph(p, flat.replace(find, replace));
+                                rep.replaced += before;
+                            } else {
+                                int n = replaceInParagraph(p, find, replace);
+                                if (n > 0) rep.replaced += n;
+                                else if (n == SKIPPED_UNSAFE) {
+                                    rep.skipped++;
+                                    String why = unsafeHitReason(p, find);
+                                    rep.skippedReasons.add(where
+                                            + " contains " + (why == null ? "unsafe run" : why) + ", skipped");
+                                }
+                            }
                         }
                     }
                 }

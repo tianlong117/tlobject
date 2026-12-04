@@ -78,6 +78,10 @@ public class HttpSkillSelfTest extends TLHttpRequestSkill {
         srv.createContext("/big", ex -> respond(ex, big, big.length));
         srv.createContext("/chunked", ex -> respond(ex, big, -1));      // contentLength=-1 路径（分块）
         srv.createContext("/small", ex -> respond(ex, small, small.length));
+        srv.createContext("/notmodified", ex -> {
+            ex.sendResponseHeaders(304, -1);   // 304 无响应体
+            ex.close();
+        });
         srv.start();
         int port = srv.getAddress().getPort();
 
@@ -107,6 +111,10 @@ public class HttpSkillSelfTest extends TLHttpRequestSkill {
             o = out(r);
             check("3 小响应完整返回含 hello", isOk(r) && o.contains("hello"), o);
             check("3b 小响应无截断标记", !o.contains("truncated"), o);
+
+            // ---- ⑥ 3xx（304，OkHttp 不会跟随）：旧实现 200<=code<400 当成功 ----
+            r = call(s, "url", "http://127.0.0.1:" + port + "/notmodified");
+            check("6 3xx（304）按失败返回", !isOk(r) && out(r).contains("\"status\":304"), out(r));
 
             // ---- ④ url 传非字符串（Integer；Gson 真实链路为 Double 同类）：asString 防崩回归 ----
             //      （旧实现 (String) 强转 CCE / OkHttp 抛 IllegalArgumentException 都会逃出 execute

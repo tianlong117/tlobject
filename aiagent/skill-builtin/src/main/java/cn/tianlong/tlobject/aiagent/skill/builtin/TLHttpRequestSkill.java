@@ -176,8 +176,10 @@ public class TLHttpRequestSkill extends TLBaseSkill {
                         ? responseBody.substring(0, maxBodyChars) + "...(truncated)" : responseBody);
                 result.put("headers", response.headers().toMultimap());
 
+                // 3xx 不算成功：OkHttp 默认跟随可跟随的重定向，能落到这里的 3xx 是
+                // 304/缺少 Location/重定向超限等"实际未拿到目标资源"的情况
                 return createMsg()
-                        .setParam(RESULT, statusCode >= 200 && statusCode < 400)
+                        .setParam(RESULT, statusCode >= 200 && statusCode < 300)
                         .setParam(AI_P_SKILLOUTPUT, gson.toJson(result));
             }
         } catch (IOException e) {

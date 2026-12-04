@@ -42,6 +42,11 @@ public class WordEngineSelfTest {
                         && bl.get(4).rows.size() == 2 && bl.get(4).rows.get(0).size() == 2);
         check("markdown: 表格内容", "月".equals(bl.get(4).rows.get(0).get(0))
                 && "100".equals(bl.get(4).rows.get(1).get(1)));
+        // 空数据行（|  |  |）不是分隔行：旧实现"去掉 -/: 后为空即分隔行"会把它丢弃
+        java.util.List<WordMarkdown.Block> emptyRow =
+                WordMarkdown.parse("| h1 | h2 |\n| --- | --- |\n|  |  |\n| a | b |");
+        check("markdown: 空数据行保留（不被当分隔行）",
+                emptyRow.size() == 1 && emptyRow.get(0).rows.size() == 3);
         check("markdown: --- → PAGEBREAK", bl.get(5).type == WordMarkdown.Block.Type.PAGEBREAK);
         check("markdown: 第 7 块是粗体段落，首 span 为粗",
                 bl.get(6).type == WordMarkdown.Block.Type.PARAGRAPH
@@ -236,6 +241,35 @@ public class WordEngineSelfTest {
                 WordTextEditor.replaceInDocument(d8, "目标", "改后", 1, "preserve").replaced == 1
                         && d8.getParagraphs().get(0).getText().equals("目标 目标")
                         && d8.getParagraphs().get(1).getText().equals("改后"));
+
+        // 表格：index>=0 只指正文段落号，不得顺带改表格（旧实现表格循环完全忽略 pIndex）
+        org.apache.poi.xwpf.usermodel.XWPFDocument dTblIdx = newDoc();
+        addPara(dTblIdx, "目标", null);
+        org.apache.poi.xwpf.usermodel.XWPFTable tIdx = dTblIdx.createTable(1, 1);
+        tIdx.getRow(0).getCell(0).setText("目标");
+        WordTextEditor.ReplaceReport rIdx =
+                WordTextEditor.replaceInDocument(dTblIdx, "目标", "改后", 0, "preserve");
+        check("replace: index 限定不误改表格",
+                rIdx.replaced == 1
+                        && dTblIdx.getParagraphs().get(0).getText().equals("改后")
+                        && tIdx.getRow(0).getCell(0).getText().equals("目标"));
+
+        // 表格：全文 rewrite 必须按 rewrite 分支（整段重写到首 run），旧实现恒走 preserve
+        org.apache.poi.xwpf.usermodel.XWPFDocument dTblRw = newDoc();
+        org.apache.poi.xwpf.usermodel.XWPFTable tRw = dTblRw.createTable(1, 1);
+        org.apache.poi.xwpf.usermodel.XWPFParagraph cpRw =
+                tRw.getRow(0).getCell(0).getParagraphs().get(0);
+        cpRw.createRun().setText("前缀");
+        cpRw.createRun().setText("目标");
+        WordTextEditor.ReplaceReport rRwRep =
+                WordTextEditor.replaceInDocument(dTblRw, "目标", "改后", -1, "rewrite");
+        java.util.List<org.apache.poi.xwpf.usermodel.XWPFRun> runsRw =
+                cpRw.getRuns();
+        check("replace: 全文 rewrite 对表格生效（整段重写到首 run）",
+                rRwRep.replaced == 1
+                        && runsRw.size() >= 2
+                        && runsRw.get(0).text().contains("改后")
+                        && runsRw.get(1).text().isEmpty());
 
         // ================= 段落增删改 =================
         org.apache.poi.xwpf.usermodel.XWPFDocument d9 = newDoc();

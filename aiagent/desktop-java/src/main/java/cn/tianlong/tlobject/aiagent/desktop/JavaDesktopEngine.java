@@ -297,10 +297,18 @@ public class JavaDesktopEngine {
             if (in != null && in.get("amount") != null) return err("amount 必须是数字（正=上滚，负=下滚）");
             amount = 3;   // 完全未给才用默认
         }
-        robot.mouseWheel(amount);
+        robot.mouseWheel(toRobotWheel(amount));
         Map<String, Object> out = ok();
         out.put("scrolled", amount);
         return out;
+    }
+
+    /**
+     * 框架约定正=上滚；JDK {@link Robot#mouseWheel(int)} 正值向下滚。
+     * 转换集中在这里，避免文档/默认值（正=上滚）与实现符号漂移。
+     */
+    static int toRobotWheel(int amount) {
+        return -amount;
     }
 
     /** 文本输入：仅可靠支持 ASCII（Robot 键码映射所限）。中文请用 paste。 */
