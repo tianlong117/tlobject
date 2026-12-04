@@ -12,9 +12,17 @@ import okhttp3.*;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -34,6 +42,14 @@ public class TLHttpRequestSkill extends TLBaseSkill {
     private int maxResponseKB = 2048;
     /** 返回给模型的 body 字符上限（params 可配）。此前硬编码 5000：配 maxResponseKB>5KB 也没用 */
     private int maxBodyChars = 5000;
+
+    /** SSRF 防护：默认拒绝私有/环回/链路本地/保留地址（含云元数据 169.254.169.254）。
+     *  内网自动化场景显式配 allowPrivateNetwork=true 才会放行。 */
+    private boolean allowPrivateNetwork = false;
+    /** 额外放行主机白名单（逗号分隔、精确匹配、大小写不敏感）；用于只放行个别内网域名 */
+    private Set<String> allowedHosts = Set.of();
+    /** 整次调用上限（秒）：防慢速 drip 长期占用线程（connect/read 超时管不到总时长） */
+    private long callTimeoutSeconds = 120;
 
     public TLHttpRequestSkill() {
         super();
@@ -62,6 +78,23 @@ public class TLHttpRequestSkill extends TLBaseSkill {
         if (params != null && params.get("maxBodyChars") != null) {
             try { maxBodyChars = Integer.parseInt(params.get("maxBodyChars").trim()); }
             catch (NumberFormatException ignored) {}
+        }
+        if (params != null && params.get("allowPrivateNetwork") != null)
+            allowPrivateNetwork = Boolean.parseBoolean(
+                    String.valueOf(params.get("allowPrivateNetwork")).trim());
+        if (params != null && params.get("allowedHosts") != null) {
+            Set<String> hosts = new LinkedHashSet<>();
+            for (String h : String.valueOf(params.get("allowedHosts")).split(",")) {
+                String t = h.trim().toLowerCase(Locale.ROOT);
+                if (!t.isEmpty()) hosts.add(t);
+            }
+            allowedHosts = Set.copyOf(hosts);
+        }
+        if (params != null && params.get("callTimeoutSeconds") != null) {
+            try {
+                long v = Long.parseLong(String.valueOf(params.get("callTimeoutSeconds")).trim());
+                if (v > 0) callTimeoutSeconds = v;
+            } catch (NumberFormatException ignored) {}
         }
 
         // 默认参数schema
@@ -97,10 +130,31 @@ public class TLHttpRequestSkill extends TLBaseSkill {
         if (httpClient != null) return this;
         // disableHtmlEscaping：默认 Gson 会把 = & < > 转成 = 等，工具输出可读性变差
         gson = new GsonBuilder().disableHtmlEscaping().create();
-        httpClient = new OkHttpClient.Builder()
+        OkHttpClient.Builder builder = new OkHttpClient.Builder()
                 .connectTimeout(30, TimeUnit.SECONDS)
                 .readTimeout(60, TimeUnit.SECONDS)
-                .build();
+                .callTimeout(callTimeoutSeconds, TimeUnit.SECONDS)
+                // 域名解析即校验：解析结果含私有/环回/保留地址直接拒绝（也覆盖重定向的每一跳）
+                .dns(new SsrfGuardDns(Dns.SYSTEM));
+        // 网络拦截器兜底：按实际连接的远端地址复核（IP 字面量不经 Dns；防解析/连接间切换）
+        builder.addNetworkInterceptor(chain -> {
+            if (!allowPrivateNetwork) {
+                String host = chain.request().url().host();
+                if (!isAllowedHost(host)) {
+                    Connection c = chain.connection();
+                    if (c != null && c.route() != null
+                            && c.route().socketAddress() instanceof InetSocketAddress) {
+                        InetAddress addr = ((InetSocketAddress) c.route().socketAddress()).getAddress();
+                        if (isDisallowedAddress(addr))
+                            throw new IOException("SSRF blocked: " + host
+                                    + " -> " + addr.getHostAddress()
+                                    + "（私有/环回/链路本地/保留地址；内网请配 allowPrivateNetwork=true 或 allowedHosts）");
+                    }
+                }
+            }
+            return chain.proceed(chain.request());
+        });
+        httpClient = builder.build();
         return this;
     }
 
@@ -133,7 +187,18 @@ public class TLHttpRequestSkill extends TLBaseSkill {
         }
 
         try {
-            Request.Builder builder = new Request.Builder().url(url);
+            HttpUrl parsedUrl = HttpUrl.get(url);
+            // IP 字面量不经 Dns：先判一次（localhost/127/169.254.x/内网段等直接拒绝）
+            if (!allowPrivateNetwork && !isAllowedHost(parsedUrl.host())) {
+                InetAddress literal = parseIpLiteral(parsedUrl.host());
+                if (literal != null && isDisallowedAddress(literal)) {
+                    return createMsg().setParam(RESULT, false)
+                            .setParam(AI_P_SKILLOUTPUT, "Error: SSRF blocked: "
+                                    + parsedUrl.host() + " -> " + literal.getHostAddress()
+                                    + "（私有/环回/链路本地/保留地址；内网请配 allowPrivateNetwork=true 或 allowedHosts）");
+                }
+            }
+            Request.Builder builder = new Request.Builder().url(parsedUrl);
 
             // 设置请求头。Content-Type 单独处理：OkHttp 的 BridgeInterceptor 会用
             // RequestBody 的 media type **覆盖**同名 header（不是追加），用户显式传的值
@@ -193,6 +258,88 @@ public class TLHttpRequestSkill extends TLBaseSkill {
             putLog("HTTP Skill error: " + e.toString(), LogLevel.ERROR);
             return createMsg().setParam(RESULT, false)
                     .setParam(AI_P_SKILLOUTPUT, "HTTP request failed (invalid url or headers): " + e.getMessage());
+        }
+    }
+
+    // ======================== SSRF 防护 ========================
+
+    private boolean isAllowedHost(String host) {
+        return host != null && allowedHosts.contains(host.toLowerCase(Locale.ROOT));
+    }
+
+    /** 仅解析 IP 字面量（IPv4 点分/IPv6/整数/十六进制写法）；普通域名返回 null 交给 Dns 守卫。 */
+    static InetAddress parseIpLiteral(String host) {
+        if (host == null || host.isEmpty()) return null;
+        String h = host;
+        if (h.startsWith("[") && h.endsWith("]")) h = h.substring(1, h.length() - 1);
+        boolean numeric = h.indexOf(':') >= 0
+                || h.matches("[0-9.]+")
+                || h.matches("(?i)0x[0-9a-f.]+");
+        if (!numeric) return null;
+        try { return InetAddress.getByName(h); }
+        catch (Exception e) { return null; }
+    }
+
+    /**
+     * 私有/环回/链路本地/保留地址判定。覆盖 IPv4 私有段、CGNAT、文档/基准段，
+     * IPv6 环回/链路本地/ULA(fc00::/7)/文档段/6to4/Teredo 与 IPv4-mapped。
+     * 169.254.169.254（云元数据）属链路本地，天然命中。
+     */
+    static boolean isDisallowedAddress(InetAddress a) {
+        if (a == null) return true;
+        if (a.isAnyLocalAddress() || a.isLoopbackAddress() || a.isLinkLocalAddress()
+                || a.isSiteLocalAddress() || a.isMulticastAddress()) return true;
+        byte[] b = a.getAddress();
+        if (b.length == 4) {
+            int b0 = b[0] & 0xff, b1 = b[1] & 0xff, b2 = b[2] & 0xff;
+            if (b0 == 0) return true;                                  // 0.0.0.0/8
+            if (b0 == 100 && (b1 & 0xC0) == 64) return true;           // 100.64/10 CGNAT
+            if (b0 == 192 && b1 == 0 && b2 == 0) return true;          // 192.0.0/24
+            if (b0 == 192 && b1 == 0 && b2 == 2) return true;          // 192.0.2/24 TEST-NET-1
+            if (b0 == 198 && (b1 == 18 || b1 == 19)) return true;      // 198.18/15 benchmark
+            if (b0 == 198 && b1 == 51 && b2 == 100) return true;       // 198.51.100/24 TEST-NET-2
+            if (b0 == 203 && b1 == 0 && b2 == 113) return true;        // 203.0.113/24 TEST-NET-3
+            if (b0 >= 224) return true;                                // 组播 + 240/4 保留
+            return false;                                              // 10/8、172.16/12、192.168/16 已由 siteLocal 命中
+        }
+        if (b.length == 16) {
+            int b0 = b[0] & 0xff, b1 = b[1] & 0xff, b2 = b[2] & 0xff, b3 = b[3] & 0xff;
+            if ((b0 & 0xfe) == 0xfc) return true;                      // fc00::/7 ULA
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0d && b3 == 0xb8) return true; // 2001:db8::/32
+            if (b0 == 0x20 && b1 == 0x02) return true;                 // 2002::/16 6to4
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) return true; // 2001::/32 Teredo
+            boolean mapped = true;
+            for (int i = 0; i < 10; i++) if (b[i] != 0) { mapped = false; break; }
+            if (mapped && (b[10] & 0xff) == 0xff && (b[11] & 0xff) == 0xff) {
+                try {
+                    return isDisallowedAddress(InetAddress.getByAddress(
+                            new byte[]{b[12], b[13], b[14], b[15]}));
+                } catch (UnknownHostException e) {
+                    return true;                                        // 解析不了按拒绝（fail-closed）
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Dns 守卫：解析结果含禁用地址即抛 UnknownHostException（连接前失败）。 */
+    private final class SsrfGuardDns implements Dns {
+        private final Dns delegate;
+        SsrfGuardDns(Dns delegate) { this.delegate = delegate; }
+
+        @Override
+        public List<InetAddress> lookup(String hostname) throws UnknownHostException {
+            List<InetAddress> addrs = delegate.lookup(hostname);
+            if (allowPrivateNetwork || isAllowedHost(hostname)) return addrs;
+            List<InetAddress> ok = new ArrayList<>(addrs.size());
+            for (InetAddress a : addrs) {
+                if (isDisallowedAddress(a))
+                    throw new UnknownHostException("SSRF blocked: " + hostname + " -> "
+                            + a.getHostAddress()
+                            + "（私有/环回/链路本地/保留地址；内网请配 allowPrivateNetwork=true 或 allowedHosts）");
+                ok.add(a);
+            }
+            return ok;
         }
     }
 

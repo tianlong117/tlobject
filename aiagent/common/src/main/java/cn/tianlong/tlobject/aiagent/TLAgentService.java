@@ -161,6 +161,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
 
             // ── 会话管理 ──
             case "continue":        return doContinueSession(fromWho, msg);
+            case "sessionOwner":    return doSessionOwner(msg);
             case "resume":          return doResume(fromWho, msg);
             case "clear":           return doClearContext(fromWho, msg);
             case "session":         return doSwitchSession(fromWho, msg);
@@ -1199,6 +1200,16 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         data.put("state", incompleteResult.getStringParam("state", ""));
         data.put("approvalId", incompleteResult.getStringParam(AI_P_APPROVAL_ID, ""));
         return ok("找到断点会话", data);
+    }
+
+    /** 只读查询会话属主（webui claim/stop 内部校验用；不返回会话内容）。 */
+    private TLMsg doSessionOwner(TLMsg msg) {
+        String sessionId = msg.getStringParam(AI_P_SESSIONID, null);
+        if (sessionId == null || sessionId.isEmpty()) return fail("sessionId 参数必填");
+        TLMsg r = putSafe(targetSessionManager(msg), createMsg()
+                .setAction("sessionOwner")
+                .setParam(AI_P_SESSIONID, sessionId));
+        return r != null ? r : fail("sessionManager 无响应");
     }
 
     /** 删除会话：清 agent 内存上下文 + 删除 sessionManager 记录（DB/文件） */

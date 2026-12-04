@@ -90,6 +90,7 @@ public class HttpSkillSelfTest extends TLHttpRequestSkill {
             s.skillName = "http_request";
             s.params = new HashMap<>();
             s.params.put("maxResponseKB", "8");
+            s.params.put("allowPrivateNetwork", "true");   // 本自测跑在本机 127.0.0.1 服务上
             s.setModuleParams();
             s.init();                                                   // 建 OkHttpClient / Gson
 

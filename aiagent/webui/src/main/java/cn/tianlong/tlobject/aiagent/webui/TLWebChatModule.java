@@ -76,7 +76,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
     /** 内部管理 action：普通用户经 /api/command 转发时一律拒绝 */
     private static final java.util.Set<String> INTERNAL_ADMIN_ACTIONS = java.util.Set.of(
             "purgeUser", "purgeUserLocal", "purgeUserSessions", "purgeSessions",
-            "approvalPurgeUser", "purgeUserData", "adminPurgeUser");
+            "approvalPurgeUser", "purgeUserData", "adminPurgeUser",
+            "sessionOwner");   // 会话属主查询只供 webui 内部 claim/stop 校验，不对外暴露
     /** 是否订阅工具实时进度（false = 不注册总线订阅） */
     private boolean subscribeToolProgress = true;
     /** 是否订阅工作流节点进度（false = 不注册总线订阅） */
@@ -465,6 +466,19 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             String loginId = params != null ? String.valueOf(params.getOrDefault("loginId", "")) : "";
             boolean force = params != null && Boolean.parseBoolean(String.valueOf(params.getOrDefault("force", false)));
             if (sessionId.isEmpty() || loginId.isEmpty()) return failMap("sessionId/loginId 必填");
+            // 跨用户接管：先查内存属主（运行中会话），空闲会话再查 sessionManager 持久属主。
+            // 同账号多浏览器（ownerUser == userId）不受影响，仍可 force 接管。
+            String ownerUser = sessionOwner.get(sessionId);
+            if ((ownerUser == null || ownerUser.isEmpty()) && serviceModule != null) {
+                try {
+                    TLMsg q = putMsg(serviceModule, createMsg().setAction("sessionOwner")
+                            .setParam(AI_P_SESSIONID, sessionId));
+                    if (q != null && q.parseBoolean("found", false))
+                        ownerUser = q.getStringParam("owner", "");
+                } catch (Exception ignored) { }
+            }
+            if (ownerUser != null && !ownerUser.isEmpty() && !ownerUser.equals(userId))
+                return failMap("无权接管该会话");
             String owner = sessionLogin.get(sessionId);
             boolean occupied = owner != null && !owner.equals(loginId);
             putLog("claimSession: session=" + sessionId + " login=" + loginId
@@ -679,6 +693,10 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
 
     /** 停止对话：发给 agentService + 关闭本轮 hub（primary+attaches 一并收尾） */
     public Map<String, Object> stopChat(String userId, String sessionId) {
+        // 跨用户停止：运行中会话的属主在 sessionOwner 里；知道他人 sessionId 也不能停
+        String owner = sessionOwner.get(sessionId);
+        if (owner != null && !owner.isEmpty() && !owner.equals(userId))
+            return failMap("无权停止该会话");
         try {
             putMsg(serviceModule, createMsg().setAction("stopChat").setParam(AI_P_SESSIONID, sessionId));
         } catch (Exception ignored) {}

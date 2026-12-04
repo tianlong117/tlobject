@@ -161,6 +161,31 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
         }
     }
 
+    /**
+     * 会话属主：查 ai_sessions.user_id。DB 的 loadRoundData 只按 session_id 查，
+     * 故显式 sessionId 的读取/续写/丢弃必须靠本方法做归属校验（防知道 ID 即越权）。
+     */
+    @Override
+    protected String sessionOwnerOf(String sessionId) {
+        if (sessionId == null || sessionId.isEmpty()) return null;
+        if (sessTable == null) ensureSessTable();
+        if (sessTable == null) return null;
+        try {
+            LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+            p.put("session_id", sessionId);
+            TLMsg r = putMsg(sessTable, createMsg().setAction(DB_QUERY)
+                    .setParam(DB_P_SQL, "select user_id from [table] where session_id=? limit 1")
+                    .setParam(DB_P_PARAMS, p));
+            java.util.List<java.util.Map<String, Object>> rows = getResultList(r);
+            if (rows == null || rows.isEmpty()) return null;
+            Object v = rows.get(0).get("user_id");
+            return v == null ? null : String.valueOf(v);
+        } catch (Exception e) {
+            putLog("sessionOwnerOf failed: " + e, cn.tianlong.tlobject.modules.LogLevel.WARN);
+            return null;
+        }
+    }
+
     // ======================== loadRoundData ========================
 
     @Override

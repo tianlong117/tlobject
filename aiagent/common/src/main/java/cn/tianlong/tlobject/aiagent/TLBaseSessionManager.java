@@ -95,6 +95,7 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
             case "chatAborted":     return doChatAborted(fromWho, msg);
             case "findIncomplete":  return doFindIncomplete(fromWho, msg);
             case "listSessions":    return doListSessions(fromWho, msg);
+            case "sessionOwner":    return doSessionOwner(msg);
             case "loadSession":     return doLoadSession(fromWho, msg);
             case "loadRound":       return doLoadRound(fromWho, msg);
             case SESSION_SEARCHHISTORY: return doSearchHistory(fromWho, msg);
@@ -175,6 +176,39 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         return data;
     }
 
+    /**
+     * 会话属主（null = 未知/不适用，不阻止）。DB 版按 ai_sessions.user_id 查；
+     * 文件版按用户目录存储天然隔离，无需覆盖。
+     */
+    protected String sessionOwnerOf(String sessionId) {
+        return null;
+    }
+
+    /** 只读查询会话属主（webui claim/stop 的跨用户校验；内部 action，不进 /api/command）。 */
+    private TLMsg doSessionOwner(TLMsg msg) {
+        String sessionId = msg.getStringParam("sessionId", "");
+        String owner = sessionId.isEmpty() ? null : sessionOwnerOf(sessionId);
+        boolean found = owner != null && !owner.isEmpty();
+        return createMsg().setParam(RESULT, true)
+                .setParam("found", found)
+                .setParam("owner", found ? owner : "");
+    }
+
+    /**
+     * 显式指定 sessionId 的读写操作统一做归属校验：知道他人 sessionId 也不能读取/续写/丢弃。
+     * userId 为空（内部/系统调用未带身份）不阻止，保持既有内部链路可用。
+     */
+    private TLMsg denyIfNotOwner(String sessionId, String userId) {
+        if (sessionId == null || sessionId.isEmpty()) return null;
+        if (userId == null || userId.isEmpty()) return null;
+        String owner = sessionOwnerOf(sessionId);
+        if (owner != null && !owner.isEmpty() && !owner.equals(userId)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "无权访问该会话: " + sessionId);
+        }
+        return null;
+    }
+
     // ======================== 控制台/agentService 查询 ========================
 
     /** 查找最近一个未完成的断点（checkpoint 或 pending_approval；可选按 sessionId 限定） */
@@ -223,6 +257,8 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         String userId = msg.getStringParam("userId", null);
         String wantState = msg.getStringParam("state", "");
         if (sessionId.isEmpty()) return createMsg().setParam(RESULT, false).setParam("error", "missing sessionId");
+        TLMsg deny = denyIfNotOwner(sessionId, userId);
+        if (deny != null) return deny;
         java.util.List<java.util.Map<String, Object>> rounds = loadRoundData(sessionId, userId);
         // 与 findIncomplete / assembleSession 同口径：先按 roundId last-wins，再取 roundSeq 最大的
         // 开态轮。直接遍历原始行会挑到"已被 chatFinished 覆盖、但旧 pending 行还在文件里"的
@@ -349,6 +385,8 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
     private TLMsg doLoadSession(Object fromWho, TLMsg msg) {
         String sessionId = msg.getStringParam("sessionId", "");
         String userId = msg.getStringParam("userId", null);
+        TLMsg deny = denyIfNotOwner(sessionId, userId);
+        if (deny != null) return deny;
         TLMsg assembled = assembleSession(sessionId, userId);
         if (assembled == null)
             return createMsg().setParam(RESULT, false).setParam("error", "No checkpoint found");
@@ -368,6 +406,8 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         String agentName = msg.getStringParam("agentName", "");
         if (sessionId.isEmpty() || roundId.isEmpty())
             return createMsg().setParam(RESULT, false).setParam("error", "sessionId/roundId 必填");
+        TLMsg deny = denyIfNotOwner(sessionId, userId);
+        if (deny != null) return deny;
 
         java.util.List<java.util.Map<String, Object>> rounds = loadRoundData(sessionId, userId);
         if (rounds == null || rounds.isEmpty())
@@ -659,6 +699,8 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
             if (targetId == null)
                 return createMsg().setParam(RESULT, false).setParam("error", "No session to continue");
         }
+        TLMsg deny = denyIfNotOwner(targetId, userId);
+        if (deny != null) return deny;
 
         TLMsg assembled = assembleSession(targetId, userId);
         if (assembled == null)

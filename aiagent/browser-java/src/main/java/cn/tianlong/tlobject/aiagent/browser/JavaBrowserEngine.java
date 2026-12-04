@@ -781,10 +781,13 @@ public class JavaBrowserEngine {
      * （设计上比 Python 版的"中间进程转手"更直接）。非 Windows 不拉起。
      */
     private LaunchResult launchSystemBrowser() {
+        requireCmdSafe("browserExe", cfg.browserExe);
+        requireCmdSafe("cdpProfileDir", cfg.cdpProfileDir);
         if (cfg.browserExe != null && !cfg.browserExe.isEmpty() && !Files.exists(Paths.get(cfg.browserExe)))
             throw new RuntimeException("指定的 browserExe 不存在: " + cfg.browserExe);
         String exe = cfg.browserExe != null && !cfg.browserExe.isEmpty() ? cfg.browserExe : detectSystemBrowser();
         if (exe == null) throw new RuntimeException("未找到系统 Chrome/Edge，请用 browserExe 配置指定路径");
+        requireCmdSafe("browserExe", exe);
         int port = endpointPort(cfg.cdpEndpoint);
         Deque<String> output = new ArrayDeque<>();
         try {
@@ -803,6 +806,21 @@ public class JavaBrowserEngine {
             throw new RuntimeException("拉起浏览器被中断（" + exe + "）");
         }
         return new LaunchResult(exe, drainLaunchOutput(output));
+    }
+
+    /**
+     * cmd 参数安全校验：browserExe / cdpProfileDir 来自 XML 配置，会经
+     * {@code cmd /c start} 二次解析；{@code & | < > ^ % "} 与换行可注入额外命令。
+     * 这些值都是本机路径，出现上述字符属异常配置，直接拒绝（保留 cmd 脱离进程树语义）。
+     */
+    static String requireCmdSafe(String name, String value) {
+        if (value == null) return null;
+        for (char c : new char[]{'&', '|', '<', '>', '^', '%', '"', '\r', '\n'}) {
+            if (value.indexOf(c) >= 0)
+                throw new RuntimeException(name + " 含 cmd 特殊字符 '" + c
+                        + "'，拒绝拉起浏览器（防命令注入）: " + value);
+        }
+        return value;
     }
 
     /** 后台读取 cmd/浏览器输出（有界：只留最后 LAUNCH_OUTPUT_MAX_LINES 行），仅供拉起失败诊断。 */
