@@ -6,6 +6,7 @@ import okhttp3.*;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.StringReader;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -100,8 +101,9 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
      */
     @Override
     public synchronized String send(String jsonRpcRequest) throws Exception {
+        String expectedId = jsonRpc.idOf(jsonRpcRequest);
         Request request = buildPostRequest(jsonRpcRequest);
-        return executeRequest(request);
+        return executeRequest(request, expectedId);
     }
 
     @Override
@@ -153,7 +155,8 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
         return builder.build();
     }
 
-    private String executeRequest(Request request) throws IOException, McpJsonRpc.McpRpcException {
+    private String executeRequest(Request request, String expectedId)
+            throws IOException, McpJsonRpc.McpRpcException {
         try (Response response = httpClient.newCall(request).execute()) {
             // 保存 session ID
             String respSessionId = response.header("Mcp-Session-Id");
@@ -167,54 +170,80 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
             }
 
             String contentType = response.header("Content-Type", "");
-            String body = response.body() != null ? response.body().string() : "";
 
             if (contentType.contains("text/event-stream")) {
-                // SSE 响应：提取 data 字段
-                return parseSseResponse(body);
+                if (response.body() == null) throw new IOException("SSE response has empty body");
+                // 增量读取：命中本次 id 的 event 立即返回并关闭连接；不会像 body().string()
+                // 那样在服务器保持长连接时一直阻塞到读超时。
+                return parseSseResponse(response.body().byteStream(), expectedId);
             } else {
                 // 普通 JSON 响应
-                return body;
+                return response.body() != null ? response.body().string() : "";
             }
         }
     }
 
-    /**
-     * 解析 SSE 文本流，提取最后一个含 data 的完整 event 作为 JSON-RPC 响应。
-     * 按 SSE 规范：同一 event 的多个 data: 行以 \n 拼接，空行结束一个 event；
-     * 服务器把 JSON 分多帧 data 下发时不再丢数据。
-     */
-    private String parseSseResponse(String sseText) throws IOException {
-        String lastEventData = null;
+    /** 自测用：从字符串解析（按 id 匹配，命中即返回）。 */
+    String parseSseResponse(String sseText, String expectedId) throws IOException {
+        try (BufferedReader br = new BufferedReader(new StringReader(sseText))) {
+            return parseSseResponse(br, expectedId);
+        }
+    }
+
+    /** 增量解析 SSE 流：空行为事件边界，多行 data 用 \n 拼接，按 JSON-RPC id 匹配。 */
+    String parseSseResponse(java.io.InputStream in, String expectedId) throws IOException {
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8))) {
+            return parseSseResponse(br, expectedId);
+        }
+    }
+
+    private String parseSseResponse(BufferedReader br, String expectedId) throws IOException {
         StringBuilder current = new StringBuilder();
         boolean hasData = false;
-        try (BufferedReader br = new BufferedReader(new StringReader(sseText))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                if (line.isEmpty()) {
-                    // event 边界：提交当前 event
-                    if (hasData) lastEventData = current.toString();
-                    current.setLength(0);
-                    hasData = false;
-                } else if (line.startsWith("data:")) {
-                    // 规范：去掉 "data:" 前缀及紧随的一个空格
-                    String data = line.substring(5);
-                    if (data.startsWith(" ")) data = data.substring(1);
-                    if (hasData) current.append("\n");
-                    current.append(data);
-                    hasData = true;
-                } else if (line.startsWith(":")) {
-                    // 注释行忽略
+        long totalChars = 0;
+        String line;
+        while ((line = br.readLine()) != null) {
+            if (line.isEmpty()) {
+                if (hasData) {
+                    String eventData = current.toString();
+                    if (matchesResponse(eventData, expectedId)) return eventData;
                 }
-                // 其他字段（event:/id:/retry:）不影响 data 累积
+                current.setLength(0);
+                hasData = false;
+            } else if (line.startsWith("data:")) {
+                // 规范：去掉 "data:" 前缀及紧随的一个空格
+                String data = line.substring(5);
+                if (data.startsWith(" ")) data = data.substring(1);
+                if (hasData) current.append("\n");
+                current.append(data);
+                hasData = true;
+                totalChars += data.length();
+                if (totalChars > 8L * 1024 * 1024)
+                    throw new IOException("SSE response exceeds 8MB limit");
             }
-            // 兼容末尾无空行的流：提交最后一个未闭合 event
-            if (hasData) lastEventData = current.toString();
+            // event:/id:/retry:/注释行忽略
         }
-        if (lastEventData == null) {
-            throw new IOException("SSE response contained no data");
+        // 兼容末尾无空行的流
+        if (hasData) {
+            String eventData = current.toString();
+            if (matchesResponse(eventData, expectedId)) return eventData;
         }
-        return lastEventData;
+        throw new IOException("SSE stream ended without response"
+                + (expectedId != null ? " id=" + expectedId : ""));
+    }
+
+    /** 该 event 是否是本次请求的响应：id 匹配；通知/乱序响应跳过并记日志。 */
+    private boolean matchesResponse(String eventData, String expectedId) {
+        if (expectedId == null) return true;
+        String id = jsonRpc.idOf(eventData);
+        if (expectedId.equals(id)) return true;
+        if (id == null) {
+            log("Skip SSE notification event", LogLevel.DEBUG);
+        } else {
+            log("Skip SSE event id=" + id + " (expected " + expectedId + ")", LogLevel.WARN);
+        }
+        return false;
     }
 
     private void log(String msg, LogLevel level) {

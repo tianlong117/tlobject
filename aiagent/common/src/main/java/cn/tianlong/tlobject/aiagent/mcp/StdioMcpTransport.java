@@ -153,15 +153,46 @@ public class StdioMcpTransport implements McpTransport, TLAiAgentParamString {
         }
         checkProcessAlive();
         writeLine(jsonRpcRequest);
-        String response = readLineWithTimeout();
-        if (response == null) {
-            int exitCode = process != null ? process.exitValue() : -1;
-            String stderrTail = stderrBuffer.length() > 0
-                    ? stderrBuffer.toString().trim() : "(no stderr)";
-            throw new IOException("MCP process exited with code " + exitCode
-                    + ". stderr: " + stderrTail);
+        String expectedId = jsonRpc.idOf(jsonRpcRequest);
+        // 服务器可能先发 notification（logging/progress 等）；旧实现把第一行直接当响应，
+        // parseResponse 无 id 校验 → 把通知当空结果。这里按 id 匹配，跳过通知/乱序响应。
+        for (int i = 0; i < 100; i++) {
+            String response = readLineWithTimeout();
+            if (response == null) {
+                throw new IOException(eofDiagnosis(process, stderrBuffer));
+            }
+            String id = jsonRpc.idOf(response);
+            if (id == null) {
+                log("Skip MCP notification while awaiting response", LogLevel.DEBUG);
+                continue;
+            }
+            if (expectedId == null || expectedId.equals(id)) return response;
+            log("Skip mismatched MCP response id=" + id + " expected=" + expectedId,
+                    LogLevel.WARN);
         }
-        return response;
+        throw new IOException("Too many non-matching MCP messages; expected id=" + expectedId);
+    }
+
+    /**
+     * stdout EOF 诊断：进程可能只是关闭了 stdout 但仍存活（此时 exitValue() 抛
+     * IllegalThreadStateException）；不能像旧实现那样直接取值。
+     */
+    static String eofDiagnosis(Process process, CharSequence stderr) {
+        String stderrTail = stderr != null && stderr.length() > 0
+                ? stderr.toString().trim() : "(no stderr)";
+        if (process == null) {
+            return "MCP process stdout closed (no process handle). stderr: " + stderrTail;
+        }
+        if (process.isAlive()) {
+            return "MCP process stdout closed but process still alive. stderr: " + stderrTail;
+        }
+        int exitCode;
+        try {
+            exitCode = process.exitValue();
+        } catch (IllegalThreadStateException e) {
+            return "MCP process stdout closed (exit code unavailable). stderr: " + stderrTail;
+        }
+        return "MCP process exited with code " + exitCode + ". stderr: " + stderrTail;
     }
 
     private void checkProcessAlive() throws IOException {

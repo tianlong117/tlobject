@@ -502,7 +502,10 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
             } else if (v instanceof List) {
                 List<String> rewritten = new ArrayList<>();
                 for (Object item : (List<?>) v) {
-                    if (item instanceof String) rewritten.add(scopeOne((String) item, seg, own, root));
+                    // 保持列表等长：非 String 元素（Gson 数字→Double 等）字符串化后走同一路径转换，
+                    // 旧实现静默丢弃 → 文件列表变短、模型以为传了 N 个实际只处理 M 个
+                    if (item == null) { rewritten.add(null); continue; }
+                    rewritten.add(scopeOne(String.valueOf(item), seg, own, root));
                 }
                 out.put(key, rewritten);
             }

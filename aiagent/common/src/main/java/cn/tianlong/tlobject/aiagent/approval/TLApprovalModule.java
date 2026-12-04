@@ -94,6 +94,15 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
     private static final int MAX_PENDING_APPROVALS = 500;
 
     /**
+     * 已从 pendingApprovals 容量淘汰的**终态**审批（approved/rejected/expired/abandoned）。
+     * 断点恢复的 handleQuery 需要读取终态决策；若随 pendingApprovals 一起淘汰，resume 会得 lost。
+     * 单独有界保留（FIFO），不再参与 pending 上限。
+     */
+    private final Map<String, TLApprovalRequest> decidedApprovals =
+            java.util.Collections.synchronizedMap(new LinkedHashMap<>());
+    private static final int MAX_DECIDED_APPROVALS = 1000;
+
+    /**
      * 会话级拒绝记忆：key = sessionId|toolName|argsKey → 拒绝原因。
      * 同一会话内被拒绝的（工具+参数）组合再次请求时直接返回已拒绝，不再重复弹审批，
      * 防止 LLM 在委派/续跑回环中重试被拒操作造成连环审批。上限 200，超出驱逐最旧。
@@ -821,7 +830,15 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
     private TLMsg handlePurgeUser(Object fromWho, TLMsg msg) {
         String userId = msg.getStringParam("userId", "");
         java.util.List<String> sessionIds = msg.getListParam("sessionIds", new java.util.ArrayList<>());
-        java.util.Set<String> targets = new java.util.HashSet<>(sessionIds);
+        // 授权/拒绝记忆按 resolveSession（根会话）为键；purge 的 targets 也必须同时包含
+        // 原始 id 与其根会话，否则只传派生会话 id（组成员:根）时旧授权/拒绝记忆清不掉。
+        java.util.Set<String> targets = new java.util.HashSet<>();
+        for (String sid : sessionIds) {
+            if (sid == null || sid.isEmpty()) continue;
+            targets.add(sid);
+            String resolved = resolveSession(sid);
+            if (resolved != null && !resolved.isEmpty()) targets.add(resolved);
+        }
         int abandoned = 0, grantsRemoved = 0, taskSessionsRemoved = 0, rejectionEntriesRemoved = 0;
 
         for (Map.Entry<String, TLApprovalRequest> e : pendingApprovals.entrySet()) {
@@ -846,6 +863,17 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
                 abandoned++;
             }
             pendingApprovals.remove(e.getKey(), req);
+        }
+        // 容量淘汰转存的终态记录同样按用户/会话清掉（彻底删除不残留审批内容）
+        synchronized (decidedApprovals) {
+            java.util.Iterator<Map.Entry<String, TLApprovalRequest>> it = decidedApprovals.entrySet().iterator();
+            while (it.hasNext()) {
+                TLApprovalRequest req = it.next().getValue();
+                boolean match = (userId != null && !userId.isEmpty() && userId.equals(req.getUserId()))
+                        || targets.contains(req.getSessionId())
+                        || targets.contains(req.getRootSessionId());
+                if (match) it.remove();
+            }
         }
 
         synchronized (approvedGrants) {
@@ -903,6 +931,7 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         }
 
         TLApprovalRequest request = pendingApprovals.get(approvalId);
+        if (request == null) request = decidedApprovals.get(approvalId);   // 容量淘汰的终态决策
         if (request == null) {
             return createMsg().setParam(RESULT, false)
                     .setParam(AI_P_APPROVAL_STATE, "lost")
@@ -1560,8 +1589,17 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         for (Map.Entry<String, TLApprovalRequest> e : pendingApprovals.entrySet()) {
             if (pendingApprovals.size() <= MAX_PENDING_APPROVALS)
                 break;
-            if (!TLApprovalRequest.PENDING.equals(e.getValue().getState()))
-                pendingApprovals.remove(e.getKey(), e.getValue());
+            if (!TLApprovalRequest.PENDING.equals(e.getValue().getState())
+                    && pendingApprovals.remove(e.getKey(), e.getValue())) {
+                // 终态决策转存：断点恢复 handleQuery 仍要读 approved/rejected，不能丢
+                decidedApprovals.put(e.getKey(), e.getValue());
+                while (decidedApprovals.size() > MAX_DECIDED_APPROVALS) {
+                    java.util.Iterator<String> it = decidedApprovals.keySet().iterator();
+                    if (!it.hasNext()) break;
+                    it.next();
+                    it.remove();
+                }
+            }
         }
     }
 

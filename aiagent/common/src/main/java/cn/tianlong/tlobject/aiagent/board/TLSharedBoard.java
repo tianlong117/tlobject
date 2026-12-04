@@ -156,6 +156,7 @@ public class TLSharedBoard extends TLBaseModule implements TLAiAgentParamString 
                     .setParam("scopeType", s.scopeType).setParam("scope", s.key);
         } finally {
             s.ioLock.unlock();
+            s.refs.decrementAndGet();   // resolveScope 取的引用，操作结束必须释放
         }
     }
 
@@ -185,6 +186,7 @@ public class TLSharedBoard extends TLBaseModule implements TLAiAgentParamString 
                     .setParam("length", merged.length());
         } finally {
             s.ioLock.unlock();
+            s.refs.decrementAndGet();   // resolveScope 取的引用，操作结束必须释放
         }
     }
 
@@ -214,6 +216,7 @@ public class TLSharedBoard extends TLBaseModule implements TLAiAgentParamString 
             return ret;
         } finally {
             s.ioLock.unlock();
+            s.refs.decrementAndGet();   // resolveScope 取的引用，操作结束必须释放
         }
     }
 
@@ -247,6 +250,7 @@ public class TLSharedBoard extends TLBaseModule implements TLAiAgentParamString 
                     .setParam("scopeType", s.scopeType).setParam("scope", s.key);
         } finally {
             s.ioLock.unlock();
+            s.refs.decrementAndGet();   // resolveScope 取的引用，操作结束必须释放
         }
     }
 
@@ -267,6 +271,7 @@ public class TLSharedBoard extends TLBaseModule implements TLAiAgentParamString 
                     .setParam("scopeType", s.scopeType).setParam("scope", s.key);
         } finally {
             s.ioLock.unlock();
+            s.refs.decrementAndGet();   // resolveScope 取的引用，操作结束必须释放
         }
     }
 
@@ -283,6 +288,7 @@ public class TLSharedBoard extends TLBaseModule implements TLAiAgentParamString 
             publish("clear", s, "", new Entry("", 0, System.currentTimeMillis(), producerOf(msg)));
         } finally {
             s.ioLock.unlock();
+            s.refs.decrementAndGet();   // resolveScope 取的引用，操作结束必须释放
         }
         return createMsg().setParam(RESULT, true).setParam("cleared", count)
                 .setParam("scopeType", s.scopeType).setParam("scope", s.key);
@@ -322,8 +328,14 @@ public class TLSharedBoard extends TLBaseModule implements TLAiAgentParamString 
         String key = "user".equals(scopeType)
                 ? "user " + userId
                 : "session " + userId + " " + rootSessionId;
-        Scope s = scopes.computeIfAbsent(key, k -> new Scope(k, scopeType, userId));
-        s.lastAccess = System.currentTimeMillis();
+        // 引用计数与 resolve 在同一 compute 内完成：LRU 淘汰与"取用"按 key 原子串行，
+        // 避免调用方刚拿到 Scope 就被淘汰 → 同一 key 出现第二份 Scope 互相覆盖。
+        Scope s = scopes.compute(key, (k, cur) -> {
+            Scope scope = cur != null ? cur : new Scope(k, scopeType, userId);
+            scope.refs.incrementAndGet();
+            scope.lastAccess = System.currentTimeMillis();
+            return scope;
+        });
         loadScope(s);
         evictScopesIfNeeded(s.key);
         return s;
@@ -382,7 +394,9 @@ public class TLSharedBoard extends TLBaseModule implements TLAiAgentParamString 
         for (Scope s : sorted) {
             if (scopes.size() <= maxScopes) break;
             if (s.key.equals(keepKey)) continue;
-            scopes.remove(s.key);
+            if (s.refs.get() > 0) continue;   // 使用中：淘汰会让调用方持有游离 Scope
+            // computeIfPresent 与 resolveScope 的 compute 按 key 原子串行：二次确认 refs
+            scopes.computeIfPresent(s.key, (k, cur) -> cur.refs.get() > 0 ? cur : null);
         }
     }
 
@@ -510,6 +524,9 @@ public class TLSharedBoard extends TLBaseModule implements TLAiAgentParamString 
         final String userId;
         final Map<String, Entry> entries = new ConcurrentHashMap<>();
         final ReentrantLock ioLock = new ReentrantLock();
+        /** 正在使用该 scope 的调用数；>0 时 LRU 不得淘汰（防同一 key 出现两份状态） */
+        final java.util.concurrent.atomic.AtomicInteger refs =
+                new java.util.concurrent.atomic.AtomicInteger();
         volatile long lastAccess = System.currentTimeMillis();
         volatile boolean loaded;
 

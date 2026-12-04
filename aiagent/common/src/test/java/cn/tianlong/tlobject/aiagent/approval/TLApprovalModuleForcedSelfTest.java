@@ -5,8 +5,11 @@ import cn.tianlong.tlobject.aiagent.test.TLTestApprovalReviewer;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.modules.LogLevel;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -54,7 +57,7 @@ public class TLApprovalModuleForcedSelfTest implements TLAiAgentParamString {
         }
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         // 1) 非强制未知工具、未配置规则 → 放行，不打扰审查人
         TLTestApprovalReviewer.reset();
         TestGate gate = new TestGate().boot();
@@ -187,8 +190,84 @@ public class TLApprovalModuleForcedSelfTest implements TLAiAgentParamString {
         check("授权存在时原拒绝参数不再被拒绝记忆压过",
                 TLApprovalRequest.APPROVED.equals(r.getStringParam(AI_P_APPROVAL_STATE, "")));
 
+        testPurgeNormalizesDerivedSession();
+        testEvictedDecisionStillQueryable();
+
         System.out.println("TLApprovalModuleForcedSelfTest: " + passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);
+    }
+
+    /** P1-21：purge 只传派生会话 id（成员:根）时，按根会话存的授权/拒绝记忆也必须清掉。 */
+    private static void testPurgeNormalizesDerivedSession() throws Exception {
+        TLTestApprovalReviewer.reset();
+        TestGate gate = new TestGate().boot();
+        TLMsg m = request(true, "path_access",
+                args("operation", "write", "path", "/tmp/outside/purge.txt"),
+                "path_access", "write", "d", "member:root-purge");
+        m.setSystemParam("rootSessionId", "root-purge");
+        TLMsg r = gate.getMsg(null, m);
+        String aid = r.getStringParam(AI_P_APPROVAL_ID, "");
+        gate.getMsg(null, new TLMsg().setAction(APPROVAL_APPROVE)
+                .setParam(AI_P_APPROVAL_ID, aid).setParam(AI_P_APPROVAL_SCOPE, "session"));
+        check("purge 前授权存在", mapSize(gate, "approvedGrants") == 1);
+
+        gate.getMsg(null, new TLMsg().setAction("approvalPurgeUser")
+                .setParam("userId", "")
+                .setParam("sessionIds", List.of("member:root-purge")));
+        check("purge 用派生 sessionId 也清掉根会话授权",
+                mapSize(gate, "approvedGrants") == 0);
+
+        TestGate gate2 = new TestGate().boot();
+        TLMsg m2 = request(true, "path_access",
+                args("operation", "delete", "path", "/tmp/outside/rej.txt"),
+                "path_access", "delete", "d", "member:root-rej");
+        m2.setSystemParam("rootSessionId", "root-rej");
+        String aid2 = gate2.getMsg(null, m2).getStringParam(AI_P_APPROVAL_ID, "");
+        gate2.getMsg(null, new TLMsg().setAction(APPROVAL_REJECT)
+                .setParam(AI_P_APPROVAL_ID, aid2).setParam(AI_P_APPROVAL_REJECTREASON, "no"));
+        check("purge 前拒绝记忆存在", mapSize(gate2, "rejectedOps") == 1);
+
+        gate2.getMsg(null, new TLMsg().setAction("approvalPurgeUser")
+                .setParam("userId", "")
+                .setParam("sessionIds", List.of("member:root-rej")));
+        check("purge 用派生 sessionId 也清掉根会话拒绝记忆",
+                mapSize(gate2, "rejectedOps") == 0);
+    }
+
+    /** P1-22：pendingApprovals 容量淘汰后的终态决策仍能被断点恢复查询到。 */
+    @SuppressWarnings("unchecked")
+    private static void testEvictedDecisionStillQueryable() throws Exception {
+        TLTestApprovalReviewer.reset();
+        TestGate gate = new TestGate().boot();
+        TLMsg r = gate.getMsg(null, request(true, "path_access",
+                args("operation", "write", "path", "/tmp/outside/evict.txt"),
+                "path_access", "write", "d", "sess-evict"));
+        String aid = r.getStringParam(AI_P_APPROVAL_ID, "");
+        gate.getMsg(null, new TLMsg().setAction(APPROVAL_APPROVE)
+                .setParam(AI_P_APPROVAL_ID, aid).setParam(AI_P_APPROVAL_SCOPE, "session"));
+
+        Field f = TLApprovalModule.class.getDeclaredField("pendingApprovals");
+        f.setAccessible(true);
+        Map<String, Object> map = (Map<String, Object>) f.get(gate);
+        for (int i = 0; i < 500; i++) {
+            TLApprovalRequest dummy = new TLApprovalRequest(
+                    "s" + i, "dummy", new LinkedHashMap<>(), "tc" + i);
+            map.put(dummy.getApprovalId(), dummy);
+        }
+        Method evict = TLApprovalModule.class.getDeclaredMethod("evictDecidedApprovals");
+        evict.setAccessible(true);
+        evict.invoke(gate);
+
+        TLMsg q = gate.getMsg(null, new TLMsg().setAction(APPROVAL_QUERY)
+                .setParam(AI_P_APPROVAL_ID, aid));
+        check("容量淘汰后终态决策仍可查询（approved）",
+                "approved".equals(q.getStringParam("decision", "")));
+    }
+
+    private static int mapSize(Object gate, String field) throws Exception {
+        Field f = TLApprovalModule.class.getDeclaredField(field);
+        f.setAccessible(true);
+        return ((Map<?, ?>) f.get(gate)).size();
     }
 
     private static TLMsg request(boolean forced, String toolName, Map<String, Object> args,

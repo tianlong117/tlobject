@@ -74,8 +74,34 @@ public class McpJsonRpc {
      * @return 包含 result 或 error 的解析结果
      * @throws McpRpcException 如果响应包含 JSON-RPC error
      */
-    @SuppressWarnings("unchecked")
+    /**
+     * 提取 JSON-RPC 消息的 id（数字/字符串统一为字符串）；通知/非法 JSON 返回 null。
+     * 传输层用它跳过 notification、按 id 匹配真正的响应。
+     */
+    public String idOf(String json) {
+        if (json == null || json.trim().isEmpty()) return null;
+        try {
+            JsonElement el = JsonParser.parseString(json);
+            if (!el.isJsonObject()) return null;
+            JsonObject o = el.getAsJsonObject();
+            if (!o.has("id") || o.get("id").isJsonNull()) return null;
+            JsonElement id = o.get("id");
+            return id.isJsonPrimitive() ? id.getAsString() : id.toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     public JsonObject parseResponse(String responseBody) throws McpRpcException {
+        return parseResponse(responseBody, null);
+    }
+
+    /**
+     * 解析 JSON-RPC 响应并校验 id。expectedId 非空时：通知（无 id）/id 不匹配都按
+     * 非法响应抛出，避免把服务器的 notification 或乱序响应当成本次结果。
+     */
+    @SuppressWarnings("unchecked")
+    public JsonObject parseResponse(String responseBody, String expectedId) throws McpRpcException {
         // 空响应（204/空 body/连接提前关闭）会让 gson 返回 null → 下面 root.has() NPE，
         // 报错信息也应是"空响应"而不是一句 NullPointerException
         if (responseBody == null || responseBody.trim().isEmpty()) {
@@ -90,6 +116,18 @@ public class McpJsonRpc {
         }
         if (root == null) {
             throw new McpRpcException(-1, "Invalid JSON-RPC response: " + responseBody);
+        }
+        if (expectedId != null) {
+            if (!root.has("id") || root.get("id").isJsonNull()) {
+                throw new McpRpcException(-2, "Expected JSON-RPC response id=" + expectedId
+                        + " but got a notification: " + responseBody);
+            }
+            JsonElement idEl = root.get("id");
+            String actualId = idEl.isJsonPrimitive() ? idEl.getAsString() : idEl.toString();
+            if (!expectedId.equals(actualId)) {
+                throw new McpRpcException(-2, "JSON-RPC id mismatch: expected " + expectedId
+                        + ", got " + actualId + ": " + responseBody);
+            }
         }
 
         if (root.has("error")) {

@@ -57,9 +57,50 @@ public class TLSharedBoardSelfTest implements TLAiAgentParamString {
         eventPublishedAndNoBus();
         pathSafety();
         optimisticVersion();
+        scopeLruSkipsHeldScope();
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
+    }
+
+    /**
+     * P1-19：scope LRU 不能淘汰仍被调用方持有的 Scope（旧实现无条件 remove，
+     * 并发下同一 key 会出现两份状态、互相覆盖）。
+     */
+    private static void scopeLruSkipsHeldScope() throws Exception {
+        TestBoard b = board();
+        set(b, "maxScopes", 1);
+        java.lang.reflect.Method resolve = TLSharedBoard.class.getDeclaredMethod(
+                "resolveScope", TLMsg.class);
+        resolve.setAccessible(true);
+        java.lang.reflect.Method evict = TLSharedBoard.class.getDeclaredMethod(
+                "evictScopesIfNeeded", String.class);
+        evict.setAccessible(true);
+
+        // 模拟 A 正在使用（resolve 后不释放），再取 C 触发 LRU
+        Object sA = resolve.invoke(b, new TLMsg().setParam("userId", "u").setParam("sessionId", "A"));
+        Thread.sleep(10);   // 拉开 lastAccess，避免同毫秒并列导致淘汰对象不确定
+        Object sC = resolve.invoke(b, new TLMsg().setParam("userId", "u").setParam("sessionId", "C"));
+        Field sf = TLSharedBoard.class.getDeclaredField("scopes");
+        sf.setAccessible(true);
+        java.util.Map<?, ?> scopes = (java.util.Map<?, ?>) sf.get(b);
+        // scope key 用 NUL 分隔（防空格/冒号碰撞），这里只看后缀
+        boolean hasA = scopes.keySet().stream().anyMatch(k -> String.valueOf(k).endsWith("A"));
+        boolean hasC = scopes.keySet().stream().anyMatch(k -> String.valueOf(k).endsWith("C"));
+        check("LRU 不淘汰使用中的 scope", scopes.size() == 2 && hasA && hasC);
+
+        releaseScope(sA);
+        releaseScope(sC);
+        evict.invoke(b, "none");
+        boolean stillC = scopes.keySet().stream().anyMatch(k -> String.valueOf(k).endsWith("C"));
+        boolean stillA = scopes.keySet().stream().anyMatch(k -> String.valueOf(k).endsWith("A"));
+        check("释放后 LRU 正常淘汰最久未用", scopes.size() == 1 && stillC && !stillA);
+    }
+
+    private static void releaseScope(Object scope) throws Exception {
+        Field f = scope.getClass().getDeclaredField("refs");
+        f.setAccessible(true);
+        ((java.util.concurrent.atomic.AtomicInteger) f.get(scope)).decrementAndGet();
     }
 
     private static TestBoard board() throws Exception {

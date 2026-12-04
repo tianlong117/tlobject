@@ -44,6 +44,12 @@ public class TLMcpAgentPathScopeSelfTest {
             check("paths 列表逐项改写 → [alice/a.txt, alice/b.txt]",
                     List.of("alice/a.txt", "alice/b.txt").equals(list.get("paths")));
 
+            Map<String, Object> mixed = TLMcpAgent.scopeArguments(
+                    new LinkedHashMap<>(Map.of("paths", new ArrayList<>(
+                            List.of("a.txt", 123, "b.txt")))), "alice", root);
+            check("paths 非 String 元素字符串化且保持等长（P1-23）",
+                    List.of("alice/a.txt", "alice/123", "alice/b.txt").equals(mixed.get("paths")));
+
             Map<String, Object> other = TLMcpAgent.scopeArguments(
                     new LinkedHashMap<>(Map.of("path", "a.txt", "pattern", "*.java")), "alice", root);
             check("未登记参数原样保留", "*.java".equals(other.get("pattern")));
