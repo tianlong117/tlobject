@@ -57,6 +57,16 @@ public class HttpSkillSsrfSelfTest extends TLHttpRequestSkill {
         return s;
     }
 
+    /** 不配 allowPrivateNetwork：走默认（允许私有/环回，始终拒绝链路本地/元数据）。 */
+    static HttpSkillSsrfSelfTest skillDefault() {
+        HttpSkillSsrfSelfTest s = new HttpSkillSsrfSelfTest();
+        s.skillName = "http_request_ssrf_default_test";
+        s.params = new HashMap<>();
+        s.setModuleParams();
+        s.init();
+        return s;
+    }
+
     public static void main(String[] args) throws Exception {
         HttpServer srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         srv.createContext("/ok", ex -> {
@@ -77,16 +87,29 @@ public class HttpSkillSsrfSelfTest extends TLHttpRequestSkill {
             HttpSkillSsrfSelfTest strict = skill(false, null);
 
             TLMsg loop = call(strict, "http://127.0.0.1:" + port + "/ok");
-            check("默认拒绝环回 127.0.0.1", !isOk(loop) && out(loop).contains("SSRF"), out(loop));
+            check("严格模式拒绝环回 127.0.0.1", !isOk(loop) && out(loop).contains("SSRF"), out(loop));
 
             TLMsg localhost = call(strict, "http://localhost:" + port + "/ok");
-            check("默认拒绝 localhost（DNS 解析后判定）", !isOk(localhost) && out(localhost).contains("SSRF"), out(localhost));
+            check("严格模式拒绝 localhost（DNS 解析后判定）",
+                    !isOk(localhost) && out(localhost).contains("SSRF"), out(localhost));
 
             TLMsg meta = call(strict, "http://169.254.169.254/latest/meta-data/");
-            check("默认拒绝云元数据 169.254.169.254", !isOk(meta) && out(meta).contains("SSRF"), out(meta));
+            check("严格模式拒绝云元数据 169.254.169.254",
+                    !isOk(meta) && out(meta).contains("SSRF"), out(meta));
+
+            // 默认（未配置）：内网/环回放行，但链路本地/云元数据始终拒绝
+            TLMsg defLoop = call(skillDefault(), "http://127.0.0.1:" + port + "/ok");
+            check("默认放行内网/环回（内网应用开箱即用）",
+                    isOk(defLoop) && out(defLoop).contains("ok"), out(defLoop));
+            TLMsg defMeta = call(skillDefault(), "http://169.254.169.254/latest/meta-data/");
+            check("默认仍拒绝云元数据 169.254.169.254",
+                    !isOk(defMeta) && out(defMeta).contains("SSRF"), out(defMeta));
 
             TLMsg okAllow = call(skill(true, null), "http://127.0.0.1:" + port + "/ok");
             check("allowPrivateNetwork=true 放行内网", isOk(okAllow) && out(okAllow).contains("ok"), out(okAllow));
+            TLMsg allowMeta = call(skill(true, null), "http://169.254.169.254/latest/meta-data/");
+            check("allowPrivateNetwork=true 仍拒绝云元数据",
+                    !isOk(allowMeta) && out(allowMeta).contains("SSRF"), out(allowMeta));
 
             TLMsg okHost = call(skill(false, "127.0.0.1"), "http://127.0.0.1:" + port + "/ok");
             check("allowedHosts 精确放行指定主机", isOk(okHost) && out(okHost).contains("ok"), out(okHost));
@@ -108,6 +131,18 @@ public class HttpSkillSsrfSelfTest extends TLHttpRequestSkill {
                     isDisallowedAddress(InetAddress.getByName("::1")));
             check("地址分类：IPv6 fc00::1 拒绝",
                     isDisallowedAddress(InetAddress.getByName("fc00::1")));
+
+            // 宽松模式始终拒绝段（链路本地/元数据/保留）
+            check("始终拒绝：169.254.169.254",
+                    isAlwaysBlockedAddress(InetAddress.getByName("169.254.169.254")));
+            check("始终拒绝：IPv6 fe80::1",
+                    isAlwaysBlockedAddress(InetAddress.getByName("fe80::1")));
+            check("始终拒绝不含私有 10.0.0.1",
+                    !isAlwaysBlockedAddress(InetAddress.getByName("10.0.0.1")));
+            check("始终拒绝不含环回 127.0.0.1",
+                    !isAlwaysBlockedAddress(InetAddress.getByName("127.0.0.1")));
+            check("始终拒绝不含公网 8.8.8.8",
+                    !isAlwaysBlockedAddress(InetAddress.getByName("8.8.8.8")));
 
             System.out.println("[HttpSkillSsrfSelfTest] pass=" + passed + " fail=" + failed);
         } finally {

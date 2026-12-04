@@ -43,9 +43,10 @@ public class TLHttpRequestSkill extends TLBaseSkill {
     /** 返回给模型的 body 字符上限（params 可配）。此前硬编码 5000：配 maxResponseKB>5KB 也没用 */
     private int maxBodyChars = 5000;
 
-    /** SSRF 防护：默认拒绝私有/环回/链路本地/保留地址（含云元数据 169.254.169.254）。
-     *  内网自动化场景显式配 allowPrivateNetwork=true 才会放行。 */
-    private boolean allowPrivateNetwork = false;
+    /** SSRF 防护分级：true（默认）= 允许私有/环回（内网业务系统开箱即用），
+     *  但仍始终拒绝链路本地/云元数据（169.254/16、fe80::/10）与保留段；
+     *  false = 严格模式（云/多用户部署），私有/环回一并拒绝。 */
+    private boolean allowPrivateNetwork = true;
     /** 额外放行主机白名单（逗号分隔、精确匹配、大小写不敏感）；用于只放行个别内网域名 */
     private Set<String> allowedHosts = Set.of();
     /** 整次调用上限（秒）：防慢速 drip 长期占用线程（connect/read 超时管不到总时长） */
@@ -138,18 +139,17 @@ public class TLHttpRequestSkill extends TLBaseSkill {
                 .dns(new SsrfGuardDns(Dns.SYSTEM));
         // 网络拦截器兜底：按实际连接的远端地址复核（IP 字面量不经 Dns；防解析/连接间切换）
         builder.addNetworkInterceptor(chain -> {
-            if (!allowPrivateNetwork) {
-                String host = chain.request().url().host();
-                if (!isAllowedHost(host)) {
-                    Connection c = chain.connection();
-                    if (c != null && c.route() != null
-                            && c.route().socketAddress() instanceof InetSocketAddress) {
-                        InetAddress addr = ((InetSocketAddress) c.route().socketAddress()).getAddress();
-                        if (isDisallowedAddress(addr))
-                            throw new IOException("SSRF blocked: " + host
-                                    + " -> " + addr.getHostAddress()
-                                    + "（私有/环回/链路本地/保留地址；内网请配 allowPrivateNetwork=true 或 allowedHosts）");
-                    }
+            String host = chain.request().url().host();
+            if (!isAllowedHost(host)) {
+                Connection c = chain.connection();
+                if (c != null && c.route() != null
+                        && c.route().socketAddress() instanceof InetSocketAddress) {
+                    InetAddress addr = ((InetSocketAddress) c.route().socketAddress()).getAddress();
+                    if (isBlockedAddress(addr))
+                        throw new IOException("SSRF blocked: " + host
+                                + " -> " + addr.getHostAddress()
+                                + "（链路本地/云元数据/保留段，或严格模式下的私有/环回；"
+                                + "如有需要请用 allowedHosts 放行）");
                 }
             }
             return chain.proceed(chain.request());
@@ -189,13 +189,14 @@ public class TLHttpRequestSkill extends TLBaseSkill {
         try {
             HttpUrl parsedUrl = HttpUrl.get(url);
             // IP 字面量不经 Dns：先判一次（localhost/127/169.254.x/内网段等直接拒绝）
-            if (!allowPrivateNetwork && !isAllowedHost(parsedUrl.host())) {
+            if (!isAllowedHost(parsedUrl.host())) {
                 InetAddress literal = parseIpLiteral(parsedUrl.host());
-                if (literal != null && isDisallowedAddress(literal)) {
+                if (literal != null && isBlockedAddress(literal)) {
                     return createMsg().setParam(RESULT, false)
                             .setParam(AI_P_SKILLOUTPUT, "Error: SSRF blocked: "
                                     + parsedUrl.host() + " -> " + literal.getHostAddress()
-                                    + "（私有/环回/链路本地/保留地址；内网请配 allowPrivateNetwork=true 或 allowedHosts）");
+                                    + "（链路本地/云元数据/保留段，或严格模式下的私有/环回；"
+                                    + "如有需要请用 allowedHosts 放行）");
                 }
             }
             Request.Builder builder = new Request.Builder().url(parsedUrl);
@@ -285,26 +286,24 @@ public class TLHttpRequestSkill extends TLBaseSkill {
      * IPv6 环回/链路本地/ULA(fc00::/7)/文档段/6to4/Teredo 与 IPv4-mapped。
      * 169.254.169.254（云元数据）属链路本地，天然命中。
      */
-    static boolean isDisallowedAddress(InetAddress a) {
+    /** 无论宽松/严格都拒绝：链路本地（含云元数据 169.254/16、fe80::/10）、任意本地、
+     *  组播、文档/基准/保留段。内网业务系统不会用这些地址。 */
+    static boolean isAlwaysBlockedAddress(InetAddress a) {
         if (a == null) return true;
-        if (a.isAnyLocalAddress() || a.isLoopbackAddress() || a.isLinkLocalAddress()
-                || a.isSiteLocalAddress() || a.isMulticastAddress()) return true;
+        if (a.isAnyLocalAddress() || a.isLinkLocalAddress() || a.isMulticastAddress()) return true;
         byte[] b = a.getAddress();
         if (b.length == 4) {
             int b0 = b[0] & 0xff, b1 = b[1] & 0xff, b2 = b[2] & 0xff;
             if (b0 == 0) return true;                                  // 0.0.0.0/8
-            if (b0 == 100 && (b1 & 0xC0) == 64) return true;           // 100.64/10 CGNAT
             if (b0 == 192 && b1 == 0 && b2 == 0) return true;          // 192.0.0/24
             if (b0 == 192 && b1 == 0 && b2 == 2) return true;          // 192.0.2/24 TEST-NET-1
-            if (b0 == 198 && (b1 == 18 || b1 == 19)) return true;      // 198.18/15 benchmark
             if (b0 == 198 && b1 == 51 && b2 == 100) return true;       // 198.51.100/24 TEST-NET-2
             if (b0 == 203 && b1 == 0 && b2 == 113) return true;        // 203.0.113/24 TEST-NET-3
             if (b0 >= 224) return true;                                // 组播 + 240/4 保留
-            return false;                                              // 10/8、172.16/12、192.168/16 已由 siteLocal 命中
+            return false;
         }
         if (b.length == 16) {
             int b0 = b[0] & 0xff, b1 = b[1] & 0xff, b2 = b[2] & 0xff, b3 = b[3] & 0xff;
-            if ((b0 & 0xfe) == 0xfc) return true;                      // fc00::/7 ULA
             if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0d && b3 == 0xb8) return true; // 2001:db8::/32
             if (b0 == 0x20 && b1 == 0x02) return true;                 // 2002::/16 6to4
             if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) return true; // 2001::/32 Teredo
@@ -312,7 +311,7 @@ public class TLHttpRequestSkill extends TLBaseSkill {
             for (int i = 0; i < 10; i++) if (b[i] != 0) { mapped = false; break; }
             if (mapped && (b[10] & 0xff) == 0xff && (b[11] & 0xff) == 0xff) {
                 try {
-                    return isDisallowedAddress(InetAddress.getByAddress(
+                    return isAlwaysBlockedAddress(InetAddress.getByAddress(
                             new byte[]{b[12], b[13], b[14], b[15]}));
                 } catch (UnknownHostException e) {
                     return true;                                        // 解析不了按拒绝（fail-closed）
@@ -320,6 +319,40 @@ public class TLHttpRequestSkill extends TLBaseSkill {
             }
         }
         return false;
+    }
+
+    /** 严格模式额外拒绝：私有 RFC1918/ULA、环回、CGNAT、基准段。 */
+    static boolean isDisallowedAddress(InetAddress a) {
+        if (isAlwaysBlockedAddress(a)) return true;
+        if (a == null) return true;
+        if (a.isLoopbackAddress() || a.isSiteLocalAddress()) return true;
+        byte[] b = a.getAddress();
+        if (b.length == 4) {
+            int b0 = b[0] & 0xff, b1 = b[1] & 0xff;
+            if (b0 == 100 && (b1 & 0xC0) == 64) return true;           // 100.64/10 CGNAT
+            if (b0 == 198 && (b1 == 18 || b1 == 19)) return true;      // 198.18/15 benchmark
+            return false;                                              // 10/8、172.16/12、192.168/16 已由 siteLocal 命中
+        }
+        if (b.length == 16) {
+            int b0 = b[0] & 0xff;
+            if ((b0 & 0xfe) == 0xfc) return true;                      // fc00::/7 ULA
+            boolean mapped = true;
+            for (int i = 0; i < 10; i++) if (b[i] != 0) { mapped = false; break; }
+            if (mapped && (b[10] & 0xff) == 0xff && (b[11] & 0xff) == 0xff) {
+                try {
+                    return isDisallowedAddress(InetAddress.getByAddress(
+                            new byte[]{b[12], b[13], b[14], b[15]}));
+                } catch (UnknownHostException e) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 当前配置下是否拒绝：宽松模式只拒链路本地/保留；严格模式连私有/环回一起拒。 */
+    private boolean isBlockedAddress(InetAddress a) {
+        return allowPrivateNetwork ? isAlwaysBlockedAddress(a) : isDisallowedAddress(a);
     }
 
     /** Dns 守卫：解析结果含禁用地址即抛 UnknownHostException（连接前失败）。 */
@@ -330,13 +363,14 @@ public class TLHttpRequestSkill extends TLBaseSkill {
         @Override
         public List<InetAddress> lookup(String hostname) throws UnknownHostException {
             List<InetAddress> addrs = delegate.lookup(hostname);
-            if (allowPrivateNetwork || isAllowedHost(hostname)) return addrs;
+            if (isAllowedHost(hostname)) return addrs;
             List<InetAddress> ok = new ArrayList<>(addrs.size());
             for (InetAddress a : addrs) {
-                if (isDisallowedAddress(a))
+                if (isBlockedAddress(a))
                     throw new UnknownHostException("SSRF blocked: " + hostname + " -> "
                             + a.getHostAddress()
-                            + "（私有/环回/链路本地/保留地址；内网请配 allowPrivateNetwork=true 或 allowedHosts）");
+                            + "（链路本地/云元数据/保留段，或严格模式下的私有/环回；"
+                            + "如有需要请用 allowedHosts 放行）");
                 ok.add(a);
             }
             return ok;
