@@ -3532,10 +3532,22 @@ public class TLAiAgent extends TLBaseModule
                     + "长任务可调大该 agent 的 maxTokens 或关闭其推理）";
 
     /** finish_reason=length 时给终答/入史文本补截断提示；其余原样返回（幂等：已含提示不重复追加） */
-    private String withTruncationNotice(String text, String finishReason) {
-        if (!"length".equals(finishReason)) return text == null ? "" : text;
+    /** 流式响应 EOF 未收到 [DONE]/message_stop（provider 标记 finish_reason=incomplete）时的告知后缀 */
+    private static final String INCOMPLETE_NOTICE =
+            "\n\n（⚠ 流式响应未收到正常结束标记，内容可能不完整——可回复「继续」让我接着写）";
+
+    /** 截断/中断如实告知（包级可见 static：自测直接验证，不启动 Agent）。 */
+    static String withTruncationNoticeText(String text, String finishReason) {
         String t = text == null ? "" : text;
-        return t.contains(TRUNCATED_NOTICE) ? t : t + TRUNCATED_NOTICE;
+        if ("length".equals(finishReason))
+            return t.contains(TRUNCATED_NOTICE) ? t : t + TRUNCATED_NOTICE;
+        if ("incomplete".equals(finishReason))
+            return t.contains(INCOMPLETE_NOTICE) ? t : t + INCOMPLETE_NOTICE;
+        return t;
+    }
+
+    private String withTruncationNotice(String text, String finishReason) {
+        return withTruncationNoticeText(text, finishReason);
     }
 
     /**

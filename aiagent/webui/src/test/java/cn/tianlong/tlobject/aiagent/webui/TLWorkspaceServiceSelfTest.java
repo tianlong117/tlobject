@@ -86,6 +86,22 @@ public class TLWorkspaceServiceSelfTest {
             check("17 ../ 越界文件夹删除被拒",
                     !TLWorkspaceService.deleteEntry("alice", "../outsideDir")
                             && Files.exists(outsideDir.resolve("x.txt")));
+
+            // 18 Windows junction（isSymbolicLink=false）：递归删除不得下钻删目标
+            Path jParent = user.resolve("junctionParent");
+            Files.createDirectories(jParent);
+            Path victimDir = root.resolve("victimDir");
+            Files.createDirectories(victimDir);
+            Path sentinel = victimDir.resolve("sentinel.txt");
+            Files.write(sentinel, "keep".getBytes(StandardCharsets.UTF_8));
+            Path jLink = jParent.resolve("link");
+            if (junction(jLink, victimDir)) {
+                boolean junctionDeleted = TLWorkspaceService.deleteEntry("alice", "junctionParent");
+                check("18 递归删除不跟随 junction（树外哨兵保留）",
+                        junctionDeleted && !Files.exists(jParent) && Files.exists(sentinel));
+            } else {
+                System.out.println("[SKIP] 18 junction（无权限创建）");
+            }
         } finally {
             System.clearProperty(TLUserWorkspace.P_WORKSPACE_ROOT);
             for (Path p : new Path[]{a, b, c, d, secret}) {
@@ -95,6 +111,8 @@ public class TLWorkspaceServiceSelfTest {
             try { Files.deleteIfExists(root.resolve("outsideDir").resolve("x.txt")); } catch (Exception ignored) { }
             try { Files.deleteIfExists(root.resolve("outsideDir")); } catch (Exception ignored) { }
             try { Files.deleteIfExists(sub); } catch (Exception ignored) { }
+            try { Files.deleteIfExists(root.resolve("victimDir").resolve("sentinel.txt")); } catch (Exception ignored) { }
+            try { Files.deleteIfExists(root.resolve("victimDir")); } catch (Exception ignored) { }
             try { Files.deleteIfExists(user); } catch (Exception ignored) { }
             try { Files.deleteIfExists(root); } catch (Exception ignored) { }
         }
@@ -106,6 +124,20 @@ public class TLWorkspaceServiceSelfTest {
         java.util.Set<String> out = new java.util.HashSet<>();
         for (Map<String, Object> f : files) out.add(String.valueOf(f.get("path")));
         return out;
+    }
+
+    /** Windows 目录联接（junction）：不需要管理员权限，isSymbolicLink=false。 */
+    static boolean junction(Path link, Path targetDir) {
+        try {
+            Files.deleteIfExists(link);
+            Process p = new ProcessBuilder("cmd", "/c", "mklink", "/J",
+                    link.toString(), targetDir.toString())
+                    .redirectErrorStream(true).start();
+            p.waitFor();
+            return Files.isDirectory(link);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     static void check(String name, boolean ok) {

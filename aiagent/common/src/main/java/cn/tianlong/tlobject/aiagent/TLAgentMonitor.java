@@ -82,8 +82,9 @@ public class TLAgentMonitor extends TLBaseModule implements TLAiAgentParamString
         }
     }
 
-    /** sessionId → 运行条目（ConcurrentHashMap，跨线程安全） */
-    private final ConcurrentHashMap<String, RunEntry> runningAgents = new ConcurrentHashMap<>();
+    /** sessionId → 运行条目列表。父子 agent 共享 sessionId（executeAsTool 透传），
+     *  单值 Map 会互相覆盖 → stopByRoot 只能看到最后注册者；这里按 sid 持有全部条目。 */
+    private final ConcurrentHashMap<String, java.util.List<RunEntry>> runningAgents = new ConcurrentHashMap<>();
 
     /** rootSessionId → 最新一轮的环节记录（roundId 变化时清空重建） */
     private final ConcurrentHashMap<String, LatestRound> latestRounds = new ConcurrentHashMap<>();
@@ -378,7 +379,14 @@ public class TLAgentMonitor extends TLBaseModule implements TLAiAgentParamString
             }
         }
         AgentRoundUsage au = lr.agents.computeIfAbsent(sid, k -> new AgentRoundUsage());
-        RunEntry re = runningAgents.get(sid);
+        RunEntry re = null;
+        java.util.List<RunEntry> running = runningAgents.get(sid);
+        if (running != null) {
+            for (RunEntry x : running) {
+                if (x.thread == Thread.currentThread()) { re = x; break; }
+            }
+            if (re == null && !running.isEmpty()) re = running.get(running.size() - 1);
+        }
         if (re != null && re.agentName != null && !re.agentName.isEmpty()) {
             au.agentName = re.agentName;
         } else if (au.agentName.isEmpty()) {
@@ -736,7 +744,12 @@ public class TLAgentMonitor extends TLBaseModule implements TLAiAgentParamString
         Thread thread = Thread.currentThread();
         if (sid.isEmpty()) return null;
 
-        runningAgents.put(sid, new RunEntry(rootSid, agentName, fromWho, thread));
+        java.util.List<RunEntry> list = runningAgents.computeIfAbsent(
+                sid, k -> new java.util.concurrent.CopyOnWriteArrayList<>());
+        // 同一 agent 实例/线程重复 register（重入/重试）：替换旧条目，避免列表膨胀
+        list.removeIf(re -> re.thread == thread
+                && (fromWho == null || re.instance == fromWho));
+        list.add(new RunEntry(rootSid, agentName, fromWho, thread));
         procChatRounds.incrementAndGet();
         SessionStats ss = sessionStats.computeIfAbsent(sid, k -> new SessionStats(userId, rootSid));
         evictOldest(sessionStats, MAX_TRACKED_SESSIONS, sid);
@@ -753,7 +766,22 @@ public class TLAgentMonitor extends TLBaseModule implements TLAiAgentParamString
         String sid = msg.getStringParam(AI_P_SESSIONID, "");
         if (sid.isEmpty()) return null;
 
-        RunEntry removed = runningAgents.remove(sid);
+        // 只摘自身（同线程且同实例优先；退化为同线程），不能把共享 sid 的父/子条目一起删掉
+        RunEntry removed = null;
+        java.util.List<RunEntry> list = runningAgents.get(sid);
+        if (list != null) {
+            Thread cur = Thread.currentThread();
+            for (RunEntry re : list) {
+                if (re.thread == cur && (fromWho == null || re.instance == fromWho)) { removed = re; break; }
+            }
+            if (removed == null) {
+                for (RunEntry re : list) {
+                    if (re.thread == cur) { removed = re; break; }
+                }
+            }
+            if (removed != null) list.remove(removed);
+            if (list.isEmpty()) runningAgents.remove(sid, list);
+        }
         if (removed != null) {
             putLog("Agent unregistered: sid=" + sid + " agent=" + removed.agentName, LogLevel.DEBUG);
         }
@@ -776,9 +804,11 @@ public class TLAgentMonitor extends TLBaseModule implements TLAiAgentParamString
 
         // 快照当前匹配的条目（遍历期间可能有注册/注销并发，取快照）
         List<java.util.Map.Entry<String, RunEntry>> snapshot = new ArrayList<>();
-        for (java.util.Map.Entry<String, RunEntry> e : runningAgents.entrySet()) {
-            if (rootSid.equals(e.getValue().rootSessionId)) {
-                snapshot.add(e);
+        for (java.util.Map.Entry<String, java.util.List<RunEntry>> e : runningAgents.entrySet()) {
+            for (RunEntry re : e.getValue()) {
+                if (rootSid.equals(re.rootSessionId)) {
+                    snapshot.add(new java.util.AbstractMap.SimpleImmutableEntry<>(e.getKey(), re));
+                }
             }
         }
 
@@ -873,9 +903,13 @@ public class TLAgentMonitor extends TLBaseModule implements TLAiAgentParamString
 
     private java.util.List<String> runningOf(java.util.Set<String> targets) {
         java.util.List<String> out = new java.util.ArrayList<>();
-        for (Map.Entry<String, RunEntry> e : runningAgents.entrySet()) {
-            RunEntry re = e.getValue();
-            if (targets.contains(e.getKey()) || targets.contains(re.rootSessionId)) out.add(e.getKey());
+        for (Map.Entry<String, java.util.List<RunEntry>> e : runningAgents.entrySet()) {
+            for (RunEntry re : e.getValue()) {
+                if (targets.contains(e.getKey()) || targets.contains(re.rootSessionId)) {
+                    out.add(e.getKey());
+                    break;
+                }
+            }
         }
         return out;
     }

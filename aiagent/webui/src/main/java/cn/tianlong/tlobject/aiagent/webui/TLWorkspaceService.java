@@ -239,11 +239,40 @@ public final class TLWorkspaceService {
         return null;
     }
 
-    /** 自底向上递归删除；symlink 按普通条目删除（不跟随）。全部成功才返回 true。 */
+    /** 自底向上递归删除；symlink 按普通条目删除（不跟随）。
+     *  Windows junction（JDK 的 isSymbolicLink=false）必须靠 preVisitDirectory 的
+     *  toRealPath 复核拦住——否则 walkFileTree 会下钻并删掉链接目标（树外）的文件。 */
     private static boolean deleteTree(Path dir) {
         final boolean[] ok = {true};
+        final Path realTreeRoot;
         try {
+            realTreeRoot = dir.toRealPath();
+        } catch (IOException e) {
+            return false;
+        }
+        try {
+            final java.util.Set<Path> skippedDirs = new java.util.HashSet<>();
             Files.walkFileTree(dir, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult preVisitDirectory(Path d, BasicFileAttributes attrs) {
+                    if (d.equals(dir)) return FileVisitResult.CONTINUE;
+                    try {
+                        Path real = d.toRealPath();
+                        if (!real.startsWith(realTreeRoot) || real.equals(realTreeRoot)) {
+                            // 指向树外的 junction/链接：不递归、不删目标；链接条目本身在这里删除
+                            //（Windows junction 必须 RemoveDirectory；Files.delete 删链接不删目标）。
+                            // 不在 postVisitDirectory 删：SKIP_SUBTREE 后父目录删除会因链接仍在而失败。
+                            skippedDirs.add(d);
+                            try { Files.delete(d); } catch (IOException e) { ok[0] = false; }
+                            return FileVisitResult.SKIP_SUBTREE;
+                        }
+                    } catch (IOException e) {
+                        ok[0] = false;
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
                 @Override
                 public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
                     try { Files.delete(file); } catch (IOException e) { ok[0] = false; }
@@ -258,6 +287,7 @@ public final class TLWorkspaceService {
 
                 @Override
                 public FileVisitResult postVisitDirectory(Path d, IOException exc) {
+                    if (skippedDirs.contains(d)) return FileVisitResult.CONTINUE;
                     if (exc != null) {
                         ok[0] = false;
                         return FileVisitResult.CONTINUE;

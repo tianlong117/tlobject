@@ -599,6 +599,86 @@ public class TLOpenAiProvider extends TLLlmProvider {
             return m;
         }
 
+        /** 处理一个完整 SSE 事件（多行 data 已按规范用 \n 连接）。 */
+        private void handleSseEvent(String data) {
+            if ("[DONE]".equals(data.trim())) {
+                finishStream(false);
+                return;
+            }
+            try {
+                JsonObject chunk = JsonParser.parseString(data).getAsJsonObject();
+                JsonArray choices = chunk.getAsJsonArray("choices");
+                if (choices != null && choices.size() > 0) {
+                    JsonObject choice = choices.get(0).getAsJsonObject();
+                    // finish_reason 由末块携带（stop/tool_calls/length）——截断判定与提升守卫的依据
+                    if (choice.has("finish_reason") && !choice.get("finish_reason").isJsonNull()) {
+                        finishReason = choice.get("finish_reason").getAsString();
+                    }
+                    JsonObject delta = choice.getAsJsonObject("delta");
+
+                    // 文本块
+                    if (delta != null && delta.has("content") && !delta.get("content").isJsonNull()) {
+                        String text = delta.get("content").getAsString();
+                        contentBuilder.append(text);
+
+                        TLMsg chunkMsg = streamEvent(resultAction)
+                                .setParam(AI_P_CHUNK, text);
+                        putMsg(resultFor, chunkMsg);
+                    }
+
+                    // 推理思考块 (DeepSeek R1/V3.1/V4 reasoning_content)
+                    if (delta != null && delta.has("reasoning_content") && !delta.get("reasoning_content").isJsonNull()) {
+                        String reasoningText = delta.get("reasoning_content").getAsString();
+                        reasoningBuilder.append(reasoningText);
+                        TLMsg reasoningChunkMsg = streamEvent(resultAction)
+                                .setParam(AI_P_REASONING_CHUNK, reasoningText);
+                        putMsg(resultFor, reasoningChunkMsg);
+                    }
+
+                    // tool_calls块（流式累积）
+                    if (delta != null && delta.has("tool_calls") && !delta.get("tool_calls").isJsonNull()) {
+                        JsonArray tcArray = delta.getAsJsonArray("tool_calls");
+                        for (JsonElement tcEl : tcArray) {
+                            JsonObject tcObj = tcEl.getAsJsonObject();
+                            int index = tcObj.has("index") ? tcObj.get("index").getAsInt() : 0;
+
+                            // 确保list足够长
+                            while (accumulatedToolCalls.size() <= index) {
+                                accumulatedToolCalls.add(new TLToolCall());
+                            }
+                            TLToolCall tc = accumulatedToolCalls.get(index);
+
+                            if (tcObj.has("id") && !tcObj.get("id").isJsonNull()) {
+                                tc.setId(tcObj.get("id").getAsString());
+                            }
+                            if (tcObj.has("type") && !tcObj.get("type").isJsonNull()) {
+                                tc.setType(tcObj.get("type").getAsString());
+                            }
+                            if (tcObj.has("function") && !tcObj.get("function").isJsonNull()) {
+                                JsonObject func = tcObj.getAsJsonObject("function");
+                                if (func.has("name") && !func.get("name").isJsonNull()) {
+                                    tc.setFunctionName(func.get("name").getAsString());
+                                }
+                                if (func.has("arguments") && !func.get("arguments").isJsonNull()) {
+                                    String argsFragment = func.get("arguments").getAsString();
+                                    if (tc.getArguments() == null) {
+                                        tc.setArguments(new LinkedHashMap<>());
+                                    }
+                                    // 累积arguments片段，最终由完成信号合并
+                                    // 流式tool call参数累积到metadata中
+                                    String prevArgs = (String) (tc.getArguments().containsKey("_rawArgs")
+                                            ? tc.getArguments().get("_rawArgs") : "");
+                                    tc.getArguments().put("_rawArgs", prevArgs + argsFragment);
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Exception parseErr) {
+                putLog("SSE parse error: " + parseErr.toString(), LogLevel.WARN);
+            }
+        }
+
         /**
          * 统一收尾：{@code data: [DONE]} 与流正常 EOF 都走这里，保证只发一次 done。
          * EOF 且未收到终止标记时标记 finish_reason=incomplete——此前不发 done 也不发 error，
@@ -675,89 +755,26 @@ public class TLOpenAiProvider extends TLLlmProvider {
             try (Response resp = response;
                  BufferedReader reader = new BufferedReader(
                     new InputStreamReader(response.body().byteStream()))) {
+                // 按 SSE 规范解析：空行为事件边界；data: 后可无空格；多行 data 用 \n 连接
+                StringBuilder dataBuf = new StringBuilder();
                 String line;
                 while ((line = reader.readLine()) != null) {
-                    if (line.isEmpty()) continue;
-                    if (line.startsWith("data: ")) {
-                        String data = line.substring(6);
-                        if ("[DONE]".equals(data.trim())) {
-                            finishStream(false);
-                            continue;
+                    if (line.isEmpty()) {
+                        if (dataBuf.length() > 0) {
+                            handleSseEvent(dataBuf.toString());
+                            dataBuf.setLength(0);
                         }
-                        try {
-                            JsonObject chunk = JsonParser.parseString(data).getAsJsonObject();
-                            JsonArray choices = chunk.getAsJsonArray("choices");
-                            if (choices != null && choices.size() > 0) {
-                                JsonObject choice = choices.get(0).getAsJsonObject();
-                                // finish_reason 由末块携带（stop/tool_calls/length）——截断判定与提升守卫的依据
-                                if (choice.has("finish_reason") && !choice.get("finish_reason").isJsonNull()) {
-                                    finishReason = choice.get("finish_reason").getAsString();
-                                }
-                                JsonObject delta = choice.getAsJsonObject("delta");
-
-                                // 文本块
-                                if (delta != null && delta.has("content") && !delta.get("content").isJsonNull()) {
-                                    String text = delta.get("content").getAsString();
-                                    contentBuilder.append(text);
-
-                                    TLMsg chunkMsg = streamEvent(resultAction)
-                                            .setParam(AI_P_CHUNK, text);
-                                    putMsg(resultFor, chunkMsg);
-                                }
-
-                                // 推理思考块 (DeepSeek R1/V3.1/V4 reasoning_content)
-                                if (delta != null && delta.has("reasoning_content") && !delta.get("reasoning_content").isJsonNull()) {
-                                    String reasoningText = delta.get("reasoning_content").getAsString();
-                                    reasoningBuilder.append(reasoningText);
-                                    TLMsg reasoningChunkMsg = streamEvent(resultAction)
-                                            .setParam(AI_P_REASONING_CHUNK, reasoningText);
-                                    putMsg(resultFor, reasoningChunkMsg);
-                                }
-
-                                // tool_calls块（流式累积）
-                                if (delta != null && delta.has("tool_calls") && !delta.get("tool_calls").isJsonNull()) {
-                                    JsonArray tcArray = delta.getAsJsonArray("tool_calls");
-                                    for (JsonElement tcEl : tcArray) {
-                                        JsonObject tcObj = tcEl.getAsJsonObject();
-                                        int index = tcObj.has("index") ? tcObj.get("index").getAsInt() : 0;
-
-                                        // 确保list足够长
-                                        while (accumulatedToolCalls.size() <= index) {
-                                            accumulatedToolCalls.add(new TLToolCall());
-                                        }
-                                        TLToolCall tc = accumulatedToolCalls.get(index);
-
-                                        if (tcObj.has("id") && !tcObj.get("id").isJsonNull()) {
-                                            tc.setId(tcObj.get("id").getAsString());
-                                        }
-                                        if (tcObj.has("type") && !tcObj.get("type").isJsonNull()) {
-                                            tc.setType(tcObj.get("type").getAsString());
-                                        }
-                                        if (tcObj.has("function") && !tcObj.get("function").isJsonNull()) {
-                                            JsonObject func = tcObj.getAsJsonObject("function");
-                                            if (func.has("name") && !func.get("name").isJsonNull()) {
-                                                tc.setFunctionName(func.get("name").getAsString());
-                                            }
-                                            if (func.has("arguments") && !func.get("arguments").isJsonNull()) {
-                                                String argsFragment = func.get("arguments").getAsString();
-                                                if (tc.getArguments() == null) {
-                                                    tc.setArguments(new LinkedHashMap<>());
-                                                }
-                                                // 累积arguments片段，最终由完成信号合并
-                                                // 流式tool call参数累积到metadata中
-                                                String prevArgs = (String) (tc.getArguments().containsKey("_rawArgs")
-                                                        ? tc.getArguments().get("_rawArgs") : "");
-                                                tc.getArguments().put("_rawArgs", prevArgs + argsFragment);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } catch (Exception parseErr) {
-                            putLog("SSE parse error: " + parseErr.toString(), LogLevel.WARN);
-                        }
+                        continue;
                     }
+                    if (line.startsWith("data:")) {
+                        String data = line.substring(5);
+                        if (data.startsWith(" ")) data = data.substring(1);
+                        if (dataBuf.length() > 0) dataBuf.append('\n');
+                        dataBuf.append(data);
+                    }
+                    // event:/id:/retry:/注释行忽略
                 }
+                if (dataBuf.length() > 0) handleSseEvent(dataBuf.toString());
                 // 正常 EOF 但服务端没发 [DONE]：必须收尾发 done（doneSent 保证 [DONE] 后不重复）
                 finishStream(true);
             }

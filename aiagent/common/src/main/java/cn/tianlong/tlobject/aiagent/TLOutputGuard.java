@@ -6,6 +6,7 @@ import cn.tianlong.tlobject.base.TLObjectFactory;
 import cn.tianlong.tlobject.modules.LogLevel;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.regex.Pattern;
 
@@ -56,6 +57,9 @@ public class TLOutputGuard extends TLBaseModule implements TLAiAgentParamString 
 
     @Override
     protected void setModuleParams() {
+        // 重载/重复 setModuleParams 必须从默认值重新解析：旧实现只对存在的 key 赋值，
+        // 配置里删掉 rules/llmJudge 后旧阈值/禁词/审查开关会继续生效。
+        resetFields();
         if (params != null) {
             if (params.get("rules") != null)
                 rulesStr = params.get("rules");
@@ -67,6 +71,33 @@ public class TLOutputGuard extends TLBaseModule implements TLAiAgentParamString 
                 llmJudgeModel = params.get("llmJudgeModel");
         }
         parseRules();
+    }
+
+    private void resetFields() {
+        rulesStr = null;
+        amountLimit = -1;
+        forbiddenTerms = new String[0];
+        maxLength = -1;
+        llmJudge = false;
+        llmJudgeProvider = null;
+        llmJudgeModel = "gpt-4o";
+        llmJudgeProviderInstance = null;
+    }
+
+    /**
+     * 配置重载后处理：core 的 reloadConfig 只对 params 做 putAll（不清理已删 key），
+     * 这里用工厂当前配置重新取一份 params（文件权威）再重置重解析，避免旧规则继续生效。
+     * 同时清掉 llmJudge provider 实例缓存（provider 配置可能已变）。
+     */
+    @Override
+    protected void reConfig() {
+        if (moduleFactory != null) {
+            @SuppressWarnings("unchecked")
+            HashMap<String, String> fresh = moduleFactory.getModuleParam(name,
+                    (HashMap<String, String>) null);
+            params = fresh != null ? new HashMap<>(fresh) : new HashMap<>();
+        }
+        setModuleParams();
     }
 
     private void parseRules() {

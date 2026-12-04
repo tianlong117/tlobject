@@ -31,6 +31,7 @@ public class TLOpenAiProviderStreamEofSelfTest implements TLAiAgentParamString {
     public static void main(String[] args) throws Exception {
         testEofWithoutDoneSendsDone();
         testDoneSendsExactlyOnce();
+        testSseDataWithoutSpaceAndMultiline();
         System.out.println("[TLOpenAiProviderStreamEofSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }
@@ -66,6 +67,26 @@ public class TLOpenAiProviderStreamEofSelfTest implements TLAiAgentParamString {
                 done != null && "stop".equals(done.getStringParam(AI_P_FINISH_REASON, "")));
         check("[DONE] 路径正文完整",
                 done != null && "hi".equals(done.getStringParam(AI_P_RESPONSE, "")));
+    }
+
+    /** P1-8：data: 后无空格 / 多行 data 事件 / event: 行混排都必须正确解析。 */
+    static void testSseDataWithoutSpaceAndMultiline() throws Exception {
+        String sse = "event: message\n"
+                + "data:{\"choices\":[{\"delta\":{\"content\":\"A\"},\"finish_reason\":null}]}\n\n"
+                + "data: {\"choices\":\n"
+                + "data: [{\"delta\":{\"content\":\"B\"},\"finish_reason\":\"stop\"}]}\n\n"
+                + "data: [DONE]\n\n";
+        int port = serveOnce(sse);
+        TestProvider p = provider(port);
+        p.completionStream("tester", msg());
+        boolean got = p.doneLatch.await(3, TimeUnit.SECONDS);
+
+        check("无空格 data: 事件被解析", got);
+        TLMsg done = p.doneEvent();
+        check("多行 data 事件被拼接解析",
+                done != null && "AB".equals(done.getStringParam(AI_P_RESPONSE, "")));
+        check("多行事件保留 finish_reason",
+                done != null && "stop".equals(done.getStringParam(AI_P_FINISH_REASON, "")));
     }
 
     static TLMsg msg() {
