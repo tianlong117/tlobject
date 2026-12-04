@@ -273,6 +273,29 @@ public class TLScriptExecutionSkill extends TLBaseSkill {
      * 仅当脚本位于该 workspace 内时才把子进程 CWD 切过去，workspace 外的脚本
      * （内置技能脚本）保持原 CWD。
      */
+    /** 引号感知的参数切分：`"a b" c` → [a b, c]；未闭合引号按到结尾处理。 */
+    static List<String> splitArguments(String s) {
+        List<String> out = new ArrayList<>();
+        if (s == null) return out;
+        StringBuilder cur = new StringBuilder();
+        char quote = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (quote != 0) {
+                if (c == quote) quote = 0;
+                else cur.append(c);
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (Character.isWhitespace(c)) {
+                if (cur.length() > 0) { out.add(cur.toString()); cur.setLength(0); }
+            } else {
+                cur.append(c);
+            }
+        }
+        if (cur.length() > 0) out.add(cur.toString());
+        return out;
+    }
+
     private TLMsg executeScript(Path scriptPath, String arguments, TLMsg msg) {
         try {
             Path ws = null;
@@ -285,7 +308,7 @@ public class TLScriptExecutionSkill extends TLBaseSkill {
             cmdList.add(interpreter);
             cmdList.add(scriptPath.toString());
             if (arguments != null && !arguments.trim().isEmpty()) {
-                cmdList.addAll(Arrays.asList(arguments.trim().split("\\s+")));
+                cmdList.addAll(splitArguments(arguments.trim()));
             }
 
             ProcessBuilder pb = new ProcessBuilder(cmdList);
@@ -302,7 +325,7 @@ public class TLScriptExecutionSkill extends TLBaseSkill {
 
             Process process = pb.start();
             try {
-                StringBuilder output = new StringBuilder();
+                StringBuffer output = new StringBuffer();   // drainer/主线程共享，StringBuilder 非线程安全
 
                 // 死锁防护：后台线程持续排空 stdout，防止子进程输出超过管道缓冲(Windows 64KB)
                 // 时阻塞在 write() 上——waitFor 等不到进程退出，进程等不到管道被读。

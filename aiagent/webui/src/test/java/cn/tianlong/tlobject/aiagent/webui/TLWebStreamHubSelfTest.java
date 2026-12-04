@@ -6,6 +6,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** TLWebStreamHub 自测（runnable main，无 JUnit）。守护：单轮流式分发的缓冲/重放/快照/清理。 */
@@ -207,8 +210,63 @@ public class TLWebStreamHubSelfTest {
             e.printStackTrace();
         }
 
+        try {
+            slowAttachDoesNotBlockPublish();
+        } catch (Exception e) {
+            check("慢 attach 用例异常: " + e, false);
+        }
+
         System.out.println("[TLWebStreamHubSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
+    }
+
+    /** P2：attach 回放 1MB 时不能持 hub 锁把 agent 的 publish 一起阻塞。 */
+    static void slowAttachDoesNotBlockPublish() throws Exception {
+        AtomicInteger closed = new AtomicInteger();
+        TLWebStreamHub h = hub(false, 1024 * 1024, 5, closed);
+        h.publish(chunk("pre"));
+        BlockingChannel slow = new BlockingChannel();
+        Thread t = new Thread(() -> h.attach(slow), "slow-attach");
+        t.start();
+        check("慢 attach 已开始写首帧", slow.firstWriteStarted.await(2, TimeUnit.SECONDS));
+
+        long t0 = System.currentTimeMillis();
+        h.publish(chunk("live"));
+        long elapsed = System.currentTimeMillis() - t0;
+        check("慢 attach 期间 publish 不被阻塞（耗时 " + elapsed + "ms）", elapsed < 500);
+
+        slow.allowFirstWrite.countDown();
+        t.join(3000);
+        check("attach 线程已结束", !t.isAlive());
+        int preIdx = -1, liveIdx = -1;
+        for (int i = 0; i < slow.frames.size(); i++) {
+            String f = slow.frames.get(i);
+            if (preIdx < 0 && f.contains("pre")) preIdx = i;
+            if (f.contains("live")) liveIdx = i;
+        }
+        check("回放完补发实时帧", liveIdx >= 0);
+        check("回放帧在实时帧之前", preIdx >= 0 && liveIdx > preIdx);
+    }
+
+    /** 第一次 write 阻塞（模拟慢客户端），其余正常。 */
+    static class BlockingChannel implements TLWebChannel {
+        final List<String> frames = new CopyOnWriteArrayList<>();
+        final CountDownLatch firstWriteStarted = new CountDownLatch(1);
+        final CountDownLatch allowFirstWrite = new CountDownLatch(1);
+        final AtomicBoolean first = new AtomicBoolean(true);
+        volatile boolean open = true;
+        @Override public void write(String data) {
+            if (!open) throw new IllegalStateException("closed");
+            if (first.compareAndSet(true, false)) {
+                firstWriteStarted.countDown();
+                try { allowFirstWrite.await(2, TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
+            frames.add(data);
+        }
+        @Override public boolean isOpen() { return open; }
+        @Override public void close() { open = false; }
+        @Override public void awaitClosed() { }
     }
 
     static void check(String name, boolean ok) {

@@ -168,6 +168,18 @@ public class ScriptSkillSelfTest extends TLScriptExecutionSkill {
             check("11 根内 symlink 指向外部脚本被拒", false, e.toString());
         }
 
+        // ---- 12 引号参数不拆散：`"a b" c` 必须是两个 argv，不是一个引号碎片 ----
+        try {
+            Files.write(tempDir.resolve("args.py"),
+                    "import sys\nprint('|'.join(sys.argv[1:]))\n"
+                            .getBytes(StandardCharsets.UTF_8));
+            TLMsg r = call(s, "script_path", "args.py", "arguments", "\"a b\" c");
+            check("12 引号参数保持完整（\"a b\" c → a b|c）",
+                    isOk(r) && out(r).contains("a b|c"), out(r));
+        } catch (Throwable e) {
+            check("12 引号参数保持完整", false, e.toString());
+        }
+
         // ---- 7 非字符串 script_path（Integer；Gson 真实链路为 Double 同类）：
         //        asString 防崩回归——(String) 强转 CCE 会逃出 execute 经框架链 shutdown 整个应用 ----
         try {

@@ -136,7 +136,13 @@ public class JavaDesktopEngine {
             "screenshot, get_screen_size, get_mouse_position, move, click, double_click, "
             + "drag, scroll, type, key, paste, wait";
 
+    /** 复合动作（move→press、按键流）必须整体串行：Robot 方法本身 synchronized 不代表序列原子 */
+    private final java.util.concurrent.locks.ReentrantLock actionLock =
+            new java.util.concurrent.locks.ReentrantLock();
+
     public Map<String, Object> execute(String action, Map<String, Object> in) {
+        actionLock.lock();
+        try {
         if (action == null || action.isEmpty()) return err("action is required. Valid: " + VALID_ACTIONS);
         try {
             switch (action) {
@@ -160,6 +166,9 @@ public class JavaDesktopEngine {
             return err("interrupted");
         } catch (Exception e) {
             return err(e.getClass().getSimpleName() + ": " + e.getMessage());
+        }
+        } finally {
+            actionLock.unlock();
         }
     }
 
@@ -338,8 +347,53 @@ public class JavaDesktopEngine {
         return out;
     }
 
+    /** Shift 符号 → 基础键字符（! 需 Shift+1）。0 表示不是 Shift 符号。 */
+    static char shiftBase(char c) {
+        switch (c) {
+            case '!': return '1';
+            case '@': return '2';
+            case '#': return '3';
+            case '$': return '4';
+            case '%': return '5';
+            case '^': return '6';
+            case '&': return '7';
+            case '*': return '8';
+            case '(': return '9';
+            case ')': return '0';
+            case '_': return '-';
+            case '+': return '=';
+            case '{': return '[';
+            case '}': return ']';
+            case '|': return '\\';
+            case ':': return ';';
+            case '"': return '\'';
+            case '<': return ',';
+            case '>': return '.';
+            case '?': return '/';
+            case '~': return '`';
+            default: return 0;
+        }
+    }
+
+    /** 该字符是否有可用键位（Shift 符号按基础键判断；非 ASCII/无映射返回 false）。 */
+    static boolean hasKeyMapping(char c) {
+        if (shiftBase(c) != 0) return true;
+        return KeyEvent.getExtendedKeyCodeForChar(c) != KeyEvent.VK_UNDEFINED;
+    }
+
     /** @return false=该字符无可用键位（未输入） */
     private boolean typeChar(char c) {
+        char base = shiftBase(c);
+        if (base != 0) {
+            int baseCode = KeyEvent.getExtendedKeyCodeForChar(base);
+            if (baseCode == KeyEvent.VK_UNDEFINED) return false;
+            robot.keyPress(KeyEvent.VK_SHIFT);
+            robot.keyPress(baseCode);
+            try { Thread.sleep(10); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            robot.keyRelease(baseCode);
+            robot.keyRelease(KeyEvent.VK_SHIFT);
+            return true;
+        }
         boolean upper = Character.isUpperCase(c);
         int code = KeyEvent.getExtendedKeyCodeForChar(c);
         if (code == KeyEvent.VK_UNDEFINED) return false;

@@ -48,6 +48,17 @@ public class TLOpenAiProvider extends TLLlmProvider {
         return "/v1/chat/completions";
     }
 
+    /** 流式请求是否申请 usage 统计（stream_options.include_usage）；严格网关可配 false */
+    private boolean streamIncludeUsage = true;
+
+    @Override
+    protected void setModuleParams() {
+        super.setModuleParams();
+        if (params != null && params.get("streamIncludeUsage") != null)
+            streamIncludeUsage = Boolean.parseBoolean(
+                    String.valueOf(params.get("streamIncludeUsage")).trim());
+    }
+
     // ======================== 请求体构建 ========================
 
     @Override
@@ -156,6 +167,12 @@ public class TLOpenAiProvider extends TLLlmProvider {
         }
         body.addProperty("max_tokens", getEffectiveMaxTokens(msg));
         body.addProperty("stream", stream);
+        // 流式 usage：不申请时服务端不回 usage，token/缓存统计恒为 0
+        if (stream && streamIncludeUsage) {
+            JsonObject so = new JsonObject();
+            so.addProperty("include_usage", true);
+            body.add("stream_options", so);
+        }
 
         // optional top_p
         if (msg.containsParam(AI_P_TOPP)) {
@@ -459,8 +476,8 @@ public class TLOpenAiProvider extends TLLlmProvider {
         if (cacheHit > 0 || cacheMiss > 0) {
             String sid = msg.getStringParam(AI_P_SESSIONID, "default");
             long[] totals = accumulateCacheStats(sid, 0, cacheHit, cacheMiss);
-            parsedResult.setParam(AI_P_CACHEHITTOKENS_TOTAL, (int) totals[1]);
-            parsedResult.setParam(AI_P_CACHEMISSTOKENS_TOTAL, (int) totals[2]);
+            parsedResult.setParam(AI_P_CACHEHITTOKENS_TOTAL, clampInt(totals[1]));
+            parsedResult.setParam(AI_P_CACHEMISSTOKENS_TOTAL, clampInt(totals[2]));
             logCacheEvent(sid, 0, cacheHit, cacheMiss, getEffectiveModel(msg));
         }
 
@@ -583,6 +600,9 @@ public class TLOpenAiProvider extends TLLlmProvider {
         private String finishReason = null;
         /** done 只能发一次：{@code [DONE]} 分支与 EOF 收尾共用 */
         private boolean doneSent = false;
+        /** 流式 usage（stream_options.include_usage；末块 choices 为空时携带） */
+        private long usagePrompt = 0, usageCompletion = 0, usageTotal = 0;
+        private long usageCacheHit = 0, usageCacheMiss = 0, usageCacheCreation = 0;
 
         public StreamCallback(String resultFor, String resultAction, String sessionId, TLMsg originalMsg) {
             this.resultFor = resultFor;
@@ -607,6 +627,22 @@ public class TLOpenAiProvider extends TLLlmProvider {
             }
             try {
                 JsonObject chunk = JsonParser.parseString(data).getAsJsonObject();
+                // usage 块（choices 通常为空数组）：OpenAI/DeepSeek 流式末块
+                if (chunk.has("usage") && !chunk.get("usage").isJsonNull()) {
+                    JsonObject u = chunk.getAsJsonObject("usage");
+                    if (u.has("prompt_tokens") && !u.get("prompt_tokens").isJsonNull())
+                        usagePrompt = u.get("prompt_tokens").getAsLong();
+                    if (u.has("completion_tokens") && !u.get("completion_tokens").isJsonNull())
+                        usageCompletion = u.get("completion_tokens").getAsLong();
+                    if (u.has("total_tokens") && !u.get("total_tokens").isJsonNull())
+                        usageTotal = u.get("total_tokens").getAsLong();
+                    if (u.has("prompt_cache_hit_tokens") && !u.get("prompt_cache_hit_tokens").isJsonNull())
+                        usageCacheHit = u.get("prompt_cache_hit_tokens").getAsLong();
+                    if (u.has("prompt_cache_miss_tokens") && !u.get("prompt_cache_miss_tokens").isJsonNull())
+                        usageCacheMiss = u.get("prompt_cache_miss_tokens").getAsLong();
+                    if (u.has("cache_creation_input_tokens") && !u.get("cache_creation_input_tokens").isJsonNull())
+                        usageCacheCreation = u.get("cache_creation_input_tokens").getAsLong();
+                }
                 JsonArray choices = chunk.getAsJsonArray("choices");
                 if (choices != null && choices.size() > 0) {
                     JsonObject choice = choices.get(0).getAsJsonObject();
@@ -708,13 +744,19 @@ public class TLOpenAiProvider extends TLLlmProvider {
                     }
                 }
             }
+            // 过滤 index 跳跃产生的空占位（functionName=null）：否则模型会收到假 tool call
+            List<TLToolCall> validToolCalls = new ArrayList<>();
+            for (TLToolCall tc : accumulatedToolCalls) {
+                if (tc != null && tc.getFunctionName() != null && !tc.getFunctionName().isEmpty())
+                    validToolCalls.add(tc);
+            }
             // 发送完成信号
             String finalContent = contentBuilder.toString();
             // 兜底：空正文时把 reasoning 提升为正文——与非流式同一判定
             //（工具回合/截断回合不提升，防思考冒充成果；见 shouldPromoteReasoning）
             boolean contentFromReasoning = false;
             if (shouldPromoteReasoning(finalContent, reasoningBuilder.toString(),
-                    !accumulatedToolCalls.isEmpty(), finishReason)) {
+                    !validToolCalls.isEmpty(), finishReason)) {
                 finalContent = reasoningBuilder.toString();
                 reasoningBuilder.setLength(0); // 已提升，doneMsg 不再重复携带
                 contentFromReasoning = true;
@@ -728,10 +770,17 @@ public class TLOpenAiProvider extends TLLlmProvider {
             if (reasoningBuilder.length() > 0) {
                 doneMsg.setParam(AI_P_REASONING, reasoningBuilder.toString());
             }
-            if (!accumulatedToolCalls.isEmpty()) {
-                doneMsg.setParam(AI_P_TOOLCALLS, accumulatedToolCalls);
+            if (!validToolCalls.isEmpty()) {
+                doneMsg.setParam(AI_P_TOOLCALLS, validToolCalls);
                 doneMsg.setParam("hasToolCalls", true);
             }
+            // 流式 usage（include_usage）：token/缓存统计回填
+            if (usagePrompt > 0) doneMsg.setParam(AI_P_PROMPTTOKENS, usagePrompt);
+            if (usageCompletion > 0) doneMsg.setParam(AI_P_COMPLETIONTOKENS, usageCompletion);
+            if (usageTotal > 0) doneMsg.setParam(AI_P_TOTALTOKENS, usageTotal);
+            if (usageCacheHit > 0) doneMsg.setParam(AI_P_CACHEHITTOKENS, usageCacheHit);
+            if (usageCacheMiss > 0) doneMsg.setParam(AI_P_CACHEMISSTOKENS, usageCacheMiss);
+            if (usageCacheCreation > 0) doneMsg.setParam(AI_P_CACHECREATIONTOKENS, usageCacheCreation);
             putMsg(resultFor, doneMsg);
         }
 
@@ -754,7 +803,8 @@ public class TLOpenAiProvider extends TLLlmProvider {
 
             try (Response resp = response;
                  BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(response.body().byteStream()))) {
+                    new InputStreamReader(response.body().byteStream(),
+                            java.nio.charset.StandardCharsets.UTF_8))) {
                 // 按 SSE 规范解析：空行为事件边界；data: 后可无空格；多行 data 用 \n 连接
                 StringBuilder dataBuf = new StringBuilder();
                 String line;

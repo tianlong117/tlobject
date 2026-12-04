@@ -128,6 +128,13 @@ public final class TLCaptcha {
      */
     public static Check verify(HttpSession session, String input, boolean consume, long now) {
         if (session == null) return new Check("captcha_expired", "验证码已过期，请刷新");
+        // 读—校—清必须原子：并发请求可在 clear 前都通过同一码
+        synchronized (session) {
+            return verifyLocked(session, input, consume, now);
+        }
+    }
+
+    private static Check verifyLocked(HttpSession session, String input, boolean consume, long now) {
         Object codeAttr = session.getAttribute(SES_CODE);
         Object expireAttr = session.getAttribute(SES_EXPIRE);
         long expireAt = expireAttr instanceof Number ? ((Number) expireAttr).longValue() : 0L;
@@ -149,18 +156,27 @@ public final class TLCaptcha {
         return null;
     }
 
-    /** 注册成功后写 60s 一次性自动登录通行证（注册时验证码已消费）。 */
-    public static void markLoginPass(HttpSession session, long now) {
-        if (session != null) session.setAttribute(SES_LOGIN_PASS, now + LOGIN_PASS_MS);
+    /** 注册成功后写 60s 一次性自动登录通行证（注册时验证码已消费），绑定注册用户。 */
+    public static void markLoginPass(HttpSession session, String userId, long now) {
+        if (session == null) return;
+        session.setAttribute(SES_LOGIN_PASS,
+                (userId == null ? "" : userId) + "\0" + (now + LOGIN_PASS_MS));
     }
 
-    /** 取出一次性通行证：有效则消费并返回 true（无效/过期也删除）。 */
-    public static boolean takeLoginPass(HttpSession session, long now) {
+    /** 取出一次性通行证：有效、未过期且 userId 匹配才消费并返回 true（取即删除）。 */
+    public static boolean takeLoginPass(HttpSession session, String userId, long now) {
         if (session == null) return false;
         Object value = session.getAttribute(SES_LOGIN_PASS);
         session.removeAttribute(SES_LOGIN_PASS);
-        long until = value instanceof Number ? ((Number) value).longValue() : 0L;
-        return until > now;
+        if (!(value instanceof String)) return false;
+        String s = (String) value;
+        int idx = s.lastIndexOf('\0');
+        if (idx < 0) return false;
+        String passUser = s.substring(0, idx);
+        long until;
+        try { until = Long.parseLong(s.substring(idx + 1)); }
+        catch (NumberFormatException e) { return false; }
+        return until > now && passUser.equals(userId == null ? "" : userId);
     }
 
     private static void clear(HttpSession session) {

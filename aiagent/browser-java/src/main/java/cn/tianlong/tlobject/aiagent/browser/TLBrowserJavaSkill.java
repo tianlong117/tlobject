@@ -295,6 +295,9 @@ public class TLBrowserJavaSkill extends TLBaseSkill {
             if (msg.containsParam("selector")) input.put("selector", msg.getStringParam("selector", ""));
             if (msg.containsParam("text")) input.put("text", msg.getStringParam("text", ""));
             if (msg.containsParam("what")) input.put("what", msg.getStringParam("what", ""));
+            // scroll 的 direction/amount 是 SKILLINPUT 之外的平铺参数，漏搬会让 scroll 永远用默认值
+            if (msg.containsParam("direction")) input.put("direction", msg.getStringParam("direction", ""));
+            if (msg.containsParam("amount")) input.put("amount", msg.getParam("amount"));
         }
 
         String action = input.get("action") != null ? String.valueOf(input.get("action")) : "";

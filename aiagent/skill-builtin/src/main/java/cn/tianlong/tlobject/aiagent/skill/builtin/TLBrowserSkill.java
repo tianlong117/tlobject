@@ -545,7 +545,15 @@ public class TLBrowserSkill extends TLBaseSkill {
                 .build();
 
         try (Response resp = httpClient.newCall(req).execute()) {
-            String respBody = resp.body() != null ? resp.body().string() : "";
+            // 响应体封顶：截图 base64/整页提取可达数十 MB，全量 string() 峰值内存不封顶；
+            // 超限整包拒绝（解析半截 JSON 会得到误导性错误）
+            String respBody = readBodyCapped(resp, MAX_RESPONSE_BYTES);
+            if (respBody == null) {
+                return createMsg().setParam(RESULT, false)
+                        .setParam(AI_P_SKILLOUTPUT, "Browser response too large (>"
+                                + (MAX_RESPONSE_BYTES / 1024 / 1024)
+                                + "MB) — 缩小截图范围或减少 extract 文本量");
+            }
             if (resp.code() != 200 || respBody.isEmpty()) {
                 return createMsg().setParam(RESULT, false)
                         .setParam(AI_P_SKILLOUTPUT, "Browser action failed (HTTP " + resp.code() + "): " + respBody);
@@ -620,4 +628,24 @@ public class TLBrowserSkill extends TLBaseSkill {
         }
         return out;
     }
+    private static final long MAX_RESPONSE_BYTES = 32L * 1024 * 1024;
+
+    /** 读响应体并封顶；超过上限返回 null（整包拒绝，不返回截断 JSON）。 */
+    private static String readBodyCapped(Response resp, long maxBytes) throws IOException {
+        if (resp.body() == null) return "";
+        try (java.io.InputStream in = resp.body().byteStream()) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            long total = 0;
+            int n;
+            while (total < maxBytes
+                    && (n = in.read(buf, 0, (int) Math.min(buf.length, maxBytes - total))) > 0) {
+                out.write(buf, 0, n);
+                total += n;
+            }
+            if (in.read() != -1) return null;
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
 }

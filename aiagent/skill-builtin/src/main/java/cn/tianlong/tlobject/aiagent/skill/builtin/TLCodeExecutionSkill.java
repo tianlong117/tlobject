@@ -276,41 +276,77 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
      * 池化/单例必须自己加锁（eval 会改引擎内部状态）。此处选择"慢但正确"，
      * 不要为了性能改成 shared 单例。</p>
      */
+    /** JS 执行超时：同步 engine.eval 的 while(true) 会永久占线程（Future + 中断兜底） */
+    private static final long JS_TIMEOUT_SECONDS = 30L;
+
+    /**
+     * 在独立 daemon 线程执行，超时取消并返回 TimeoutException。
+     * JSR-223 引擎可能不响应 interrupt，但调用方不再被永久阻塞（线程为 daemon）。
+     */
+    static String evalWithTimeout(java.util.concurrent.Callable<String> task, long timeoutSeconds)
+            throws Exception {
+        java.util.concurrent.ExecutorService ex =
+                java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "js-eval");
+                    t.setDaemon(true);
+                    return t;
+                });
+        java.util.concurrent.Future<String> f = ex.submit(task);
+        try {
+            return f.get(timeoutSeconds, TimeUnit.SECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            f.cancel(true);
+            throw e;
+        } finally {
+            ex.shutdownNow();
+        }
+    }
+
     private TLMsg executeJavaScript(String code) {
         try {
-            ScriptEngineManager manager = new ScriptEngineManager();
-            ScriptEngine engine = manager.getEngineByName("JavaScript");
+            String output = evalWithTimeout(() -> {
+                ScriptEngineManager manager = new ScriptEngineManager();
+                ScriptEngine engine = manager.getEngineByName("JavaScript");
+                if (engine == null) {
+                    // 尝试GraalJS
+                    engine = manager.getEngineByName("graal.js");
+                }
+                if (engine == null) return null;
 
-            if (engine == null) {
-                // 尝试GraalJS
-                engine = manager.getEngineByName("graal.js");
-            }
-            if (engine == null) {
+                // 捕获stdout
+                StringWriter outputWriter = new StringWriter();
+                engine.getContext().setWriter(outputWriter);
+                engine.getContext().setErrorWriter(outputWriter);
+
+                Object evalResult = engine.eval(code);
+                String stdout = outputWriter.toString();
+
+                StringBuilder result = new StringBuilder();
+                if (!stdout.isEmpty()) {
+                    result.append(stdout).append("\n");
+                }
+                if (evalResult != null) {
+                    result.append("=> ").append(evalResult.toString());
+                }
+                if (result.length() == 0) {
+                    result.append("(no output)");
+                }
+                return result.toString();
+            }, JS_TIMEOUT_SECONDS);
+
+            if (output == null) {
                 return createMsg().setParam(RESULT, false)
                         .setParam(AI_P_SKILLOUTPUT, "JavaScript engine not available. Install GraalVM or Nashorn.");
             }
-
-            // 捕获stdout
-            StringWriter outputWriter = new StringWriter();
-            engine.getContext().setWriter(outputWriter);
-            engine.getContext().setErrorWriter(outputWriter);
-
-            Object evalResult = engine.eval(code);
-            String output = outputWriter.toString();
-
-            StringBuilder result = new StringBuilder();
-            if (!output.isEmpty()) {
-                result.append(output).append("\n");
-            }
-            if (evalResult != null) {
-                result.append("=> ").append(evalResult.toString());
-            }
-            if (result.length() == 0) {
-                result.append("(no output)");
-            }
-
-            return createMsg().setParam(RESULT, true)
-                    .setParam(AI_P_SKILLOUTPUT, result.toString());
+            return createMsg().setParam(RESULT, true).setParam(AI_P_SKILLOUTPUT, output);
+        } catch (java.util.concurrent.TimeoutException e) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam(AI_P_SKILLOUTPUT, "JavaScript execution timeout ("
+                            + JS_TIMEOUT_SECONDS + "s)");
+        } catch (java.util.concurrent.ExecutionException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            return createMsg().setParam(RESULT, false)
+                    .setParam(AI_P_SKILLOUTPUT, "JavaScript error: " + cause.getMessage());
         } catch (Exception e) {
             return createMsg().setParam(RESULT, false)
                     .setParam(AI_P_SKILLOUTPUT, "JavaScript error: " + e.getMessage());

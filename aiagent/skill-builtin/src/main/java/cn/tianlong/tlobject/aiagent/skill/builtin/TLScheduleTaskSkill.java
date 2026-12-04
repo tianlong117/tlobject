@@ -745,6 +745,11 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
             putLog("定时任务 [" + taskId + "] 记录不存在（跳过）", LogLevel.WARN);
             return null;
         }
+        // 停用后已入队的触发/重启前遗留的定时消息：回调入口再校验一次
+        if (!rec.enabled) {
+            putLog("定时任务 [" + taskId + "] 已停用（跳过本次触发）", LogLevel.DEBUG);
+            return null;
+        }
         executeAsync(rec);
         return null;
     }
@@ -755,6 +760,11 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
      */
     protected TLMsg runScheduledMessage(Object fromWho, TLMsg msg) {
         String taskId = msg.getStringParam("taskId", "?");
+        TaskRecord rec = loadRecords().get(taskId);
+        if (rec != null && !rec.enabled) {
+            putLog("定时任务 [" + taskId + "] 已停用（跳过本次触发）", LogLevel.DEBUG);
+            return null;
+        }
         String destModule = msg.getStringParam("destModule", "");
         String destAction = msg.getStringParam("destAction", "");
         if (destModule.isEmpty() || destAction.isEmpty()) {

@@ -137,12 +137,13 @@ public class TLShortTermMemoryModule extends TLBaseMemory {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, "global");
         String tag = msg.getStringParam(AI_P_MEMORYTAG, null);
         int topK = msg.getIntParam(AI_P_TOPK, 5);
+        String scopedPrefix = buildScopedKey(sessionId + ":");
 
         List<TLMemoryEntry> results = store.values().stream()
                 .filter(e -> !e.isExpired())
                 .filter(e -> {
                     // session过滤
-                    if (!"global".equals(sessionId) && !e.getKey().startsWith(sessionId + ":")) {
+                    if (!"global".equals(sessionId) && !e.getKey().startsWith(scopedPrefix)) {
                         return false;
                     }
                     // tag过滤
@@ -188,8 +189,9 @@ public class TLShortTermMemoryModule extends TLBaseMemory {
             return createMsg().setParam(RESULT, true).setParam("cleared", size);
         } else {
             // 仅清除指定session的记忆
+            String scopedPrefix = buildScopedKey(sessionId + ":");
             List<String> toRemove = store.keySet().stream()
-                    .filter(k -> k.startsWith(sessionId + ":"))
+                    .filter(k -> k.startsWith(scopedPrefix))
                     .collect(Collectors.toList());
             toRemove.forEach(store::remove);
             putLog("Memory cleared for session: " + sessionId + " (" + toRemove.size() + " entries)", LogLevel.DEBUG);

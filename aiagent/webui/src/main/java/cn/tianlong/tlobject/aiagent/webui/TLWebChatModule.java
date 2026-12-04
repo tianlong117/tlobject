@@ -976,9 +976,14 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
     private TLCaptcha.Check checkLoginCaptcha(TLMsg msg) {
         if (!captchaEnabled()) return null;
         HttpServletRequest req = getRequest();
-        if (req == null) return null;
+        if (req == null) {
+            // 开关开启但拿不到请求：fail-closed，不能静默跳过验证码
+            return new TLCaptcha.Check("captcha_expired", "验证码不可用，请刷新页面");
+        }
         long now = System.currentTimeMillis();
-        if (TLCaptcha.takeLoginPass(req.getSession(false), now)) return null;
+        // 通行证绑定注册用户：不能拿 A 注册后的通行证登录 B
+        String userId = msg.getStringParam("userId", "");
+        if (TLCaptcha.takeLoginPass(req.getSession(false), userId, now)) return null;
         return TLCaptcha.verify(req.getSession(false),
                 msg.getStringParam("captcha", ""), true, now);
     }
@@ -1052,7 +1057,11 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         HttpServletRequest req = getRequest();
         long now = System.currentTimeMillis();
         boolean captchaOn = captchaEnabled();
-        if (captchaOn && req != null) {
+        if (captchaOn) {
+            if (req == null) {
+                return captchaFail(new TLCaptcha.Check("captcha_expired",
+                        "验证码不可用，请刷新页面"));
+            }
             TLCaptcha.Check captcha = TLCaptcha.verify(req.getSession(false),
                     msg.getStringParam("captcha", ""), true, now);
             if (captcha != null) return captchaFail(captcha);
@@ -1066,8 +1075,12 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         Map<String, Object> out = authResult(r, true);
         if (Boolean.TRUE.equals(out.get("success"))) {
             // 注册成功即消费了验证码：给紧随其后的自动登录一次性通行证（60s）
-            if (captchaOn && req != null)
-                TLCaptcha.markLoginPass(req.getSession(true), now);
+            if (captchaOn && req != null) {
+                String registered = out.get("userId") != null
+                        ? String.valueOf(out.get("userId"))
+                        : msg.getStringParam("userId", "");
+                TLCaptcha.markLoginPass(req.getSession(true), registered, now);
+            }
             return outJson(out, null);
         }
         return outJson(out, clientStatus(r, 400));

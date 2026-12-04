@@ -420,8 +420,8 @@ public class TLClaudeProvider extends TLLlmProvider {
         if (cacheCreated > 0 || cacheHit > 0) {
             String sid = msg.getStringParam(AI_P_SESSIONID, "default");
             long[] totals = accumulateCacheStats(sid, cacheCreated, cacheHit, 0);
-            parsedResult.setParam(AI_P_CACHECREATIONTOKENS_TOTAL, (int) totals[0]);
-            parsedResult.setParam(AI_P_CACHEHITTOKENS_TOTAL, (int) totals[1]);
+            parsedResult.setParam(AI_P_CACHECREATIONTOKENS_TOTAL, clampInt(totals[0]));
+            parsedResult.setParam(AI_P_CACHEHITTOKENS_TOTAL, clampInt(totals[1]));
             logCacheEvent(sid, cacheCreated, cacheHit, 0, getEffectiveModel(msg));
         }
 
@@ -561,8 +561,8 @@ public class TLClaudeProvider extends TLLlmProvider {
                 doneMsg.setParam(AI_P_CACHEHITTOKENS, (int) cacheHitTokens);
                 long[] totals = accumulateCacheStats(sessionId,
                         cacheCreationTokens, cacheHitTokens, 0);
-                doneMsg.setParam(AI_P_CACHECREATIONTOKENS_TOTAL, (int) totals[0]);
-                doneMsg.setParam(AI_P_CACHEHITTOKENS_TOTAL, (int) totals[1]);
+                doneMsg.setParam(AI_P_CACHECREATIONTOKENS_TOTAL, clampInt(totals[0]));
+                doneMsg.setParam(AI_P_CACHEHITTOKENS_TOTAL, clampInt(totals[1]));
                 logCacheEvent(sessionId, cacheCreationTokens, cacheHitTokens,
                         0, originalMsg.getStringParam(AI_P_MODEL, defaultModel));
             }
@@ -588,7 +588,8 @@ public class TLClaudeProvider extends TLLlmProvider {
 
             try (Response resp = response;
                  BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(response.body().byteStream()))) {
+                    new InputStreamReader(response.body().byteStream(),
+                            java.nio.charset.StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
                     if (line.isEmpty()) continue;

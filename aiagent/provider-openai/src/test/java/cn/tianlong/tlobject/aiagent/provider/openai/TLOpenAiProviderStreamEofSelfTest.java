@@ -2,6 +2,7 @@ package cn.tianlong.tlobject.aiagent.provider.openai;
 
 import cn.tianlong.tlobject.aiagent.TLAiAgentParamString;
 import cn.tianlong.tlobject.aiagent.TLConversationHistory;
+import cn.tianlong.tlobject.aiagent.TLToolCall;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.modules.LogLevel;
 
@@ -32,6 +33,8 @@ public class TLOpenAiProviderStreamEofSelfTest implements TLAiAgentParamString {
         testEofWithoutDoneSendsDone();
         testDoneSendsExactlyOnce();
         testSseDataWithoutSpaceAndMultiline();
+        testStreamUsage();
+        testToolCallIndexJumpPlaceholder();
         System.out.println("[TLOpenAiProviderStreamEofSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }
@@ -87,6 +90,44 @@ public class TLOpenAiProviderStreamEofSelfTest implements TLAiAgentParamString {
                 done != null && "AB".equals(done.getStringParam(AI_P_RESPONSE, "")));
         check("多行事件保留 finish_reason",
                 done != null && "stop".equals(done.getStringParam(AI_P_FINISH_REASON, "")));
+    }
+
+    /** P2：include_usage 的流式 usage 块要回填 token/缓存统计。 */
+    static void testStreamUsage() throws Exception {
+        String sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n"
+                + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,"
+                + "\"total_tokens\":18,\"prompt_cache_hit_tokens\":3}}\n\n"
+                + "data: [DONE]\n\n";
+        TestProvider p = provider(serveOnce(sse));
+        p.completionStream("tester", msg());
+        p.doneLatch.await(3, TimeUnit.SECONDS);
+        TLMsg done = p.doneEvent();
+        check("流式 usage promptTokens", done != null
+                && done.getIntParam(AI_P_PROMPTTOKENS, -1) == 11);
+        check("流式 usage completionTokens", done != null
+                && done.getIntParam(AI_P_COMPLETIONTOKENS, -1) == 7);
+        check("流式 usage totalTokens", done != null
+                && done.getIntParam(AI_P_TOTALTOKENS, -1) == 18);
+        check("流式 usage cacheHitTokens", done != null
+                && done.getIntParam(AI_P_CACHEHITTOKENS, -1) == 3);
+    }
+
+    /** P2：tool_calls index 跳跃产生的空占位不得作为假工具调用下发。 */
+    @SuppressWarnings("unchecked")
+    static void testToolCallIndexJumpPlaceholder() throws Exception {
+        String sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,"
+                + "\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"todo\","
+                + "\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                + "data: [DONE]\n\n";
+        TestProvider p = provider(serveOnce(sse));
+        p.completionStream("tester", msg());
+        p.doneLatch.await(3, TimeUnit.SECONDS);
+        TLMsg done = p.doneEvent();
+        List<?> calls = done != null ? (List<?>) done.getParam(AI_P_TOOLCALLS) : null;
+        check("index 跳跃只保留真实 tool call", calls != null && calls.size() == 1);
+        check("保留的 tool call 名称正确",
+                calls != null && calls.size() == 1
+                        && "todo".equals(((TLToolCall) calls.get(0)).getFunctionName()));
     }
 
     static TLMsg msg() {

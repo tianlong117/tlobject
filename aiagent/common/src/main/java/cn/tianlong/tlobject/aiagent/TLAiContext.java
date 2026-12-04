@@ -398,16 +398,25 @@ public class TLAiContext extends TLBaseModule implements TLAiAgentParamString {
             h.setContent(m.appendTail(sb).toString());
             return true;
         }
-        // 整条消息即一段裸 base64（无引号包裹）
+        // 整条消息即一段裸 base64（无引号包裹）。旧启发式只看字母数字占比>95%，
+        // 长哈希/长 token/连续数字会被整条替换成占位符；改为严格 base64 形态：
+        // 长度 4 的倍数、字符集 [A-Za-z0-9+/]、结尾至多两个 =；纯字母数字文本还须含 +/=
+        // 或带 data:image 前缀，避免误伤。
         String trimmed = c.trim();
         if (trimmed.length() <= MIN_B64_CHARS) return false;
-        int b64 = 0;
-        for (int i = 0; i < trimmed.length(); i++) {
-            char ch = trimmed.charAt(i);
-            if (Character.isLetterOrDigit(ch) || ch == '/' || ch == '+' || ch == '=') b64++;
+        boolean dataImage = trimmed.startsWith("data:image");
+        String compact = trimmed.replaceAll("\\s", "");
+        String payload = compact;
+        if (dataImage) {
+            int comma = compact.indexOf(',');
+            if (comma < 0) return false;
+            payload = compact.substring(comma + 1);
         }
-        // long 比较：超大 tool 输出（>22M 字符）时 length*95 会 int 溢出，导致误判
-        if ((long) b64 * 100 > (long) trimmed.length() * 95) {
+        boolean looksBase64 = payload.length() % 4 == 0
+                && payload.matches("[A-Za-z0-9+/]+={0,2}")
+                && (dataImage || payload.indexOf('+') >= 0
+                        || payload.indexOf('/') >= 0 || payload.indexOf('=') >= 0);
+        if (looksBase64) {
             h.setContent("[截图/图片 base64 已省略，原 " + trimmed.length()
                     + " 字符；如需查看请要求重新截图]");
             return true;

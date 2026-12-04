@@ -26,7 +26,8 @@ public final class WordTextExtractor {
                 XWPFParagraph p = (XWPFParagraph) el;
                 int cur = pIdx++;
                 if (cur < from) continue;
-                if (to >= 0 && cur > to) break;
+                // 不能用 break：后面的表格不受段落区间约束，break 会把区间后的表格整块漏掉
+                if (to >= 0 && cur > to) continue;
                 sb.append('[').append(cur).append("] [")
                   .append(styleOf(p)).append("] ").append(p.getText()).append('\n');
             } else if (el instanceof XWPFTable) {

@@ -265,6 +265,11 @@ public class TLSkillInstallerSkill extends TLBaseSkill {
             Files.write(skillMdPath, skillMdContent.getBytes(StandardCharsets.UTF_8));
             putLog("生成 SKILL.md: " + safeAbs(skillMdPath), LogLevel.DEBUG);
         } catch (IOException e) {
+            // 回滚本次安装：否则残留 skills/<name> 目录会让第 7 步永久拒绝重装
+            try { Files.deleteIfExists(skillMdPath); } catch (IOException ignored) { }
+            try { Files.deleteIfExists(destScript); } catch (IOException ignored) { }
+            try { Files.deleteIfExists(scriptsDir); } catch (IOException ignored) { }
+            try { Files.deleteIfExists(skillsDir); } catch (IOException ignored) { }
             return fail("生成 SKILL.md 失败: " + e.getMessage());
         }
 

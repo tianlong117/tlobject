@@ -398,6 +398,11 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
      * 非流式 completion 请求：统一用 sessionId 打 tag，保证 {@link #cancel} 能按会话
      * 取消在途的非流式调用（此前传 null → cancel 按 tag 永远匹配不到）。
      */
+    /** 累计 token 转 int 参数时钳到非负上限（2^31 溢出会变负数展示）。 */
+    protected static int clampInt(long v) {
+        return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, v));
+    }
+
     protected Request buildCompletionRequest(String jsonBody, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, null);
         return buildHttpRequest(getCompletionsPath(), jsonBody, null, sessionId);

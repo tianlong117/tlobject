@@ -38,6 +38,10 @@ class TLWebStreamHub {
     private final Object lock = new Object();
     private final ArrayDeque<String> frames = new ArrayDeque<>();
     private final List<TLWebChannel> attaches = new CopyOnWriteArrayList<>();
+    /** attach 回放进行中的通道：publish 先入 backlog，回放完再按序补发（不持锁写 replay） */
+    private final java.util.Set<TLWebChannel> replaying =
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    private final Map<TLWebChannel, List<String>> replayBacklog = new java.util.IdentityHashMap<>();
     private final StringBuilder currentBody = new StringBuilder();
 
     private TLWebChannel primary;
@@ -95,7 +99,14 @@ class TLWebStreamHub {
                 buffer(json);
             }
             write(primary, json, false);
-            for (TLWebChannel ch : attaches) write(ch, json, true);
+            for (TLWebChannel ch : attaches) {
+                if (replaying.contains(ch)) {
+                    List<String> q = replayBacklog.computeIfAbsent(ch, k -> new ArrayList<>());
+                    if (q.size() < 5000) q.add(json);
+                    continue;
+                }
+                write(ch, json, true);
+            }
             if (done) {
                 toClose = new ArrayList<>();
                 if (primary != null) toClose.add(primary);
@@ -119,8 +130,10 @@ class TLWebStreamHub {
         }
     }
 
-    /** 只读接入；返回 null=成功，否则错误码（attach_limit / attach_write_failed / no_running_round） */
+    /** 只读接入；返回 null=成功，否则错误码（attach_limit / attach_write_failed / no_running_round）
+     *  回放数据在锁内快照、锁外写出；期间 publish 的实时帧进 backlog，回放完按序补发。 */
     String attach(TLWebChannel channel) {
+        List<String> replay = new ArrayList<>();
         synchronized (lock) {
             if (closed) return "no_running_round";
             if (attaches.size() >= maxClients) return "attach_limit";
@@ -133,26 +146,60 @@ class TLWebStreamHub {
                 first.put("userMessage", userMessage);
                 if (!attachments.isEmpty()) first.put("attachments", attachments);
             }
-            try {
-                channel.write(GSON.toJson(first));
-                if (MODE_REPLAY.equals(mode)) {
-                    for (String f : frames) channel.write(f);
-                } else if (currentBody.length() > 0) {
-                    Map<String, Object> snap = new LinkedHashMap<>();
-                    snap.put("replace", currentBody.toString());
-                    channel.write(GSON.toJson(snap));
-                }
-            } catch (Exception e) {
-                closeQuietly(List.of(channel));
-                return "attach_write_failed";
+            replay.add(GSON.toJson(first));
+            if (MODE_REPLAY.equals(mode)) {
+                replay.addAll(frames);
+            } else if (currentBody.length() > 0) {
+                Map<String, Object> snap = new LinkedHashMap<>();
+                snap.put("replace", currentBody.toString());
+                replay.add(GSON.toJson(snap));
             }
             attaches.add(channel);
+            replaying.add(channel);   // 回放期间 publish 只入 backlog
+        }
+        try {
+            for (String f : replay) channel.write(f);
+            // 排空回放期间积压的实时帧；仍标记 replaying，publish 继续入队，避免交错
+            while (true) {
+                List<String> queued;
+                boolean isClosed;
+                synchronized (lock) {
+                    queued = replayBacklog.remove(channel);
+                    isClosed = closed;
+                    if (queued == null || queued.isEmpty()) {
+                        replaying.remove(channel);
+                        break;
+                    }
+                }
+                if (isClosed) break;
+                for (String f : queued) channel.write(f);
+            }
+            synchronized (lock) {
+                if (closed) {
+                    attaches.remove(channel);
+                    replaying.remove(channel);
+                    replayBacklog.remove(channel);
+                    return "no_running_round";
+                }
+            }
             return null;
+        } catch (Exception e) {
+            synchronized (lock) {
+                attaches.remove(channel);
+                replaying.remove(channel);
+                replayBacklog.remove(channel);
+            }
+            closeQuietly(List.of(channel));
+            return "attach_write_failed";
         }
     }
 
     void detach(TLWebChannel channel) {
-        attaches.remove(channel);
+        synchronized (lock) {
+            attaches.remove(channel);
+            replaying.remove(channel);
+            replayBacklog.remove(channel);
+        }
     }
 
     /** 停止/关闭：写 stopped 收尾帧（能写则写）→ 关闭全部通道 → 回调摘除 */
@@ -177,6 +224,8 @@ class TLWebStreamHub {
             }
             primary = null;
             attaches.clear();
+            replaying.clear();
+            replayBacklog.clear();
             frames.clear();
         }
         closeQuietly(toClose);

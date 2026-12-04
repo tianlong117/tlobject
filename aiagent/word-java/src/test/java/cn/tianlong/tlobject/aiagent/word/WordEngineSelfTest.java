@@ -93,6 +93,14 @@ public class WordEngineSelfTest {
         check("read: from/to 切片只取第二段",
                 WordTextExtractor.read(d1, 1, 1).contains("[1] ")
                         && !WordTextExtractor.read(d1, 1, 1).contains("项目报告"));
+        // 区间之后的表格仍要带上（旧实现 break 会把末尾表格整块漏掉）
+        org.apache.poi.xwpf.usermodel.XWPFDocument dTail = newDoc();
+        addPara(dTail, "第一段", null);
+        addPara(dTail, "第二段", null);
+        org.apache.poi.xwpf.usermodel.XWPFTable tTail = dTail.createTable(1, 1);
+        tTail.getRow(0).getCell(0).setText("尾部表格");
+        String tail = WordTextExtractor.read(dTail, 0, 0);
+        check("read: 区间后的表格仍带上", tail.contains("尾部表格") && !tail.contains("第二段"));
 
         String ol = WordTextExtractor.outline(d1);
         check("outline: 只出标题", ol.contains("[0] 项目报告") && !ol.contains("本报告统计"));
@@ -736,8 +744,10 @@ public class WordEngineSelfTest {
                     lr1.getCTP().getPPr() != null && lr1.getCTP().getPPr().getInd() != null
                             && lr1.getCTP().getPPr().getInd().getFirstLineChars().intValue() == 200
                             && "420".equals(String.valueOf(lr1.getCTP().getPPr().getInd().getFirstLine())));
+            String layText = WordTextExtractor.read(layRe, 1, 1).trim();
             check("排版: read 文本 = 「[1] [Normal] 正文一段」（缩进不进文本层）",
-                    WordTextExtractor.read(layRe, 1, 1).trim().equals("[1] [Normal] 正文一段"));
+                    layText.startsWith("[1] [Normal] 正文一段")
+                            && !layText.contains("[0]") && !layText.contains("[2]"));
         }
 
         // 落盘重载后标题仍是标题（内存断言骗不了文件）

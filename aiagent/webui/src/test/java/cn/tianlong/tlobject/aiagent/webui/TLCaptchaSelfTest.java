@@ -98,13 +98,18 @@ public class TLCaptchaSelfTest {
         long now = 1_000_000L;
         Map<String, Object> attrs = new HashMap<>();
         HttpSession s = fakeSession(attrs);
-        TLCaptcha.markLoginPass(s, now);
+        TLCaptcha.markLoginPass(s, "alice", now);
         check("13 一次性通行证有效且只消费一次",
-                TLCaptcha.takeLoginPass(s, now) && !TLCaptcha.takeLoginPass(s, now));
-        TLCaptcha.markLoginPass(s, now);
-        check("14 一次性通行证过期失效", !TLCaptcha.takeLoginPass(s, now + 61_000));
+                TLCaptcha.takeLoginPass(s, "alice", now)
+                        && !TLCaptcha.takeLoginPass(s, "alice", now));
+        TLCaptcha.markLoginPass(s, "alice", now);
+        check("13b 通行证绑定注册用户（不能登录其他账号）",
+                !TLCaptcha.takeLoginPass(s, "bob", now));
+        TLCaptcha.markLoginPass(s, "alice", now);
+        check("14 一次性通行证过期失效", !TLCaptcha.takeLoginPass(s, "alice", now + 61_000));
         check("15 null session 安全",
-                !TLCaptcha.takeLoginPass(null, now) && TLCaptcha.verify(null, "1", true, now) != null);
+                !TLCaptcha.takeLoginPass(null, "alice", now)
+                        && TLCaptcha.verify(null, "1", true, now) != null);
     }
 
     /** 最小假 HttpSession：只实现属性存取，其余方法返回类型默认值。 */

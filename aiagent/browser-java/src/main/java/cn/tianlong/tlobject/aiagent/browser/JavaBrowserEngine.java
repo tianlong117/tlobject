@@ -165,8 +165,9 @@ public class JavaBrowserEngine {
         lastUsed = System.currentTimeMillis();   // 排队中的调用也算"刚用过"（任务结束时还会再盖一次）
         String action = str(input == null ? null : input.get("action"));
         AtomicBoolean started = new AtomicBoolean(false);
+        Future<Map<String, Object>> f = null;
         try {
-            Future<Map<String, Object>> f = worker.submit(() -> {
+            f = worker.submit(() -> {
                 started.set(true);
                 try {
                     return doExecute(input, false);
@@ -177,6 +178,9 @@ public class JavaBrowserEngine {
             });
             return f.get(timeoutMs, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
+            // 取消 + 中断卡死任务：旧实现只标 stale，任务仍占着单线程 worker，
+            // 后续所有调用和清理都排在它后面
+            if (f != null) f.cancel(true);
             // 只有真跑起来的任务才需要清理；纯排队超时（还没开始）不能毒化引擎
             if (started.get()) forceCloseQuietly();
             return err("browser action timeout (" + timeoutMs + "ms): " + action);
@@ -562,7 +566,7 @@ public class JavaBrowserEngine {
         String beforeTitle = page.title();
         String beforeText = getText();
         BrowserContext pageCtx = ctx != null ? ctx : (page != null ? page.context() : null);
-        int beforePages = pageCtx == null ? 1 : pageCtx.pages().size();
+        List<Page> beforePages = pageCtx == null ? new ArrayList<>() : new ArrayList<>(pageCtx.pages());
         try {
             page.click(selector, new Page.ClickOptions().setTimeout(ACTION_TIMEOUT_MS));
         } catch (TimeoutError e) {
@@ -603,16 +607,17 @@ public class JavaBrowserEngine {
     }
 
     /** 点击后若上下文多出新标签页：等它 DOM 就绪并切换为当前页；返回是否接管 */
-    private boolean adoptNewPage(int beforePages) {
+    private boolean adoptNewPage(List<Page> beforePages) {
         BrowserContext pageCtx = ctx != null ? ctx : (page != null ? page.context() : null);
         if (pageCtx == null) return false;
         List<Page> pages = pageCtx.pages();
-        if (pages.size() <= beforePages) return false;
         Page current = page;
         Page target = null;
         for (Page p : pages) {
-            if (p != current && !p.isClosed()) target = p;
+            // 只接管"点击前不存在"的新页（同对象身份）；按数量+最后一个会切到用户其它标签
+            if (p != current && !p.isClosed() && !beforePages.contains(p)) target = p;
         }
+        if (target == null) return false;
         if (target == null) return false;
         try {
             target.waitForLoadState(LoadState.DOMCONTENTLOADED,
@@ -632,8 +637,10 @@ public class JavaBrowserEngine {
         try {
             page.fill(selector, text, new Page.FillOptions().setTimeout(ACTION_TIMEOUT_MS));
         } catch (TimeoutError e) {
-            page.click("text=" + selector, new Page.ClickOptions().setTimeout(ACTION_TIMEOUT_MS));
-            page.keyboard().type(text);
+            // 旧回退把 CSS 选择器当可见文本点击并追加输入，与 fill 替换语义相反；
+            // 直接报错让模型改正 selector，不要静默改成 click+type
+            return err("fill failed (selector not found or not fillable within "
+                    + ACTION_TIMEOUT_MS + "ms): " + selector);
         }
         Map<String, Object> m = ok();
         m.put("text", getText());
@@ -823,11 +830,20 @@ public class JavaBrowserEngine {
         return value;
     }
 
+    /** cmd/系统诊断输出按系统 ANSI/OEM 代码页（中文 Windows 为 GBK），不是 UTF-8。 */
+    static java.nio.charset.Charset consoleCharset() {
+        try {
+            String n = System.getProperty("sun.jnu.encoding");
+            if (n != null && !n.isEmpty()) return java.nio.charset.Charset.forName(n);
+        } catch (Exception ignored) { }
+        return java.nio.charset.Charset.defaultCharset();
+    }
+
     /** 后台读取 cmd/浏览器输出（有界：只留最后 LAUNCH_OUTPUT_MAX_LINES 行），仅供拉起失败诊断。 */
     private static void captureLaunchOutput(Process p, Deque<String> output) {
         Thread t = new Thread(() -> {
             try (BufferedReader r = new BufferedReader(
-                    new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                    new InputStreamReader(p.getInputStream(), consoleCharset()))) {
                 String line;
                 while ((line = r.readLine()) != null) {
                     synchronized (output) {
