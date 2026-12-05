@@ -46,6 +46,22 @@ public class TLClaudeProvider extends TLLlmProvider {
         super(name, modulefactory);
     }
 
+    /**
+     * 旧历史（来自 OpenAI 协议 provider）的 assistant tool_use 没有 thinking 块；
+     * DeepSeek 的 Anthropic 兼容端点要求 thinking 模式回传，否则 400。开启后对缺失的
+     * tool_use 历史补一个空 thinking + 随机 signature（DeepSeek 实测接受；真实 Anthropic
+     * 会校验签名，默认关闭）。
+     */
+    private boolean fillMissingThinking = false;
+
+    @Override
+    protected void setModuleParams() {
+        super.setModuleParams();
+        if (params != null && params.get("fillMissingThinking") != null)
+            fillMissingThinking = Boolean.parseBoolean(
+                    String.valueOf(params.get("fillMissingThinking")).trim());
+    }
+
     @Override
     protected String getCompletionsPath() {
         return "/v1/messages";
@@ -90,6 +106,10 @@ public class TLClaudeProvider extends TLLlmProvider {
         // 提取system消息并分开设置
         String systemMsg = null;
         JsonArray msgsArray = new JsonArray();
+        // 连续 tool 消息合并成**同一条** user 消息：Anthropic 要求 assistant 的每个
+        // tool_use 都在紧随其后的同一条 user 消息里有对应 tool_result；每个 tool 各自
+        // 一条 user 消息时，并行多工具会报 "tool_use ids ... without tool_result"。
+        JsonArray lastToolResultContent = null;
         for (TLConversationHistory h : messages) {
             // reasoning 是内部思考过程，不发给 API
             if (h.getRole() == TLConversationHistory.Role.reasoning) continue;
@@ -99,6 +119,26 @@ public class TLClaudeProvider extends TLLlmProvider {
                 continue;
             }
 
+            // tool_result块（tool角色消息）：合并进上一条 tool-result user 消息
+            if (h.getRole() == TLConversationHistory.Role.tool) {
+                JsonObject toolResult = new JsonObject();
+                toolResult.addProperty("type", "tool_result");
+                toolResult.addProperty("tool_use_id", h.getToolCallId());
+                if (h.getContent() != null) {
+                    toolResult.addProperty("content", h.getContent());
+                }
+                if (lastToolResultContent == null) {
+                    JsonObject m = new JsonObject();
+                    m.addProperty("role", "user");
+                    lastToolResultContent = new JsonArray();
+                    m.add("content", lastToolResultContent);
+                    msgsArray.add(m);
+                }
+                lastToolResultContent.add(toolResult);
+                continue;
+            }
+            lastToolResultContent = null;
+
             JsonObject m = new JsonObject();
             m.addProperty("role", h.getRole().name());
 
@@ -107,13 +147,27 @@ public class TLClaudeProvider extends TLLlmProvider {
 
             // extended thinking 原始块必须排在最前原样回传（thinking+signature /
             // redacted_thinking+data）；否则开了 thinking 的工具回合下一轮被 API 拒绝
+            boolean hasThinking = false;
             if (h.getRole() == TLConversationHistory.Role.assistant && h.getMetadata() != null) {
                 Object tbRaw = h.getMetadata().get(AI_P_THINKINGBLOCKS);
                 if (tbRaw instanceof List) {
                     for (Object o : (List<?>) tbRaw) {
-                        if (o instanceof Map) content.add(gson.toJsonTree(o).getAsJsonObject());
+                        if (o instanceof Map) {
+                            content.add(gson.toJsonTree(o).getAsJsonObject());
+                            hasThinking = true;
+                        }
                     }
                 }
+            }
+            // 兼容开关：OpenAI 协议产生的旧工具历史没有 thinking 块，DeepSeek Anthropic
+            // 端点会报 "thinking ... must be passed back"；补空 thinking + 随机 signature
+            if (fillMissingThinking && h.getRole() == TLConversationHistory.Role.assistant
+                    && !hasThinking && h.getToolCalls() != null && !h.getToolCalls().isEmpty()) {
+                JsonObject synth = new JsonObject();
+                synth.addProperty("type", "thinking");
+                synth.addProperty("thinking", "");
+                synth.addProperty("signature", java.util.UUID.randomUUID().toString());
+                content.add(synth);   // 此处在 text/tool_use 之前，天然排首位
             }
 
             if (h.getContent() != null && !h.getContent().isEmpty()) {
@@ -141,20 +195,6 @@ public class TLClaudeProvider extends TLLlmProvider {
                             ? tc.getArguments() : new LinkedHashMap<>()));
                     content.add(toolUse);
                 }
-            }
-
-            // tool_result块（tool角色消息）
-            if (h.getRole() == TLConversationHistory.Role.tool) {
-                // Anthropic要求tool_result使用不同的content格式
-                m.addProperty("role", "user"); // Claude中没有单独的tool role
-                content = new JsonArray();
-                JsonObject toolResult = new JsonObject();
-                toolResult.addProperty("type", "tool_result");
-                toolResult.addProperty("tool_use_id", h.getToolCallId());
-                if (h.getContent() != null) {
-                    toolResult.addProperty("content", h.getContent());
-                }
-                content.add(toolResult);
             }
 
             m.add("content", content);

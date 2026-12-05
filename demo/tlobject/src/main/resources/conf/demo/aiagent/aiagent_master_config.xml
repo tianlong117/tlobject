@@ -174,7 +174,8 @@
                   apiKey="sk-your-api-key"
                   apiBaseUrl="https://api.deepseek.com/anthropic"
                   defaultModel="deepseek-v4-flash"
-                  enablePromptCaching="false"/>
+                  enablePromptCaching="false"
+                  fillMissingThinking="true"/>
     </providers>
 
     <memoryStores>
