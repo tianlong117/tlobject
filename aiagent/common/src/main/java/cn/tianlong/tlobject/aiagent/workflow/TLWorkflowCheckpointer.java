@@ -1,0 +1,362 @@
+package cn.tianlong.tlobject.aiagent.workflow;
+
+import cn.tianlong.tlobject.base.IObject;
+import cn.tianlong.tlobject.base.TLBaseModule;
+import cn.tianlong.tlobject.base.TLMsg;
+import cn.tianlong.tlobject.base.TLParamString;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * 工作流 checkpoint 的数据库读写（runs 主表 + checkpoints 全量快照表）。
+ *
+ * <p>沿用项目表模块模式（{@code TLDatabase.getTable} + {@code DB_INSERT/DB_QUERY/
+ * DB_UPDATE/DB_DELETE} 消息 + {@code [table]} 占位），不引入新依赖。本类不做鉴权、
+ * 不做图解码——鉴权在 {@code TLAgentWorkflow}，图/快照编解码在对应 codec 类。
+ *
+ * <p>快照写入失败不抛异常：返回 false 并把 runs.degraded 置 1（checkpoint 是旁路，
+ * 不能拖垮工作流执行）。
+ *
+ * @author tianlong
+ * @since 2026/12/5
+ */
+public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpointStore {
+
+    /** 进程启动时刻：用于启动清扫（只收口"上一个进程"遗留的 RUNNING 行）。 */
+    private static final long PROCESS_START = System.currentTimeMillis();
+
+    private final TLBaseModule caller;
+    private final IObject runsTable;
+    private final IObject checkpointsTable;
+
+    /** threadId → 已写入的最大 seq（beginRun/loadRun 时播种） */
+    private final Map<String, Integer> lastSeq = new ConcurrentHashMap<>();
+
+    public TLWorkflowCheckpointer(TLBaseModule caller, IObject runsTable, IObject checkpointsTable) {
+        if (caller == null || runsTable == null || checkpointsTable == null) {
+            throw new IllegalArgumentException("checkpointer 依赖 caller/runsTable/checkpointsTable");
+        }
+        this.caller = caller;
+        this.runsTable = runsTable;
+        this.checkpointsTable = checkpointsTable;
+    }
+
+    // ======================== 运行主记录 ========================
+
+    /**
+     * 登记一次运行（status=RUNNING）。threadId 已存在时按状态拒绝：
+     * RUNNING → 并发/未收口；中断类 → 应走 workflowResume；终态 → 换新幂等键。
+     */
+    public synchronized BeginResult beginRun(String threadId, String workflowName, String ownerUserId,
+                                             String sessionId, String rootSessionId, String roundId,
+                                             String graphSnapshot, String graphHash, String inputJson,
+                                             int maxParallel, long workflowTimeout) {
+        if (threadId == null || threadId.trim().isEmpty()) {
+            return BeginResult.fail("threadId required");
+        }
+        RunRecord existing = loadRun(threadId);
+        if (existing != null) {
+            String st = existing.status == null ? "" : existing.status;
+            switch (st) {
+                case "RUNNING":
+                    return BeginResult.fail("thread '" + threadId
+                            + "' is running; use workflowResume/workflowAbort first");
+                case "COMPLETED":
+                case "ABORTED":
+                case "EXPIRED":
+                    return BeginResult.fail("thread '" + threadId
+                            + "' is terminal (" + st + "); use a new workflowThreadId");
+                default:
+                    return BeginResult.fail("thread '" + threadId
+                            + "' is " + st + "; use workflowResume to continue it");
+            }
+        }
+
+        long now = System.currentTimeMillis();
+        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+        p.put("thread_id", threadId);
+        p.put("workflow_name", workflowName == null ? "" : workflowName);
+        p.put("owner_user_id", ownerUserId == null ? "" : ownerUserId);
+        p.put("session_id", sessionId == null ? "" : sessionId);
+        p.put("root_session_id", rootSessionId == null ? "" : rootSessionId);
+        p.put("round_id", roundId == null ? "" : roundId);
+        p.put("graph_hash", graphHash);
+        p.put("graph_snapshot", graphSnapshot);
+        p.put("input_json", inputJson);
+        p.put("status", "RUNNING");
+        p.put("max_parallel", maxParallel);
+        p.put("workflow_timeout", workflowTimeout);
+        p.put("last_seq", 0);
+        p.put("degraded", 0);
+        p.put("created_at", now);
+        p.put("updated_at", now);
+        TLMsg r = caller.putMsg(runsTable, caller.createMsg().setAction(DB_INSERT)
+                .setParam(DB_P_SQL, "insert into [table] (thread_id,workflow_name,owner_user_id,"
+                        + "session_id,root_session_id,round_id,graph_hash,graph_snapshot,input_json,"
+                        + "status,max_parallel,workflow_timeout,last_seq,degraded,created_at,updated_at) "
+                        + "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+                .setParam(DB_P_PARAMS, p));
+        if (!ok(r)) {
+            return BeginResult.fail("db insert failed: " + err(r));
+        }
+        lastSeq.put(threadId, 0);
+        return BeginResult.ok();
+    }
+
+    /** 追加一份全量快照（seq 由本类分配）。失败 → 标 degraded 并返回 false。 */
+    public synchronized boolean appendSnapshot(String threadId, TLWorkflowSnapshot snapshot) {
+        if (threadId == null || snapshot == null) return false;
+        int seq = nextSeq(threadId);
+        snapshot.seq = seq;
+        List<String> degradedFields = new ArrayList<>();
+        String payload;
+        try {
+            payload = snapshot.toJson(degradedFields);
+        } catch (RuntimeException e) {
+            markDegraded(threadId);
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+        p.put("thread_id", threadId);
+        p.put("seq", seq);
+        p.put("reason", snapshot.reason == null ? "" : snapshot.reason);
+        p.put("node_id", snapshot.nodeId == null ? "" : snapshot.nodeId);
+        p.put("payload", payload);
+        p.put("created_at", now);
+        TLMsg r = caller.putMsg(checkpointsTable, caller.createMsg().setAction(DB_INSERT)
+                .setParam(DB_P_SQL, "insert into [table] (thread_id,seq,reason,node_id,payload,created_at)"
+                        + " values (?,?,?,?,?,?)")
+                .setParam(DB_P_PARAMS, p));
+        if (!ok(r)) {
+            markDegraded(threadId);
+            return false;
+        }
+        lastSeq.put(threadId, seq);
+
+        LinkedHashMap<String, Object> up = new LinkedHashMap<>();
+        up.put("last_seq", seq);
+        up.put("updated_at", now);
+        up.put("thread_id", threadId);
+        caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
+                .setParam(DB_P_SQL, "update [table] set last_seq=?,updated_at=? where thread_id=?")
+                .setParam(DB_P_PARAMS, up));
+
+        if (!degradedFields.isEmpty()) {
+            // 产出字段有不可序列化项：run 行标记，恢复时明确告警
+            markDegraded(threadId);
+        }
+        return true;
+    }
+
+    public synchronized void finishRun(String threadId, String status, String message) {
+        if (threadId == null || status == null) return;
+        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+        p.put("status", status);
+        p.put("updated_at", System.currentTimeMillis());
+        p.put("thread_id", threadId);
+        caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
+                .setParam(DB_P_SQL, "update [table] set status=?,updated_at=? where thread_id=?")
+                .setParam(DB_P_PARAMS, p));
+    }
+
+    public synchronized boolean abort(String threadId) {
+        if (threadId == null) return false;
+        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+        p.put("status", "ABORTED");
+        p.put("updated_at", System.currentTimeMillis());
+        p.put("thread_id", threadId);
+        TLMsg r = caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
+                .setParam(DB_P_SQL, "update [table] set status=?,updated_at=? where thread_id=?")
+                .setParam(DB_P_PARAMS, p));
+        return ok(r);
+    }
+
+    /** 启动清扫：上一个进程遗留的 RUNNING 行收口为 INTERRUPTED（单实例部署前提）。 */
+    public synchronized void sweepStaleRuns() {
+        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+        p.put("st", "INTERRUPTED");
+        p.put("updated_at", System.currentTimeMillis());
+        p.put("cutoff", PROCESS_START);
+        caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
+                .setParam(DB_P_SQL, "update [table] set status=?,updated_at=?"
+                        + " where status='RUNNING' and updated_at < ?")
+                .setParam(DB_P_PARAMS, p));
+    }
+
+    // ======================== 读取 ========================
+
+    public RunRecord loadRun(String threadId) {
+        if (threadId == null) return null;
+        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+        p.put("thread_id", threadId);
+        TLMsg r = caller.putMsg(runsTable, caller.createMsg().setAction(DB_QUERY)
+                .setParam(DB_P_SQL, "select * from [table] where thread_id=?")
+                .setParam(DB_P_PARAMS, p));
+        List<Map<String, Object>> rows = rowsOf(r);
+        if (rows == null || rows.isEmpty()) return null;
+        Map<String, Object> row = rows.get(0);
+        RunRecord rec = new RunRecord();
+        rec.threadId = str(row, "thread_id");
+        rec.workflowName = str(row, "workflow_name");
+        rec.ownerUserId = str(row, "owner_user_id");
+        rec.sessionId = str(row, "session_id");
+        rec.rootSessionId = str(row, "root_session_id");
+        rec.roundId = str(row, "round_id");
+        rec.graphHash = str(row, "graph_hash");
+        rec.graphSnapshot = str(row, "graph_snapshot");
+        rec.inputJson = str(row, "input_json");
+        rec.status = str(row, "status");
+        rec.lastSeq = num(row, "last_seq", 0);
+        rec.degraded = num(row, "degraded", 0) != 0;
+        rec.maxParallel = num(row, "max_parallel", 0);
+        rec.workflowTimeout = num(row, "workflow_timeout", 0L);
+        rec.createdAt = num(row, "created_at", 0L);
+        rec.updatedAt = num(row, "updated_at", 0L);
+        lastSeq.put(threadId, rec.lastSeq);
+        return rec;
+    }
+
+    /** 读最新一份全量快照（恢复不重放，只读这一份）。 */
+    public TLWorkflowSnapshot loadLatestSnapshot(String threadId) {
+        if (threadId == null) return null;
+        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+        p.put("thread_id", threadId);
+        TLMsg r = caller.putMsg(checkpointsTable, caller.createMsg().setAction(DB_QUERY)
+                .setParam(DB_P_SQL, "select payload from [table] where thread_id=?"
+                        + " order by seq desc limit 1")
+                .setParam(DB_P_PARAMS, p));
+        List<Map<String, Object>> rows = rowsOf(r);
+        if (rows == null || rows.isEmpty()) return null;
+        String payload = str(rows.get(0), "payload");
+        if (payload == null || payload.isEmpty()) return null;
+        try {
+            return TLWorkflowSnapshot.fromJson(payload);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /** 状态演进序列（摘要；full=true 附完整 payload）。 */
+    public List<Map<String, Object>> trace(String threadId, int fromSeq, int toSeq, boolean full) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (threadId == null) return out;
+        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+        p.put("thread_id", threadId);
+        p.put("from", fromSeq);
+        p.put("to", toSeq);
+        TLMsg r = caller.putMsg(checkpointsTable, caller.createMsg().setAction(DB_QUERY)
+                .setParam(DB_P_SQL, "select seq,reason,node_id,created_at,payload from [table]"
+                        + " where thread_id=? and seq between ? and ? order by seq")
+                .setParam(DB_P_PARAMS, p));
+        List<Map<String, Object>> rows = rowsOf(r);
+        if (rows == null) return out;
+        for (Map<String, Object> row : rows) {
+            Map<String, Object> item = new LinkedHashMap<>(row);
+            if (!full) item.remove("payload");
+            out.add(item);
+        }
+        return out;
+    }
+
+    /** 本用户的运行列表（按最近更新倒序）。 */
+    public List<Map<String, Object>> listRuns(String ownerUserId, String status, int limit) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        int lim = Math.max(1, Math.min(limit <= 0 ? 50 : limit, 200));
+        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+        p.put("owner", ownerUserId == null ? "" : ownerUserId);
+        String sql = "select thread_id,workflow_name,status,last_seq,degraded,created_at,updated_at"
+                + " from [table] where owner_user_id=?";
+        if (status != null && !status.isEmpty()) {
+            sql += " and status=?";
+            p.put("st", status);
+        }
+        sql += " order by updated_at desc limit ?";
+        p.put("lim", lim);
+        TLMsg r = caller.putMsg(runsTable, caller.createMsg().setAction(DB_QUERY)
+                .setParam(DB_P_SQL, sql).setParam(DB_P_PARAMS, p));
+        List<Map<String, Object>> rows = rowsOf(r);
+        if (rows != null) out.addAll(rows);
+        return out;
+    }
+
+    // ======================== 清理 ========================
+
+    /** 彻底删除用户数据：先删快照（子查询按 runs 归属），再删 run 行。 */
+    public synchronized void purgeUser(String ownerUserId) {
+        if (ownerUserId == null) return;
+        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+        p.put("owner", ownerUserId);
+        caller.putMsg(checkpointsTable, caller.createMsg().setAction(DB_DELETE)
+                .setParam(DB_P_SQL, "delete from [table] where thread_id in"
+                        + " (select thread_id from ai_workflow_runs where owner_user_id=?)")
+                .setParam(DB_P_PARAMS, p));
+        caller.putMsg(runsTable, caller.createMsg().setAction(DB_DELETE)
+                .setParam(DB_P_SQL, "delete from [table] where owner_user_id=?")
+                .setParam(DB_P_PARAMS, p));
+    }
+
+    // ======================== 内部 ========================
+
+    private int nextSeq(String threadId) {
+        Integer cached = lastSeq.get(threadId);
+        if (cached != null) return cached + 1;
+        RunRecord rec = loadRun(threadId);
+        return (rec != null ? rec.lastSeq : 0) + 1;
+    }
+
+    private void markDegraded(String threadId) {
+        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+        p.put("degraded", 1);
+        p.put("updated_at", System.currentTimeMillis());
+        p.put("thread_id", threadId);
+        caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
+                .setParam(DB_P_SQL, "update [table] set degraded=?,updated_at=? where thread_id=?")
+                .setParam(DB_P_PARAMS, p));
+    }
+
+    private static boolean ok(TLMsg r) {
+        return r != null && r.parseBoolean(RESULT, false);
+    }
+
+    private static String err(TLMsg r) {
+        return r == null ? "null result" : r.getStringParam("error", "");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> rowsOf(TLMsg r) {
+        if (r == null) return null;
+        Object list = r.getListParam(DB_R_RESULT, null);
+        if (list instanceof List) return (List<Map<String, Object>>) list;
+        Object single = r.getParam(DB_R_RESULT, Map.class);
+        if (single instanceof Map) {
+            List<Map<String, Object>> one = new ArrayList<>();
+            one.add((Map<String, Object>) single);
+            return one;
+        }
+        return null;
+    }
+
+    private static String str(Map<String, Object> row, String key) {
+        Object v = row.get(key);
+        return v == null ? null : String.valueOf(v);
+    }
+
+    private static int num(Map<String, Object> row, String key, int def) {
+        Object v = row.get(key);
+        if (v instanceof Number) return ((Number) v).intValue();
+        try { return v == null ? def : Integer.parseInt(String.valueOf(v)); }
+        catch (NumberFormatException e) { return def; }
+    }
+
+    private static long num(Map<String, Object> row, String key, long def) {
+        Object v = row.get(key);
+        if (v instanceof Number) return ((Number) v).longValue();
+        try { return v == null ? def : Long.parseLong(String.valueOf(v)); }
+        catch (NumberFormatException e) { return def; }
+    }
+}

@@ -1619,6 +1619,22 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                 }
                 break;
 
+            case "wf":
+            case "workflow": {
+                // /wf list [模块] [status] | resume <threadId> [模块] | trace <threadId> [模块] [full] | abort <threadId> [模块]
+                TLMsg wf = parseWorkflowCommand(parts, msg);
+                if (wf == null) {
+                    System.out.println("用法: /wf list [模块] [status] | /wf resume <threadId> [模块]"
+                            + " | /wf trace <threadId> [模块] [full] | /wf abort <threadId> [模块]");
+                    System.out.println("      模块 = 工作流家族名（注册表恰好一个工作流时可省略，"
+                            + "如 aiagent_master:poemWorkflow）");
+                    return null;
+                }
+                wf.setSystemParam(AI_P_USERID, userId);
+                msg = wf;
+                break;
+            }
+
             default:
                 System.out.println("未知命令: /" + cmd);
                 // 前缀匹配建议
@@ -1636,6 +1652,105 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                 return null;
         }
         return msg;
+    }
+
+    /**
+     * /wf 子命令解析（包级可见供自测）：parts 为去掉首斜杠后的分词，parts[0]="wf"。
+     * 返回 null 表示参数不足/未知子命令（调用方打印用法）。
+     */
+    static TLMsg parseWorkflowCommand(String[] parts, TLMsg msg) {
+        if (parts == null || parts.length < 2) return null;
+        String sub = parts[1].toLowerCase();
+        switch (sub) {
+            case "list":
+                msg.setAction("workflow").setParam("sub", "list");
+                if (parts.length > 2) msg.setParam("module", parts[2]);
+                if (parts.length > 3) msg.setParam("status", parts[3]);
+                return msg;
+            case "resume":
+            case "abort":
+                if (parts.length < 3) return null;
+                msg.setAction("workflow").setParam("sub", sub).setParam("threadId", parts[2]);
+                if (parts.length > 3) msg.setParam("module", parts[3]);
+                return msg;
+            case "trace":
+                if (parts.length < 3) return null;
+                msg.setAction("workflow").setParam("sub", "trace").setParam("threadId", parts[2]);
+                if (parts.length > 3) msg.setParam("module", parts[3]);
+                if (parts.length > 4) {
+                    String flag = parts[4];
+                    msg.setParam("full", "full".equalsIgnoreCase(flag)
+                            || "true".equalsIgnoreCase(flag));
+                }
+                return msg;
+            default:
+                System.out.println("未知子命令: /wf " + sub + "（可用: list | resume | trace | abort）");
+                return null;
+        }
+    }
+
+    /**
+     * /wf 结果渲染（包级可见供自测）：list=运行列表、trace=快照序列、resume/abort=结果摘要。
+     */
+    static String formatWorkflowCommand(String sub, String message, Object data) {
+        StringBuilder sb = new StringBuilder();
+        if ("list".equals(sub)) {
+            if (!(data instanceof List) || ((List<?>) data).isEmpty()) {
+                return "（无运行记录；检查该工作流是否配置 checkpointEnabled=true）\n";
+            }
+            if (message != null && !message.isEmpty()) sb.append(message).append('\n');
+            sb.append("thread_id\tstatus\tseq\tupdated_at\tworkflow\n");
+            for (Object o : (List<?>) data) {
+                if (!(o instanceof Map)) continue;
+                Map<?, ?> m = (Map<?, ?>) o;
+                sb.append(valOf(m.get("thread_id"))).append('\t')
+                        .append(valOf(m.get("status"))).append('\t')
+                        .append(valOf(m.get("last_seq"))).append('\t')
+                        .append(valOf(m.get("updated_at"))).append('\t')
+                        .append(valOf(m.get("workflow_name"))).append('\n');
+            }
+            sb.append("（/wf resume <threadId> 恢复；/wf trace <threadId> 看快照序列）\n");
+            return sb.toString();
+        }
+        if ("trace".equals(sub)) {
+            if (!(data instanceof List) || ((List<?>) data).isEmpty()) {
+                return "（无快照记录）\n";
+            }
+            if (message != null && !message.isEmpty()) sb.append(message).append('\n');
+            sb.append("seq\treason\tnode\n");
+            for (Object o : (List<?>) data) {
+                if (!(o instanceof Map)) continue;
+                Map<?, ?> m = (Map<?, ?>) o;
+                sb.append(valOf(m.get("seq"))).append('\t')
+                        .append(valOf(m.get("reason"))).append('\t')
+                        .append(valOf(m.get("node_id"))).append('\n');
+            }
+            return sb.toString();
+        }
+        sb.append("✓ ").append(message == null ? "" : message).append('\n');
+        if (data instanceof Map) {
+            Map<?, ?> m = (Map<?, ?>) data;
+            Object ns = m.get("nodeStatus");
+            if (ns instanceof Map && !((Map<?, ?>) ns).isEmpty()) {
+                sb.append("节点状态: ");
+                boolean first = true;
+                for (Map.Entry<?, ?> e : ((Map<?, ?>) ns).entrySet()) {
+                    if (!first) sb.append(", ");
+                    sb.append(e.getKey()).append('=').append(e.getValue());
+                    first = false;
+                }
+                sb.append('\n');
+            }
+            Object uncertain = m.get("uncertainNodes");
+            if (uncertain instanceof List && !((List<?>) uncertain).isEmpty()) {
+                sb.append("UNCERTAIN（将重跑，副作用可能重复）: ").append(uncertain).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String valOf(Object o) {
+        return o == null ? "-" : String.valueOf(o);
     }
 
     /** 解析 install/uninstall/reload 的公共 flag 参数 */
@@ -1973,6 +2088,10 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                     break;
                 case "tasks":
                     printTaskList(data, message);
+                    break;
+                case "workflow":
+                    System.out.print(formatWorkflowCommand(
+                            msg.getStringParam("sub", ""), message, data));
                     break;
                 case "sessions":
                     printSessionList(data);
@@ -3237,6 +3356,13 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
         System.out.println("  /tasks resume <task_id> 恢复任务（引擎里没有会自动重注册）");
         System.out.println("  /tasks delete <task_id> 删除任务");
         System.out.println("  （聊天里也可自然语言建任务，如\"每天早上8点查一下上证指数\"）");
+        System.out.println();
+        System.out.println("工作流断点（checkpointEnabled=true 的工作流）:");
+        System.out.println("  /wf list [模块] [status]        列出工作流运行记录（注册表唯一工作流可省略模块）");
+        System.out.println("  /wf resume <threadId> [模块]    从最新快照续跑（已完成节点不重跑）");
+        System.out.println("  /wf trace <threadId> [模块] [full]  查看快照序列");
+        System.out.println("  /wf abort <threadId> [模块]     放弃运行");
+        System.out.println("  模块 = 工作流家族名，如 aiagent_master:poemWorkflow");
         System.out.println();
         System.out.println("MCP 市场命令:");
         System.out.println("  /mcp search [keyword]   搜索 MCP 服务器，空参数列出全部精选");

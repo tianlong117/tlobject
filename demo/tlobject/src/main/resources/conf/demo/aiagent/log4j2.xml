@@ -23,7 +23,9 @@
     <appenders>
         <!-- 控制台输出（仅info及以上） -->
         <Console name="console" target="SYSTEM_OUT">
-            <PatternLayout pattern="${pattern}" charset="GBK"/>
+            <!-- 启动脚本已 chcp 65001 + -Dfile.encoding=UTF-8：控制台按 UTF-8 输出，
+                 写 GBK 会中文乱码（resume/审批等告警尤明显） -->
+            <PatternLayout pattern="${pattern}" charset="UTF-8"/>
             <ThresholdFilter level="info"/>
         </Console>
         <!-- 控制台异步包装（blocking=false，队列满丢弃）：控制台被点选/滚屏卡住时，

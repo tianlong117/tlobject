@@ -102,6 +102,42 @@
     所以内置名拼错仍会提示可用内置名，不会被误当类名。
     未声明的合并点走默认策略；策略名写错或字段被保留，在加载时 WARN 并回落默认。
 
+    八、图级断点（checkpoint）：
+    崩溃后从最近一份**全量状态快照**续跑，已完成节点不重跑（不重复烧 token）。
+    两个开关（本文件 <params> 段，元素名作 key）：
+      <checkpointEnabled value="true"/>   — 启用（默认 false=与改造前行为完全一致，零回归）
+      <checkpointTtlMs value="86400000"/> — 暂停态 TTL（毫秒，默认 24h；<=0 不限）
+
+    · 启用前提：数据库里有 ai_workflow_runs / ai_workflow_checkpoints 两张表
+      （见 database_config.xml，启动自动建；MySQL 变体 statup=false 备用）。
+      开了开关但表不可用：WARN 后按未启用继续跑，不阻断业务。
+    · 落盘内容：每次**原子转移**（一个节点终态 + 它的全部出边传播完成后）写一份
+      全量快照；恢复只读最新一份，不做事件重放。run 行存图快照+哈希、初始输入、
+      状态、last_seq。
+    · 调用方参数：msg 的 systemArgs（或 args）里传 workflowThreadId（业务幂等键，
+      如订单号）即可跨实例恢复；不传自动生成 wf_<工作流名>_<userId>_<毫秒>，
+      返回结果的 threadId 字段带出。
+    · 新增 action（消息调用）：
+      workflowResume    {threadId}              恢复续跑（已完成节点不重跑）
+      workflowTrace     {threadId, fromSeq,toSeq,full}  状态演进序列（full=true 附快照）
+      workflowListRuns  {status?, limit?}       本用户运行列表（按最近更新倒序）
+      workflowAbort     {threadId}              放弃运行（标 ABORTED，不再允许 resume）
+      全部校验 owner：run.owner_user_id 必须等于调用者 systemArgs.userId。
+      控制台入口：/wf list|resume <threadId>|trace <threadId> [full]|abort <threadId> [模块]
+      （模块=工作流家族名，注册表恰好一个工作流时可省略；详见 /help）。
+    · 状态机：RUNNING → COMPLETED / PARTIAL / INTERRUPTED / TIMEOUT / FAILED；
+      另有 ABORTED（主动放弃）、EXPIRED（暂停超 TTL）。
+      可 resume：RUNNING 遗留 / INTERRUPTED / PARTIAL / TIMEOUT / FAILED；
+      同一 threadId 重复执行：RUNNING→拒绝（先 resume/abort），中断类→提示 resume，
+      终态→拒绝（换新幂等键）。
+    · resume 语义：图以存档快照为权威（动态图没有"当前配置图"可比）；
+      graphHash 只做完整性校验；当前 XML 图与快照不一致只 WARN、仍按快照执行。
+      崩溃瞬间在跑的节点 = UNCERTAIN：重跑并 WARN"其副作用可能重复"
+      （at-least-once，exactly-once 不承诺）。
+    · 守护测试：WorkflowMsgCodecSelfTest / WorkflowGraphCodecSelfTest /
+      WorkflowSnapshotCodecSelfTest / WorkflowSnapshotResumeSelfTest /
+      WorkflowCheckpointerSelfTest / WorkflowCheckpointHostSelfTest。
+
     运行时优先级：msg 的 expression > msg 的 nodes/edges > XML expression > XML nodes/edges
     （XML expression 在启动期编译一次并缓存，失败回退 <nodes>/<edges>；
      表达式节点与静态节点一样在启动期初始化，失败当场报错；
@@ -121,6 +157,10 @@
         <directOutput value="true"/>
         <!-- 节点级进度：引擎状态 → msgBus(workflowProgress) → 控制台/WebUI 面板；默认 true，静默配 false -->
         <progressToBus value="true"/>
+        <!-- 图级断点（checkpoint）：每次节点转移落一份全量状态快照到
+             ai_workflow_runs/ai_workflow_checkpoints；崩溃后可 workflowResume 续跑，
+             已完成节点不重跑。表结构见 database_config.xml。 -->
+        <checkpointEnabled value="true"/>
         <!-- 表达式模式（可选替代 <nodes>/<edges>）：语法与规则详见文件头"六、表达式模式" -->
         <expression value="(poetA &amp;&amp; poetB) as m1 -> poetc"/>
         <!-- m1 的字段级合并。注意：本 demo 的两个诗人只返回 aiResponse，没有业务字段，

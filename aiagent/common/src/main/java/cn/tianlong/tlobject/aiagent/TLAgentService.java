@@ -12,6 +12,7 @@ import cn.tianlong.tlobject.aiagent.mcp.TLMcpAgent;
 import cn.tianlong.tlobject.aiagent.mcp.TLMcpRegistry;
 import cn.tianlong.tlobject.aiagent.mcp.TLMcpRegistryEntry;
 import cn.tianlong.tlobject.aiagent.mcp.TLMcpRuntime;
+import cn.tianlong.tlobject.aiagent.workflow.TLAgentWorkflow;
 
 /**
  * AI Agent 公共服务模块——各种 UI（控制台、WebUI 等）与 Agent 框架之间的中介层。
@@ -85,6 +86,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         ACTION_REGISTRY.put("mcpRemove", "卸载 MCP Agent");
         ACTION_REGISTRY.put("mcpInfo", "查看 MCP 包的详细信息");
         ACTION_REGISTRY.put("tasks", "定时任务管理（list|get|stop|resume|delete <task_id>）");
+        ACTION_REGISTRY.put("workflow", "工作流断点管理（list [模块] [status]|resume <threadId> [模块]|trace <threadId> [模块] [full]|abort <threadId> [模块]）");
         ACTION_REGISTRY.put("trace", "查看当前会话最新一轮的环节记录（全链追踪）");
         // 注册表键即补全列表里的命令形态——带空格小写，与 /help 一致（dispatch 仍用 traceLlm/traceReplay 字面量）
         ACTION_REGISTRY.put("trace llm", "查看最新一轮完整 LLM 链路（messages → LLM 响应 → 最终输出）");
@@ -184,6 +186,8 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
 
             // ── 定时任务管理 ──
             case "tasks":           return doTasks(fromWho, msg);
+            // ── 工作流断点管理（/wf） ──
+            case "workflow":        return doWorkflowCommand(msg);
             case "createBackgroundTask": return doCreateBackgroundTask(fromWho, msg);   // webui"后台执行"开关
 
             // ── 全链追踪 ──
@@ -982,6 +986,141 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
      * 技能是 agent 的私有子模块（按名够不着）——由模块注册表取其实例引用，
      * 经 agent 的通用投递（dispatchToInstance）直达技能；agent 无技能专属逻辑。
      */
+    // ======================== 工作流断点管理（/wf） ========================
+
+    /**
+     * 工作流断点管理命令：把 UI 命令转发给工作流模块的 checkpoint action。
+     * 目标模块从控制中心注册表解析：显式 module 参数（家族名）优先；
+     * 缺省时注册表里必须恰好一个工作流实例，否则要求指定。
+     */
+    private TLMsg doWorkflowCommand(TLMsg msg) {
+        String sub = msg.getStringParam("sub", "list");
+        if (!Arrays.asList("list", "resume", "trace", "abort").contains(sub)) {
+            return fail("未知子命令: /wf " + sub
+                    + "（可用: list、resume <threadId>、trace <threadId>、abort <threadId>）");
+        }
+        String threadId = msg.getStringParam("threadId", "");
+        if (!"list".equals(sub) && (threadId == null || threadId.isEmpty())) {
+            return fail("/wf " + sub + " 需要 threadId（先 /wf list 查看运行记录）");
+        }
+        String moduleHint = msg.getStringParam("module", "");
+        Object instance = resolveWorkflowInstance(moduleHint);
+        if (!(instance instanceof IObject)) {
+            return fail(moduleHint == null || moduleHint.isEmpty()
+                    ? "未找到唯一的工作流模块；请用模块家族名指定（如 /wf list aiagent_master:poemWorkflow）"
+                    : "未找到工作流模块: " + moduleHint + "（需要模块家族名，如 aiagent_master:poemWorkflow）");
+        }
+
+        TLMsg req = createMsg();
+        switch (sub) {
+            case "list": {
+                req.setAction("workflowListRuns");
+                String status = msg.getStringParam("status", "");
+                if (status != null && !status.isEmpty()) req.setParam("status", status);
+                req.setParam("limit", msg.getIntParam("limit", 50));
+                break;
+            }
+            case "resume":
+                req.setAction("workflowResume").setParam("workflowThreadId", threadId);
+                break;
+            case "trace":
+                req.setAction("workflowTrace").setParam("workflowThreadId", threadId)
+                        .setParam("full", msg.parseBoolean("full", false));
+                break;
+            case "abort":
+                req.setAction("workflowAbort").setParam("workflowThreadId", threadId);
+                break;
+            default:
+                return fail("未知子命令: /wf " + sub);
+        }
+        // 身份只走 systemArgs（工作流侧按 owner_user_id fail-closed 校验）
+        req.setSystemParam(AI_P_USERID, msg.getSystemParam(AI_P_USERID, ""));
+
+        TLMsg r;
+        try {
+            r = putMsg((IObject) instance, req);
+        } catch (Exception e) {
+            return fail("工作流命令执行异常: " + e);
+        }
+        if (r == null) return fail("工作流模块无响应");
+        String error = r.getStringParam("error", null);
+        if (error != null) return fail(error);
+
+        if ("list".equals(sub)) {
+            Object runs = r.getParam("runs");
+            return ok("工作流运行记录（" + countOf(runs) + " 条）", runs);
+        }
+        if ("trace".equals(sub)) {
+            Object entries = r.getParam("entries");
+            return ok("工作流快照序列（" + countOf(entries) + " 条）", entries);
+        }
+        if ("abort".equals(sub)) {
+            return ok("已放弃运行 " + threadId);
+        }
+        // resume：把关键字段带回 UI
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("threadId", r.getStringParam("threadId", threadId));
+        data.put("result", r.parseBoolean(RESULT, false));
+        data.put("message", r.getStringParam("message", ""));
+        data.put("nodeStatus", r.getParam("nodeStatus"));
+        data.put("uncertainNodes", r.getParam("uncertainNodes"));
+        // UNCERTAIN 由 UI 从 data.uncertainNodes 渲染（控制台有独立提示行），message 不重复拼接
+        return ok("工作流已恢复: " + r.getStringParam("message", ""), data);
+    }
+
+    private static int countOf(Object o) {
+        return o instanceof List ? ((List<?>) o).size() : 0;
+    }
+
+    /** 解析工作流实例：显式家族名按注册表查；缺省时要求注册表里恰好一个工作流。 */
+    protected Object resolveWorkflowInstance(String moduleHint) {
+        if (moduleHint != null && !moduleHint.trim().isEmpty()) {
+            String key = moduleHint.trim();
+            TLMsg r = registryGetForWorkflow(key);
+            Object inst = r == null ? null : r.getParam(INSTANCE);
+            if (inst instanceof TLAgentWorkflow) return inst;
+            // 兜底：key 与家族名不完全一致时扫描一次按家族名精确匹配
+            TLMsg list = registryListForWorkflow();
+            Object entries = list == null ? null : list.getParam(RESULT);
+            if (entries instanceof List) {
+                for (Object o : (List<?>) entries) {
+                    if (!(o instanceof Map)) continue;
+                    Object candidate = ((Map<?, ?>) o).get(INSTANCE);
+                    if (!(candidate instanceof TLAgentWorkflow)) continue;
+                    String family = ((TLAgentWorkflow) candidate).getFamilyName();
+                    if (key.equals(family)) return candidate;
+                }
+            }
+            return null;
+        }
+        TLMsg list = registryListForWorkflow();
+        Object entries = list == null ? null : list.getParam(RESULT);
+        Object found = null;
+        if (entries instanceof List) {
+            for (Object o : (List<?>) entries) {
+                if (!(o instanceof Map)) continue;
+                Object candidate = ((Map<?, ?>) o).get(INSTANCE);
+                if (!(candidate instanceof TLAgentWorkflow)) continue;
+                if (found != null) return null;   // 多个 → 必须显式指定
+                found = candidate;
+            }
+        }
+        return found;
+    }
+
+    /** 自测可覆盖的注册表访问缝：列表（REGISTRY_LIST → RESULT=List<Map{key,instance}>）。 */
+    protected TLMsg registryListForWorkflow() {
+        return putMsgToRegistry(createMsg().setAction(REGISTRY_LIST)
+                .setSystemParam(IGNOREMODULEISNULL, true));
+    }
+
+    /** 自测可覆盖的注册表访问缝：按 key 查（REGISTRY_GET → INSTANCE）。 */
+    protected TLMsg registryGetForWorkflow(String key) {
+        return putMsgToRegistry(createMsg().setAction(REGISTRY_GET)
+                .setParam(REGISTRY_P_KEY, key)
+                .setSystemParam(IGNOREMODULEISNULL, true));
+    }
+
     private TLMsg doTasks(Object fromWho, TLMsg msg) {
         String sub = msg.getStringParam("sub", "list");
         if (!sub.equals("list") && !sub.equals("get") && !sub.equals("stop") && !sub.equals("resume") && !sub.equals("delete"))

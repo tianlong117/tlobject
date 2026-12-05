@@ -1,0 +1,396 @@
+package cn.tianlong.tlobject.aiagent.workflow;
+
+import cn.tianlong.tlobject.base.TLMsg;
+import cn.tianlong.tlobject.base.TLParamString;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 宿主 TLAgentWorkflow 的 checkpoint 接线自测（runnable main，无 JUnit）。
+ *
+ * <p>用内置节点（JOIN/CONDITION）驱动端到端，不经 LLM：验证
+ * ① 启用 checkpoint 的正常运行写入 run/snapshot 并在结果里带 threadId；
+ * ② threadId 重复按终态拒绝；③ resume 的前置校验（不存在/终态/属主不符/图损坏/TTL）；
+ * ④ resume 成功路径（快照重建 → 未完成节点重跑 → resumed=true）；
+ * ⑤ trace/listRuns/abort 的属主校验与状态更新；⑥ purgeUserData 只响应 runtime 阶段。
+ *
+ * <p>存储用内存实现（生产实现 TLWorkflowCheckpointer 的协议层已由其 SelfTest 覆盖）。
+ */
+public class WorkflowCheckpointHostSelfTest implements TLParamString {
+
+    private static int passed = 0, failed = 0;
+
+    public static void main(String[] args) {
+        normalRunWritesCheckpoints();
+        duplicateThreadIdRejected();
+        resumePreconditions();
+        resumeSuccessRerunsRemaining();
+        traceListAbortAndAuth();
+        purgeHandlesRuntimePhaseOnly();
+
+        System.out.println("\n结果: 通过=" + passed + ", 失败=" + failed);
+        if (failed > 0) System.exit(1);
+    }
+
+    // ======================== 1. 正常运行 ========================
+
+    private static void normalRunWritesCheckpoints() {
+        Harness h = new Harness();
+        TLMsg ret = h.wf.doWorkflow(h.runMsg(null, "u1"));
+        String tid = ret != null ? ret.getStringParam("threadId", "") : "";
+        check("正常运行完成", ret != null && ret.parseBoolean(RESULT, false));
+        check("结果带自动生成的 threadId", tid.startsWith("wf_"));
+        check("run 行状态 COMPLETED", "COMPLETED".equals(h.store.statusOf(tid)));
+        check("写入多份快照（含 WORKFLOW_TERMINAL）", h.store.snapshotCount(tid) >= 3
+                && "WORKFLOW_TERMINAL".equals(h.store.lastSnapshot(tid).reason));
+    }
+
+    private static void duplicateThreadIdRejected() {
+        Harness h = new Harness();
+        TLMsg first = h.wf.doWorkflow(h.runMsg(null, "u1"));
+        String tid = first.getStringParam("threadId", "");
+        TLMsg again = h.wf.doWorkflow(h.runMsg(tid, "u1"));
+        check("已完成的 threadId 复用被拒绝", again != null
+                && !again.parseBoolean(RESULT, true)
+                && again.getStringParam("error", "").contains("terminal"));
+        check("拒绝时不产生第二份 run", h.store.runCount() == 1);
+    }
+
+    // ======================== 2. resume 前置校验 ========================
+
+    private static void resumePreconditions() {
+        Harness h = new Harness();
+
+        TLMsg missing = h.wf.doWorkflowResume(h.resumeMsg("absent", "u1"));
+        check("不存在的 threadId 拒绝", !missing.parseBoolean(RESULT, true)
+                && missing.getStringParam("error", "").contains("no checkpoint"));
+
+        // 造一条 u1 的运行
+        String tid = h.wf.doWorkflow(h.runMsg(null, "u1")).getStringParam("threadId", "");
+        TLMsg wrongUser = h.wf.doWorkflowResume(h.resumeMsg(tid, "u2"));
+        check("属主不符拒绝（fail-closed）", !wrongUser.parseBoolean(RESULT, true)
+                && wrongUser.getStringParam("error", "").contains("forbidden"));
+
+        TLMsg terminal = h.wf.doWorkflowResume(h.resumeMsg(tid, "u1"));
+        check("已完成 run 拒绝 resume", !terminal.parseBoolean(RESULT, true)
+                && terminal.getStringParam("error", "").contains("terminal"));
+
+        // 图损坏：篡改 snapshot 与 hash 不一致
+        WorkflowCheckpointStore.RunRecord rec = h.store.runs.get(tid);
+        rec.status = "INTERRUPTED";
+        rec.graphHash = "deadbeef";
+        TLMsg corrupt = h.wf.doWorkflowResume(h.resumeMsg(tid, "u1"));
+        check("graphHash 不一致拒绝", !corrupt.parseBoolean(RESULT, true)
+                && corrupt.getStringParam("error", "").contains("损坏"));
+
+        // TTL 过期
+        rec.graphHash = TLWorkflowGraphCodec.hash(h.nodes(), h.edges());
+        rec.updatedAt = System.currentTimeMillis() - h.wf.checkpointTtlMs - 1000;
+        TLMsg expired = h.wf.doWorkflowResume(h.resumeMsg(tid, "u1"));
+        check("暂停超期拒绝并标记 EXPIRED", !expired.parseBoolean(RESULT, true)
+                && expired.getStringParam("error", "").contains("过期")
+                && "EXPIRED".equals(h.store.statusOf(tid)));
+    }
+
+    // ======================== 3. resume 成功 ========================
+
+    private static void resumeSuccessRerunsRemaining() {
+        Harness h = new Harness();
+        TLMsg first = h.wf.doWorkflow(h.runMsg(null, "u1"));
+        String tid = first.getStringParam("threadId", "");
+
+        // 把最新快照回退到"只完成 cond、join 在跑"的中间状态（模拟崩溃）
+        TLWorkflowSnapshot mid = h.store.lastSnapshot(tid);
+        mid.completed.clear();
+        mid.completed.add("cond");
+        mid.skipped.clear();
+        mid.failed.clear();
+        mid.runningNodes.clear();
+        mid.runningNodes.add("join");
+        mid.nodeStatus.put("join", "RUNNING");
+        h.store.replaceLatestSnapshot(tid, mid);
+        WorkflowCheckpointStore.RunRecord rec = h.store.runs.get(tid);
+        rec.status = "INTERRUPTED";
+        rec.maxParallel = 5;
+        rec.workflowTimeout = 0L;
+
+        TLMsg resumed = h.wf.doWorkflowResume(h.resumeMsg(tid, "u1"));
+        check("resume 成功", resumed != null && resumed.parseBoolean(RESULT, false));
+        check("结果 resumed=true", Boolean.TRUE.equals(resumed.getParam("resumed")));
+        check("uncertainNodes 含 join", resumed.getParam("uncertainNodes") instanceof List
+                && ((List<?>) resumed.getParam("uncertainNodes")).contains("join"));
+        check("resume 后 run 收尾 COMPLETED", "COMPLETED".equals(h.store.statusOf(tid)));
+        check("join 在恢复后完成", "DONE".equals(nodeStatusOf(resumed).get("join")));
+    }
+
+    // ======================== 4. trace/list/abort ========================
+
+    private static void traceListAbortAndAuth() {
+        Harness h = new Harness();
+        String tid = h.wf.doWorkflow(h.runMsg(null, "u1")).getStringParam("threadId", "");
+
+        TLMsg trace = h.wf.doWorkflowTrace(h.msgWith("workflowTrace", tid, "u1")
+                .setParam("full", false));
+        check("trace 返回序列", trace.parseBoolean(RESULT, false)
+                && trace.getParam("entries") instanceof List
+                && ((List<?>) trace.getParam("entries")).size() >= 3);
+        TLMsg traceDenied = h.wf.doWorkflowTrace(h.msgWith("workflowTrace", tid, "u2"));
+        check("trace 属主不符拒绝", !traceDenied.parseBoolean(RESULT, true));
+
+        TLMsg list = h.wf.doWorkflowListRuns(h.msgWith("workflowListRuns", null, "u1"));
+        check("listRuns 本用户可见", list.parseBoolean(RESULT, false)
+                && ((List<?>) list.getParam("runs")).size() == 1);
+        TLMsg listEmpty = h.wf.doWorkflowListRuns(h.msgWith("workflowListRuns", null, "u2"));
+        check("listRuns 他人不可见", listEmpty.parseBoolean(RESULT, false)
+                && ((List<?>) listEmpty.getParam("runs")).isEmpty());
+
+        TLMsg abort = h.wf.doWorkflowAbort(h.msgWith("workflowAbort", tid, "u1"));
+        check("abort 成功", abort.parseBoolean(RESULT, false));
+        check("run 变 ABORTED", "ABORTED".equals(h.store.statusOf(tid)));
+        TLMsg abortDenied = h.wf.doWorkflowAbort(h.msgWith("workflowAbort", tid, "u2"));
+        check("abort 属主不符拒绝", !abortDenied.parseBoolean(RESULT, true));
+    }
+
+    // ======================== 5. purge ========================
+
+    private static void purgeHandlesRuntimePhaseOnly() {
+        Harness h = new Harness();
+        h.wf.doWorkflow(h.runMsg(null, "u9"));
+
+        TLMsg tasksPhase = h.wf.purgeUserData(h.msgWith("purgeUserData", null, "u9")
+                .setParam("phase", "tasks"));
+        check("非 runtime 阶段 skipped", tasksPhase.parseBoolean(RESULT, false)
+                && Boolean.TRUE.equals(tasksPhase.getParam("skipped")));
+
+        TLMsg runtime = h.wf.purgeUserData(h.msgWith("purgeUserData", null, "u9")
+                .setParam("phase", "runtime"));
+        check("runtime 阶段执行清理", runtime.parseBoolean(RESULT, false)
+                && h.store.purged.contains("u9"));
+    }
+
+    // ======================== 测试宿主与内存存储 ========================
+
+    static final class Harness {
+        final InMemoryStore store = new InMemoryStore();
+        final TestWorkflow wf;
+
+        Harness() {
+            wf = new TestWorkflow("wf-host-selftest", store);
+        }
+
+        Map<String, TLWorkflowNode> nodes() {
+            Map<String, TLWorkflowNode> nodes = new LinkedHashMap<>();
+            TLWorkflowNode cond = new TLWorkflowNode("cond", TLWorkflowNodeType.CONDITION);
+            cond.getParams().put("expression", "missing.score > 0");   // null → false
+            nodes.put("cond", cond);
+            nodes.put("join", new TLWorkflowNode("join", TLWorkflowNodeType.JOIN));
+            return nodes;
+        }
+
+        List<TLWorkflowEdge> edges() {
+            List<TLWorkflowEdge> edges = new ArrayList<>();
+            edges.add(new TLWorkflowEdge("cond", "join", "false"));
+            return edges;
+        }
+
+        TLMsg runMsg(String threadId, String userId) {
+            Map<String, Map<String, String>> nodes = new LinkedHashMap<>();
+            Map<String, String> cond = new LinkedHashMap<>();
+            cond.put("type", "CONDITION");
+            cond.put("expression", "missing.score > 0");
+            nodes.put("cond", cond);
+            Map<String, String> join = new LinkedHashMap<>();
+            join.put("type", "JOIN");
+            nodes.put("join", join);
+            List<Map<String, String>> edges = new ArrayList<>();
+            Map<String, String> e = new LinkedHashMap<>();
+            e.put("from", "cond");
+            e.put("to", "join");
+            e.put("condition", "false");
+            edges.add(e);
+
+            TLMsg msg = wf.createMsg().setParam("userMessage", "hi")
+                    .setParam("nodes", nodes).setParam("edges", edges);
+            msg.setSystemParam("userId", userId);
+            if (threadId != null) msg.setSystemParam("workflowThreadId", threadId);
+            return msg;
+        }
+
+        TLMsg resumeMsg(String threadId, String userId) {
+            TLMsg msg = wf.createMsg().setSystemParam("userId", userId);
+            msg.setSystemParam("workflowThreadId", threadId);
+            return msg;
+        }
+
+        TLMsg msgWith(String action, String threadId, String userId) {
+            TLMsg msg = wf.createMsg().setAction(action).setSystemParam("userId", userId);
+            if (threadId != null) msg.setSystemParam("workflowThreadId", threadId);
+            return msg;
+        }
+    }
+
+    static final class TestWorkflow extends TLAgentWorkflow {
+        private final WorkflowCheckpointStore store;
+
+        TestWorkflow(String name, WorkflowCheckpointStore store) {
+            super(name);
+            this.store = store;
+            this.checkpointEnabled = true;
+        }
+
+        @Override
+        protected WorkflowCheckpointStore createCheckpointStore() {
+            return store;
+        }
+    }
+
+    /** 内存版存储：快照以 JSON 落/读（顺带覆盖编解码链路）。 */
+    static final class InMemoryStore implements WorkflowCheckpointStore {
+        final Map<String, RunRecord> runs = new LinkedHashMap<>();
+        final Map<String, List<String>> payloads = new LinkedHashMap<>();
+        final List<String> purged = new ArrayList<>();
+
+        @Override
+        public BeginResult beginRun(String threadId, String workflowName, String ownerUserId,
+                                    String sessionId, String rootSessionId, String roundId,
+                                    String graphSnapshot, String graphHash, String inputJson,
+                                    int maxParallel, long workflowTimeout) {
+            if (runs.containsKey(threadId)) {
+                String st = runs.get(threadId).status;
+                if ("RUNNING".equals(st)) return BeginResult.fail("running");
+                if ("COMPLETED".equals(st) || "ABORTED".equals(st) || "EXPIRED".equals(st))
+                    return BeginResult.fail("terminal");
+                return BeginResult.fail("interrupted");
+            }
+            RunRecord r = new RunRecord();
+            r.threadId = threadId;
+            r.workflowName = workflowName;
+            r.ownerUserId = ownerUserId;
+            r.sessionId = sessionId;
+            r.rootSessionId = rootSessionId;
+            r.roundId = roundId;
+            r.graphSnapshot = graphSnapshot;
+            r.graphHash = graphHash;
+            r.inputJson = inputJson;
+            r.status = "RUNNING";
+            r.maxParallel = maxParallel;
+            r.workflowTimeout = workflowTimeout;
+            r.createdAt = r.updatedAt = System.currentTimeMillis();
+            runs.put(threadId, r);
+            payloads.put(threadId, new ArrayList<>());
+            return BeginResult.ok();
+        }
+
+        @Override
+        public boolean appendSnapshot(String threadId, TLWorkflowSnapshot snapshot) {
+            RunRecord r = runs.get(threadId);
+            if (r == null) return false;
+            snapshot.seq = ++r.lastSeq;
+            r.updatedAt = System.currentTimeMillis();
+            payloads.get(threadId).add(snapshot.toJson(null));
+            return true;
+        }
+
+        @Override public void finishRun(String threadId, String status, String message) {
+            RunRecord r = runs.get(threadId);
+            if (r != null) { r.status = status; r.updatedAt = System.currentTimeMillis(); }
+        }
+
+        @Override public boolean abort(String threadId) {
+            finishRun(threadId, "ABORTED", "");
+            return runs.containsKey(threadId);
+        }
+
+        @Override public void sweepStaleRuns() { }
+
+        @Override public RunRecord loadRun(String threadId) { return runs.get(threadId); }
+
+        @Override public TLWorkflowSnapshot loadLatestSnapshot(String threadId) {
+            List<String> list = payloads.get(threadId);
+            if (list == null || list.isEmpty()) return null;
+            return TLWorkflowSnapshot.fromJson(list.get(list.size() - 1));
+        }
+
+        void replaceLatestSnapshot(String threadId, TLWorkflowSnapshot snap) {
+            List<String> list = payloads.get(threadId);
+            snap.seq = runs.get(threadId).lastSeq;
+            list.set(list.size() - 1, snap.toJson(null));
+        }
+
+        @Override public List<Map<String, Object>> trace(String threadId, int from, int to, boolean full) {
+            List<Map<String, Object>> out = new ArrayList<>();
+            List<String> list = payloads.get(threadId);
+            if (list == null) return out;
+            for (String p : list) {
+                TLWorkflowSnapshot s = TLWorkflowSnapshot.fromJson(p);
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("seq", s.seq);
+                item.put("reason", s.reason);
+                item.put("node_id", s.nodeId);
+                if (full) item.put("payload", p);
+                out.add(item);
+            }
+            return out;
+        }
+
+        @Override public List<Map<String, Object>> listRuns(String ownerUserId, String status, int limit) {
+            List<Map<String, Object>> out = new ArrayList<>();
+            for (RunRecord r : runs.values()) {
+                if (!String.valueOf(ownerUserId).equals(String.valueOf(r.ownerUserId))) continue;
+                if (status != null && !status.isEmpty() && !status.equals(r.status)) continue;
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("thread_id", r.threadId);
+                item.put("status", r.status);
+                out.add(item);
+            }
+            return out;
+        }
+
+        @Override public void purgeUser(String ownerUserId) {
+            purged.add(ownerUserId);
+            List<String> gone = new ArrayList<>();
+            for (RunRecord r : runs.values()) {
+                if (String.valueOf(ownerUserId).equals(String.valueOf(r.ownerUserId))) gone.add(r.threadId);
+            }
+            for (String tid : gone) { runs.remove(tid); payloads.remove(tid); }
+        }
+
+        String statusOf(String threadId) {
+            RunRecord r = runs.get(threadId);
+            return r == null ? null : r.status;
+        }
+
+        int runCount() { return runs.size(); }
+
+        int snapshotCount(String threadId) {
+            List<String> l = payloads.get(threadId);
+            return l == null ? 0 : l.size();
+        }
+
+        TLWorkflowSnapshot lastSnapshot(String threadId) {
+            List<String> l = payloads.get(threadId);
+            return l == null || l.isEmpty() ? null : TLWorkflowSnapshot.fromJson(l.get(l.size() - 1));
+        }
+    }
+
+    // ======================== 辅助 ========================
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> nodeStatusOf(TLMsg ret) {
+        Object v = ret.getParam("nodeStatus");
+        return v instanceof Map ? (Map<String, Object>) v : java.util.Collections.emptyMap();
+    }
+
+    private static void check(String name, boolean ok) {
+        if (ok) {
+            passed++;
+            System.out.println("  ✓ " + name);
+        } else {
+            failed++;
+            System.out.println("  ✗ " + name);
+        }
+    }
+}

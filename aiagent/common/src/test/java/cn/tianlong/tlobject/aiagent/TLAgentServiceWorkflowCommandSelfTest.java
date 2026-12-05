@@ -1,0 +1,220 @@
+package cn.tianlong.tlobject.aiagent;
+
+import cn.tianlong.tlobject.aiagent.workflow.TLAgentWorkflow;
+import cn.tianlong.tlobject.base.TLBaseModule;
+import cn.tianlong.tlobject.base.TLMsg;
+import cn.tianlong.tlobject.modules.LogLevel;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * agentService `/wf`（工作流断点管理）命令层自测（runnable main，无 JUnit）。
+ *
+ * <p>覆盖：工作流实例解析（显式家族名 / 注册表唯一自动选择 / 多个需指定 / 未找到）、
+ * 子命令到 workflowResume|Trace|ListRuns|Abort 的映射与参数透传（userId 走 systemArgs）、
+ * 响应包装（success/message/data）与错误透传。
+ */
+public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamString {
+
+    private static int passed = 0, failed = 0;
+
+    public static void main(String[] args) {
+        listAutoSelectsUniqueWorkflow();
+        listRequiresModuleWhenAmbiguous();
+        explicitModuleResolvedByKey();
+        unknownModuleFails();
+        unknownSubcommandFails();
+        resumeRequiresThreadId();
+        resumeMapsRequestAndResponse();
+        resumeErrorPassthrough();
+        traceMapsRequest();
+        abortMapsRequest();
+
+        System.out.println("\n结果: 通过=" + passed + ", 失败=" + failed);
+        if (failed > 0) System.exit(1);
+    }
+
+    // ======================== 解析 ========================
+
+    private static void listAutoSelectsUniqueWorkflow() {
+        TestService svc = new TestService();
+        FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
+        wf.response = new TLMsg().setParam(RESULT, true)
+                .setParam("runs", List.of(Map.of("thread_id", "t1", "status", "COMPLETED")));
+        svc.registryEntries.add(entry("aiagent_master:poemWorkflow", wf));
+
+        TLMsg r = svc.checkMsgAction(null, cmd("list").setSystemParam(AI_P_USERID, "u1"));
+        check("唯一工作流自动选择成功", r.parseBoolean("success", false));
+        check("转发 action=workflowListRuns", wf.request != null
+                && "workflowListRuns".equals(wf.request.getAction()));
+        check("userId 走 systemArgs", wf.request != null
+                && "u1".equals(wf.request.getSystemParam(AI_P_USERID, "")));
+        @SuppressWarnings("unchecked")
+        List<Object> data = (List<Object>) r.getParam("data");
+        check("data 透传 runs", data != null && data.size() == 1);
+    }
+
+    private static void listRequiresModuleWhenAmbiguous() {
+        TestService svc = new TestService();
+        svc.registryEntries.add(entry("a:w1", new FakeWorkflow("w1")));
+        svc.registryEntries.add(entry("a:w2", new FakeWorkflow("w2")));
+        TLMsg r = svc.checkMsgAction(null, cmd("list"));
+        check("多个工作流需显式指定", !r.parseBoolean("success", true)
+                && r.getStringParam("error", "").contains("指定"));
+    }
+
+    private static void explicitModuleResolvedByKey() {
+        TestService svc = new TestService();
+        FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
+        wf.response = new TLMsg().setParam(RESULT, true).setParam("runs", List.of());
+        svc.byKey.put("aiagent_master:poemWorkflow", wf);
+
+        TLMsg r = svc.checkMsgAction(null, cmd("list").setParam("module", "aiagent_master:poemWorkflow"));
+        check("显式模块按家族名解析", r.parseBoolean("success", false) && wf.request != null);
+    }
+
+    private static void unknownModuleFails() {
+        TestService svc = new TestService();
+        TLMsg r = svc.checkMsgAction(null, cmd("list").setParam("module", "nobody:nothing"));
+        check("模块不存在失败", !r.parseBoolean("success", true)
+                && r.getStringParam("error", "").contains("未找到工作流模块"));
+    }
+
+    private static void unknownSubcommandFails() {
+        TestService svc = new TestService();
+        TLMsg r = svc.checkMsgAction(null, cmd("explode"));
+        check("未知子命令失败", !r.parseBoolean("success", true)
+                && r.getStringParam("error", "").contains("未知子命令"));
+    }
+
+    // ======================== 转发 ========================
+
+    private static void resumeRequiresThreadId() {
+        TestService svc = new TestService();
+        svc.registryEntries.add(entry("a:w", new FakeWorkflow("w")));
+        TLMsg r = svc.checkMsgAction(null, cmd("resume"));
+        check("resume 缺 threadId 失败", !r.parseBoolean("success", true)
+                && r.getStringParam("error", "").contains("threadId"));
+    }
+
+    private static void resumeMapsRequestAndResponse() {
+        TestService svc = new TestService();
+        FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
+        wf.response = new TLMsg().setParam(RESULT, true)
+                .setParam("message", "completed")
+                .setParam("resumed", true)
+                .setParam("uncertainNodes", List.of("poetB"))
+                .setParam("nodeStatus", Map.of("poetA", "DONE", "poetB", "DONE"))
+                .setParam("threadId", "th-1");
+        svc.registryEntries.add(entry("aiagent_master:poemWorkflow", wf));
+
+        TLMsg r = svc.checkMsgAction(null, cmd("resume").setParam("threadId", "th-1")
+                .setSystemParam(AI_P_USERID, "u1"));
+        check("resume 成功", r.parseBoolean("success", false));
+        check("转发 workflowResume + threadId", wf.request != null
+                && "workflowResume".equals(wf.request.getAction())
+                && "th-1".equals(wf.request.getStringParam("workflowThreadId", "")));
+        check("提示含恢复状态", r.getStringParam("message", "").contains("completed"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> data = (Map<String, Object>) r.getParam("data");
+        check("data 带 threadId/uncertain", data != null
+                && "th-1".equals(data.get("threadId"))
+                && data.get("uncertainNodes") instanceof List);
+    }
+
+    private static void resumeErrorPassthrough() {
+        TestService svc = new TestService();
+        FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
+        wf.response = new TLMsg().setParam(RESULT, false)
+                .setParam("error", "run is terminal: COMPLETED");
+        svc.registryEntries.add(entry("aiagent_master:poemWorkflow", wf));
+        TLMsg r = svc.checkMsgAction(null, cmd("resume").setParam("threadId", "th-2"));
+        check("resume 错误透传", !r.parseBoolean("success", true)
+                && r.getStringParam("error", "").contains("terminal"));
+    }
+
+    private static void traceMapsRequest() {
+        TestService svc = new TestService();
+        FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
+        wf.response = new TLMsg().setParam(RESULT, true).setParam("entries", List.of(Map.of("seq", 1)));
+        svc.registryEntries.add(entry("aiagent_master:poemWorkflow", wf));
+        TLMsg r = svc.checkMsgAction(null, cmd("trace").setParam("threadId", "th-3")
+                .setParam("full", true));
+        check("trace 转发参数", wf.request != null
+                && "workflowTrace".equals(wf.request.getAction())
+                && "th-3".equals(wf.request.getStringParam("workflowThreadId", ""))
+                && wf.request.parseBoolean("full", false));
+        check("trace 成功返回 entries", r.parseBoolean("success", false)
+                && r.getParam("data") instanceof List);
+    }
+
+    private static void abortMapsRequest() {
+        TestService svc = new TestService();
+        FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
+        wf.response = new TLMsg().setParam(RESULT, true).setParam("status", "ABORTED");
+        svc.registryEntries.add(entry("aiagent_master:poemWorkflow", wf));
+        TLMsg r = svc.checkMsgAction(null, cmd("abort").setParam("threadId", "th-4"));
+        check("abort 转发", wf.request != null
+                && "workflowAbort".equals(wf.request.getAction()));
+        check("abort 成功", r.parseBoolean("success", false));
+    }
+
+    // ======================== 测试替身 ========================
+
+    static class TestService extends TLAgentService {
+        final List<Map<String, Object>> registryEntries = new ArrayList<>();
+        final Map<String, Object> byKey = new LinkedHashMap<>();
+
+        TestService() { super("workflowCmdTest"); }
+
+        @Override protected TLMsg registryListForWorkflow() {
+            return new TLMsg().setParam(RESULT, registryEntries);
+        }
+
+        @Override protected TLMsg registryGetForWorkflow(String key) {
+            return new TLMsg().setParam(INSTANCE, byKey.get(key));
+        }
+
+        @Override public void putLog(String content, LogLevel logLevel) { }
+        @Override public void putLog(String content, LogLevel logLevel, String tag) { }
+    }
+
+    static class FakeWorkflow extends TLAgentWorkflow {
+        TLMsg request;
+        TLMsg response;
+
+        FakeWorkflow(String name) { super(name); }
+
+        @Override protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
+            request = msg;
+            return response;
+        }
+
+        @Override public void putLog(String content, LogLevel logLevel) { }
+        @Override public void putLog(String content, LogLevel logLevel, String tag) { }
+    }
+
+    private static Map<String, Object> entry(String key, Object instance) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put(REGISTRY_P_KEY, key);
+        m.put(INSTANCE, instance);
+        return m;
+    }
+
+    private static TLMsg cmd(String sub) {
+        return new TLMsg().setAction("workflow").setParam("sub", sub);
+    }
+
+    private static void check(String name, boolean ok) {
+        if (ok) {
+            passed++;
+            System.out.println("  ✓ " + name);
+        } else {
+            failed++;
+            System.out.println("  ✗ " + name);
+        }
+    }
+}

@@ -1,6 +1,7 @@
 package cn.tianlong.tlobject.aiagent.workflow;
 
 import cn.tianlong.tlobject.aiagent.IAgentCapable;
+import cn.tianlong.tlobject.aiagent.IUserDataPurgeable;
 import cn.tianlong.tlobject.aiagent.TLAiAgentParamString;
 import cn.tianlong.tlobject.aiagent.TLResultContract;
 import cn.tianlong.tlobject.base.IObject;
@@ -8,7 +9,11 @@ import cn.tianlong.tlobject.base.TLBaseModule;
 import cn.tianlong.tlobject.base.TLModuleConfig;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
+import cn.tianlong.tlobject.db.TLDatabase;
 import cn.tianlong.tlobject.modules.LogLevel;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonParser;
 import org.xmlpull.v1.XmlPullParser;
 
 import java.util.*;
@@ -38,7 +43,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * @since 2026/7/26
  */
 public class TLAgentWorkflow extends TLBaseModule
-        implements TLAiAgentParamString, TLWorkflowEngine.NodeRunner, IAgentCapable {
+        implements TLAiAgentParamString, TLWorkflowEngine.NodeRunner, IAgentCapable,
+        IUserDataPurgeable {
 
     /** 工作流控制参数：只作用于引擎，透传给节点 agent 会把调度配置当业务参数 */
     private static final Set<String> WORKFLOW_CONTROL_PARAMS = Set.of(
@@ -78,6 +84,28 @@ public class TLAgentWorkflow extends TLBaseModule
      */
     private Map<String, Map<String, TLStateReducer>> mergeReducers = new HashMap<>();
 
+    // ======================== Checkpoint（图级断点恢复） ========================
+
+    public static final String WORKFLOW_RESUME = "workflowResume";
+    public static final String WORKFLOW_TRACE = "workflowTrace";
+    public static final String WORKFLOW_LISTRUNS = "workflowListRuns";
+    public static final String WORKFLOW_ABORT = "workflowAbort";
+    public static final String P_WORKFLOW_THREADID = "workflowThreadId";
+
+    /**
+     * checkpoint 开关（配置 checkpointEnabled，默认 false）。
+     * 不启用时引擎无 sink、行为与改造前**完全一致**（零回归）。
+     */
+    protected boolean checkpointEnabled = false;
+
+    /** 暂停态（INTERRUPTED）的恢复 TTL，毫秒（配置 checkpointTtlMs，默认 24h）。 */
+    protected long checkpointTtlMs = 86_400_000L;
+
+    private static final Gson CHECKPOINT_GSON = new GsonBuilder().disableHtmlEscaping().create();
+
+    private volatile WorkflowCheckpointStore checkpointStore;
+    private volatile boolean checkpointStoreInitFailed;
+
     public TLAgentWorkflow() { super(); }
     public TLAgentWorkflow(String name) { super(name); }
     public TLAgentWorkflow(String name, TLObjectFactory factory) { super(name, factory); }
@@ -111,6 +139,13 @@ public class TLAgentWorkflow extends TLBaseModule
             }
             if (params.get("progressToBus") != null) {
                 progressToBus = "true".equals(params.get("progressToBus"));
+            }
+            if (params.get("checkpointEnabled") != null) {
+                checkpointEnabled = "true".equals(params.get("checkpointEnabled"));
+            }
+            if (params.get("checkpointTtlMs") != null) {
+                try { checkpointTtlMs = Long.parseLong(params.get("checkpointTtlMs").trim()); }
+                catch (NumberFormatException ignored) {}
             }
             // 字段级合并策略（merge.<合并点名>）：配置在 <params> 段，适用于静态节点和
             // 表达式生成的节点——后者拿不到 <node> 子元素，不能只挂在节点解析路径上
@@ -363,6 +398,14 @@ public class TLAgentWorkflow extends TLBaseModule
                 return createMsg().setParam(RESULT, true);
             case AGENT_RELOADAGENT:
                 return reloadNodeModule(fromWho, msg);
+            case WORKFLOW_RESUME:
+                return doWorkflowResume(msg);
+            case WORKFLOW_TRACE:
+                return doWorkflowTrace(msg);
+            case WORKFLOW_LISTRUNS:
+                return doWorkflowListRuns(msg);
+            case WORKFLOW_ABORT:
+                return doWorkflowAbort(msg);
             default:
                 return null;
         }
@@ -446,7 +489,8 @@ public class TLAgentWorkflow extends TLBaseModule
         }
     }
 
-    private TLMsg doWorkflow(TLMsg msg) {
+    /** 包级可见：自测直接驱动（与 buildWorkflowInput 同约定）。 */
+    TLMsg doWorkflow(TLMsg msg) {
         // 节点/边来源优先级：msg.expression > msg.nodes/edges > XML expression > XML nodes/edges
         Map<String, TLWorkflowNode> workflowNodes;
         List<TLWorkflowEdge> workflowEdges;
@@ -486,7 +530,7 @@ public class TLAgentWorkflow extends TLBaseModule
             }
         }
 
-        return executeWorkflow(workflowNodes, workflowEdges, buildWorkflowInput(msg));
+        return executeWorkflow(workflowNodes, workflowEdges, buildWorkflowInput(msg), resolveThreadId(msg));
     }
 
     /**
@@ -530,7 +574,7 @@ public class TLAgentWorkflow extends TLBaseModule
      */
     private TLMsg executeWorkflow(Map<String, TLWorkflowNode> workflowNodes,
                                    List<TLWorkflowEdge> workflowEdges,
-                                   TLMsg input) {
+                                   TLMsg input, String requestedThreadId) {
         if (workflowNodes.isEmpty()) {
             return createMsg().setParam(RESULT, false)
                     .setParam("error", "No nodes configured for workflow [" + name + "]");
@@ -548,7 +592,91 @@ public class TLAgentWorkflow extends TLBaseModule
             }
         }
 
-        // 为动态节点创建私有模块实例（静态节点由 initNodeModules 在启动时处理）
+        ensureNodeModules(workflowNodes);
+
+        // 构建上下文并执行
+        TLWorkflowContext context = new TLWorkflowContext(input);
+        TLWorkflowEngine engine = new TLWorkflowEngine(workflowNodes, workflowEdges, context, this);
+        engine.setMaxParallel(maxParallel);
+        engine.setWorkflowTimeout(workflowTimeout);
+        if (progressToBus) {
+            // 每次运行一个 publisher：runId/input/节点表快照，并发工作流互不串
+            engine.setProgressListener(new NodeProgressPublisher(input, workflowNodes,
+                    name + "_" + System.nanoTime()));
+        }
+
+        // checkpoint：登记运行 + 挂全量快照 sink。未启用/不可用时 store=null，
+        // 引擎行为与改造前完全一致。
+        WorkflowCheckpointStore store = getCheckpointStore();
+        String threadId = null;
+        if (store != null) {
+            threadId = requestedThreadId != null && !requestedThreadId.isEmpty()
+                    ? requestedThreadId
+                    : "wf_" + name + "_" + userIdOf(input) + "_" + System.currentTimeMillis();
+            String graphJson = TLWorkflowGraphCodec.encode(workflowNodes, workflowEdges);
+            String graphHash = TLWorkflowGraphCodec.hashJson(graphJson);
+            List<String> degraded = new ArrayList<>();
+            String inputJson;
+            try {
+                inputJson = CHECKPOINT_GSON.toJson(TLMsgCodec.encode(input, degraded));
+            } catch (RuntimeException e) {
+                inputJson = "{}";
+                degraded.add("input 编码失败: " + e);
+            }
+            WorkflowCheckpointStore.BeginResult br = store.beginRun(
+                    threadId, name, userIdOf(input),
+                    stringSystemParam(input, AI_P_SESSIONID),
+                    stringSystemParam(input, "rootSessionId"),
+                    stringSystemParam(input, AI_P_ROUNDID),
+                    graphJson, graphHash, inputJson, maxParallel, workflowTimeout);
+            if (!br.ok) {
+                return createMsg().setParam(RESULT, false)
+                        .setParam("error", "workflow checkpoint: " + br.error);
+            }
+            for (String d : degraded) {
+                putLog("Workflow [" + name + "] checkpoint degraded: " + d, LogLevel.WARN);
+            }
+            final String tid = threadId;
+            engine.setCheckpointSink(snapshot -> store.appendSnapshot(tid, snapshot));
+        }
+
+        putLog("Workflow [" + name + "] starting: " + workflowNodes.size()
+                + " nodes, " + workflowEdges.size() + " edges", LogLevel.INFO);
+
+        long t0 = System.currentTimeMillis();
+        TLMsg result;
+        try {
+            result = engine.execute();
+        } catch (RuntimeException e) {
+            if (store != null) store.finishRun(threadId, "FAILED", String.valueOf(e));
+            for (String w : engine.drainWarnings()) {
+                putLog("Workflow [" + name + "] " + w, LogLevel.WARN);
+            }
+            throw e;   // 保持原有异常传播语义（D1 的取消/终态快照已在引擎侧完成）
+        }
+        long elapsed = System.currentTimeMillis() - t0;
+
+        // 引擎是纯算法类不打日志，运行期告警在这里统一输出
+        for (String w : engine.drainWarnings()) {
+            putLog("Workflow [" + name + "] " + w, LogLevel.WARN);
+        }
+
+        TLMsg ret = buildWorkflowRet(result, context, workflowNodes, elapsed);
+        if (store != null) {
+            ret.setParam("threadId", threadId);
+            store.finishRun(threadId, runStatusOf(result), result.getStringParam("message", ""));
+        }
+
+        putLog("Workflow [" + name + "] done in " + elapsed + "ms: "
+                + result.getParam("completedCount") + "/" + result.getParam("totalNodes")
+                + " completed, " + result.getParam("failedCount") + " failed",
+                result.parseBoolean(RESULT, false) ? LogLevel.INFO : LogLevel.WARN);
+
+        return ret;
+    }
+
+    /** 为动态节点创建私有模块实例（静态节点由 initNodeModules 在启动时处理）。 */
+    private void ensureNodeModules(Map<String, TLWorkflowNode> workflowNodes) {
         for (TLWorkflowNode node : workflowNodes.values()) {
             if (node.getType() != TLWorkflowNodeType.AGENT) continue;
             String nid = node.getId();
@@ -582,31 +710,16 @@ public class TLAgentWorkflow extends TLBaseModule
             }
             // 无 sameClassAs 无 classfile：使用 module 字段指向工厂单例，runAgentNode 回退分支处理
         }
+    }
 
-        // 构建上下文并执行
-        TLWorkflowContext context = new TLWorkflowContext(input);
-        TLWorkflowEngine engine = new TLWorkflowEngine(workflowNodes, workflowEdges, context, this);
-        engine.setMaxParallel(maxParallel);
-        engine.setWorkflowTimeout(workflowTimeout);
-        if (progressToBus) {
-            // 每次运行一个 publisher：runId/input/节点表快照，并发工作流互不串
-            engine.setProgressListener(new NodeProgressPublisher(input, workflowNodes,
-                    name + "_" + System.nanoTime()));
-        }
-
-        putLog("Workflow [" + name + "] starting: " + workflowNodes.size()
-                + " nodes, " + workflowEdges.size() + " edges", LogLevel.INFO);
-
-        long t0 = System.currentTimeMillis();
-        TLMsg result = engine.execute();
-        long elapsed = System.currentTimeMillis() - t0;
-
-        // 引擎是纯算法类不打日志，运行期告警在这里统一输出
-        for (String w : engine.drainWarnings()) {
-            putLog("Workflow [" + name + "] " + w, LogLevel.WARN);
-        }
-
-        // 构建返回
+    /**
+     * 构建工作流返回值（executeWorkflow / resume 共用）。
+     * 汇总文本按节点声明顺序拼接 AGENT 节点产出：JOIN/FANOUT/CONDITION 是管线节点，
+     * 混入会产生【__eN】冗余段；nodeOutputs 是 ConcurrentHashMap，迭代顺序随机；
+     * 失败/超时/未执行节点不能混进终答（错误文案会被当成节点产出）。
+     */
+    private TLMsg buildWorkflowRet(TLMsg result, TLWorkflowContext context,
+                                   Map<String, TLWorkflowNode> workflowNodes, long elapsed) {
         TLMsg ret = createMsg()
                 .setParam(RESULT, result.parseBoolean(RESULT, false))
                 .setParam("elapsed", elapsed)
@@ -616,18 +729,11 @@ public class TLAgentWorkflow extends TLBaseModule
                 .setParam("skippedNodes", result.getParam("skippedCount"))
                 .setParam("message", result.getStringParam("message", ""));
 
-        // 透传完成/未完成节点列表
         ret.setParam(COMPLETEDMSGLIST, result.getParam(COMPLETEDMSGLIST));
         ret.setParam(UNCOMPLETEDMSGLIST, result.getParam(UNCOMPLETEDMSGLIST));
         ret.setParam("nodeOutputs", result.getParam("nodeOutputs"));
         ret.setParam("nodeStatus", result.getParam("nodeStatus"));
 
-        // 汇总文本：按节点声明顺序拼接 AGENT 节点产出。
-        // JOIN/FANOUT/CONDITION 是管线节点——其 output 为 addArgs 覆盖式合并的上游产物，
-        // 混入汇总会产生【__eN】冗余段（内容还是最后上游的 aiResponse 重复）；
-        // 且 nodeOutputs 是 ConcurrentHashMap，迭代顺序随机，必须按声明序遍历。
-        // 失败/超时/未执行的节点不能混进终答：错误文案（"Agent error: ..."）会被当成
-        // 节点产出拼进 AI_P_RESPONSE，用户看到的是"多个人的回答"，其中一段其实是报错
         Set<String> uncompleted = new HashSet<>();
         Object uncompletedObj = result.getParam(UNCOMPLETEDMSGLIST);
         if (uncompletedObj instanceof List) {
@@ -648,13 +754,277 @@ public class TLAgentWorkflow extends TLBaseModule
             }
         }
         ret.setParam(AI_P_RESPONSE, summary.toString().trim());
-
-        putLog("Workflow [" + name + "] done in " + elapsed + "ms: "
-                + result.getParam("completedCount") + "/" + result.getParam("totalNodes")
-                + " completed, " + result.getParam("failedCount") + " failed",
-                result.parseBoolean(RESULT, false) ? LogLevel.INFO : LogLevel.WARN);
-
         return ret;
+    }
+
+    // ======================== Checkpoint：存储与恢复 ========================
+
+    /** 生产实现：DB 表；自测覆盖为内存实现。返回 null 表示存储不可用。 */
+    protected WorkflowCheckpointStore createCheckpointStore() {
+        IObject runs = TLDatabase.getTable("aiWorkflowRuns", this);
+        IObject checkpoints = TLDatabase.getTable("aiWorkflowCheckpoints", this);
+        if (runs == null || checkpoints == null) return null;
+        return new TLWorkflowCheckpointer(this, runs, checkpoints);
+    }
+
+    /** 惰性初始化（未启用返回 null）。初始化失败 = 告警 + 本次及以后按未启用运行。 */
+    private WorkflowCheckpointStore getCheckpointStore() {
+        if (!checkpointEnabled) return null;
+        WorkflowCheckpointStore s = checkpointStore;
+        if (s != null) return s;
+        if (checkpointStoreInitFailed) return null;
+        synchronized (this) {
+            if (checkpointStore != null) return checkpointStore;
+            if (checkpointStoreInitFailed) return null;
+            try {
+                WorkflowCheckpointStore created = createCheckpointStore();
+                if (created == null) {
+                    checkpointStoreInitFailed = true;
+                    putLog("Workflow [" + name + "] checkpoint enabled but database tables unavailable"
+                            + " (aiWorkflowRuns/aiWorkflowCheckpoints); running WITHOUT checkpoint",
+                            LogLevel.WARN);
+                    return null;
+                }
+                created.sweepStaleRuns();
+                checkpointStore = created;
+                return created;
+            } catch (Throwable t) {
+                checkpointStoreInitFailed = true;
+                putLog("Workflow [" + name + "] checkpoint init failed: " + t, LogLevel.WARN);
+                return null;
+            }
+        }
+    }
+
+    /** resume 入口（包级可见供自测驱动）：从最新全量快照重建并续跑。 */
+    TLMsg doWorkflowResume(TLMsg msg) {
+        WorkflowCheckpointStore store = getCheckpointStore();
+        if (store == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "checkpoint 未启用（配置 checkpointEnabled=true）");
+        }
+        String threadId = resolveThreadId(msg);
+        if (threadId == null) {
+            return createMsg().setParam(RESULT, false).setParam("error", "workflowThreadId required");
+        }
+        WorkflowCheckpointStore.RunRecord run = store.loadRun(threadId);
+        if (run == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "no checkpoint for threadId=" + threadId);
+        }
+        if (!ownerMatches(run, msg)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "forbidden: thread '" + threadId + "' belongs to another user");
+        }
+        String st = run.status == null ? "" : run.status;
+        if ("COMPLETED".equals(st) || "ABORTED".equals(st) || "EXPIRED".equals(st)) {
+            return createMsg().setParam(RESULT, false).setParam("error", "run is terminal: " + st);
+        }
+        if ("INTERRUPTED".equals(st) && checkpointTtlMs > 0
+                && System.currentTimeMillis() - run.updatedAt > checkpointTtlMs) {
+            store.finishRun(threadId, "EXPIRED", "ttl expired");
+            return createMsg().setParam(RESULT, false).setParam("error", "暂停已过期（EXPIRED）");
+        }
+
+        // 图以快照为权威；哈希只做完整性校验（防 DB 篡改/截断）
+        TLWorkflowGraphCodec.Graph graph;
+        try {
+            graph = TLWorkflowGraphCodec.decode(run.graphSnapshot);
+        } catch (IllegalArgumentException e) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "checkpoint 损坏: " + e.getMessage());
+        }
+        if (run.graphHash != null
+                && !run.graphHash.equals(TLWorkflowGraphCodec.hashJson(run.graphSnapshot))) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "checkpoint 损坏（graph hash 不一致），拒绝恢复");
+        }
+        if (!configuredNodes.isEmpty()) {
+            String current = TLWorkflowGraphCodec.hash(configuredNodes, configuredEdges);
+            if (!current.equals(run.graphHash)) {
+                putLog("Workflow [" + name + "] resume: 当前配置图与快照不一致，按快照执行",
+                        LogLevel.WARN);
+            }
+        }
+
+        TLWorkflowSnapshot snapshot = store.loadLatestSnapshot(threadId);
+        if (snapshot == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "no snapshot for threadId=" + threadId);
+        }
+        TLMsg input;
+        try {
+            input = TLMsgCodec.decode(JsonParser.parseString(run.inputJson).getAsJsonObject());
+        } catch (RuntimeException e) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "checkpoint 输入损坏: " + e.getMessage());
+        }
+
+        ensureNodeModules(graph.nodes);
+        TLWorkflowContext context = snapshot.toContext(input);
+        TLWorkflowEngine engine = new TLWorkflowEngine(graph.nodes, graph.edges, context, this);
+        engine.setMaxParallel(run.maxParallel > 0 ? run.maxParallel : maxParallel);
+        engine.setWorkflowTimeout(run.workflowTimeout);
+        if (progressToBus) {
+            engine.setProgressListener(new NodeProgressPublisher(input, graph.nodes,
+                    name + "_" + System.nanoTime()));
+        }
+        WorkflowCheckpointStore finalStore = store;
+        engine.setCheckpointSink(s -> finalStore.appendSnapshot(threadId, s));
+        engine.restore(snapshot);
+
+        long t0 = System.currentTimeMillis();
+        TLMsg result;
+        try {
+            result = engine.execute();
+        } catch (RuntimeException e) {
+            store.finishRun(threadId, "FAILED", String.valueOf(e));
+            for (String w : engine.drainWarnings()) {
+                putLog("Workflow [" + name + "] resume " + w, LogLevel.WARN);
+            }
+            throw e;
+        }
+        long elapsed = System.currentTimeMillis() - t0;
+        for (String w : engine.drainWarnings()) {
+            putLog("Workflow [" + name + "] resume " + w, LogLevel.WARN);
+        }
+
+        TLMsg ret = buildWorkflowRet(result, context, graph.nodes, elapsed);
+        ret.setParam("threadId", threadId);
+        ret.setParam("resumed", true);
+        ret.setParam("uncertainNodes", result.getParam("uncertainNodes"));
+        store.finishRun(threadId, runStatusOf(result), result.getStringParam("message", ""));
+        return ret;
+    }
+
+    /** 状态演进序列（包级可见供自测驱动）。 */
+    TLMsg doWorkflowTrace(TLMsg msg) {
+        WorkflowCheckpointStore store = getCheckpointStore();
+        if (store == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "checkpoint 未启用（配置 checkpointEnabled=true）");
+        }
+        String threadId = resolveThreadId(msg);
+        if (threadId == null) {
+            return createMsg().setParam(RESULT, false).setParam("error", "workflowThreadId required");
+        }
+        WorkflowCheckpointStore.RunRecord run = store.loadRun(threadId);
+        if (run == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "no checkpoint for threadId=" + threadId);
+        }
+        if (!ownerMatches(run, msg)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "forbidden: thread '" + threadId + "' belongs to another user");
+        }
+        int from = msg.getIntParam("fromSeq", 0);
+        int to = msg.getIntParam("toSeq", Integer.MAX_VALUE);
+        boolean full = msg.parseBoolean("full", false);
+        return createMsg().setParam(RESULT, true)
+                .setParam("entries", store.trace(threadId, from, to, full));
+    }
+
+    /** 本用户的运行列表（包级可见供自测驱动）。 */
+    TLMsg doWorkflowListRuns(TLMsg msg) {
+        WorkflowCheckpointStore store = getCheckpointStore();
+        if (store == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "checkpoint 未启用（配置 checkpointEnabled=true）");
+        }
+        String owner = String.valueOf(msg.getSystemParam("userId", ""));
+        String status = msg.getStringParam("status", "");
+        int limit = msg.getIntParam("limit", 50);
+        return createMsg().setParam(RESULT, true)
+                .setParam("runs", store.listRuns(owner, status, limit));
+    }
+
+    /** 放弃运行（包级可见供自测驱动）：标记 ABORTED，不再允许 resume。 */
+    TLMsg doWorkflowAbort(TLMsg msg) {
+        WorkflowCheckpointStore store = getCheckpointStore();
+        if (store == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "checkpoint 未启用（配置 checkpointEnabled=true）");
+        }
+        String threadId = resolveThreadId(msg);
+        if (threadId == null) {
+            return createMsg().setParam(RESULT, false).setParam("error", "workflowThreadId required");
+        }
+        WorkflowCheckpointStore.RunRecord run = store.loadRun(threadId);
+        if (run == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "no checkpoint for threadId=" + threadId);
+        }
+        if (!ownerMatches(run, msg)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "forbidden: thread '" + threadId + "' belongs to another user");
+        }
+        boolean ok = store.abort(threadId);
+        return createMsg().setParam(RESULT, ok)
+                .setParam("threadId", threadId)
+                .setParam("status", "ABORTED");
+    }
+
+    /** 彻底删除用户数据（编排器经控制中心注册表发现本模块后按 phase 调用）。 */
+    @Override
+    public TLMsg purgeUserData(TLMsg request) {
+        if (!"runtime".equals(request.getStringParam("phase", ""))) {
+            return createMsg().setParam(RESULT, true).setParam("skipped", true);
+        }
+        WorkflowCheckpointStore store = getCheckpointStore();
+        // 编排器（TLUserDataPurger）用 args 传 userId；直接调用可能走 systemArgs
+        String userId = request.getStringParam("userId", "");
+        if (userId.isEmpty()) userId = String.valueOf(request.getSystemParam("userId", ""));
+        int purged = 0;
+        if (store != null && !userId.isEmpty()) {
+            store.purgeUser(userId);
+            purged = 1;
+        }
+        // stateCleared 是编排器 runtime 阶段认识的计数字段（见 TLUserDataPurger.registryPhase）
+        return createMsg().setParam(RESULT, true)
+                .setParam("stateCleared", purged)
+                .setParam("workflowRunsPurged", purged);
+    }
+
+    // ======================== Checkpoint：辅助 ========================
+
+    /** threadId 来源：systemArgs 的 workflowThreadId/threadId 优先，再 args 同名参数。 */
+    String resolveThreadId(TLMsg msg) {
+        if (msg == null) return null;
+        Object v = msg.getSystemParam(P_WORKFLOW_THREADID, null);
+        if (v == null) v = msg.getSystemParam("threadId", null);
+        if (v == null) v = msg.getParam(P_WORKFLOW_THREADID);
+        if (v == null) v = msg.getParam("threadId");
+        if (v == null) return null;
+        String s = String.valueOf(v).trim();
+        return s.isEmpty() ? null : s;
+    }
+
+    /** 归属校验（fail-closed）：run 的 owner 与调用者 systemArgs.userId 必须一致。 */
+    private static boolean ownerMatches(WorkflowCheckpointStore.RunRecord run, TLMsg msg) {
+        String caller = String.valueOf(msg.getSystemParam("userId", ""));
+        String owner = run.ownerUserId == null ? "" : run.ownerUserId;
+        return owner.equals(caller);
+    }
+
+    private static String userIdOf(TLMsg input) {
+        return stringSystemParam(input, "userId");
+    }
+
+    private static String stringSystemParam(TLMsg msg, String key) {
+        if (msg == null) return "";
+        Object v = msg.getSystemParam(key, "");
+        return v == null ? "" : String.valueOf(v);
+    }
+
+    /** 引擎终态 → 运行状态（runs.status）。 */
+    private static String runStatusOf(TLMsg engineResult) {
+        if (engineResult == null) return "FAILED";
+        Object ns = engineResult.getParam("nodeStatus");
+        String wf = ns instanceof Map ? String.valueOf(((Map<?, ?>) ns).get("_workflow")) : "";
+        if ("ERROR".equals(wf)) return "FAILED";
+        if ("INTERRUPTED".equals(wf)) return "INTERRUPTED";
+        if ("WORKFLOW_TIMEOUT".equals(wf)) return "TIMEOUT";
+        return engineResult.parseBoolean(RESULT, false) ? "COMPLETED" : "PARTIAL";
     }
 
     /** 从 Map 解析动态节点 */

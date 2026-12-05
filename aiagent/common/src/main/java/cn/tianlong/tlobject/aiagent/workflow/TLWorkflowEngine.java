@@ -49,6 +49,15 @@ public class TLWorkflowEngine implements TLParamString {
         void onNodeStatus(String nodeId, String status, long durationMs, String detail);
     }
 
+    /**
+     * Checkpoint 回调：在每次**完整**的节点转移结束后（原子转移边界）回调一次
+     * 全量状态快照。回调在调度线程同步执行；实现方负责序列化/落盘。
+     * 异常由引擎吞掉并记 warning——checkpoint 是旁路，不能影响工作流执行。
+     */
+    public interface CheckpointSink {
+        void onSnapshot(TLWorkflowSnapshot snapshot);
+    }
+
     private final Map<String, TLWorkflowNode> nodes;
     private final Map<String, List<TLWorkflowEdge>> outEdges;
     private final Map<String, List<TLWorkflowEdge>> inEdges;
@@ -81,6 +90,32 @@ public class TLWorkflowEngine implements TLParamString {
      */
     private final Map<String, Integer> liveIncoming = new ConcurrentHashMap<>();
 
+    /**
+     * 已判定入边计数：每次边判定（活/死）对目标 +1。
+     * cascadeSkip 的"全部入边已判定"判定用它而不是 {@code in.size()-inDegree}——
+     * fallback 的 {@code inDegree.put(fb,0)} 强制置 0 不会污染它（D3 修复）。
+     */
+    private final Map<String, Integer> decidedIn = new ConcurrentHashMap<>();
+
+    /** 边判定记录：key=from->to[condition]，value=LIVE/DEAD（审计/time travel） */
+    private final Map<String, String> edgeDecisions = new ConcurrentHashMap<>();
+
+    /**
+     * 已被 fallback 激活的节点（粘性）：激活后到达的任何死边不得再把它跳过——
+     * 否则结果依赖同一批就绪节点的处理顺序（D3 的另一种表现：单入边 fb 被死边
+     * 重新跳过）。随快照持久化。
+     */
+    private final Set<String> fallbackActivated = ConcurrentHashMap.newKeySet();
+
+    /** checkpoint 回调（可空；未启用时引擎行为与改造前完全一致） */
+    private volatile CheckpointSink checkpointSink;
+
+    /** 恢复标记（restore 后置 true：execute 收尾时结果带 resumed/uncertainNodes） */
+    private boolean restored;
+
+    /** 恢复时推导出的 UNCERTAIN 节点（崩溃瞬间在跑、未落终态） */
+    private List<String> uncertainAtRestore = java.util.Collections.emptyList();
+
     public TLWorkflowEngine(Map<String, TLWorkflowNode> nodes,
                             List<TLWorkflowEdge> edges,
                             TLWorkflowContext context,
@@ -110,6 +145,89 @@ public class TLWorkflowEngine implements TLParamString {
     public void setWorkflowTimeout(long timeout) { this.workflowTimeout = timeout; }
     public void setProgressListener(NodeProgressListener listener) { this.progressListener = listener; }
 
+    /** 注入 checkpoint 回调；不注入（null）时不产生任何额外行为。 */
+    public void setCheckpointSink(CheckpointSink sink) { this.checkpointSink = sink; }
+
+    /**
+     * 用快照恢复引擎状态（在 execute 之前调用）。
+     * {@code running}/{@code runningStartTs} 不恢复——跨进程句柄无意义，且旧时间戳会让
+     * expireNodeTimeouts 把重跑的节点立即判超时。未落终态的节点由 collectReady 自动重跑。
+     */
+    public void restore(TLWorkflowSnapshot snapshot) {
+        if (snapshot == null) throw new IllegalArgumentException("snapshot 不能为空");
+        completed.clear();
+        completed.addAll(snapshot.completed);
+        skipped.clear();
+        skipped.addAll(snapshot.skipped);
+        failed.clear();
+        failed.addAll(snapshot.failed);
+        fallbackActivated.clear();
+        fallbackActivated.addAll(snapshot.fallbackActivated);
+
+        inDegree.clear();
+        liveIncoming.clear();
+        decidedIn.clear();
+        retryCounts.clear();
+        for (String nid : nodes.keySet()) {
+            List<TLWorkflowEdge> ins = inEdges.get(nid);
+            int size = ins != null ? ins.size() : 0;
+            inDegree.put(nid, snapshot.inDegree.getOrDefault(nid, size));
+            liveIncoming.put(nid, snapshot.liveIncoming.getOrDefault(nid, 0));
+            decidedIn.put(nid, snapshot.decidedIn.getOrDefault(nid, 0));
+        }
+        for (Map.Entry<String, Integer> e : snapshot.retryCounts.entrySet()) {
+            if (nodes.containsKey(e.getKey())) retryCounts.put(e.getKey(), e.getValue());
+        }
+        edgeDecisions.clear();
+        edgeDecisions.putAll(snapshot.edgeDecisions);
+
+        context.getNodeOutputs().clear();
+        context.getNodeOutputs().putAll(snapshot.nodeOutputs);
+        context.getNodeStatus().clear();
+        context.getNodeStatus().putAll(snapshot.nodeStatus);
+        context.getNodeDuration().clear();
+        context.getNodeDuration().putAll(snapshot.nodeDuration);
+
+        warnings.clear();
+        warnings.addAll(snapshot.warnings);
+
+        restored = true;
+        uncertainAtRestore = snapshot.uncertainNodes();
+    }
+
+    /** 采集当前全量状态（纯内存，不落盘）。 */
+    private TLWorkflowSnapshot captureState(String reason, String nodeId) {
+        TLWorkflowSnapshot s = new TLWorkflowSnapshot();
+        s.reason = reason;
+        s.nodeId = nodeId;
+        s.completed.addAll(completed);
+        s.skipped.addAll(skipped);
+        s.failed.addAll(failed);
+        s.fallbackActivated.addAll(fallbackActivated);
+        s.runningNodes.addAll(running.keySet());
+        s.inDegree.putAll(inDegree);
+        s.liveIncoming.putAll(liveIncoming);
+        s.decidedIn.putAll(decidedIn);
+        s.retryCounts.putAll(retryCounts);
+        s.edgeDecisions.putAll(edgeDecisions);
+        s.nodeStatus.putAll(context.getNodeStatus());
+        s.nodeDuration.putAll(context.getNodeDuration());
+        s.nodeOutputs.putAll(context.getNodeOutputs());
+        s.warnings.addAll(warnings);
+        return s;
+    }
+
+    /** 原子转移边界回调；sink 异常吞掉并记 warning（旁路，不影响执行）。 */
+    private void checkpoint(String reason, String nodeId) {
+        CheckpointSink sink = checkpointSink;
+        if (sink == null) return;
+        try {
+            sink.onSnapshot(captureState(reason, nodeId));
+        } catch (Throwable t) {
+            warnings.add("checkpoint 失败 [" + reason + "/" + nodeId + "]: " + t);
+        }
+    }
+
     /**
      * 执行工作流，阻塞直到所有节点完成、超时或死锁。
      */
@@ -123,6 +241,12 @@ public class TLWorkflowEngine implements TLParamString {
         }
 
         setStatus("_workflow", "RUNNING", 0L, "nodes=" + nodes.size());
+        if (restored) {
+            for (String nid : uncertainAtRestore) {
+                warnings.add("节点 '" + nid + "' 崩溃时正在执行，状态不确定，将重跑——其副作用可能重复");
+            }
+        }
+        checkpoint("WORKFLOW_STARTED", "_workflow");
 
         try {
             while (completed.size() + skipped.size() + failed.size() < nodes.size()) {
@@ -160,6 +284,7 @@ public class TLWorkflowEngine implements TLParamString {
                             runningStartTs.put(nid, System.currentTimeMillis());
                             running.put(nid, task);
                             setStatus(nid, "RUNNING", 0L, "type=" + node.getType());
+                            checkpoint("NODE_STARTED", nid);
                         } else {
                             // 提交失败走统一失败处理：默认策略等价，且 onFailure="skip" 能放行下游（|| 回退的硬失败路径）
                             handleNodeFailure(nid, node);
@@ -171,18 +296,38 @@ public class TLWorkflowEngine implements TLParamString {
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            cancelRunning("INTERRUPTED");
             setStatus("_workflow", "INTERRUPTED", 0L, "");
+            // 先快照再取消：快照里 runningNodes 仍是在跑集合，resume 时可推导 UNCERTAIN
+            checkpoint("INTERRUPTED", "_workflow");
+            cancelRunning("INTERRUPTED");
+        } catch (RuntimeException e) {
+            // D1：异常路径必须收尾——取消在跑任务（否则底层 LLM 继续烧 token）、落终态快照、
+            // 原样抛出以保持原有异常传播语义。
+            setStatus("_workflow", "ERROR", 0L, String.valueOf(e));
+            checkpoint("WORKFLOW_ERROR", "_workflow");
+            cancelRunning("ERROR");
+            warnings.add("工作流异常中止: " + e);
+            throw e;
         }
 
         long elapsed = System.currentTimeMillis() - startTime;
         boolean allDone = completed.size() + skipped.size() == nodes.size();
         // 正常收尾才补工作流终态事件；超时/中断已在上面发过终态，不能覆盖
         if ("RUNNING".equals(context.getNodeStatus().get("_workflow"))) {
-            emitProgress("_workflow", allDone ? "DONE" : "PARTIAL", elapsed, "");
+            String finalStatus = allDone ? "DONE" : "PARTIAL";
+            emitProgress("_workflow", finalStatus, elapsed, "");
+            // 事件已通过 emitProgress 发出，这里把终态回写进 context——否则结果与终态快照里
+            // _workflow 永远显示 RUNNING（恢复时 trace/排障会误读）。只补 putStatus，
+            // 不再走 setStatus，避免重复 emit 一次进度事件。
+            context.putStatus("_workflow", finalStatus);
+            checkpoint("WORKFLOW_TERMINAL", "_workflow");
         }
         TLMsg result = buildResult(allDone, allDone ? "completed" : "partial");
         result.setParam("elapsed", elapsed);
+        if (restored) {
+            result.setParam("resumed", true);
+            result.setParam("uncertainNodes", new ArrayList<>(uncertainAtRestore));
+        }
         return result;
     }
 
@@ -209,8 +354,13 @@ public class TLWorkflowEngine implements TLParamString {
             return;
         }
         for (String nid : doneNow) {
-            NodeTask task = running.remove(nid);
-            onAgentNodeDone(nid, task.getResult());
+            NodeTask task = running.get(nid);
+            if (task == null) continue;
+            // 先取结果再摘出 running：getResult 抛异常时节点仍留在 running 集合，
+            // D1 收尾的快照才能把它识别为 UNCERTAIN（崩溃瞬间在跑）。
+            TLMsg output = task.getResult();
+            running.remove(nid);
+            onAgentNodeDone(nid, output);
         }
     }
 
@@ -225,6 +375,8 @@ public class TLWorkflowEngine implements TLParamString {
             completed.add(nid);
             setStatus(nid, "DONE", durationMs, "");
             onNodeDone(nid);
+            // 原子转移：终态 + 全部出边传播完成后才落快照
+            checkpoint("NODE_DONE", nid);
         } else {
             handleNodeFailure(nid, node);
         }
@@ -242,10 +394,9 @@ public class TLWorkflowEngine implements TLParamString {
                 completed.add(nid);
                 for (TLWorkflowEdge edge : outEdges.getOrDefault(nid, Collections.emptyList())) {
                     if (edgeMatches(edge, condResult)) {
-                        decrementInDegree(edge.getTo());
-                        liveIncoming.merge(edge.getTo(), 1, Integer::sum);  // 命中边是"活"激活
+                        propagateEdge(nid, edge, true);   // 命中边是"活"激活
                     } else {
-                        cascadeSkip(edge.getTo());
+                        cascadeSkip(nid, edge);
                     }
                 }
                 break;
@@ -263,13 +414,33 @@ public class TLWorkflowEngine implements TLParamString {
                 setStatus(nid, "DONE", 0L, "type=" + node.getType());
                 onNodeDone(nid);
         }
+        // 原子转移：内置节点（含 CONDITION 的出边判定/级联跳过）全部完成后再落快照
+        checkpoint("BUILTIN_DONE", nid);
     }
 
     private void onNodeDone(String nid) {
         for (TLWorkflowEdge edge : outEdges.getOrDefault(nid, Collections.emptyList())) {
-            decrementInDegree(edge.getTo());
-            liveIncoming.merge(edge.getTo(), 1, Integer::sum);  // 完成节点的出边是"活"激活
+            propagateEdge(nid, edge, true);   // 完成节点的出边是"活"激活
         }
+    }
+
+    /**
+     * 统一的边判定入口：入度递减 + decidedIn 计数 + 活入边计数 + 判定留痕。
+     * 所有边判定（onNodeDone 的活边、CONDITION 命中/未命中的边、失败级联的死边）
+     * 必须走这里，保证 checkpoint 的快照里 inDegree/liveIncoming/decidedIn/edgeDecisions
+     * 永远一致。
+     */
+    private void propagateEdge(String fromId, TLWorkflowEdge edge, boolean live) {
+        String to = edge.getTo();
+        decrementInDegree(to);
+        decidedIn.merge(to, 1, Integer::sum);
+        if (live) liveIncoming.merge(to, 1, Integer::sum);
+        edgeDecisions.put(edgeKey(fromId, edge), live ? "LIVE" : "DEAD");
+    }
+
+    private static String edgeKey(String fromId, TLWorkflowEdge edge) {
+        return fromId + "->" + edge.getTo() + "["
+                + (edge.getCondition() == null ? "" : edge.getCondition()) + "]";
     }
 
     private void decrementInDegree(String targetId) {
@@ -277,23 +448,30 @@ public class TLWorkflowEngine implements TLParamString {
     }
 
     /**
-     * join-aware 跳过传播：本入边判定为"死"（decrement），
-     * 仅当目标所有入边都已判定且无活上游时才真正跳过并继续传播；
+     * join-aware 跳过传播：本入边判定为"死"（decrement + decidedIn），
+     * 仅当目标**全部**入边都已判定且无活上游时才真正跳过并继续传播；
      * 否则留待活分支到达后自然就绪——支持条件分支重建合流（菱形图）。
+     *
+     * <p>「全部入边已判定」用 decidedIn 计数而非 {@code in.size()-inDegree}：
+     * fallback 路径的 {@code inDegree.put(fb,0)} 是强制激活而非边判定，不能让它
+     * 把后续死边误判为「全部已判定」而把已激活的 fallback 节点重新跳过（D3）。
      */
-    private void cascadeSkip(String nodeId) {
-        if (skipped.contains(nodeId) || completed.contains(nodeId) || failed.contains(nodeId)
-                || running.containsKey(nodeId)) return;
+    private void cascadeSkip(String fromId, TLWorkflowEdge edge) {
+        String nodeId = edge.getTo();
         List<TLWorkflowEdge> in = inEdges.get(nodeId);
         if (in == null || in.isEmpty()) return;  // 防御：无入边源节点不被传播误杀
-        decrementInDegree(nodeId);
-        int resolved = in.size() - inDegree.getOrDefault(nodeId, 0);
-        if (resolved < in.size()) return;                       // 还有入边未判定 → 留待活分支
-        if (liveIncoming.getOrDefault(nodeId, 0) > 0) return;   // 有活上游 → 不该跳过
+        // 先记录本边判定（edgeDecisions/decidedIn 审计完整），再决定是否跳过：
+        // 目标已是终态或已在跑时这一步是幂等无害的（inDegree 递减有 0 下限）。
+        propagateEdge(fromId, edge, false);
+        if (skipped.contains(nodeId) || completed.contains(nodeId) || failed.contains(nodeId)
+                || running.containsKey(nodeId)) return;
+        if (fallbackActivated.contains(nodeId)) return;             // 粘性：fallback 激活后不再跳过
+        if (decidedIn.getOrDefault(nodeId, 0) < in.size()) return;  // 还有入边未判定 → 留待活分支
+        if (liveIncoming.getOrDefault(nodeId, 0) > 0) return;       // 有活上游 → 不该跳过
         skipped.add(nodeId);
         setStatus(nodeId, "SKIPPED", 0L, "");
-        for (TLWorkflowEdge edge : outEdges.getOrDefault(nodeId, Collections.emptyList())) {
-            cascadeSkip(edge.getTo());
+        for (TLWorkflowEdge out : outEdges.getOrDefault(nodeId, Collections.emptyList())) {
+            cascadeSkip(nodeId, out);
         }
     }
 
@@ -474,6 +652,10 @@ public class TLWorkflowEngine implements TLParamString {
     }
 
     private void timeoutRemaining(String status) {
+        // 先落工作流终态并快照（此刻 runningNodes 仍是在跑集合，resume 可推导 UNCERTAIN），
+        // 再取消任务、给未跑节点补状态。
+        setStatus("_workflow", status, 0L, "");
+        checkpoint("WORKFLOW_TIMEOUT", "_workflow");
         cancelRunning(status);
         for (String nid : nodes.keySet()) {
             if (!completed.contains(nid) && !skipped.contains(nid) && !failed.contains(nid)
@@ -481,7 +663,6 @@ public class TLWorkflowEngine implements TLParamString {
                 setStatus(nid, status, 0L, "timeout");
             }
         }
-        setStatus("_workflow", status, 0L, "");
     }
 
     /** 状态写入与进度通知的唯一入口：保证 context 与监听器不会漏掉任何一次状态变更。 */
@@ -573,6 +754,7 @@ public class TLWorkflowEngine implements TLParamString {
             if (used <= max) {
                 // 不入 failed、不动 inDegree，主循环下一轮自然重排该节点
                 setStatus(nid, "RETRY:" + used + "/" + max, 0L, isTimeout ? "timeout" : "");
+                checkpoint("RETRY", nid);
                 return;
             }
             strategy = isTimeout ? "retry(exhausted,timeout)" : "retry(exhausted)";
@@ -582,19 +764,24 @@ public class TLWorkflowEngine implements TLParamString {
         }
         failed.add(nid);
         setStatus(nid, "FAILED:" + strategy, 0L, isTimeout ? "timeout" : "");
+        boolean fallbackFired = false;
         if ("skip".equals(strategy) || "timeout(skip)".equals(strategy)) {
             onNodeDone(nid);
         } else if (node.getFallbackNodeId() != null) {
             // 失败节点的出边按"死入边"传播给下游；cascadeSkip(nid) 自身是 no-op
             // （第一行 failed.contains(nodeId) 直接 return），会让下游入度永不归零、悬挂到工作流结束。
             for (TLWorkflowEdge edge : outEdges.getOrDefault(nid, Collections.emptyList())) {
-                cascadeSkip(edge.getTo());
+                cascadeSkip(nid, edge);
             }
             String fb = node.getFallbackNodeId();
             skipped.remove(fb);
+            fallbackActivated.add(fb);
             inDegree.put(fb, 0);
             setStatus(fb, "FALLBACK_READY", 0L, "");
+            fallbackFired = true;
         }
+        // 原子转移：失败终态 + 出边死传播 + fallback 激活全部完成后才落快照
+        checkpoint(fallbackFired ? "FALLBACK_ACTIVATED" : "NODE_FAILED", nid);
     }
 
     // ==================== 条件求值 ====================
