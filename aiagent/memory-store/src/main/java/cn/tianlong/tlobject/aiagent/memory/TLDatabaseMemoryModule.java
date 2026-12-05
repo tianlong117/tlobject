@@ -172,11 +172,11 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
     @Override
     protected List<String> seedSummaryBuffer(String userId, long fromTs) {
         LinkedHashMap<String, Object> sqlparams = new LinkedHashMap<>();
-        sqlparams.put("uid", userId + ":%");
+        sqlparams.put("uid", userKeyLikePrefix(userId));
         sqlparams.put("tag", TAG_CHAT_HISTORY);
         sqlparams.put("fromTs", fromTs);
         TLMsg result = sendToTable(memTable, createMsg().setAction(DB_QUERY)
-                .setParam(DB_P_SQL, "select mem_value from [table] where mem_key like ? "
+                .setParam(DB_P_SQL, "select mem_value from [table] where mem_key like ? escape '!' "
                         + "and tag = ? and created_at > ? order by created_at")
                 .setParam(DB_P_PARAMS, sqlparams));
         List<Map<String, Object>> rows = (List<Map<String, Object>>)
@@ -241,11 +241,11 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
         if (excludeChatHistory) {
             try {
                 LinkedHashMap<String, Object> aggP = new LinkedHashMap<>();
-                aggP.put("uid", userId + ":%");
+                aggP.put("uid", userKeyLikePrefix(userId));
                 TLMsg agg = sendToTable(memTable, createMsg().setAction(DB_QUERY)
                         .setParam(DB_P_SQL, "select max(case when tag = 'session_summary' then created_at end) as mt, "
                                 + "max(case when tag = 'chat_history' then created_at end) as mf "
-                                + "from [table] where mem_key like ?")
+                                + "from [table] where mem_key like ? escape '!'")
                         .setParam(DB_P_PARAMS, aggP));
                 List<Map<String, Object>> rows = getResultList(agg);
                 if (rows != null && !rows.isEmpty()) {
@@ -273,7 +273,7 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
                     StringBuilder sql = new StringBuilder("select * from [table] where 1=1");
                     LinkedHashMap<String, Object> sqlparams = new LinkedHashMap<>();
                     if (!"global".equals(userId) && !userId.equals(sessionId)) {
-                        sql.append(" and mem_key like ?"); sqlparams.put("mem_key", userId + ":%");
+                        sql.append(" and mem_key like ? escape '!'"); sqlparams.put("mem_key", userKeyLikePrefix(userId));
                     } else if (!"global".equals(sessionId)) {
                         sql.append(" and session_id = ?"); sqlparams.put("session_id", sessionId);
                     }
@@ -323,7 +323,7 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
         StringBuilder sql = new StringBuilder("select * from [table] where 1=1");
         LinkedHashMap<String, Object> sqlparams = new LinkedHashMap<>();
         if (!"global".equals(userId) && !userId.equals(sessionId)) {
-            sql.append(" and mem_key like ?"); sqlparams.put("mem_key", userId + ":%");
+            sql.append(" and mem_key like ? escape '!'"); sqlparams.put("mem_key", userKeyLikePrefix(userId));
         } else if (!"global".equals(sessionId)) {
             sql.append(" and session_id = ?"); sqlparams.put("session_id", sessionId);
         }
@@ -337,7 +337,8 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
             sqlparams.put("created_at", maxSummaryTs);
         }
         if (!query.isEmpty()) {
-            sql.append(" and mem_value like ?"); sqlparams.put("mem_value", "%" + query + "%");
+            sql.append(" and mem_value like ? escape '!'");
+            sqlparams.put("mem_value", "%" + likeEscape(query) + "%");
         }
         sql.append(" and (expires_at = 0 or expires_at > ?)");
         sqlparams.put("expires_at", System.currentTimeMillis());
@@ -477,6 +478,11 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
             params.put("s" + i, values.get(i));
         }
         return sb.toString();
+    }
+
+    /** 用户记忆 key 的 LIKE 前缀：含 agentNamespace，转义通配符，SQL 侧配 escape '!' */
+    String userKeyLikePrefix(String userId) {
+        return likeEscape(buildScopedKey(userId + ":")) + "%";
     }
 
     private static String likeEscape(String s) {

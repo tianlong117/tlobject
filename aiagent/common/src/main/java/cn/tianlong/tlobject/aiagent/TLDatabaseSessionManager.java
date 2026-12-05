@@ -165,11 +165,28 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
      * 会话属主：查 ai_sessions.user_id。DB 的 loadRoundData 只按 session_id 查，
      * 故显式 sessionId 的读取/续写/丢弃必须靠本方法做归属校验（防知道 ID 即越权）。
      */
+    private final ThreadLocal<Boolean> ownerLookupError =
+            ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    @Override
+    protected boolean supportsSessionOwnerLookup() { return true; }
+
+    @Override
+    protected void clearSessionOwnerLookupError() { ownerLookupError.remove(); }
+
+    @Override
+    protected boolean sessionOwnerLookupError() {
+        return Boolean.TRUE.equals(ownerLookupError.get());
+    }
+
     @Override
     protected String sessionOwnerOf(String sessionId) {
         if (sessionId == null || sessionId.isEmpty()) return null;
         if (sessTable == null) ensureSessTable();
-        if (sessTable == null) return null;
+        if (sessTable == null) {
+            ownerLookupError.set(true);   // 表不可用 ≠ 无属主
+            return null;
+        }
         try {
             LinkedHashMap<String, Object> p = new LinkedHashMap<>();
             p.put("session_id", sessionId);
@@ -181,6 +198,8 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
             Object v = rows.get(0).get("user_id");
             return v == null ? null : String.valueOf(v);
         } catch (Exception e) {
+            // 查询故障 ≠ 无属主：置错误标记，webui claim/stop 据此 fail-closed
+            ownerLookupError.set(true);
             putLog("sessionOwnerOf failed: " + e, cn.tianlong.tlobject.modules.LogLevel.WARN);
             return null;
         }

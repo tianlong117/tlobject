@@ -141,7 +141,16 @@ public class JavaDesktopEngine {
             new java.util.concurrent.locks.ReentrantLock();
 
     public Map<String, Object> execute(String action, Map<String, Object> in) {
-        actionLock.lock();
+        // lock() 不响应中断：被 TLToolExecutor 超时 cancel 的线程会卡死在 lock() 上，
+        // finally 的 latch 永不归零 → 整批工具挂到执行超时。改可中断 + 有限等待。
+        boolean locked;
+        try {
+            locked = actionLock.tryLock(90, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return err("interrupted");
+        }
+        if (!locked) return err("desktop engine busy（等待动作锁 90s 超时）");
         try {
         if (action == null || action.isEmpty()) return err("action is required. Valid: " + VALID_ACTIONS);
         try {

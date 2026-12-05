@@ -762,6 +762,11 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 if (endIdx > 0) {
                     reasoningText = respText.substring(0, endIdx).trim();
                     resp.setParam(AI_P_RESPONSE, respText.substring(endIdx).trim());
+                } else {
+                    // 整条只有一行 💭（无换行）：原实现 endIdx<=0 直接跳过，
+                    // 推理原文会被当成终答返回给用户。整条归入推理，正文置空。
+                    reasoningText = respText.trim();
+                    resp.setParam(AI_P_RESPONSE, "");
                 }
             }
         }

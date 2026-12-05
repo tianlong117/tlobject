@@ -278,7 +278,7 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
             TLBaseModule member = (TLBaseModule) getExistintModule(mName);
             if (member == null) continue;
             TLMsg stopMsg = createMsg().setAction(AGENT_STOPCHAT)
-                    .setParam(AI_P_SESSIONID, name + "_" + mName + ":" + sid)
+                    .setParam(AI_P_SESSIONID, memberSessionId(name, mName, sid))
                     .setParam("cascade", true);
             putMsg(member, stopMsg);
         }
@@ -672,7 +672,7 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
                 return createMsg().setParam(RESULT, false)
                         .setParam(AI_P_RESPONSE, "Group member not found: " + mName);
             }
-            String sid = name + "_" + mName + ":" + ctx.baseSession;
+            String sid = memberSessionId(name, mName, ctx.baseSession);
             putLog("  → [Group-seq] " + mName, LogLevel.DEBUG);
             TLMsg result;
             boolean threw = false;
@@ -712,13 +712,25 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
      * 返回 成员名→响应；失败/超时的条目内容为 "[错误] xxx"。
      * 监理重跑时传入被点名成员的子集（输入已追加反馈）。
      */
+    /**
+     * 成员会话 ID。名字本身允许下划线，若用 "_" 拼接，grp/sub_a 与 grp_sub/a 会生成同一个
+     * sid（会话历史/记忆/审批归属互相污染）。任一名字含下划线时改用模块名不允许的 '+' 分隔；
+     * 不含下划线时保持旧格式，避免无谓改变已有会话 ID。
+     */
+    static String memberSessionId(String groupName, String memberName, String baseSession) {
+        boolean ambiguous = (groupName != null && groupName.indexOf('_') >= 0)
+                || (memberName != null && memberName.indexOf('_') >= 0);
+        String sep = ambiguous ? "+" : "_";
+        return groupName + sep + memberName + ":" + baseSession;
+    }
+
     @SuppressWarnings("unchecked")
     protected LinkedHashMap<String, String> runParallel(LinkedHashMap<String, String> memberTasks,
                                                         RunContext ctx, int attempt) {
         List<String> order = new ArrayList<>(memberTasks.keySet());
         List<TLMsg> msgList = new ArrayList<>();
         for (String mName : order) {
-            String sid = name + "_" + mName + ":" + ctx.baseSession;
+            String sid = memberSessionId(name, mName, ctx.baseSession);
             msgList.add(createMsg().setAction(AGENT_CHAT)
                     .setParam(AI_P_USERMESSAGE, memberTasks.get(mName))
                     .setSystemParam(AI_P_SESSIONID, sid)
@@ -796,7 +808,7 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
             }
             return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, mergeResults(results));
         }
-        String sid = name + "_" + supervisorName + ":" + ctx.baseSession;
+        String sid = memberSessionId(name, supervisorName, ctx.baseSession);
 
         for (int round = 0; round <= maxReviewRounds; round++) {
             int attempt = round + 1;
@@ -1016,7 +1028,7 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
         prompt.append("请从候选结果中选择最优的一个。只输出 JSON（不要任何其他文字）：")
                 .append("{\"best\":\"成员名\"}");
 
-        String sid = name + "_" + supervisorName + ":" + ctx.baseSession;
+        String sid = memberSessionId(name, supervisorName, ctx.baseSession);
         if (ctx.progress != null)
             ctx.progress.member(supervisorName, TLAgentGroupProgressPublisher.TYPE_SUPERVISOR,
                     "RUNNING", 1, 0, "vote judge");

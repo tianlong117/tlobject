@@ -184,13 +184,22 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         return null;
     }
 
+    /** 会话管理器是否支持持久属主查询（文件版无属主列，返回 false） */
+    protected boolean supportsSessionOwnerLookup() { return false; }
+    /** 属主查询故障标记（DB 实现覆盖；用于区分"无属主"与"查询失败"） */
+    protected void clearSessionOwnerLookupError() { }
+    protected boolean sessionOwnerLookupError() { return false; }
+
     /** 只读查询会话属主（webui claim/stop 的跨用户校验；内部 action，不进 /api/command）。 */
     private TLMsg doSessionOwner(TLMsg msg) {
         String sessionId = msg.getStringParam("sessionId", "");
+        clearSessionOwnerLookupError();
         String owner = sessionId.isEmpty() ? null : sessionOwnerOf(sessionId);
         boolean found = owner != null && !owner.isEmpty();
         return createMsg().setParam(RESULT, true)
                 .setParam("found", found)
+                .setParam("supported", supportsSessionOwnerLookup())
+                .setParam("error", sessionOwnerLookupError())
                 .setParam("owner", found ? owner : "");
     }
 

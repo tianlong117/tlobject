@@ -473,9 +473,18 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
                 try {
                     TLMsg q = putMsg(serviceModule, createMsg().setAction("sessionOwner")
                             .setParam(AI_P_SESSIONID, sessionId));
+                    // 查询故障 ≠ 无属主：故障时必须拒绝接管（旧实现吞异常 → ownerUser 为 null → 校验跳过）
+                    if (q != null && q.parseBoolean("error", false)) {
+                        putLog("claimSession 属主查询失败，拒绝接管: session=" + sessionId,
+                                LogLevel.WARN);
+                        return failMap("会话归属校验失败，请稍后重试");
+                    }
                     if (q != null && q.parseBoolean("found", false))
                         ownerUser = q.getStringParam("owner", "");
-                } catch (Exception ignored) { }
+                } catch (Exception e) {
+                    putLog("claimSession 属主查询失败，拒绝接管: " + e, LogLevel.WARN);
+                    return failMap("会话归属校验失败，请稍后重试");
+                }
             }
             if (ownerUser != null && !ownerUser.isEmpty() && !ownerUser.equals(userId))
                 return failMap("无权接管该会话");
@@ -693,10 +702,30 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
 
     /** 停止对话：发给 agentService + 关闭本轮 hub（primary+attaches 一并收尾） */
     public Map<String, Object> stopChat(String userId, String sessionId) {
-        // 跨用户停止：运行中会话的属主在 sessionOwner 里；知道他人 sessionId 也不能停
+        // 跨用户停止：运行中会话看内存属主；空闲/已结束会话查持久属主（与 claimSession 对称）。
+        // 查询故障必须 fail-closed；持久属主可用的管理器查不到会话 → 拒绝（不能停未知会话）。
         String owner = sessionOwner.get(sessionId);
+        boolean lookupSupported = false;
+        if ((owner == null || owner.isEmpty()) && serviceModule != null) {
+            try {
+                TLMsg q = putMsg(serviceModule, createMsg().setAction("sessionOwner")
+                        .setParam(AI_P_SESSIONID, sessionId));
+                if (q != null && q.parseBoolean("error", false)) {
+                    putLog("stopChat 属主查询失败，拒绝停止: session=" + sessionId, LogLevel.WARN);
+                    return failMap("会话归属校验失败，请稍后重试");
+                }
+                lookupSupported = q != null && q.parseBoolean("supported", false);
+                if (q != null && q.parseBoolean("found", false))
+                    owner = q.getStringParam("owner", "");
+            } catch (Exception e) {
+                putLog("stopChat 属主查询失败，拒绝停止: " + e, LogLevel.WARN);
+                return failMap("会话归属校验失败，请稍后重试");
+            }
+        }
         if (owner != null && !owner.isEmpty() && !owner.equals(userId))
             return failMap("无权停止该会话");
+        if (lookupSupported && (owner == null || owner.isEmpty()))
+            return failMap("会话不存在或不属于当前用户");
         try {
             putMsg(serviceModule, createMsg().setAction("stopChat").setParam(AI_P_SESSIONID, sessionId));
         } catch (Exception ignored) {}

@@ -37,6 +37,7 @@ public class ChatTurnNarrationSelfTest implements TLAiAgentParamString {
         runSchemaFailureDisabledCase();
         runThinkingBlocksPersistedCase();
         runToolTimeoutKeepsResultsCase();
+        runSingleLineReasoningCase();
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
@@ -383,7 +384,11 @@ public class ChatTurnNarrationSelfTest implements TLAiAgentParamString {
     }
 
     private static TurnSeed seed(StreamSink sink) {
-        return seed(sink, new ArrayList<>(), 2);
+        return seed(sink, new ArrayList<>(), 2, "hi", "off");
+    }
+
+    private static TurnSeed seed(StreamSink sink, String reasoningMode) {
+        return seed(sink, new ArrayList<>(), 2, "hi", reasoningMode);
     }
 
     private static TurnSeed seed(StreamSink sink, List<TLConversationHistory> history,
@@ -393,6 +398,12 @@ public class ChatTurnNarrationSelfTest implements TLAiAgentParamString {
 
     private static TurnSeed seed(StreamSink sink, List<TLConversationHistory> history,
                                  int todoGateMaxRetries, String userMessage) {
+        return seed(sink, history, todoGateMaxRetries, userMessage, "off");
+    }
+
+    private static TurnSeed seed(StreamSink sink, List<TLConversationHistory> history,
+                                 int todoGateMaxRetries, String userMessage,
+                                 String reasoningMode) {
         TLMsg req = new TLMsg().setParam(AI_P_USERMESSAGE, userMessage);
         List<TLFunctionDefinition> toolDefs = new ArrayList<>();
         // 文件交付门禁要求本 agent 有文件类工具；测试提供一个 fileAgent 工具定义
@@ -400,7 +411,7 @@ public class ChatTurnNarrationSelfTest implements TLAiAgentParamString {
         return new TurnSeed(req, "s1", "s1", "r1", "u1", "agent", userMessage,
                 TurnPlan.NORMAL, history, 0, null, null,
                 toolDefs, "test-model", 0.0, 0,
-                "off", false, false, false, 10, 0, true, todoGateMaxRetries,
+                reasoningMode, false, false, false, 10, 0, true, todoGateMaxRetries,
                 sink, () -> false, null);
     }
 
@@ -416,6 +427,33 @@ public class ChatTurnNarrationSelfTest implements TLAiAgentParamString {
                 (history, memory, roundStartIdx) -> new ArrayList<>(history),
                 committer, new FakeObserver(), attachments,
                 new ToolResultAppender(attachments), null);
+    }
+
+    /** A7：prompt 模式下整条只有一行 💭（无换行）不能当终答返回。 */
+    private static void runSingleLineReasoningCase() {
+        boolean[] toolExecuted = {false};
+        RecordingSink sink = new RecordingSink(toolExecuted);
+        String raw = "💭 先想一下，没有换行";
+        QueueProvider provider = new QueueProvider(finalResponse(raw));
+        FakeCommitter committer = new FakeCommitter();
+
+        new ChatTurn("turn:test:singleline", seed(sink, "prompt"),
+                deps(provider, committer, toolExecuted)).run();
+
+        List<TLConversationHistory> h = committer.lastRecord != null
+                ? committer.lastRecord.history : List.of();
+        boolean hasReasoning = h.stream().anyMatch(x ->
+                x.getRole() == TLConversationHistory.Role.reasoning
+                        && x.getReasoningContent() != null
+                        && x.getReasoningContent().contains("先想一下"));
+        boolean leaked = h.stream().anyMatch(x -> x.getContent() != null
+                && x.getContent().contains("💭 先想一下"));
+        check("单行 💭 归入 reasoning", hasReasoning);
+        check("单行 💭 不作为终答入史", !leaked);
+        check("单行 💭 不返回给用户",
+                committer.lastOutcome != null
+                        && !raw.equals(committer.lastOutcome.response())
+                        && !committer.lastOutcome.response().contains("先想一下"));
     }
 
     /** N8：工具超时但部分已成功时，assistant(tool_calls) 与工具结果必须配平入史。 */
