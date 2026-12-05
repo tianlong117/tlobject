@@ -54,7 +54,16 @@ public class TLAiAgentReasoningPromptIndexSelfTest {
                         && withSystem.get(0).getContent().startsWith("基础设定")
                         && withSystem.get(0).getContent().contains("推理规则"));
 
-        // 4) 非 prompt / 无工具：不注入、起点不变
+        // 4) 幂等：context 会把注入后的 system 存回，下一轮不得再追加一份
+        List<TLConversationHistory> twice = new ArrayList<>();
+        twice.add(new TLConversationHistory(TLConversationHistory.Role.system, "基础设定"));
+        twice.add(new TLConversationHistory(TLConversationHistory.Role.user, "问题"));
+        TLAiAgent.injectReasoningPrompt(twice, "prompt", defs, 1);
+        int idxTwice = TLAiAgent.injectReasoningPrompt(twice, "prompt", defs, 1);
+        check("重复调用只注入一份推理规则",
+                idxTwice == 1 && count(twice.get(0).getContent(), "## 推理规则") == 1);
+
+        // 5) 非 prompt / 无工具：不注入、起点不变
         List<TLConversationHistory> off = new ArrayList<>();
         off.add(new TLConversationHistory(TLConversationHistory.Role.user, "问题"));
         check("reasoningMode=off 不注入", TLAiAgent.injectReasoningPrompt(off, "off", defs, 0) == 0
@@ -64,6 +73,12 @@ public class TLAiAgentReasoningPromptIndexSelfTest {
 
         System.out.println("[TLAiAgentReasoningPromptIndexSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
+    }
+
+    static int count(String s, String sub) {
+        int n = 0, i = 0;
+        while (s != null && (i = s.indexOf(sub, i)) >= 0) { n++; i += sub.length(); }
+        return n;
     }
 
     static List<TLConversationHistory> delta(List<TLConversationHistory> h, int start) {

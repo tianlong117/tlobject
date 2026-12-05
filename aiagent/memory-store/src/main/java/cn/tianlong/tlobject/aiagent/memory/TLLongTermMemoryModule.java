@@ -621,27 +621,36 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         if (!loaded) return;
         if (pendingWrites.isEmpty()) return;
 
-        try {
-            // 按 userId 分组
-            Map<String, List<String>> userLines = new LinkedHashMap<>();
-            TLMemoryEntry entry;
-            while ((entry = pendingWrites.poll()) != null) {
-                String uid = extractUserId(entry.getKey());
-                userLines.computeIfAbsent(uid, k -> new ArrayList<>()).add(gson.toJson(entry));
-            }
+        // 先按 userId 分组（保留原对象，写失败要回队）
+        Map<String, List<String>> userLines = new LinkedHashMap<>();
+        Map<String, List<TLMemoryEntry>> userEntries = new LinkedHashMap<>();
+        TLMemoryEntry entry;
+        while ((entry = pendingWrites.poll()) != null) {
+            String uid = extractUserId(entry.getKey());
+            userLines.computeIfAbsent(uid, k -> new ArrayList<>()).add(gson.toJson(entry));
+            userEntries.computeIfAbsent(uid, k -> new ArrayList<>()).add(entry);
+        }
 
-            for (Map.Entry<String, List<String>> e : userLines.entrySet()) {
+        boolean anyFailed = false;
+        for (Map.Entry<String, List<String>> e : userLines.entrySet()) {
+            try {
                 Path filePath = getUserStorePath(e.getKey());
                 Files.createDirectories(filePath.getParent());
                 Files.write(filePath, e.getValue(), StandardCharsets.UTF_8,
                         StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            } catch (IOException ioe) {
+                // 已出队但写盘失败：这批条目回队，等下次重试；不能丢（旧实现只打日志）
+                anyFailed = true;
+                List<TLMemoryEntry> failed = userEntries.get(e.getKey());
+                if (failed != null) pendingWrites.addAll(failed);
+                putLog("Failed to persist memory for user " + e.getKey()
+                        + "（已回队待重试）: " + ioe.getMessage(), LogLevel.ERROR);
             }
+        }
 
-            if (deletedKeys.size() >= COMPACT_THRESHOLD) {
-                compact();
-            }
-        } catch (IOException e) {
-            putLog("Failed to persist pending entries: " + e.getMessage(), LogLevel.ERROR);
+        // 有失败时不做 compact：deletedKeys 与磁盘尚未对齐，留给下次成功的 persist 收口
+        if (!anyFailed && deletedKeys.size() >= COMPACT_THRESHOLD) {
+            compact();
         }
     }
 

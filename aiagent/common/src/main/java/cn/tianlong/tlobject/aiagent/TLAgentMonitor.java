@@ -713,7 +713,9 @@ public class TLAgentMonitor extends TLBaseModule implements TLAiAgentParamString
                 + "\",\"detail\":\"" + esc(rec.detail)
                 + "\",\"durationMs\":" + rec.durationMs
                 + ",\"payload\":\"" + escJson(rec.payload) + "\"}\n";
-        try (FileWriter fw = new FileWriter(dir + safe(roundId) + ".jsonl", true)) {
+        try (java.io.Writer fw = new java.io.OutputStreamWriter(
+                new java.io.FileOutputStream(dir + safe(roundId) + ".jsonl", true),
+                java.nio.charset.StandardCharsets.UTF_8)) {
             fw.write(line);
         }
     }

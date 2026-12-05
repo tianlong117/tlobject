@@ -279,26 +279,56 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
     /** JS 执行超时：同步 engine.eval 的 while(true) 会永久占线程（Future + 中断兜底） */
     private static final long JS_TIMEOUT_SECONDS = 30L;
 
+    /** 同时在跑的 JS 执行上限：eval 不响应中断，超时线程只能等它自己结束 */
+    private static final java.util.concurrent.Semaphore JS_SLOTS =
+            new java.util.concurrent.Semaphore(2);
+    /** 已超时但线程仍未退出的数量（泄漏线程） */
+    private static final java.util.concurrent.atomic.AtomicInteger jsLeaked =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    /** 泄漏达到上限后熔断，避免 while(true) 反复执行占满 CPU */
+    private static final int JS_LEAK_CIRCUIT_BREAKER = 4;
+
     /**
      * 在独立 daemon 线程执行，超时取消并返回 TimeoutException。
-     * JSR-223 引擎可能不响应 interrupt，但调用方不再被永久阻塞（线程为 daemon）。
+     * JSR-223 引擎可能不响应 interrupt，但调用方不再被永久阻塞；超时线程计入泄漏
+     * （线程真正退出时归还计数），超过上限熔断。
      */
     static String evalWithTimeout(java.util.concurrent.Callable<String> task, long timeoutSeconds)
             throws Exception {
+        if (jsLeaked.get() >= JS_LEAK_CIRCUIT_BREAKER) {
+            throw new IllegalStateException(
+                    "JavaScript 引擎已有 " + jsLeaked.get() + " 个超时执行未退出（eval 不响应中断），"
+                            + "为避免占满 CPU 暂时拒绝新的 JavaScript 执行，请改用 python/bash 技能");
+        }
+        if (!JS_SLOTS.tryAcquire()) {
+            throw new IllegalStateException("并发 JavaScript 执行已达上限（2），请稍后重试");
+        }
         java.util.concurrent.ExecutorService ex =
                 java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
                     Thread t = new Thread(r, "js-eval");
                     t.setDaemon(true);
                     return t;
                 });
-        java.util.concurrent.Future<String> f = ex.submit(task);
+        // 0=running, 1=finished, 2=timedOut, 3=timedOut并已退出（用于归还泄漏计数）
+        java.util.concurrent.atomic.AtomicInteger state =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.Future<String> f = ex.submit(() -> {
+            try {
+                return task.call();
+            } finally {
+                if (state.compareAndSet(2, 3)) jsLeaked.updateAndGet(v -> Math.max(0, v - 1));
+                else state.compareAndSet(0, 1);
+            }
+        });
         try {
             return f.get(timeoutSeconds, TimeUnit.SECONDS);
         } catch (java.util.concurrent.TimeoutException e) {
+            if (state.compareAndSet(0, 2)) jsLeaked.incrementAndGet();
             f.cancel(true);
             throw e;
         } finally {
             ex.shutdownNow();
+            JS_SLOTS.release();
         }
     }
 

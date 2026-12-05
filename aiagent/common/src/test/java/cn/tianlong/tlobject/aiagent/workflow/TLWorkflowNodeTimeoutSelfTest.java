@@ -36,6 +36,8 @@ public class TLWorkflowNodeTimeoutSelfTest implements TLParamString, TLAiAgentPa
         workflowTimeoutStillWins();
         fallbackReleasesDownstream();
         timeoutSkipCarriesFailureOutput();
+        conditionInvalidNumberWarns();
+        conditionFloatTolerance();
 
         System.out.println("\n结果: 通过=" + passed + ", 失败=" + failed);
         if (failed > 0) System.exit(1);
@@ -188,6 +190,52 @@ public class TLWorkflowNodeTimeoutSelfTest implements TLParamString, TLAiAgentPa
             }
         }
         check("下游收到超时失败占位（不是空输入）", hasTimeoutPlaceholder);
+    }
+
+    /** N5：字符串值参与数值比较必须产生告警，不能静默当 0。 */
+    private static void conditionInvalidNumberWarns() {
+        Map<String, TLWorkflowNode> nodes = nodes("n1", "cond", "n2");
+        nodes.get("cond").setType(TLWorkflowNodeType.CONDITION);
+        nodes.get("cond").getParams().put("expression", "n1.score > 60");
+        List<TLWorkflowEdge> es = new ArrayList<>();
+        es.add(new TLWorkflowEdge("n1", "cond"));
+        es.add(new TLWorkflowEdge("cond", "n2"));
+        TLMsg n1Result = new TLMsg().setParam(RESULT, true)
+                .setParam("score", "abc").setParam("aiResponse", "ok");
+        TLWorkflowEngine engine = engine(nodes, es, (node, input) ->
+                "n1".equals(node.getId()) ? fixedTask(n1Result) : new FakeTask(0));
+
+        TLMsg result = engine.execute();
+        List<String> warns = engine.drainWarnings();
+
+        check("字符串 score 参与数值比较产生告警",
+                warns.stream().anyMatch(w -> w.contains("条件求值失败")));
+        check("非法数值条件按 FALSE 收口", "FALSE".equals(statusOf(result, "cond")));
+    }
+
+    /** N5：0.1+0.2 == 0.3 这类浮点比较必须用容差。 */
+    private static void conditionFloatTolerance() {
+        Map<String, TLWorkflowNode> nodes = nodes("n1", "cond", "n2");
+        nodes.get("cond").setType(TLWorkflowNodeType.CONDITION);
+        nodes.get("cond").getParams().put("expression", "n1.score == 0.3");
+        List<TLWorkflowEdge> es = new ArrayList<>();
+        es.add(new TLWorkflowEdge("n1", "cond"));
+        es.add(new TLWorkflowEdge("cond", "n2"));
+        TLMsg n1Result = new TLMsg().setParam(RESULT, true)
+                .setParam("score", 0.1 + 0.2).setParam("aiResponse", "ok");
+        TLWorkflowEngine engine = engine(nodes, es, (node, input) ->
+                "n1".equals(node.getId()) ? fixedTask(n1Result) : new FakeTask(0));
+
+        TLMsg result = engine.execute();
+        check("浮点等值比较使用容差", "TRUE".equals(statusOf(result, "cond")));
+    }
+
+    private static TLWorkflowEngine.NodeTask fixedTask(TLMsg result) {
+        return new TLWorkflowEngine.NodeTask() {
+            @Override public boolean isOver() { return true; }
+            @Override public TLMsg getResult() { return result; }
+            @Override public void cancel() { }
+        };
     }
 
     // ======================== 辅助 ========================

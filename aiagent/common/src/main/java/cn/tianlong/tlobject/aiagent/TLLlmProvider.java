@@ -619,7 +619,9 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
                 java.nio.file.Files.move(file.toPath(), rotated.toPath(),
                         java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             }
-            try (FileWriter fw = new FileWriter(file, true);
+            try (java.io.Writer fw = new java.io.OutputStreamWriter(
+                         new java.io.FileOutputStream(file, true),
+                         java.nio.charset.StandardCharsets.UTF_8);
                  BufferedWriter bw = new BufferedWriter(fw)) {
                 bw.write(content);
                 bw.flush();
@@ -715,7 +717,8 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
      */
     private String readFileToString(File file) throws IOException {
         StringBuilder sb = new StringBuilder();
-        try (BufferedReader br = new BufferedReader(new FileReader(file))) {
+        try (BufferedReader br = new BufferedReader(new java.io.InputStreamReader(
+                new java.io.FileInputStream(file), java.nio.charset.StandardCharsets.UTF_8))) {
             String line;
             while ((line = br.readLine()) != null) {
                 sb.append(line).append('\n');

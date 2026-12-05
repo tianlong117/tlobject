@@ -641,8 +641,9 @@ public class TLWorkflowEngine implements TLParamString {
                 case ">=": return a >= b;
                 case "<":  return a < b;
                 case "<=": return a <= b;
-                case "==": return a == b;
-                case "!=": return a != b;
+                // 浮点精确比较 0.1+0.2 == 0.3 恒 false；数值比较用容差
+                case "==": return Math.abs(a - b) < 1e-9;
+                case "!=": return Math.abs(a - b) >= 1e-9;
                 default:   return false;
             }
         } catch (Exception e) {
@@ -655,8 +656,11 @@ public class TLWorkflowEngine implements TLParamString {
 
     private double toDouble(Object v) {
         if (v instanceof Number) return ((Number) v).doubleValue();
-        try { return Double.parseDouble(v.toString()); }
-        catch (NumberFormatException e) { return 0; }
+        // 不能吞异常返回 0：会让 "n.score > 60" 遇到 score="abc" 时静默走 false 分支，
+        // 并绕过 evalCondition 的 warnings 通道。抛出去由调用方 catch 收集告警。
+        String s = v == null ? "" : v.toString().trim();
+        if (s.isEmpty()) throw new NumberFormatException("空值无法参与数值比较");
+        return Double.parseDouble(s);
     }
 
     // ==================== 拓扑排序 ====================

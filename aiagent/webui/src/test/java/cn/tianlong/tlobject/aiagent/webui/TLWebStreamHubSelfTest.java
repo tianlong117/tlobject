@@ -215,6 +215,11 @@ public class TLWebStreamHubSelfTest {
         } catch (Exception e) {
             check("慢 attach 用例异常: " + e, false);
         }
+        try {
+            backlogOverflowUsesSnapshot();
+        } catch (Exception e) {
+            check("backlog 溢出用例异常: " + e, false);
+        }
 
         System.out.println("[TLWebStreamHubSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
@@ -246,6 +251,30 @@ public class TLWebStreamHubSelfTest {
         }
         check("回放完补发实时帧", liveIdx >= 0);
         check("回放帧在实时帧之前", preIdx >= 0 && liveIdx > preIdx);
+    }
+
+    /** N6：attach 回放期间实时帧超 5000 时，降级为整段 replace 快照，不能静默丢帧。 */
+    static void backlogOverflowUsesSnapshot() throws Exception {
+        AtomicInteger closed = new AtomicInteger();
+        TLWebStreamHub h = hub(false, 4 * 1024 * 1024, 5, closed);
+        h.publish(chunk("pre"));
+        BlockingChannel slow = new BlockingChannel();
+        Thread t = new Thread(() -> h.attach(slow), "overflow-attach");
+        t.start();
+        check("溢出用例：慢 attach 已开始", slow.firstWriteStarted.await(2, TimeUnit.SECONDS));
+
+        for (int i = 0; i < 5005; i++) h.publish(chunk("x" + i));
+        slow.allowFirstWrite.countDown();
+        t.join(5000);
+
+        boolean hasReplace = false;
+        for (String f : slow.frames) {
+            if (f.contains("\"replace\"") && f.contains("pre") && f.contains("x5004")) {
+                hasReplace = true;
+                break;
+            }
+        }
+        check("backlog 溢出后改用整段 replace 快照（不静默丢帧）", hasReplace);
     }
 
     /** 第一次 write 阻塞（模拟慢客户端），其余正常。 */

@@ -42,6 +42,9 @@ class TLWebStreamHub {
     private final java.util.Set<TLWebChannel> replaying =
             java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private final Map<TLWebChannel, List<String>> replayBacklog = new java.util.IdentityHashMap<>();
+    /** backlog 超上限的通道：回放排空后改用整段 replace 快照，避免正文静默残缺 */
+    private final java.util.Set<TLWebChannel> backlogOverflow =
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private final StringBuilder currentBody = new StringBuilder();
 
     private TLWebChannel primary;
@@ -103,6 +106,7 @@ class TLWebStreamHub {
                 if (replaying.contains(ch)) {
                     List<String> q = replayBacklog.computeIfAbsent(ch, k -> new ArrayList<>());
                     if (q.size() < 5000) q.add(json);
+                    else backlogOverflow.add(ch);   // 标记一次，回放排空后降级为整段快照
                     continue;
                 }
                 write(ch, json, true);
@@ -163,16 +167,31 @@ class TLWebStreamHub {
             while (true) {
                 List<String> queued;
                 boolean isClosed;
+                boolean overflow;
+                String snapshot = null;
                 synchronized (lock) {
                     queued = replayBacklog.remove(channel);
+                    overflow = backlogOverflow.remove(channel);
                     isClosed = closed;
-                    if (queued == null || queued.isEmpty()) {
+                    if ((queued == null || queued.isEmpty()) && !overflow) {
+                        // 同一把锁内摘掉 replaying：之后 publish 直接写通道，此前帧都已进快照/队列
                         replaying.remove(channel);
                         break;
                     }
+                    if (overflow) {
+                        // 超限帧已丢弃：同一把锁内取权威正文，保证快照包含此前全部已发布内容；
+                        // 快照期间新到的帧会进下一轮 backlog，再按快照/增量补发（不重复、不丢）
+                        snapshot = currentBody.toString();
+                    }
                 }
                 if (isClosed) break;
-                for (String f : queued) channel.write(f);
+                if (overflow) {
+                    Map<String, Object> snap = new LinkedHashMap<>();
+                    snap.put("replace", snapshot);
+                    channel.write(GSON.toJson(snap));
+                } else {
+                    for (String f : queued) channel.write(f);
+                }
             }
             synchronized (lock) {
                 if (closed) {
@@ -188,6 +207,7 @@ class TLWebStreamHub {
                 attaches.remove(channel);
                 replaying.remove(channel);
                 replayBacklog.remove(channel);
+                backlogOverflow.remove(channel);
             }
             closeQuietly(List.of(channel));
             return "attach_write_failed";
@@ -199,6 +219,7 @@ class TLWebStreamHub {
             attaches.remove(channel);
             replaying.remove(channel);
             replayBacklog.remove(channel);
+            backlogOverflow.remove(channel);
         }
     }
 
@@ -226,6 +247,7 @@ class TLWebStreamHub {
             attaches.clear();
             replaying.clear();
             replayBacklog.clear();
+            backlogOverflow.clear();
             frames.clear();
         }
         closeQuietly(toClose);

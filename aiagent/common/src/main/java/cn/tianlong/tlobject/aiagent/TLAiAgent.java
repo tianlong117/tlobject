@@ -1687,6 +1687,9 @@ public class TLAiAgent extends TLBaseModule
                 + "然后正常调用工具。不需要在最终回复中保留 💭 内容。";
         for (TLConversationHistory h : history) {
             if (h.getRole() == TLConversationHistory.Role.system && h.getContent() != null) {
+                // 幂等：正常分支的 history 来自 context，轮末会把注入后的 system 存回去；
+                // 下一轮再追加会在会话里堆出 N 份「## 推理规则」。按内容判重，不能只判 role。
+                if (h.getContent().contains("## 推理规则")) return msgStartIdx;
                 h.setContent(h.getContent() + reasoningPrompt);
                 return msgStartIdx;
             }

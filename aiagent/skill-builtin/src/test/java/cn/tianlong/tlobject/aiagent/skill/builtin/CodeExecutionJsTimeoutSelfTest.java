@@ -31,6 +31,37 @@ public class CodeExecutionJsTimeoutSelfTest {
         check("快速任务正常返回", "ok".equals(
                 TLCodeExecutionSkill.evalWithTimeout(() -> "ok", 5)));
 
+        // 并发上限：两个执行占满槽位时，第三个直接拒绝（不无限创建 daemon 线程）
+        java.util.concurrent.CountDownLatch started = new java.util.concurrent.CountDownLatch(2);
+        Thread t1 = new Thread(() -> {
+            try {
+                TLCodeExecutionSkill.evalWithTimeout(() -> {
+                    started.countDown();
+                    Thread.sleep(5000);
+                    return "x";
+                }, 1);
+            } catch (Exception ignored) { }
+        });
+        Thread t2 = new Thread(() -> {
+            try {
+                TLCodeExecutionSkill.evalWithTimeout(() -> {
+                    started.countDown();
+                    Thread.sleep(5000);
+                    return "x";
+                }, 1);
+            } catch (Exception ignored) { }
+        });
+        t1.start(); t2.start();
+        check("两个 JS 执行已占满槽位", started.await(2, java.util.concurrent.TimeUnit.SECONDS));
+        boolean rejected = false;
+        try {
+            TLCodeExecutionSkill.evalWithTimeout(() -> "x", 5);
+        } catch (IllegalStateException e) {
+            rejected = e.getMessage() != null && e.getMessage().contains("并发");
+        }
+        check("超过并发上限被拒绝", rejected);
+        t1.join(4000); t2.join(4000);
+
         System.out.println("[CodeExecutionJsTimeoutSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

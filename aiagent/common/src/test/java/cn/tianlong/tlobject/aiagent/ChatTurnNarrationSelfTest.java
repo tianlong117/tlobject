@@ -36,6 +36,7 @@ public class ChatTurnNarrationSelfTest implements TLAiAgentParamString {
         runSchemaFailureBudgetCase();
         runSchemaFailureDisabledCase();
         runThinkingBlocksPersistedCase();
+        runToolTimeoutKeepsResultsCase();
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
@@ -415,6 +416,61 @@ public class ChatTurnNarrationSelfTest implements TLAiAgentParamString {
                 (history, memory, roundStartIdx) -> new ArrayList<>(history),
                 committer, new FakeObserver(), attachments,
                 new ToolResultAppender(attachments), null);
+    }
+
+    /** N8：工具超时但部分已成功时，assistant(tool_calls) 与工具结果必须配平入史。 */
+    private static void runToolTimeoutKeepsResultsCase() {
+        boolean[] toolExecuted = {false};
+        RecordingSink sink = new RecordingSink(toolExecuted);
+        TLToolCall tc1 = new TLToolCall("tc-t1", "toolA", new LinkedHashMap<>());
+        TLToolCall tc2 = new TLToolCall("tc-t2", "toolB", new LinkedHashMap<>());
+        List<TLToolCall> calls = new ArrayList<>(List.of(tc1, tc2));
+        TLMsg first = new TLMsg().setParam(RESULT, true)
+                .setParam("hasToolCalls", true).setParam(AI_P_TOOLCALLS, calls);
+        QueueProvider provider = new QueueProvider(first);
+        FakeCommitter committer = new FakeCommitter();
+
+        new ChatTurn("turn:test:timeout", seed(sink),
+                deps(provider, committer, toolExecuted, new FakeTimeoutExecutor(toolExecuted))).run();
+
+        List<TLConversationHistory> h = committer.lastRecord != null
+                ? committer.lastRecord.history : List.of();
+        long toolMsgs = h.stream().filter(x ->
+                x.getRole() == TLConversationHistory.Role.tool).count();
+        check("超时轮保留 assistant(tool_calls)",
+                h.stream().anyMatch(TLConversationHistory::isAssistantWithToolCalls));
+        check("超时轮工具结果按 toolCallId 配平为 2 条", toolMsgs == 2);
+        check("部分成功结果入史",
+                h.stream().anyMatch(x -> x.getRole() == TLConversationHistory.Role.tool
+                        && x.getContent() != null && x.getContent().contains("partial-output")));
+        check("缺失结果补超时占位",
+                h.stream().anyMatch(x -> x.getRole() == TLConversationHistory.Role.tool
+                        && x.getContent() != null && x.getContent().contains("超时")));
+        check("超时终态 + finalAssistantIdx 已设置",
+                committer.lastOutcome instanceof TurnOutcome.Timeout
+                        && committer.lastRecord.finalAssistantIdx >= 0);
+    }
+
+    static class FakeTimeoutExecutor extends TLBaseModule {
+        private final boolean[] executed;
+        FakeTimeoutExecutor(boolean[] executed) {
+            super("fakeTimeoutExecutor");
+            this.executed = executed;
+        }
+        @Override protected TLBaseModule init() { return this; }
+        @Override protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
+            executed[0] = true;
+            @SuppressWarnings("unchecked")
+            List<TLToolExecutor.ToolTask> tasks =
+                    (List<TLToolExecutor.ToolTask>) msg.getListParam("tasks", List.of());
+            List<TLToolExecutor.ToolResult> results = new ArrayList<>();
+            if (!tasks.isEmpty()) {
+                results.add(new TLToolExecutor.ToolResult(
+                        tasks.get(0).toolCallId, "partial-output"));
+            }
+            return createMsg().setParam(RESULT, true).setParam("results", results)
+                    .setParam("hasTimeout", true).setParam("finalResponse", "超时了");
+        }
     }
 
     /** P1-11：Provider 带回的 thinking 原始块必须随 assistant 消息（工具轮与终答轮）入史。 */

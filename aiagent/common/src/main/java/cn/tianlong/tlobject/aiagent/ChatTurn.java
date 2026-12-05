@@ -402,7 +402,10 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                                 ? execAbortReason : "toolExecutorAborted");
                 return finish(new TurnOutcome.Aborted(reason, byUser, tokens(), iteration));
             }
-            if (execRejected || execPending || execClarified || execTimeout) {
+            // 超时但已有工具任务时保留 assistant(tool_calls)：部分工具可能已成功，
+            // 删掉会让模型下一轮重做并产生重复副作用；结果配平后落史（见下方 timeout 分支）
+            if (execRejected || execPending || execClarified
+                    || (execTimeout && (tasks == null || tasks.isEmpty()))) {
                 history.remove(aMsgIdx);
             }
             if (execRejected) {
@@ -447,8 +450,40 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             }
             if (execTimeout) {
                 String finalResponse = execResult.getStringParam("finalResponse", "");
-                history.add(new TLConversationHistory(TLConversationHistory.Role.user,
-                        "（工具执行超时：" + finalResponse + "，请根据已有信息继续或重试。）"));
+                if (tasks != null && !tasks.isEmpty()) {
+                    // 部分结果可能已成功（文件已写/请求已发）：配平到每个 toolCallId 后落史，
+                    // 缺失的用超时占位，否则下一轮模型不知道调用发生过、会重做。
+                    List<TLToolExecutor.ToolResult> partial = resultsOf(execResult);
+                    List<TLToolExecutor.ToolResult> complete = new ArrayList<>();
+                    for (TLToolExecutor.ToolTask task : tasks) {
+                        TLToolExecutor.ToolResult found = null;
+                        if (partial != null) {
+                            for (TLToolExecutor.ToolResult r : partial) {
+                                if (r != null && task.toolCallId != null
+                                        && task.toolCallId.equals(r.toolCallId)) {
+                                    found = r;
+                                    break;
+                                }
+                            }
+                        }
+                        if (found == null) {
+                            found = new TLToolExecutor.ToolResult(task.toolCallId,
+                                    "[工具执行超时] " + task.functionName + " 未返回结果");
+                            found.finalStatus = "timeout";
+                        }
+                        complete.add(found);
+                    }
+                    appendToolResults(tasks, complete);
+                    history.add(new TLConversationHistory(TLConversationHistory.Role.user,
+                            "（工具执行超时：" + finalResponse + "。以上是已返回/超时占位结果，"
+                                    + "请基于已有信息继续，不要重复执行已完成的部分。）"));
+                    history.add(new TLConversationHistory(TLConversationHistory.Role.assistant,
+                            "（工具执行超时，本轮未完成。）"));
+                    finalAssistantIdx = history.size() - 1;
+                } else {
+                    history.add(new TLConversationHistory(TLConversationHistory.Role.user,
+                            "（工具执行超时：" + finalResponse + "，请根据已有信息继续或重试。）"));
+                }
                 return finish(new TurnOutcome.Timeout(finalResponse, iteration, tokens()));
             }
             if (execFinal && toolCalls.size() == 1) {
