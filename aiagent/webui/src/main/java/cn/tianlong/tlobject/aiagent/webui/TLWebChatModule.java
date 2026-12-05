@@ -258,6 +258,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
                 subscribeApprovalEvents();
                 subscribeToolProgressBus();
                 subscribeWorkflowProgressBus();
+                subscribeWorkflowApprovalBus();
                 break;
             case STREAM_ONCHUNK:
                 onStreamChunk(msg);
@@ -291,6 +292,9 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             // ===== 工作流节点进度（引擎 → 宿主 → msgBus；节点状态，不含产出）=====
             case WORKFLOW_PROGRESS_TOPIC:
                 return onWorkflowProgress(msg);
+            // ===== 图级 HITL：工作流暂停等待批准（WebUI 弹批准/放弃浮层）=====
+            case WORKFLOW_APPROVAL_TOPIC:
+                return onWorkflowApproval(msg);
             // ===== 框架路由入口（TLServletDispatch → TLWUrlMap → 本模块）=====
             case "session":
                 return doSession();
@@ -2882,6 +2886,57 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
                 putLog("webui 已订阅工作流节点进度事件（msgBus workflowProgress）", LogLevel.INFO);
         } catch (Exception e) {
             putLog("webui 订阅工作流节点进度事件失败: " + e, LogLevel.WARN);
+        }
+    }
+
+    /**
+     * 图级 HITL 审批事件：暂停时推给该用户全部 SSE 连接（WebUI 弹批准/放弃浮层）。
+     * 与 workflowProgress 共用订阅开关/有界 writer；队列满时退化为同步写（审批不能丢）。
+     */
+    private TLMsg onWorkflowApproval(TLMsg msg) {
+        if (!subscribeWorkflowProgress) return null;
+        String userId = msg.getStringParam("userId", "");
+        if (userId.isEmpty()) return null;
+        java.util.concurrent.CopyOnWriteArrayList<TLWebChannel> list = eventChannels.get(userId);
+        if (list == null || list.isEmpty()) return null;
+
+        Map<String, Object> evt = new LinkedHashMap<>();
+        evt.put("type", WORKFLOW_APPROVAL_TOPIC);
+        evt.put("source", msg.getStringParam("source", "workflow"));
+        evt.put("workflowName", msg.getStringParam("workflowName", ""));
+        evt.put("workflowFamilyName", msg.getStringParam("workflowFamilyName", ""));
+        evt.put("threadId", msg.getStringParam("threadId", ""));
+        evt.put("nodeId", msg.getStringParam("nodeId", ""));
+        evt.put("pauseReason", msg.getStringParam("pauseReason", ""));
+        evt.put("approvalMessage", msg.getStringParam("approvalMessage", ""));
+        evt.put("waiting", msg.parseBoolean("waiting", false));
+        evt.put("sessionId", msg.getStringParam("sessionId", ""));
+        evt.put("rootSessionId", msg.getStringParam("rootSessionId", ""));
+        evt.put("roundId", msg.getStringParam("roundId", ""));
+        evt.put("userId", userId);
+        String json = GSON.toJson(evt);
+        try {
+            workflowProgressWriter.execute(() -> writeToEventChannels(userId, json));
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            try {
+                writeToEventChannels(userId, json);
+            } catch (Throwable ignored) {
+            }
+        }
+        return createMsg().setParam(RESULT, true);
+    }
+
+    private void subscribeWorkflowApprovalBus() {
+        if (!subscribeWorkflowProgress) return;
+        try {
+            TLMsg reg = putMsg("msgBus", createMsg().setAction("registBus")
+                    .setParam("destination", WORKFLOW_APPROVAL_TOPIC).setParam("object", this));
+            if (reg == null || !Boolean.TRUE.equals(reg.getParam(RESULT)))
+                putLog("webui 订阅工作流审批事件被拒绝", LogLevel.WARN);
+            else
+                putLog("webui 已订阅工作流审批事件（msgBus workflowApproval）", LogLevel.INFO);
+        } catch (Exception e) {
+            putLog("webui 订阅工作流审批事件失败: " + e, LogLevel.WARN);
         }
     }
 

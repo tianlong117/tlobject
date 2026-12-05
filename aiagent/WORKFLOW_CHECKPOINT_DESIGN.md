@@ -62,7 +62,7 @@
 |---|---|---|
 | G1 | **崩溃可恢复** | 进程在任意节点执行中崩溃，重启后可从最后一个 checkpoint 续跑，已完成节点不重跑 |
 | G2 | **不重复烧 Token** | 已 `completed` 的 AGENT 节点在 resume 时绝不重新调用 LLM |
-| G3 | **图级 HITL** | 支持在指定节点前暂停（`interruptBefore`），等待人工审批后从暂停点继续，暂停态可跨进程存活 |
+| G3 | **图级 HITL** | 审批是标准工作流节点（APPROVAL）：就绪即暂停等人工决定，approve 后继续、reject 停在前一节点完成态可再批，暂停态可跨进程存活 |
 | G4 | **可观测** | 每次原子转移留痕，可查询某次运行的完整状态演进序列 |
 | G5 | **向后兼容** | 不启用 checkpoint 时，工作流行为与现状**完全一致**（零回归） |
 
@@ -502,32 +502,34 @@ TLMsg doWorkflowResume(TLMsg msg) {
 
 ---
 
-## 7. 图级 HITL（interrupt）设计
+## 7. 图级 HITL（审批节点）设计
 
-> **v1.1 定位：P2，且不假设"复用现有审批链路"零成本。**
+> **实现状态（2026-12-05）**：审批是一等节点 `APPROVAL`（静态/动态 `type="approval"`；表达式用 `<approvals><approval id="gate" message="..."/></approvals>` 覆盖编译节点类型，必须在 `initExprNodeModules` 前应用）。引擎提交前遇到未批准审批节点：不提交、不写 NODE_STARTED、节点保持 READY，落 `INTERRUPTED` 快照（reason=`APPROVAL_REQUIRED`、nodeId）并 partial 返回；`workflowApprove` 显式 `passApproval` 后才继续；`workflowReject` 不执行、不标失败、不改状态（停在前一节点完成态，可再次批准）；`workflowResume` 对审批暂停拒绝。**工具审批式等待**：工具路径暂停时先注册 waiter 再发 msgBus `workflowApproval`（带 `waiting`/`pauseReason`），有接收者（msgBus ack）才等 `approvalWaitMs`（0=一直等）；approve 由 action 线程同步续跑并把结果交回工具线程 → 工具调用拿到完整产出，主 Agent 在同一聊天轮继续，结果自然写入原会话/原轮；reject → 工具返回 `rejected`；无 ack/超时/中断 → partial（panel/manual 可再批）。**interrupt 机制已整体删除**。UI：WebUI 浮层对 APPROVAL_REQUIRED 调 approve/reject（工具等待只 toast，结果随聊天出现）；**manual approve（拒绝后再批/面板）完成时把产出写回会话**：新建 assistant-only completed 结果轮（`wfresult_<threadId>`，sessionUpdated+chatFinished，空 userMessage），前端即时 append/dirty，写回失败回退结果框；控制台 `/wf approve|reject`；会话断点恢复遇 APPROVAL_REQUIRED 不自动 resume，注入提示。**approvalGate 对接仍未做**。守护：`WorkflowHitlSelfTest`(35) + `WorkflowGraphCodecSelfTest`(30) + `TLAgentServiceWorkflowCommandSelfTest`(38) + `TLChatConsoleWorkflowCommandSelfTest`(20) + `TLWebChatModuleProgressSelfTest`(19) + `ChatTurnWorkflowPauseSelfTest`(4) + `smoke/webui_workflow_check.py`(50)。
 
-### 7.1 现状
+> **v1.2 定位：P2 已按"审批节点"落地；不复用 approvalGate 的"重执行 pendingToolCall"语义。**
 
-`TLApprovalModule` 的 `decisionLatches` 是 `ConcurrentHashMap`（`:133-134`），进程重启即丢；deferred 机制（`:611-630`）与 `approvalPendingTtlMs`（`:86-87`，24h）存在，但**审批语义是"重执行 pendingToolCall"**——工作流级中断没有工具调用、没有可续跑的 agent 循环，不能直接套用。前端批准后的自动续跑走的是 chatStream resume（会话级），不是工作流 resume 的载体。
-
-### 7.2 语义定义（待 P2 细化）
+### 7.2 语义定义
 
 | 配置 | 语义 |
 |---|---|
-| `interruptBefore="nodeA,nodeB"` | 节点执行**前**暂停（静态断点） |
-| `interruptAfter="nodeC"` | 节点执行**后**暂停 |
-| 节点内 `request_approval` 工具 | 动态暂停（由 agent 主动触发，属于会话级审批，不在此列） |
+| `<node id="gate" type="approval"><param name="message" value="..."/></node>` | 静态审批节点 |
+| 动态 `{"type":"APPROVAL","message":"..."}` | 编程式审批节点 |
+| `<approvals><approval id="gate" message="..."/></approvals>` + 表达式引用 `gate` | 表达式模式审批节点（后置类型覆盖） |
+| `approvalWaitMs` | 工具路径等待上限（毫秒，0=有接收者时一直等） |
+| 节点内 `request_approval` 工具 | 动态审批（属于会话级审批，不在此列） |
 
 暂停时：
 
 ```
-引擎提交节点前检查 interruptBefore
-  ↓ 命中
-不再提交新节点；继续 poll 直到 running 为空（策略 B，语义：暂停点=已进入执行的节点都已落定）
+引擎提交未批准的 APPROVAL 节点
+  ↓ 不提交、不写 NODE_STARTED；节点保持 READY
+不再提交新节点；继续 poll 直到 running 为空（策略 B）
   ↓
-落最终快照 + runs.status=INTERRUPTED + interrupt_node
+落快照 + runs.status=INTERRUPTED + reason=APPROVAL_REQUIRED + nodeId
   ↓
-审批（需要新增"图级中断"审批种类或独立通道，携带 threadId；P2 实现）
+发 workflowApproval；工具路径按 ack 决定是否在工具调用内等待
+  ↓
+approve → passApproval + 续跑；reject → 不执行/不改状态（可再批）
   ↓
 批准 → workflowResume(threadId)   拒绝 → workflowResume(threadId, rejectNode) → 该节点按 onFailure 处理
 ```
@@ -541,6 +543,8 @@ TLMsg doWorkflowResume(TLMsg msg) {
 ---
 
 ## 8. Time Travel 与 Fork
+
+> **实现状态（2026-12-05）**：`workflowFork {threadId, seq?, newThreadId?}` 已实现——把指定 seq 的全量快照复制为新 run 的 seq=1（reason=FORKED），新 run 以 `INTERRUPTED` 落、可 workflowResume 继续；原 run 不受影响。入口：控制台 `/wf fork <threadId> [seq] [模块]`、WebUI 面板「分叉」（RUNNING 行禁用）。Trace 摘要/full 已具备；时间轴 UI 与 SNAPSHOT 压缩未做。分叉沿用同一 input/会话 id，`noHistory=false` 节点历史会与原 run 交织。
 
 - **Trace**：`workflowTrace(threadId, fromSeq, toSeq, full)` 返回快照序列摘要（seq/reason/nodeId/createdAt/计数）；`full=true` 附 payload。P0' 即具备。
 - **Fork**（P3）：以 seq 时刻的全量快照为起点复制到新 threadId 继续。因为每份快照**独立完整**，fork 实现 = 复制 run 行 + 复制该快照为新 run 的 seq=1，无需事件复制/重放。
@@ -587,11 +591,11 @@ TLMsg doWorkflowResume(TLMsg msg) {
 
 **验收**：SelfTest 模拟「跑完 3 个节点后中断」，resume 后前 3 个节点不重跑（调用计数断言）、中断节点重跑、最终结果与不中断时一致；崩溃注入落在任意转移边界均不悬挂。
 
-### P2：图级 HITL
+### P2：图级 HITL（审批节点）
 
-`interruptBefore/After` 配置 + 暂停策略 B + **新审批种类/独立通道**（不假设复用 agent 审批 resume）+ TTL/ABORTED。
+`APPROVAL` 节点类型 + 暂停策略 B + 显式 `workflowApprove/workflowReject` + 工具调用内等待（msgBus ack 判定有人可批）+ TTL/ABORTED。
 
-**验收**：工作流在 interruptBefore 暂停 → 进程重启 → resume 继续，且暂停前节点不重跑。
+**验收**：审批节点暂停 → 进程重启 → 快照恢复后节点仍 READY、可再次审批；approve 后继续且暂停前节点不重跑；reject 不改变已完成集合。
 
 ### P3：Fork / 幂等键扩展点
 
@@ -650,7 +654,7 @@ TLMsg doWorkflowResume(TLMsg msg) {
 | 持久化内容 | 图状态 + pending tasks + pending writes | 全部运行期推导状态（含 decidedIn/edgeDecisions） | 不重算，语义逐位一致 |
 | 已完成节点不重跑 | ✅ pending writes | ✅ 节点粒度 | 等价效果 |
 | 崩溃瞬间在跑的节点 | 同 super-step 内已完成的保住 | 重跑 + UNCERTAIN 推导 | 本方案粒度更细，但需重跑在跑的那批 |
-| HITL | `interrupt()` / `Command(resume=)` | `interruptBefore` + `workflowResume`（P2，新审批通道） | 语义对齐，不复用 agent 工具审批 |
+| HITL | `interrupt()` / `Command(resume=)` | `APPROVAL` 节点 + `workflowApprove/Reject`（P2，工具内等待） | 语义对齐，不复用 agent 工具审批 |
 | Time travel | `getStateHistory()` + replay/fork | 快照序列 + fork（P3，快照复制） | 快照独立完整，fork 更简单 |
 | 图变更处理 | checkpointer thread 语义隐式 | 快照权威 + 哈希完整性校验 + 配置漂移 WARN | 动态图场景唯一可行 |
 | 副作用语义 | at-least-once | at-least-once + UNCERTAIN 告警 | 一致，且把不确定节点暴露给上层 |

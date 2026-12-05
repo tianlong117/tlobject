@@ -124,6 +124,8 @@ public interface TLAiAgentParamString extends TLParamString {
     String TOOL_PROGRESS_TOPIC = "toolProgress";
     /** 工作流 → msgBus：节点级进度事件 topic（UI 订阅；与工具进度分开渲染） */
     String WORKFLOW_PROGRESS_TOPIC = "workflowProgress";
+    /** 图级 HITL：工作流在 interruptBefore/After 暂停时发布，WebUI/控制台据此弹批准/放弃提示 */
+    String WORKFLOW_APPROVAL_TOPIC = "workflowApproval";
 
     String TOOL_STATUS_STARTING = "starting";
     String TOOL_STATUS_DONE = "done";

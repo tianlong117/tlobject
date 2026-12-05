@@ -83,6 +83,11 @@ public interface WorkflowCheckpointStore {
         return java.util.Collections.emptyList();
     }
 
+    /** 读取指定 seq 的全量快照（Fork 用）；不存在返回 null。 */
+    default TLWorkflowSnapshot loadSnapshotAt(String threadId, int seq) {
+        return null;
+    }
+
     /** 彻底删除用户数据。 */
     void purgeUser(String ownerUserId);
 }

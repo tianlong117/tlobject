@@ -87,6 +87,10 @@ public class TLAgentWorkflow extends TLBaseModule
     // ======================== Checkpoint（图级断点恢复） ========================
 
     public static final String WORKFLOW_RESUME = "workflowResume";
+    /** 审批节点：显式批准（有工具等待者 → 交付续跑结果；无等待者 → 同步恢复） */
+    public static final String WORKFLOW_APPROVE = "workflowApprove";
+    /** 审批节点：拒绝（不推进、不标失败；run 保持 INTERRUPTED，可再次批准） */
+    public static final String WORKFLOW_REJECT = "workflowReject";
     public static final String WORKFLOW_TRACE = "workflowTrace";
     public static final String WORKFLOW_LISTRUNS = "workflowListRuns";
     public static final String WORKFLOW_ABORT = "workflowAbort";
@@ -94,6 +98,8 @@ public class TLAgentWorkflow extends TLBaseModule
     public static final String WORKFLOW_FINDRUNS = "workflowFindRuns";
     /** 从最新快照重建产出（COMPLETED 崩溃窗口用，不重跑） */
     public static final String WORKFLOW_OUTCOME = "workflowOutcome";
+    /** 从指定 seq 的快照分叉出新 run（P3 Fork） */
+    public static final String WORKFLOW_FORK = "workflowFork";
     public static final String P_WORKFLOW_THREADID = "workflowThreadId";
 
     /**
@@ -105,7 +111,34 @@ public class TLAgentWorkflow extends TLBaseModule
     /** 暂停态（INTERRUPTED）的恢复 TTL，毫秒（配置 checkpointTtlMs，默认 24h）。 */
     protected long checkpointTtlMs = 86_400_000L;
 
+    /** 审批节点暂停原因 */
+    static final String PAUSE_APPROVAL_REQUIRED = "APPROVAL_REQUIRED";
+    /** 工具路径等待审批的上限，毫秒（配置 approvalWaitMs；0=有接收者时一直等） */
+    protected long approvalWaitMs = 0L;
+
+    /** 工具调用内的审批等待者：threadId → waiter（approve/reject 唤醒并把续跑结果交回工具线程） */
+    private final Map<String, ApprovalWaiter> approvalWaiters = new ConcurrentHashMap<>();
+
+    private static final class ApprovalWaiter {
+        final String nodeId;
+        final java.util.concurrent.CountDownLatch latch =
+                new java.util.concurrent.CountDownLatch(1);
+        volatile boolean rejected;
+        /** workflowApprove 同步续跑后的结果（工具线程据此继续/收尾） */
+        volatile TLMsg result;
+
+        ApprovalWaiter(String nodeId) { this.nodeId = nodeId; }
+    }
+
     private static final Gson CHECKPOINT_GSON = new GsonBuilder().disableHtmlEscaping().create();
+
+    /**
+     * 审批节点声明（表达式模式友好）：
+     * {@code <approvals><approval id="gate" message="..."/></approvals>}。
+     * 编译/解析后按 id 把节点类型覆盖为 APPROVAL 并合并属性到节点 params；
+     * 静态/动态节点也可直接写 type="approval"。
+     */
+    private Map<String, Map<String, String>> approvalConfig = new LinkedHashMap<>();
 
     private volatile WorkflowCheckpointStore checkpointStore;
     private volatile boolean checkpointStoreInitFailed;
@@ -116,6 +149,17 @@ public class TLAgentWorkflow extends TLBaseModule
     public TLAgentWorkflow() { super(); }
     public TLAgentWorkflow(String name) { super(name); }
     public TLAgentWorkflow(String name, TLObjectFactory factory) { super(name, factory); }
+
+    @Override
+    protected TLMsg destroy(Object fromWho, TLMsg msg) {
+        // 模块卸载/热重载：唤醒工具路径的审批等待者（按拒绝收口），避免线程永久挂起
+        for (ApprovalWaiter waiter : approvalWaiters.values()) {
+            waiter.rejected = true;
+            waiter.latch.countDown();
+        }
+        approvalWaiters.clear();
+        return super.destroy(fromWho, msg);
+    }
 
     @Override
     protected Object setConfig() {
@@ -154,6 +198,11 @@ public class TLAgentWorkflow extends TLBaseModule
                 try { checkpointTtlMs = Long.parseLong(params.get("checkpointTtlMs").trim()); }
                 catch (NumberFormatException ignored) {}
             }
+            if (params.get("approvalWaitMs") != null) {
+                try { approvalWaitMs = Long.parseLong(params.get("approvalWaitMs").trim()); }
+                catch (NumberFormatException ignored) {}
+            }
+            // 审批节点由独立 <approvals> 段声明（见下方 mconfig instanceof 块）
             // 字段级合并策略（merge.<合并点名>）：配置在 <params> 段，适用于静态节点和
             // 表达式生成的节点——后者拿不到 <node> 子元素，不能只挂在节点解析路径上
             mergeReducers = parseMergeConfig(params);
@@ -176,9 +225,14 @@ public class TLAgentWorkflow extends TLBaseModule
         }
         // mconfig 可能被 super.setConfig() 置 null（configfile 缺失/读不出）——
         // 直接强转是 NPE，不是"配置加载失败"该有的表现
+        approvalConfig = new LinkedHashMap<>();
         if (mconfig instanceof myConfig) {
             configuredNodes = ((myConfig) mconfig).getNodes();
             configuredEdges = ((myConfig) mconfig).getEdges();
+            // 审批节点声明：表达式编译产物在 initExprNodeModules 之前先打标，
+            // 避免启动期把 APPROVAL 节点当 AGENT 模块初始化
+            approvalConfig = new LinkedHashMap<>(((myConfig) mconfig).getApprovals());
+            applyApprovalConfig(xmlExprNodes);
         }
 
         if (!configuredNodes.isEmpty()) {
@@ -407,6 +461,10 @@ public class TLAgentWorkflow extends TLBaseModule
                 return reloadNodeModule(fromWho, msg);
             case WORKFLOW_RESUME:
                 return doWorkflowResume(msg);
+            case WORKFLOW_APPROVE:
+                return doWorkflowApprove(msg);
+            case WORKFLOW_REJECT:
+                return doWorkflowReject(msg);
             case WORKFLOW_TRACE:
                 return doWorkflowTrace(msg);
             case WORKFLOW_LISTRUNS:
@@ -417,6 +475,8 @@ public class TLAgentWorkflow extends TLBaseModule
                 return doWorkflowFindRuns(msg);
             case WORKFLOW_OUTCOME:
                 return doWorkflowOutcome(msg);
+            case WORKFLOW_FORK:
+                return doWorkflowFork(msg);
             default:
                 return null;
         }
@@ -470,16 +530,34 @@ public class TLAgentWorkflow extends TLBaseModule
      * - nodes: Map&lt;String, Map&lt;String, String&gt;&gt;  动态节点（可选，覆盖XML）
      * - edges: List&lt;Map&lt;String, String&gt;&gt;          动态边（可选，覆盖XML）
      */
-    /** 作为 function 被调用：执行工作流 → AI_P_SKILLOUTPUT */
-    private TLMsg doWorkflowAsTool(TLMsg msg) {
+    /** 作为 function 被调用：执行工作流 → AI_P_SKILLOUTPUT（包级可见供自测） */
+    TLMsg doWorkflowAsTool(TLMsg msg) {
         applyToolTask(msg);
-        TLMsg result = doWorkflow(msg);
+        TLMsg result = doWorkflow(msg, true);
+        // 审批被拒绝：按工具拒绝语义收口（ChatTurn 走"用户拒绝"分支）
+        if (result != null && result.parseBoolean("approvalRejected", false)) {
+            return createMsg().setParam("rejected", true)
+                    .setParam("rejectReason", result.getStringParam(
+                            "approvalRejectReason", "用户拒绝工作流审批"));
+        }
         String output = result != null ? result.getStringParam(AI_P_RESPONSE, "") : "";
-        TLMsg ret = createMsg().setParam(AI_P_SKILLOUTPUT, output);
-        // 结构化结果契约：doWorkflow 的 RESULT 只在全部完成时为 true——
-        // 此前无条件写 true，失败工作流在父 agent 侧被当成成功文本。
-        TLResultContract.apply(result, ret, ERRORCODE_WORKFLOW);
-        if (directOutput) ret.setParam(AI_P_FINALANSWER, true);
+        // 无接收者/超时/中断时仍可能返回 paused partial：保持"非失败"语义并提示面板恢复
+        boolean paused = result != null && result.getParam("pausedNode") != null;
+        String pauseNote = paused
+                ? "\n\n[工作流已暂停在节点 " + result.getParam("pausedNode")
+                  + "，等待人工批准；请在「🧩 工作流」面板批准执行，不要重复调用该工作流]"
+                : "";
+        TLMsg ret = createMsg().setParam(AI_P_SKILLOUTPUT, output + pauseNote);
+        if (paused) {
+            ret.setParam(RESULT, true);
+            ret.setParam("pausedNode", result.getParam("pausedNode"));
+            ret.setParam("pauseReason", result.getParam("pauseReason"));
+        } else {
+            // 结构化结果契约：doWorkflow 的 RESULT 只在全部完成时为 true——
+            // 此前无条件写 true，失败工作流在父 agent 侧被当成成功文本。
+            TLResultContract.apply(result, ret, ERRORCODE_WORKFLOW);
+            if (directOutput) ret.setParam(AI_P_FINALANSWER, true);
+        }
         return ret;
     }
 
@@ -502,6 +580,15 @@ public class TLAgentWorkflow extends TLBaseModule
 
     /** 包级可见：自测直接驱动（与 buildWorkflowInput 同约定）。 */
     TLMsg doWorkflow(TLMsg msg) {
+        return doWorkflow(msg, false);
+    }
+
+    /**
+     * @param toolWait true=工具调用路径：审批节点暂停时在本次调用内等待 approve/reject，
+     *                 批准后继续执行到完成（结果回到原聊天轮）；false=直调/面板路径。
+     */
+    @SuppressWarnings("unchecked")
+    TLMsg doWorkflow(TLMsg msg, boolean toolWait) {
         // 节点/边来源优先级：msg.expression > msg.nodes/edges > XML expression > XML nodes/edges
         Map<String, TLWorkflowNode> workflowNodes;
         List<TLWorkflowEdge> workflowEdges;
@@ -541,7 +628,163 @@ public class TLAgentWorkflow extends TLBaseModule
             }
         }
 
-        return executeWorkflow(workflowNodes, workflowEdges, buildWorkflowInput(msg), resolveThreadId(msg));
+        TLMsg input = buildWorkflowInput(msg);
+        // 同一轮已有待批准的 run → 拒绝重复发起（模型把暂停当未完成会重试出第二个 run）
+        TLMsg pending = rejectIfPendingApproval(input);
+        if (pending != null) return pending;
+        // 审批节点声明：覆盖表达式/动态/静态图（静态节点也可直接 type="approval"）
+        applyApprovalConfig(workflowNodes);
+        if (hasApprovalNode(workflowNodes) && getCheckpointStore() == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "工作流包含审批节点，需要 checkpointEnabled=true（否则审批无法恢复）");
+        }
+        TLMsg ret = executeWorkflow(workflowNodes, workflowEdges, input, resolveThreadId(msg));
+        if (ret != null && PAUSE_APPROVAL_REQUIRED.equals(ret.getStringParam("pauseReason", ""))) {
+            if (toolWait) {
+                ret = awaitApprovalsForTool(ret, input);
+            } else {
+                publishWorkflowApproval(input, ret, ret.getStringParam("threadId", ""), false);
+            }
+        }
+        return ret;
+    }
+
+    /**
+     * 工具路径：在本次工具调用内等待审批。有接收者才等（ack），approve 的同步续跑结果
+     * 由 waiter 交回；多审批点循环注册/发布。无接收者/超时/中断 → 保持 paused partial。
+     */
+    private TLMsg awaitApprovalsForTool(TLMsg result, TLMsg input) {
+        while (result != null
+                && PAUSE_APPROVAL_REQUIRED.equals(result.getStringParam("pauseReason", ""))) {
+            String threadId = result.getStringParam("threadId", "");
+            String nodeId = result.getStringParam("pausedNode", "");
+            if (threadId.isEmpty() || nodeId.isEmpty()) break;
+            ApprovalWaiter waiter = new ApprovalWaiter(nodeId);
+            approvalWaiters.put(threadId, waiter);
+            boolean ack = publishWorkflowApproval(input, result, threadId, true);
+            if (!ack) {                       // 无人在线：不阻塞，保持 partial（面板可稍后再批）
+                approvalWaiters.remove(threadId, waiter);
+                break;
+            }
+            boolean decided;
+            try {
+                if (approvalWaitMs > 0) {
+                    decided = waiter.latch.await(approvalWaitMs,
+                            java.util.concurrent.TimeUnit.MILLISECONDS);
+                } else {
+                    waiter.latch.await();     // 0=一直等（stop/中断可退出）
+                    decided = true;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                approvalWaiters.remove(threadId, waiter);
+                break;
+            }
+            approvalWaiters.remove(threadId, waiter);
+            if (!decided) break;              // 超时
+            if (waiter.rejected) {
+                return createMsg().setParam(RESULT, false)
+                        .setParam("approvalRejected", true)
+                        .setParam("approvalRejectReason", "用户拒绝工作流审批")
+                        .setParam("threadId", threadId)
+                        .setParam("pausedNode", nodeId)
+                        .setParam("pauseReason", "APPROVAL_REJECTED")
+                        .setParam("message", "paused");
+            }
+            if (waiter.result != null) result = waiter.result;
+        }
+        return result;
+    }
+
+    /**
+     * 同一轮（userId + roundId）已有 INTERRUPTED 的同名工作流 → 说明上次调用正等待人工批准，
+     * 拒绝再起新 run；返回 paused 形态（pausedNode=pending-approval），调用链按"暂停"收口。
+     */
+    private TLMsg rejectIfPendingApproval(TLMsg input) {
+        if (!checkpointEnabled) return null;
+        String owner = stringSystemParam(input, "userId");
+        String roundId = stringSystemParam(input, AI_P_ROUNDID);
+        if (owner.isEmpty() || roundId.isEmpty()) return null;
+        try {
+            WorkflowCheckpointStore store = getCheckpointStore();
+            if (store == null) return null;
+            for (Map<String, Object> row : store.listRunsForRound(owner, roundId, 50)) {
+                if (!name.equals(String.valueOf(row.get("workflow_name")))) continue;
+                if (!"INTERRUPTED".equals(String.valueOf(row.get("status")))) continue;
+                String tid = String.valueOf(row.get("thread_id"));
+                return createMsg().setParam(RESULT, false)
+                        .setParam("message", "paused")
+                        .setParam(AI_P_RESPONSE, "本轮已有等待人工批准的工作流运行（threadId="
+                                + tid + "），请先在工作流审批弹框中批准或拒绝，不要重复发起。")
+                        .setParam("pausedNode", "pending-approval")
+                        .setParam("pauseReason", "PENDING_APPROVAL")
+                        .setParam("existingThreadId", tid);
+            }
+        } catch (Throwable t) {
+            putLog("Workflow [" + name + "] pending approval check failed: " + t, LogLevel.WARN);
+        }
+        return null;
+    }
+
+    /** 把 {@code <approvals>} 声明应用到图：按 id 覆盖为 APPROVAL，并把属性合并进节点 params。 */
+    private void applyApprovalConfig(Map<String, TLWorkflowNode> nodes) {
+        if (nodes == null || approvalConfig.isEmpty()) return;
+        for (Map.Entry<String, Map<String, String>> e : approvalConfig.entrySet()) {
+            String id = e.getKey();
+            TLWorkflowNode node = nodes.get(id);
+            if (node == null) {
+                putLog("Workflow [" + name + "] <approvals> 配置未匹配到节点: " + id, LogLevel.WARN);
+                continue;
+            }
+            node.setType(TLWorkflowNodeType.APPROVAL);
+            if (e.getValue() != null) {
+                for (Map.Entry<String, String> p : e.getValue().entrySet()) {
+                    if (p.getValue() != null) node.getParams().put(p.getKey(), p.getValue());
+                }
+            }
+        }
+    }
+
+    /** 图中是否存在审批节点（APPROVAL 必须启用 checkpoint 才能恢复）。 */
+    private boolean hasApprovalNode(Map<String, TLWorkflowNode> nodes) {
+        for (TLWorkflowNode n : nodes.values()) {
+            if (n.getType() == TLWorkflowNodeType.APPROVAL) return true;
+        }
+        return false;
+    }
+
+    /**
+     * 图级 HITL 暂停 → msgBus {@code workflowApproval} 事件：
+     * WebUI 弹「批准执行/放弃」浮层、控制台打印提示。progressToBus=false 时静默。
+     */
+    private boolean publishWorkflowApproval(TLMsg input, TLMsg result, String threadId,
+                                            boolean waiting) {
+        if (!progressToBus || result == null || result.getParam("pausedNode") == null) return false;
+        Object bus = getModuleInFactory("msgBus");
+        if (!(bus instanceof IObject)) return false;
+        String sid = stringSystemParam(input, AI_P_SESSIONID);
+        String root = stringSystemParam(input, "rootSessionId");
+        TLMsg evt = createMsg().setAction(WORKFLOW_APPROVAL_TOPIC)
+                .setDestination(WORKFLOW_APPROVAL_TOPIC)
+                .setParam("source", "workflow")
+                .setParam("workflowName", name)
+                .setParam("workflowFamilyName", getFamilyName())
+                .setParam("threadId", threadId == null ? "" : threadId)
+                .setParam("nodeId", String.valueOf(result.getParam("pausedNode")))
+                .setParam("pauseReason", result.getStringParam("pauseReason", ""))
+                .setParam("approvalMessage", result.getStringParam("approvalMessage", ""))
+                .setParam("waiting", waiting)
+                .setParam("sessionId", sid)
+                .setParam("rootSessionId", root.isEmpty() ? sid : root)
+                .setParam("userId", stringSystemParam(input, "userId"))
+                .setParam("roundId", stringSystemParam(input, AI_P_ROUNDID));
+        try {
+            // 任一订阅者 ack 即认为"有人能审批"（TLMsgBus：非 null 即 ack）
+            return putMsg((IObject) bus, evt) != null;
+        } catch (Throwable t) {
+            putLog("Workflow [" + name + "] publish approval event failed: " + t, LogLevel.WARN);
+            return false;
+        }
     }
 
     /**
@@ -748,6 +991,17 @@ public class TLAgentWorkflow extends TLBaseModule
         ret.setParam(UNCOMPLETEDMSGLIST, result.getParam(UNCOMPLETEDMSGLIST));
         ret.setParam("nodeOutputs", result.getParam("nodeOutputs"));
         ret.setParam("nodeStatus", result.getParam("nodeStatus"));
+        if (result.getParam("pausedNode") != null) {
+            // 审批节点暂停：把暂停点与节点上配置的提示文案带给宿主/UI
+            ret.setParam("pausedNode", result.getParam("pausedNode"));
+            ret.setParam("pauseReason", result.getParam("pauseReason"));
+            TLWorkflowNode paused = workflowNodes != null
+                    ? workflowNodes.get(String.valueOf(result.getParam("pausedNode"))) : null;
+            if (paused != null && paused.getParams() != null) {
+                String message = paused.getParams().get("message");
+                if (message != null && !message.isEmpty()) ret.setParam("approvalMessage", message);
+            }
+        }
 
         Set<String> uncompleted = new HashSet<>();
         Object uncompletedObj = result.getParam(UNCOMPLETEDMSGLIST);
@@ -817,8 +1071,17 @@ public class TLAgentWorkflow extends TLBaseModule
         }
     }
 
-    /** resume 入口（包级可见供自测驱动）：从最新全量快照重建并续跑。 */
+    /** resume 入口（包级可见供自测驱动）：从最新全量快照重建并续跑。审批暂停必须走 approve。 */
     TLMsg doWorkflowResume(TLMsg msg) {
+        return resumeInternal(msg, false);
+    }
+
+    /** 审批 approve 入口：显式放行 APPROVAL_REQUIRED 快照节点后续跑。 */
+    TLMsg doWorkflowApprove(TLMsg msg) {
+        return resumeInternal(msg, true);
+    }
+
+    private TLMsg resumeInternal(TLMsg msg, boolean explicitApproval) {
         WorkflowCheckpointStore store = getCheckpointStore();
         if (store == null) {
             return createMsg().setParam(RESULT, false)
@@ -885,6 +1148,16 @@ public class TLAgentWorkflow extends TLBaseModule
             return createMsg().setParam(RESULT, false)
                     .setParam("error", "no snapshot for threadId=" + threadId);
         }
+        boolean approvalPause = PAUSE_APPROVAL_REQUIRED.equals(snapshot.reason);
+        if (explicitApproval && !approvalPause) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "run is not waiting for approval: " + threadId);
+        }
+        if (!explicitApproval && approvalPause) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "该运行在审批节点等待人工批准，请使用 workflowApprove"
+                            + "（批准）或 workflowReject（拒绝）");
+        }
         TLMsg input;
         try {
             input = TLMsgCodec.decode(JsonParser.parseString(run.inputJson).getAsJsonObject());
@@ -913,6 +1186,8 @@ public class TLAgentWorkflow extends TLBaseModule
             WorkflowCheckpointStore finalStore = store;
             engine.setCheckpointSink(s -> finalStore.appendSnapshot(threadId, s));
             engine.restore(snapshot);
+            // 显式批准：只放行本次审批节点；未经批准的恢复不允许通过审批节点
+            if (explicitApproval) engine.passApproval(snapshot.nodeId);
 
             long t0 = System.currentTimeMillis();
             TLMsg result;
@@ -934,11 +1209,78 @@ public class TLAgentWorkflow extends TLBaseModule
             ret.setParam("threadId", threadId);
             ret.setParam("resumed", true);
             ret.setParam("uncertainNodes", result.getParam("uncertainNodes"));
+            // 会话定位（manual approve 后把最终产出写回会话用）
+            ret.setParam(AI_P_SESSIONID, run.sessionId == null ? "" : run.sessionId)
+                    .setParam("rootSessionId", run.rootSessionId == null ? "" : run.rootSessionId)
+                    .setParam(AI_P_ROUNDID, run.roundId == null ? "" : run.roundId)
+                    .setParam(AI_P_AGENTNAME, stringSystemParam(input, AI_P_AGENTNAME))
+                    .setParam(AI_P_USERID, run.ownerUserId == null ? "" : run.ownerUserId)
+                    .setParam("workflowName", name)
+                    .setParam("workflowFamilyName", getFamilyName());
             store.finishRun(threadId, runStatusOf(result), result.getStringParam("message", ""));
+            // 有工具等待者：把续跑结果交回（工具线程负责唤醒后继续/发布下一个审批点）；
+            // 手动路径若又停在下一个审批点，由本方法发布事件。
+            ApprovalWaiter waiter = explicitApproval ? approvalWaiters.get(threadId) : null;
+            if (waiter != null) {
+                ret.setParam("waiting", true).setParam("delivered", true);
+                waiter.result = ret;
+                waiter.latch.countDown();
+            } else if (PAUSE_APPROVAL_REQUIRED.equals(ret.getStringParam("pauseReason", ""))) {
+                publishWorkflowApproval(input, ret, threadId, false);
+            }
             return ret;
         } finally {
             resumingThreadIds.remove(threadId);
         }
+    }
+
+    /**
+     * 审批拒绝：不执行、不推进状态（上一节点 completed 不变，审批节点仍 READY）；
+     * 有工具等待者则唤醒，工具调用按"用户拒绝"收口。
+     */
+    TLMsg doWorkflowReject(TLMsg msg) {
+        WorkflowCheckpointStore store = getCheckpointStore();
+        if (store == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "checkpoint 未启用（配置 checkpointEnabled=true）");
+        }
+        String threadId = resolveThreadId(msg);
+        if (threadId == null) {
+            return createMsg().setParam(RESULT, false).setParam("error", "workflowThreadId required");
+        }
+        WorkflowCheckpointStore.RunRecord run = store.loadRun(threadId);
+        if (run == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "no checkpoint for threadId=" + threadId);
+        }
+        if (!ownerMatches(run, msg)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "forbidden: thread '" + threadId + "' belongs to another user");
+        }
+        if (run.workflowName != null && !run.workflowName.isEmpty() && !run.workflowName.equals(name)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "run belongs to workflow '" + run.workflowName
+                            + "'; use module " + run.workflowName);
+        }
+        ApprovalWaiter waiter = approvalWaiters.get(threadId);
+        TLWorkflowSnapshot snapshot = store.loadLatestSnapshot(threadId);
+        String nodeId = snapshot != null ? snapshot.nodeId : "";
+        if (waiter != null) {
+            waiter.rejected = true;
+            waiter.latch.countDown();
+            return createMsg().setParam(RESULT, true)
+                    .setParam("rejected", true).setParam("waiting", true)
+                    .setParam("threadId", threadId).setParam("pausedNode", nodeId)
+                    .setParam("pauseReason", "APPROVAL_REJECTED");
+        }
+        if (snapshot == null || !PAUSE_APPROVAL_REQUIRED.equals(snapshot.reason)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "run is not waiting for approval: " + threadId);
+        }
+        return createMsg().setParam(RESULT, true)
+                .setParam("rejected", true).setParam("waiting", false)
+                .setParam("threadId", threadId).setParam("pausedNode", nodeId)
+                .setParam("pauseReason", "APPROVAL_REJECTED").setParam("message", "paused");
     }
 
     /** 状态演进序列（包级可见供自测驱动）。 */
@@ -1085,6 +1427,67 @@ public class TLAgentWorkflow extends TLBaseModule
                 .setParam("nodeStatus", snapshot.nodeStatus);
     }
 
+    /** 从指定 seq 的全量快照分叉出新 run（P3 Fork；新 run 以 INTERRUPTED 落，之后用 workflowResume 继续）。 */
+    TLMsg doWorkflowFork(TLMsg msg) {
+        WorkflowCheckpointStore store = getCheckpointStore();
+        if (store == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "checkpoint 未启用（配置 checkpointEnabled=true）");
+        }
+        String threadId = resolveThreadId(msg);
+        if (threadId == null) {
+            return createMsg().setParam(RESULT, false).setParam("error", "workflowThreadId required");
+        }
+        WorkflowCheckpointStore.RunRecord run = store.loadRun(threadId);
+        if (run == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "no checkpoint for threadId=" + threadId);
+        }
+        if (!ownerMatches(run, msg)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "forbidden: thread '" + threadId + "' belongs to another user");
+        }
+        if (run.workflowName != null && !run.workflowName.isEmpty() && !run.workflowName.equals(name)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "run belongs to workflow '" + run.workflowName
+                            + "'; use module " + run.workflowName);
+        }
+        int seq = msg.getIntParam("seq", run.lastSeq);
+        if (seq <= 0) {
+            return createMsg().setParam(RESULT, false).setParam("error", "seq 无效: " + seq);
+        }
+        TLWorkflowSnapshot snap = store.loadSnapshotAt(threadId, seq);
+        if (snap == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "no snapshot at seq=" + seq + " (threadId=" + threadId + ")");
+        }
+        String newId = msg.getStringParam("newThreadId", "").trim();
+        if (newId.isEmpty()) newId = threadId + "_f" + System.currentTimeMillis();
+        String owner = String.valueOf(msg.getSystemParam("userId", ""));
+        WorkflowCheckpointStore.BeginResult br = store.beginRun(newId, name, owner,
+                run.sessionId, run.rootSessionId, run.roundId,
+                run.graphSnapshot, run.graphHash, run.inputJson,
+                run.maxParallel, run.workflowTimeout);
+        if (!br.ok) {
+            return createMsg().setParam(RESULT, false).setParam("error", "fork failed: " + br.error);
+        }
+        // 复制该 seq 的完整状态为新 run 的第 1 份快照；reason=FORKED（避免被误判为 HITL 暂停）
+        snap.reason = "FORKED";
+        snap.nodeId = null;
+        if (!store.appendSnapshot(newId, snap)) {
+            store.finishRun(newId, "FAILED", "fork snapshot copy failed");
+            return createMsg().setParam(RESULT, false).setParam("error", "fork snapshot copy failed");
+        }
+        store.finishRun(newId, "INTERRUPTED", "forked from " + threadId + "@" + seq);
+        putLog("Workflow [" + name + "] forked " + threadId + "@" + seq + " -> " + newId,
+                LogLevel.INFO);
+        return createMsg().setParam(RESULT, true)
+                .setParam("threadId", newId)
+                .setParam("sourceThreadId", threadId)
+                .setParam("seq", seq)
+                .setParam("status", "INTERRUPTED");
+    }
+
     private static String rowStr(Map<String, Object> row, String key) {
         Object v = row == null ? null : row.get(key);
         return v == null ? "" : String.valueOf(v);
@@ -1130,6 +1533,12 @@ public class TLAgentWorkflow extends TLBaseModule
         }
         if ("COMPLETED".equals(st) || "ABORTED".equals(st) || "EXPIRED".equals(st)) {
             return createMsg().setParam(RESULT, false).setParam("error", "run is terminal: " + st);
+        }
+        // 工具路径正在等审批：先唤醒（按拒绝收口），避免面板 abort 后线程仍挂着
+        ApprovalWaiter waiter = approvalWaiters.get(threadId);
+        if (waiter != null) {
+            waiter.rejected = true;
+            waiter.latch.countDown();
         }
         boolean ok = store.abort(threadId);
         if (!ok) {
@@ -1247,7 +1656,7 @@ public class TLAgentWorkflow extends TLBaseModule
             if (attrs.containsKey("fallbackNodeId"))
                 node.setFallbackNodeId(attrs.get("fallbackNodeId"));
 
-            // 额外参数（如 expression）存入 params
+            // 额外参数（如 expression、审批节点的 message）存入 params
             Map<String, String> params = new HashMap<>(attrs);
             params.remove("type"); params.remove("module"); params.remove("action");
             params.remove("sameClassAs"); params.remove("classfile");
@@ -1429,6 +1838,8 @@ public class TLAgentWorkflow extends TLBaseModule
     protected class myConfig extends TLModuleConfig {
         private LinkedHashMap<String, TLWorkflowNode> nodes = new LinkedHashMap<>();
         private List<TLWorkflowEdge> edges = new ArrayList<>();
+        /** 审批节点声明：<approvals><approval id="gate" message="..."/></approvals> */
+        private LinkedHashMap<String, Map<String, String>> approvals = new LinkedHashMap<>();
 
         public myConfig() {}
         public myConfig(String configFile, String configDir) {
@@ -1437,6 +1848,7 @@ public class TLAgentWorkflow extends TLBaseModule
 
         public LinkedHashMap<String, TLWorkflowNode> getNodes() { return nodes; }
         public List<TLWorkflowEdge> getEdges() { return edges; }
+        public LinkedHashMap<String, Map<String, String>> getApprovals() { return approvals; }
 
         @Override
         protected void myConfig(XmlPullParser xpp) {
@@ -1448,6 +1860,9 @@ public class TLAgentWorkflow extends TLBaseModule
                         break;
                     case "edges":
                         parseEdges(xpp);
+                        break;
+                    case "approvals":
+                        parseApprovals(xpp);
                         break;
                 }
             } catch (Throwable t) {
@@ -1525,6 +1940,35 @@ public class TLAgentWorkflow extends TLBaseModule
                     edge.setTo(xpp.getAttributeValue(null, "to"));
                     edge.setCondition(xpp.getAttributeValue(null, "condition"));
                     edges.add(edge);
+                }
+            }
+        }
+
+        /**
+         * 解析审批节点声明：{@code <approvals><approval id="gate" message="..."/></approvals>}。
+         * 必须与 {@code <params>/<nodes>/<edges>} 平级；除 id 外的属性都会合并进节点 params。
+         */
+        private void parseApprovals(XmlPullParser xpp) throws Throwable {
+            while (true) {
+                xpp.next();
+                if (isEndTag(xpp, "approvals") || xpp.getEventType() == XmlPullParser.END_DOCUMENT)
+                    break;
+                if (xpp.getEventType() != XmlPullParser.START_TAG
+                        || !xpp.getName().equals("approval")) continue;
+                String id = xpp.getAttributeValue(null, "id");
+                if (id == null || id.trim().isEmpty()) {
+                    putLog("Workflow [" + name + "] <approvals> 条目缺少 id，已忽略", LogLevel.WARN);
+                    continue;
+                }
+                Map<String, String> attrs = new LinkedHashMap<>();
+                for (int i = 0; i < xpp.getAttributeCount(); i++) {
+                    String attrName = xpp.getAttributeName(i);
+                    if ("id".equals(attrName)) continue;
+                    attrs.put(attrName, xpp.getAttributeValue(i));
+                }
+                if (approvals.put(id.trim(), attrs) != null) {
+                    putLog("Workflow [" + name + "] <approvals> id=" + id
+                            + " 重复声明，后者覆盖", LogLevel.WARN);
                 }
             }
         }

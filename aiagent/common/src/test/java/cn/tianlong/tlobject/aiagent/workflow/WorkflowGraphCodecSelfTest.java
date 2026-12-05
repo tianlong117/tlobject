@@ -21,6 +21,7 @@ public class WorkflowGraphCodecSelfTest {
         hashStableAcrossInsertionOrder();
         hashChangesOnNodeField();
         hashChangesOnEdgesAndReducers();
+        approvalNodeTypeRoundTripAndHash();
         decodeRoundTrip();
         decodeRejectsUnknownReducer();
 
@@ -126,6 +127,24 @@ public class WorkflowGraphCodecSelfTest {
         n = baseNodes();
         n.get("writer").getFieldReducers().put("extra", TLReducers.SUM);
         check("reducer 新增字段改变哈希", !base.equals(TLWorkflowGraphCodec.hash(n, baseEdges())));
+    }
+
+    // ======================== 3b. 审批节点类型 ========================
+
+    private static void approvalNodeTypeRoundTripAndHash() {
+        String base = TLWorkflowGraphCodec.hash(baseNodes(), baseEdges());
+        Map<String, TLWorkflowNode> flagged = baseNodes();
+        flagged.get("writer").setType(TLWorkflowNodeType.APPROVAL);
+        flagged.get("writer").getParams().put("message", "确认继续？");
+        check("APPROVAL 类型变化改变哈希",
+                !base.equals(TLWorkflowGraphCodec.hash(flagged, baseEdges())));
+
+        TLWorkflowGraphCodec.Graph g = TLWorkflowGraphCodec.decode(
+                TLWorkflowGraphCodec.encode(flagged, baseEdges()));
+        check("APPROVAL 类型与参数往返",
+                g.nodes.get("writer").getType() == TLWorkflowNodeType.APPROVAL
+                        && "确认继续？".equals(g.nodes.get("writer").getParams().get("message"))
+                        && g.nodes.get("plan").getType() != TLWorkflowNodeType.APPROVAL);
     }
 
     // ======================== 4. 解码往返 ========================

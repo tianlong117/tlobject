@@ -284,7 +284,7 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
     }
 
     static final class TestWorkflow extends TLAgentWorkflow {
-        private final WorkflowCheckpointStore store;
+        final WorkflowCheckpointStore store;
 
         TestWorkflow(String name, WorkflowCheckpointStore store) {
             super(name);
@@ -295,6 +295,21 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
         @Override
         protected WorkflowCheckpointStore createCheckpointStore() {
             return store;
+        }
+
+        /** 自测：写模块参数并重新解析（模拟 <params> 配置）。 */
+        void putModuleParam(String key, String value) {
+            if (params == null) params = new java.util.HashMap<>();
+            params.put(key, value);
+        }
+
+        void applyModuleParams() {
+            setModuleParams();
+        }
+
+        /** 自测：装入已解析的配置（模拟 setConfig 的解析结果）。 */
+        void installConfig(cn.tianlong.tlobject.base.TLModuleConfig cfg) {
+            this.mconfig = cfg;
         }
     }
 
@@ -360,12 +375,40 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
 
         @Override public void sweepStaleRuns() { }
 
+        @Override public List<java.util.Map<String, Object>> listRunsForRound(
+                String ownerUserId, String roundId, int limit) {
+            List<java.util.Map<String, Object>> out = new ArrayList<>();
+            for (RunRecord r : runs.values()) {
+                if (roundId == null || !roundId.equals(r.roundId)) continue;
+                if (ownerUserId != null && !ownerUserId.equals(r.ownerUserId)) continue;
+                java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+                m.put("thread_id", r.threadId);
+                m.put("workflow_name", r.workflowName);
+                m.put("status", r.status);
+                m.put("round_id", r.roundId);
+                m.put("session_id", r.sessionId);
+                out.add(m);
+            }
+            return out;
+        }
+
+        java.util.Collection<String> completedOf(String threadId) {
+            TLWorkflowSnapshot s = loadLatestSnapshot(threadId);
+            return s == null ? java.util.Collections.emptyList() : s.completed;
+        }
+
         @Override public RunRecord loadRun(String threadId) { return runs.get(threadId); }
 
         @Override public TLWorkflowSnapshot loadLatestSnapshot(String threadId) {
             List<String> list = payloads.get(threadId);
             if (list == null || list.isEmpty()) return null;
             return TLWorkflowSnapshot.fromJson(list.get(list.size() - 1));
+        }
+
+        @Override public TLWorkflowSnapshot loadSnapshotAt(String threadId, int seq) {
+            List<String> list = payloads.get(threadId);
+            if (list == null || seq <= 0 || seq > list.size()) return null;
+            return TLWorkflowSnapshot.fromJson(list.get(seq - 1));
         }
 
         void replaceLatestSnapshot(String threadId, TLWorkflowSnapshot snap) {

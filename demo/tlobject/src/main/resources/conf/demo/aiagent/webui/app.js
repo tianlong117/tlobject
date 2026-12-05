@@ -364,6 +364,7 @@ async function apiJson(path, body) {
 function showLogin() {
   showView('login');
   closeWorkflowRuns();                                 // 登出/401：关工作流浮层并清轮询定时器
+  dismissWorkflowApproval();                           // 审批浮层同理
   wfResumingThreadId = null;
   if (state.events) { state.events.close(); state.events = null; }
   state.drawer = null;                                 // 登出收起任务详情抽屉（否则残留并挡住登录页）
@@ -1854,6 +1855,15 @@ function openEvents() {
     let evt;
     try { evt = JSON.parse(e.data); } catch (err) { return; }
     if (evt.hb) return;
+    handleServerEvent(evt);
+  };
+  state.events = es;
+  es.onopen = () => { $('#connState').textContent = '●'; $('#connState').classList.remove('err'); };
+  es.onerror = () => { $('#connState').textContent = '○'; $('#connState').classList.add('err'); };
+}
+
+/** 服务端事件统一分发（SSE onmessage 与冒烟测试共用；勿在 onmessage 里内联逻辑）。 */
+function handleServerEvent(evt) {
     if (evt.type === 'inbox') { updateInboxBadge(evt.unread || 0); return; }
     if (evt.type === 'approval') showApprovalModal(evt);
     if (evt.type === 'approvalResolved') {
@@ -1896,6 +1906,7 @@ function openEvents() {
     if (evt.type === 'todo') { applyTodoEvent(evt); }   // 任务清单变更（输入区上方清单条）
     if (evt.type === 'toolProgress') { applyToolProgress(evt); }   // 工具执行状态（无 output）
     if (evt.type === 'workflowProgress') { applyWorkflowProgress(evt); }   // 工作流节点状态
+    if (evt.type === 'workflowApproval') { showWorkflowApproval(evt); }    // 图级 HITL 等待批准
     if (evt.type === 'streamStarted') { onStreamStarted(evt); }   // 新一轮开始：已打开的页面自动只读接入
     if (evt.type === 'sessionTitle') {
       // 首轮完成后模型自动起名推送：命中缓存行则就地更新标题并节流重渲染。
@@ -1905,10 +1916,6 @@ function openEvents() {
       else refreshSessionList();
       scheduleRenderSessionList();
     }
-  };
-  es.onopen = () => { $('#connState').textContent = '●'; $('#connState').classList.remove('err'); };
-  es.onerror = () => { $('#connState').textContent = '○'; $('#connState').classList.add('err'); };
-  state.events = es;
 }
 
 // ======================== 后台任务 UI ========================
@@ -2198,6 +2205,10 @@ function bindEvents() {
     loadWorkflowRuns();
   });
   $('#wfStatusSel').addEventListener('change', loadWorkflowRuns);
+  // 图级 HITL 审批浮层
+  $('#wfApproveBtn').onclick = approveWorkflowRun;
+  $('#wfApproveRejectBtn').onclick = rejectWorkflowRun;
+  $('#wfApproveLaterBtn').onclick = dismissWorkflowApproval;
   $('#inboxBtn').onclick = openInbox;
   // 消息箱单条删除（列表动态渲染 → 容器级委托）
   $('#inboxBox').addEventListener('click', e => {
@@ -2215,6 +2226,9 @@ function bindEvents() {
   $('#tasksModal').addEventListener('click', e => { if (e.target === $('#tasksModal')) closeTasks(); });
   $('#bgTasksModal').addEventListener('click', e => { if (e.target === $('#bgTasksModal')) closeBgTasks(); });
   $('#wfModal').addEventListener('click', e => { if (e.target === $('#wfModal')) closeWorkflowRuns(); });
+  $('#wfApprovalModal').addEventListener('click', e => {
+    if (e.target === $('#wfApprovalModal')) dismissWorkflowApproval();
+  });
   $('#inboxModal').addEventListener('click', e => { if (e.target === $('#inboxModal')) closeInbox(); });
   $('#permModal').addEventListener('click', e => { if (e.target === $('#permModal')) closePermissions(); });
   // 资料弹框：点遮罩关闭（同时重置未提交的头像/密码输入）
@@ -2227,6 +2241,7 @@ function bindEvents() {
     if (!$('#bgTasksModal').classList.contains('hidden')) { closeBgTasks(); return; }
     if (!$('#tasksModal').classList.contains('hidden')) { closeTasks(); return; }
     if (!$('#wfModal').classList.contains('hidden')) { closeWorkflowRuns(); return; }
+    if (!$('#wfApprovalModal').classList.contains('hidden')) { dismissWorkflowApproval(); return; }
     if (!$('#inboxModal').classList.contains('hidden')) { closeInbox(); return; }
     if (!$('#permModal').classList.contains('hidden')) { closePermissions(); return; }
     if (!$('#profileModal').classList.contains('hidden')) { closeProfile(); return; }
@@ -2783,6 +2798,14 @@ function renderWorkflowRuns(rows) {
       bAbort.onclick = () => doWfAbort(row);
       tdOps.appendChild(bAbort);
     }
+    // 分叉：从最新快照复制一条新 run（之后可在列表里恢复）；执行中的 run 不允许（快照在变）
+    const bFork = document.createElement('button');
+    bFork.className = 'ghost';
+    bFork.textContent = '分叉';
+    bFork.title = '从最新快照分叉出新 run（为新 run 后可在列表继续恢复）';
+    bFork.disabled = st === 'RUNNING';
+    bFork.onclick = () => doWfFork(row);
+    tdOps.appendChild(bFork);
     tr.appendChild(tdOps);
     table.appendChild(tr);
   }
@@ -2844,19 +2867,29 @@ async function doWfResume(row) {
   if (mod) params.module = mod;
   let interrupted = false;
   try {
-    const r = await apiCommand('workflow', params);
+    let r = await apiCommand('workflow', params);
+    // 审批节点暂停：resume 会被拒绝，改走 approve（显式批准）同步续跑
+    if (r && !r.success && String(r.error || '').includes('workflowApprove')) {
+      params.sub = 'approve';
+      r = await apiCommand('workflow', params);
+    }
     if (!r || !r.success) {
       toast((r && (r.error || r.message)) || '恢复请求失败', 'err');
     } else {
       const data = r.data || {};
-      const okResult = !!data.result;   // 顶层 success 只代表命令执行；以 data.result 判工作流成败
-      const text = '状态: ' + (okResult ? '完成' : '部分完成/失败') + '\n'
-        + '消息: ' + (data.message || '') + '\n'
-        + (data.uncertainNodes && data.uncertainNodes.length
-            ? 'UNCERTAIN（已重跑，副作用可能重复）: ' + data.uncertainNodes.join(', ') + '\n' : '')
-        + (data.response ? '\n' + data.response : '');
-      showViewModal('工作流恢复结果', text);
-      toast(okResult ? '工作流已恢复完成' : '工作流恢复结束（部分完成/失败）', okResult ? 'ok' : 'err');
+      // 面板恢复遇到审批节点会自动改走 approve：完成结果已写回会话，聊天里可见
+      if (params.sub === 'approve' && handleWorkflowApproveResult(data, '工作流审批结果')) {
+        // 已在聊天/提示中呈现；finally 会刷新列表
+      } else {
+        const okResult = !!data.result;   // 顶层 success 只代表命令执行；以 data.result 判工作流成败
+        const text = '状态: ' + (okResult ? '完成' : '部分完成/失败') + '\n'
+          + '消息: ' + (data.message || '') + '\n'
+          + (data.uncertainNodes && data.uncertainNodes.length
+              ? 'UNCERTAIN（已重跑，副作用可能重复）: ' + data.uncertainNodes.join(', ') + '\n' : '')
+          + (data.response ? '\n' + data.response : '');
+        showViewModal('工作流恢复结果', text);
+        toast(okResult ? '工作流已恢复完成' : '工作流恢复结束（部分完成/失败）', okResult ? 'ok' : 'err');
+      }
     }
   } catch (e) {
     interrupted = true;
@@ -2884,6 +2917,29 @@ async function settleWorkflowResumeFlag(threadId, sid, moduleName) {
   } catch (e) { /* 保留，等下次列表刷新 */ }
 }
 
+async function doWfFork(row) {
+  const threadId = String(row.thread_id || '');
+  const seq = row.last_seq != null ? String(row.last_seq) : '';
+  const ok = await confirmDialog('分叉运行',
+    '从 ' + threadId + ' 的最新快照（seq=' + (seq || '?') + '）分叉出新 run？\n'
+    + '新 run 为 INTERRUPTED，可在列表里继续恢复；原 run 不受影响。', '分 叉');
+  if (!ok) return;
+  try {
+    const params = { sub: 'fork', threadId: threadId };
+    if (seq) params.seq = Number(seq);
+    const mod = moduleForRow(row);
+    if (mod) params.module = mod;
+    const r = await apiCommand('workflow', params);
+    if (!r || !r.success) {
+      toast((r && (r.error || r.message)) || '分叉失败', 'err');
+      return;
+    }
+    const d = r.data || {};
+    toast('已分叉: ' + (d.threadId || ''), 'ok');
+    loadWorkflowRuns();
+  } catch (e) { toast('[错误] ' + e.message, 'err'); }
+}
+
 async function doWfAbort(row) {
   const threadId = String(row.thread_id || '');
   const ok = await confirmDialog('放弃运行',
@@ -2898,6 +2954,136 @@ async function doWfAbort(row) {
           r && r.success ? 'ok' : 'err');
     loadWorkflowRuns();
   } catch (e) { toast('[错误] ' + e.message, 'err'); }
+}
+
+// ---- 审批节点浮层（msgBus workflowApproval → 批准=approve / 拒绝=reject；旧事件走 resume/abort） ----
+let currentWorkflowApproval = null;
+
+function showWorkflowApproval(evt) {
+  currentWorkflowApproval = evt;
+  // 审批要能被看到：结果查看弹框（#paramModal 在 DOM 里排在审批浮层之后）先收起
+  const pm = $('#paramModal');
+  if (pm && !pm.classList.contains('hidden')) pm.classList.add('hidden');
+  const name = evt.workflowName || 'workflow';
+  const node = evt.nodeId || '?';
+  const isApprovalNode = evt.pauseReason === 'APPROVAL_REQUIRED';
+  const hint = evt.approvalMessage ? '（' + evt.approvalMessage + '）' : '';
+  $('#wfApprovalDesc').textContent =
+    '工作流「' + name + '」在审批节点「' + node + '」等待批准' + hint + '。\n' +
+    (isApprovalNode
+      ? '批准后从该节点继续执行，最终结果回到当前会话；拒绝则停在前一节点，可稍后再次批准。\n'
+      : '批准后从暂停点继续执行（已完成节点不重跑）；结果可在「🧩 工作流」面板查看。\n') +
+    'threadId: ' + (evt.threadId || '');
+  $('#wfApprovalModal').classList.remove('hidden');
+}
+
+function dismissWorkflowApproval() {
+  $('#wfApprovalModal').classList.add('hidden');
+  currentWorkflowApproval = null;
+}
+
+/** manual approve 完成且后端已写回会话：当前视图立即追加，其他会话打 dirty 待切回刷新。 */
+function applyWorkflowResultToSession(d) {
+  if (!d || d.sessionPersisted !== true || !d.sessionContent) return false;
+  const target = d.rootSessionId || d.sessionId;
+  if (!target) return false;
+  const v = viewOf(target);
+  const isCurrent = target === state.sessionId;
+  if (isCurrent && !v.busy && !v.attach) {
+    appendMsg('ai', d.sessionContent, v.box, true, true);
+    v.unread = 0;
+  } else {
+    v.dirty = true;                       // 切回时按服务端历史重建（结果已落盘）
+    if (!isCurrent) v.unread = (v.unread || 0) + 1;
+  }
+  refreshSessionList();
+  return true;
+}
+
+/** 审批批准结果统一处理；返回 true=已处理（无需再弹结果框）。 */
+function handleWorkflowApproveResult(d, title) {
+  if (!d) return false;
+  if (d.waiting) {
+    toast('已批准，工作流继续执行，最终结果会出现在当前会话', 'ok');
+    return true;
+  }
+  if (applyWorkflowResultToSession(d)) {
+    toast('工作流已完成，结果已写入会话', 'ok');
+    return true;
+  }
+  if (d.pausedNode) {
+    toast('工作流在下一个审批节点暂停，请继续批准', 'info');
+    return true;
+  }
+  return false;
+}
+
+async function approveWorkflowRun() {
+  const a = currentWorkflowApproval;
+  if (!a || !a.threadId) return;
+  const btns = ['#wfApproveBtn', '#wfApproveRejectBtn', '#wfApproveLaterBtn'];
+  btns.forEach(s => { const b = $(s); if (b) b.disabled = true; });
+  const isApprovalNode = a.pauseReason === 'APPROVAL_REQUIRED';
+  try {
+    const params = { sub: isApprovalNode ? 'approve' : 'resume', threadId: a.threadId };
+    const mod = a.workflowFamilyName || a.workflowName;
+    if (mod) params.module = mod;
+    // 先关浮层：approve 可能同步续跑较久（工作流后续节点），聊天保持运行态即可
+    dismissWorkflowApproval();
+    const r = await apiCommand('workflow', params);
+    if (!r || !r.success) {
+      toast((r && (r.error || r.message)) || '批准执行失败', 'err');
+      return;
+    }
+    const d = r.data || {};
+    // 工具等待：chat 继续；manual：结果已写回会话 → 聊天里出现，不再弹结果框
+    if (handleWorkflowApproveResult(d, '工作流审批结果')) {
+      if (!$('#wfModal').classList.contains('hidden')) loadWorkflowRuns();
+      return;
+    }
+    // 兜底（旧服务端/写回失败）：同步返回产出 → 结果框
+    const ok = !!d.result;
+    const text = '状态: ' + (ok ? '完成' : '部分完成/失败') + '\n'
+      + '消息: ' + (d.message || '') + '\n'
+      + (d.uncertainNodes && d.uncertainNodes.length
+          ? 'UNCERTAIN（已重跑，副作用可能重复）: ' + d.uncertainNodes.join(', ') + '\n' : '')
+      + (d.response ? '\n' + d.response : '');
+    showViewModal('工作流审批结果', text);
+    toast(ok ? '工作流已继续并完成' : '工作流已继续（部分完成/失败）', ok ? 'ok' : 'err');
+    if (!$('#wfModal').classList.contains('hidden')) loadWorkflowRuns();
+  } catch (e) {
+    dismissWorkflowApproval();
+    toast('[错误] ' + e.message, 'err');
+  } finally {
+    btns.forEach(s => { const b = $(s); if (b) b.disabled = false; });
+  }
+}
+
+async function rejectWorkflowRun() {
+  const a = currentWorkflowApproval;
+  if (!a || !a.threadId) return;
+  const isApprovalNode = a.pauseReason === 'APPROVAL_REQUIRED';
+  const ok = await confirmDialog(
+    isApprovalNode ? '拒绝审批' : '放弃工作流',
+    isApprovalNode
+      ? '拒绝本次审批？工作流会停在前一节点的完成态，可稍后在「🧩 工作流」面板再次批准。'
+      : '放弃 ' + a.threadId + ' 的运行？已完成的节点产出保留，但不再继续。',
+    isApprovalNode ? '拒 绝' : '放 弃');
+  if (!ok) return;
+  try {
+    const params = { sub: isApprovalNode ? 'reject' : 'abort', threadId: a.threadId };
+    const mod = a.workflowFamilyName || a.workflowName;
+    if (mod) params.module = mod;
+    const r = await apiCommand('workflow', params);
+    dismissWorkflowApproval();
+    toast((r && (r.success ? r.message : (r.error || r.message)))
+          || (isApprovalNode ? '已拒绝本次审批' : '放弃失败'),
+          r && r.success ? 'ok' : 'err');
+    if (!$('#wfModal').classList.contains('hidden')) loadWorkflowRuns();
+  } catch (e) {
+    dismissWorkflowApproval();
+    toast('[错误] ' + e.message, 'err');
+  }
 }
 
 // ======================== 侧栏：会话列表 ========================

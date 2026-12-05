@@ -116,6 +116,13 @@ public class TLWorkflowEngine implements TLParamString {
     /** 恢复时推导出的 UNCERTAIN 节点（崩溃瞬间在跑、未落终态） */
     private List<String> uncertainAtRestore = java.util.Collections.emptyList();
 
+    /** 审批节点：本次执行已显式批准的节点（workflowApprove 调用；restore 后由宿主重新注入） */
+    private final Set<String> approvedNodes = ConcurrentHashMap.newKeySet();
+
+    /** 命中的暂停点（非空 = 本次执行在 drain 完成后以 INTERRUPTED 收尾） */
+    private String pausedAt;
+    private String pauseReason;
+
     public TLWorkflowEngine(Map<String, TLWorkflowNode> nodes,
                             List<TLWorkflowEdge> edges,
                             TLWorkflowContext context,
@@ -147,6 +154,14 @@ public class TLWorkflowEngine implements TLParamString {
 
     /** 注入 checkpoint 回调；不注入（null）时不产生任何额外行为。 */
     public void setCheckpointSink(CheckpointSink sink) { this.checkpointSink = sink; }
+
+    /**
+     * 审批节点：显式批准并放行指定 approval 节点（仅 workflowApprove 调用）。
+     * 首次执行/未经批准的恢复不会放行，引擎会在该节点前暂停为 APPROVAL_REQUIRED。
+     */
+    public void passApproval(String nodeId) {
+        if (nodeId != null && !nodeId.isEmpty()) approvedNodes.add(nodeId);
+    }
 
     /**
      * 用快照恢复引擎状态（在 execute 之前调用）。
@@ -250,6 +265,15 @@ public class TLWorkflowEngine implements TLParamString {
 
         try {
             while (completed.size() + skipped.size() + failed.size() < nodes.size()) {
+                // 图级 HITL 暂停：不再提交新节点，等已进入执行的节点全部落定（策略 B）
+                if (pausedAt != null) {
+                    if (!running.isEmpty()) {
+                        pollRunningTasks(100);
+                        expireNodeTimeouts();
+                        continue;
+                    }
+                    break;
+                }
                 if (System.currentTimeMillis() >= deadline) {
                     timeoutRemaining("WORKFLOW_TIMEOUT");
                     break;
@@ -277,6 +301,15 @@ public class TLWorkflowEngine implements TLParamString {
                     // 防线：同一批就绪列表中，先处理的 CONDITION 可能已跳过列表后半的节点
                     if (skipped.contains(nid) || failed.contains(nid)) continue;
                     TLWorkflowNode node = nodes.get(nid);
+                    // 审批节点：未显式批准 → 暂停（节点保持 READY：不提交、不写 NODE_STARTED）。
+                    // 拒绝路径不执行引擎，run 保持 INTERRUPTED，之后可再次 approve。
+                    if (node.getType() == TLWorkflowNodeType.APPROVAL
+                            && !approvedNodes.contains(nid)) {
+                        pausedAt = nid;
+                        pauseReason = "APPROVAL_REQUIRED";
+                        setStatus(nid, "READY", 0L, "type=APPROVAL");
+                        break;
+                    }
                     if (node.getType() == TLWorkflowNodeType.AGENT) {
                         TLMsg nodeInput = buildNodeInput(node);
                         NodeTask task = runner.runAgentNode(node, nodeInput);
@@ -308,6 +341,23 @@ public class TLWorkflowEngine implements TLParamString {
             cancelRunning("ERROR");
             warnings.add("工作流异常中止: " + e);
             throw e;
+        }
+
+        // 图级 HITL：已排空在跑节点 → 落暂停快照并以 partial 返回（run 状态由宿主映射为 INTERRUPTED）
+        if (pausedAt != null) {
+            long pausedElapsed = System.currentTimeMillis() - startTime;
+            setStatus("_workflow", "INTERRUPTED", 0L,
+                    "pause:" + pauseReason + ":" + pausedAt);
+            checkpoint(pauseReason, pausedAt);
+            TLMsg result = buildResult(false, "partial");
+            result.setParam("elapsed", pausedElapsed);
+            result.setParam("pausedNode", pausedAt);
+            result.setParam("pauseReason", pauseReason);
+            if (restored) {
+                result.setParam("resumed", true);
+                result.setParam("uncertainNodes", new ArrayList<>(uncertainAtRestore));
+            }
+            return result;
         }
 
         long elapsed = System.currentTimeMillis() - startTime;
@@ -405,6 +455,18 @@ public class TLWorkflowEngine implements TLParamString {
             case FANOUT:
                 context.putOutput(nid, upstream != null ? upstream : new TLMsg());
                 setStatus(nid, "DONE", 0L, "type=" + node.getType());
+                completed.add(nid);
+                onNodeDone(nid);
+                break;
+
+            case APPROVAL:
+                // 只有 workflowApprove（passApproval）之后才会走到这里。
+                // 审批节点是"放行闸门"：把上游输入原样传给下游（插在两个阶段之间不能丢数据），
+                // 再附带 approvalDecision。
+                TLMsg passed = upstream != null ? upstream : new TLMsg();
+                passed.setParam(RESULT, true).setParam("approvalDecision", "approved");
+                context.putOutput(nid, passed);
+                setStatus(nid, "DONE", 0L, "type=APPROVAL");
                 completed.add(nid);
                 onNodeDone(nid);
                 break;

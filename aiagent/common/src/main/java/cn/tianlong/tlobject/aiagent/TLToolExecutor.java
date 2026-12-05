@@ -109,6 +109,9 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         public String finalStatus;
         /** 结构化错误码：RESULT=false 时由边界/执行器填充（tool_error/agent_error/...），成功为 null */
         public String errorCode;
+        /** 图级 HITL：工作流暂停在节点 X 等待人工批准（非失败；Agent 本轮据此立即收口） */
+        public String pausedNode;
+        public String pauseReason;
 
         public ToolResult() {}
         public ToolResult(String toolCallId, String output) {
@@ -1113,8 +1116,14 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
 
             putLog("<<< [Function] " + functionName + " 返回 (前200字): "
                     + (output.length() > 200 ? output.substring(0, 200) : output), LogLevel.DEBUG);
-            finishTask(state, task, idx, new ToolResult(task.toolCallId, output),
-                    TOOL_STATUS_DONE, elapsed, "");
+            ToolResult okResult = new ToolResult(task.toolCallId, output);
+            // 图级 HITL：工作流暂停等待人工批准——保留标记，Agent 本轮立即收口，禁止模型重试
+            String pausedNode = result.getStringParam("pausedNode", null);
+            if (pausedNode != null && !pausedNode.isEmpty()) {
+                okResult.pausedNode = pausedNode;
+                okResult.pauseReason = result.getStringParam("pauseReason", "");
+            }
+            finishTask(state, task, idx, okResult, TOOL_STATUS_DONE, elapsed, "");
         } catch (Exception e) {
             boolean isTimeout = Thread.currentThread().isInterrupted()
                     || e instanceof InterruptedException

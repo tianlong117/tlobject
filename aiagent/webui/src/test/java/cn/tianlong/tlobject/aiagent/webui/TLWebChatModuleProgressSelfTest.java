@@ -51,6 +51,7 @@ public class TLWebChatModuleProgressSelfTest implements TLAiAgentParamString {
         check("工具名正确", ch.json != null && ch.json.contains("\"toolName\":\"browser\""));
 
         workflowProgress();
+        workflowApproval();
         broadcast();
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
@@ -135,6 +136,45 @@ public class TLWebChatModuleProgressSelfTest implements TLAiAgentParamString {
                         && gch.json.contains("\"attempt\":2"));
         check("组事件不含产出",
                 gch.json != null && !gch.json.contains("\"output\""));
+    }
+
+    /** 图级 HITL 审批事件：字段完整透传到 SSE，发布者不被慢通道拖住。 */
+    private static void workflowApproval() throws Exception {
+        TLWebChatModule module = new TLWebChatModule("workflowApprovalSelfTest");
+        BlockingChannel ch = new BlockingChannel(800);
+        module.registerEventsChannel("u5", ch);
+
+        TLMsg evt = new TLMsg()
+                .setAction(WORKFLOW_APPROVAL_TOPIC)
+                .setParam("source", "workflow")
+                .setParam("workflowName", "poemWorkflow")
+                .setParam("workflowFamilyName", "aiagent_master:poemWorkflow")
+                .setParam("threadId", "wf_poem_1")
+                .setParam("nodeId", "poetc")
+                .setParam("pauseReason", "INTERRUPT_BEFORE")
+                .setParam("sessionId", "webchat_u5_1")
+                .setParam("rootSessionId", "webchat_u5_1")
+                .setParam("userId", "u5")
+                .setParam("roundId", "r1");
+
+        Method m = TLWebChatModule.class.getDeclaredMethod(
+                "checkMsgAction", Object.class, TLMsg.class);
+        m.setAccessible(true);
+        long t0 = System.currentTimeMillis();
+        TLMsg ack = (TLMsg) m.invoke(module, null, evt);
+        long elapsed = System.currentTimeMillis() - t0;
+        check("审批事件立即 ack（elapsed=" + elapsed + "ms）", elapsed < 300
+                && ack != null && Boolean.TRUE.equals(ack.getParam(RESULT)));
+
+        long deadline = System.currentTimeMillis() + 3000;
+        while (ch.json == null && System.currentTimeMillis() < deadline) Thread.sleep(20);
+        check("审批事件类型是 workflowApproval",
+                ch.json != null && ch.json.contains("\"type\":\"workflowApproval\""));
+        check("审批事件字段完整", ch.json != null
+                && ch.json.contains("\"threadId\":\"wf_poem_1\"")
+                && ch.json.contains("\"nodeId\":\"poetc\"")
+                && ch.json.contains("\"pauseReason\":\"INTERRUPT_BEFORE\"")
+                && ch.json.contains("\"workflowFamilyName\":\"aiagent_master:poemWorkflow\""));
     }
 
     /** 广播：一条通道写失败不能中断其他通道；失败/已关闭的通道要被摘除 */

@@ -154,6 +154,7 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
             unregBus("todoEvent");
             unregBus(TOOL_PROGRESS_TOPIC);
             unregBus(WORKFLOW_PROGRESS_TOPIC);
+            unregBus(WORKFLOW_APPROVAL_TOPIC);
         } catch (Exception e) {
             putLog("msgBus 注销事件订阅失败: " + e, cn.tianlong.tlobject.modules.LogLevel.DEBUG);
         }
@@ -256,8 +257,32 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                 return onToolProgressEvent(msg);
             case WORKFLOW_PROGRESS_TOPIC:
                 return onWorkflowProgressEvent(msg);
+            case WORKFLOW_APPROVAL_TOPIC:
+                return onWorkflowApprovalEvent(msg);
         }
         return null;
+    }
+
+    /**
+     * 审批节点暂停 → 提示批准/拒绝命令（工具路径会阻塞等待，manual 路径同步恢复）。
+     * 按 userId 过滤（总线进程级）；ack 只在控制台真的在跑时才给。
+     */
+    private TLMsg onWorkflowApprovalEvent(TLMsg msg) {
+        String evtUser = msg.getStringParam("userId", "");
+        if (!userId.equals(evtUser)) return null;
+        String wf = msg.getStringParam("workflowName", "workflow");
+        String node = msg.getStringParam("nodeId", "");
+        String tid = msg.getStringParam("threadId", "");
+        String family = msg.getStringParam("workflowFamilyName", "");
+        String module = family.isEmpty() ? wf : family;
+        String text = "⚖ 工作流「" + wf + "」在审批节点「" + node + "」等待批准\n"
+                + "   批准: /wf approve " + tid + " " + module + "\n"
+                + "   拒绝: /wf reject " + tid + " " + module;
+        offer(new ConsoleEvent(EventType.RESULT, null, createMsg()
+                .setParam(AI_P_RESPONSE, text)
+                .setParam("success", true)
+                .setParam("notifyOnly", true)));
+        return running && chatActive ? createMsg().setParam(RESULT, true) : null;
     }
 
     /**
@@ -585,6 +610,12 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                     .setParam("destination", "todoEvent").setParam("object", this));
             if (todoRegMsg == null || !Boolean.TRUE.equals(todoRegMsg.getParam(RESULT)))
                 putLog("msgBus 订阅任务清单事件被拒绝", cn.tianlong.tlobject.modules.LogLevel.WARN);
+            // 图级 HITL：工作流暂停等待批准（提示 /wf resume|abort）
+            TLMsg wfApprRegMsg = putMsg("msgBus", createMsg().setAction("registBus")
+                    .setParam("destination", WORKFLOW_APPROVAL_TOPIC).setParam("object", this));
+            if (wfApprRegMsg == null || !Boolean.TRUE.equals(wfApprRegMsg.getParam(RESULT)))
+                putLog("msgBus 订阅工作流审批事件被拒绝",
+                        cn.tianlong.tlobject.modules.LogLevel.WARN);
         } catch (Exception e) {
             putLog("msgBus 订阅事件失败: " + e, cn.tianlong.tlobject.modules.LogLevel.WARN);
         }
@@ -1641,7 +1672,8 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                 TLMsg wf = parseWorkflowCommand(parts, msg);
                 if (wf == null) {
                     System.out.println("用法: /wf list [模块] [status] | /wf resume <threadId> [模块]"
-                            + " | /wf trace <threadId> [模块] [full] | /wf abort <threadId> [模块]");
+                            + " | /wf trace <threadId> [模块] [full] | /wf abort <threadId> [模块]"
+                            + " | /wf fork <threadId> [seq] [模块]");
                     System.out.println("      模块 = 工作流家族名（注册表恰好一个工作流时可省略，"
                             + "如 aiagent_master:poemWorkflow）");
                     return null;
@@ -1685,6 +1717,8 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                 return msg;
             case "resume":
             case "abort":
+            case "approve":
+            case "reject":
                 if (parts.length < 3) return null;
                 msg.setAction("workflow").setParam("sub", sub).setParam("threadId", parts[2]);
                 if (parts.length > 3) msg.setParam("module", parts[3]);
@@ -1699,8 +1733,22 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                             || "true".equalsIgnoreCase(flag));
                 }
                 return msg;
+            case "fork": {
+                // /wf fork <threadId> [seq] [模块]：seq 缺省=最后一份快照；分叉出新 run（INTERRUPTED）
+                if (parts.length < 3) return null;
+                msg.setAction("workflow").setParam("sub", "fork").setParam("threadId", parts[2]);
+                int idx = 3;
+                if (idx < parts.length && parts[idx].matches("\\d+")) {
+                    try { msg.setParam("seq", Integer.parseInt(parts[idx])); }
+                    catch (NumberFormatException ignored) { }
+                    idx++;
+                }
+                if (idx < parts.length) msg.setParam("module", parts[idx]);
+                return msg;
+            }
             default:
-                System.out.println("未知子命令: /wf " + sub + "（可用: list | resume | trace | abort）");
+                System.out.println("未知子命令: /wf " + sub
+                        + "（可用: list | resume | approve | reject | trace | abort | fork）");
                 return null;
         }
     }
@@ -3376,8 +3424,11 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
         System.out.println("工作流断点（checkpointEnabled=true 的工作流）:");
         System.out.println("  /wf list [模块] [status]        列出工作流运行记录（注册表唯一工作流可省略模块）");
         System.out.println("  /wf resume <threadId> [模块]    从最新快照续跑（已完成节点不重跑）");
+        System.out.println("  /wf approve <threadId> [模块]   批准审批节点，继续执行");
+        System.out.println("  /wf reject <threadId> [模块]    拒绝本次审批（停在前一节点，可稍后再批）");
         System.out.println("  /wf trace <threadId> [模块] [full]  查看快照序列");
         System.out.println("  /wf abort <threadId> [模块]     放弃运行");
+        System.out.println("  /wf fork <threadId> [seq] [模块]  从指定快照分叉出新 run（默认最后一份；新 run 为 INTERRUPTED，可再 resume）");
         System.out.println("  模块 = 工作流家族名，如 aiagent_master:poemWorkflow");
         System.out.println();
         System.out.println("MCP 市场命令:");

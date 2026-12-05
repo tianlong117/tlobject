@@ -20,8 +20,10 @@ public class TLChatConsoleWorkflowCommandSelfTest {
     public static void main(String[] args) {
         parseList();
         parseResume();
+        parseApproveReject();
         parseTrace();
         parseAbort();
+        parseFork();
         parseRejectsBadInput();
         formatList();
         formatTrace();
@@ -54,6 +56,18 @@ public class TLChatConsoleWorkflowCommandSelfTest {
                 && "aiagent_master:poemWorkflow".equals(m.getStringParam("module", "")));
     }
 
+    private static void parseApproveReject() {
+        TLMsg a = TLChatConsole.parseWorkflowCommand(
+                new String[]{"wf", "approve", "th-1", "aiagent_master:poemWorkflow"}, new TLMsg());
+        check("approve 解析", a != null && "approve".equals(a.getStringParam("sub", ""))
+                && "th-1".equals(a.getStringParam("threadId", ""))
+                && "aiagent_master:poemWorkflow".equals(a.getStringParam("module", "")));
+        TLMsg r = TLChatConsole.parseWorkflowCommand(
+                new String[]{"wf", "reject", "th-1"}, new TLMsg());
+        check("reject 解析", r != null && "reject".equals(r.getStringParam("sub", ""))
+                && "th-1".equals(r.getStringParam("threadId", "")));
+    }
+
     private static void parseTrace() {
         TLMsg m = TLChatConsole.parseWorkflowCommand(
                 new String[]{"wf", "trace", "th-2", "mod", "full"}, new TLMsg());
@@ -68,6 +82,22 @@ public class TLChatConsoleWorkflowCommandSelfTest {
                 new String[]{"wf", "abort", "th-3"}, new TLMsg());
         check("abort 解析", m != null && "abort".equals(m.getStringParam("sub", ""))
                 && "th-3".equals(m.getStringParam("threadId", "")));
+    }
+
+    private static void parseFork() {
+        TLMsg m = TLChatConsole.parseWorkflowCommand(
+                new String[]{"wf", "fork", "th-9", "7", "aiagent_master:poemWorkflow"}, new TLMsg());
+        check("fork 解析（seq+模块）", m != null && "workflow".equals(m.getAction())
+                && "fork".equals(m.getStringParam("sub", ""))
+                && "th-9".equals(m.getStringParam("threadId", ""))
+                && m.getIntParam("seq", 0) == 7
+                && "aiagent_master:poemWorkflow".equals(m.getStringParam("module", "")));
+
+        TLMsg bare = TLChatConsole.parseWorkflowCommand(
+                new String[]{"wf", "fork", "th-9"}, new TLMsg());
+        check("fork 无 seq/模块（缺省最后一份快照）", bare != null
+                && bare.getIntParam("seq", -1) == -1
+                && bare.getStringParam("module", "").isEmpty());
     }
 
     private static void parseRejectsBadInput() {

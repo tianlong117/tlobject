@@ -31,11 +31,15 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
         unknownSubcommandFails();
         resumeRequiresThreadId();
         resumeMapsRequestAndResponse();
+        approveMapsRequestAndWaiting();
+        approveManualPersistsResultToSession();
+        rejectMapsRequestAndWaiting();
         resumeErrorPassthrough();
         traceMapsRequest();
         tracePassesRange();
         abortMapsRequest();
         abortFailurePropagated();
+        forkMapsRequest();
         modulesListsRegisteredWorkflows();
 
         System.out.println("\n结果: 通过=" + passed + ", 失败=" + failed);
@@ -155,6 +159,85 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
                 && data.get("elapsed") != null);
     }
 
+    private static void approveMapsRequestAndWaiting() {
+        TestService svc = new TestService();
+        FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
+        wf.response = new TLMsg().setParam(RESULT, true)
+                .setParam("waiting", true).setParam("threadId", "th-1");
+        svc.registryEntries.add(entry("aiagent_master:poemWorkflow", wf));
+
+        TLMsg r = svc.checkMsgAction(null, cmd("approve").setParam("threadId", "th-1")
+                .setSystemParam(AI_P_USERID, "u1"));
+        check("approve 转发 workflowApprove", r.parseBoolean("success", false)
+                && wf.request != null && "workflowApprove".equals(wf.request.getAction()));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> data = (Map<String, Object>) r.getParam("data");
+        check("approve data 带 waiting（工具内等待）",
+                data != null && Boolean.TRUE.equals(data.get("waiting")));
+    }
+
+    private static void approveManualPersistsResultToSession() {
+        TestService svc = new TestService();
+        FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
+        wf.response = new TLMsg().setParam(RESULT, true)
+                .setParam("waiting", false).setParam("threadId", "th-1")
+                .setParam("aiResponse", "【poetc】总结正文").setParam("message", "completed")
+                .setParam("sessionId", "s1").setParam("rootSessionId", "s1")
+                .setParam("agentName", "aiagent_master").setParam("userId", "u1")
+                .setParam("workflowName", "poemWorkflow");
+        svc.registryEntries.add(entry("aiagent_master:poemWorkflow", wf));
+
+        TLMsg r = svc.checkMsgAction(null, cmd("approve").setParam("threadId", "th-1")
+                .setSystemParam(AI_P_USERID, "u1"));
+        check("manual approve 写回会话（成功）", r.parseBoolean("success", false)
+                && svc.sessionMsgs.size() == 2);
+        if (svc.sessionMsgs.size() < 2) return;
+        TLMsg up = svc.sessionMsgs.get(0);
+        TLMsg fin = svc.sessionMsgs.get(1);
+        check("写回用 sessionUpdated + chatFinished 同 roundId", "sessionUpdated".equals(up.getAction())
+                && "chatFinished".equals(fin.getAction())
+                && up.getStringParam("roundId", "").startsWith("wfresult_")
+                && up.getStringParam("roundId", "").equals(fin.getStringParam("roundId", "")));
+        check("结果轮 userMessage 为空（不产生用户气泡）",
+                up.getStringParam("userMessage", "").isEmpty());
+        Object msgs = up.getParam("messages");
+        boolean hasAssistant = false;
+        if (msgs instanceof List) {
+            for (Object o : (List<?>) msgs) {
+                if (o instanceof TLConversationHistory h
+                        && h.getRole() == TLConversationHistory.Role.assistant
+                        && String.valueOf(h.getContent()).contains("总结正文")) {
+                    hasAssistant = true;
+                }
+            }
+        }
+        check("写回内容是 assistant 结果", hasAssistant);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> data = (Map<String, Object>) r.getParam("data");
+        check("data 标 sessionPersisted/sessionContent", data != null
+                && Boolean.TRUE.equals(data.get("sessionPersisted"))
+                && String.valueOf(data.get("sessionContent")).contains("总结正文"));
+    }
+
+    private static void rejectMapsRequestAndWaiting() {
+        TestService svc = new TestService();
+        FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
+        wf.response = new TLMsg().setParam(RESULT, true)
+                .setParam("waiting", true).setParam("threadId", "th-1")
+                .setParam("pausedNode", "gate");
+        svc.registryEntries.add(entry("aiagent_master:poemWorkflow", wf));
+
+        TLMsg r = svc.checkMsgAction(null, cmd("reject").setParam("threadId", "th-1")
+                .setSystemParam(AI_P_USERID, "u1"));
+        check("reject 转发 workflowReject", r.parseBoolean("success", false)
+                && wf.request != null && "workflowReject".equals(wf.request.getAction()));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> data = (Map<String, Object>) r.getParam("data");
+        check("reject data 带 rejected/pausedNode", data != null
+                && Boolean.TRUE.equals(data.get("rejected"))
+                && "gate".equals(data.get("pausedNode")));
+    }
+
     private static void resumeErrorPassthrough() {
         TestService svc = new TestService();
         FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
@@ -203,6 +286,28 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
                 && !r.getStringParam("error", "").isEmpty());
     }
 
+    private static void forkMapsRequest() {
+        TestService svc = new TestService();
+        FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
+        wf.response = new TLMsg().setParam(RESULT, true)
+                .setParam("threadId", "new-1")
+                .setParam("sourceThreadId", "th-1")
+                .setParam("seq", 5)
+                .setParam("status", "INTERRUPTED");
+        svc.registryEntries.add(entry("aiagent_master:poemWorkflow", wf));
+        TLMsg r = svc.checkMsgAction(null, cmd("fork").setParam("threadId", "th-1").setParam("seq", 5));
+        check("fork 转发 workflowFork/threadId/seq", wf.request != null
+                && "workflowFork".equals(wf.request.getAction())
+                && "th-1".equals(wf.request.getStringParam("workflowThreadId", ""))
+                && wf.request.getIntParam("seq", 0) == 5);
+        check("fork 失败/成功映射", r.parseBoolean("success", true)
+                && r.getStringParam("message", "").contains("new-1"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> data = (Map<String, Object>) r.getParam("data");
+        check("fork data 带新 threadId/seq", data != null && "new-1".equals(data.get("threadId"))
+                && Integer.valueOf(5).equals(data.get("seq")));
+    }
+
     private static void modulesListsRegisteredWorkflows() {
         TestService svc = new TestService();
         svc.registryEntries.add(entry("aiagent_master:poemWorkflow", new FakeWorkflow("poemWorkflow")));
@@ -238,8 +343,18 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
     static class TestService extends TLAgentService {
         final List<Map<String, Object>> registryEntries = new ArrayList<>();
         final Map<String, Object> byKey = new LinkedHashMap<>();
+        final List<TLMsg> sessionMsgs = new ArrayList<>();
 
         TestService() { super("workflowCmdTest"); }
+
+        @Override
+        public TLMsg putMsg(String moduleName, TLMsg msg) {
+            if ("sessionManager".equals(moduleName)) {
+                sessionMsgs.add(msg);
+                return new TLMsg().setParam(RESULT, true);
+            }
+            return super.putMsg(moduleName, msg);
+        }
 
         @Override protected TLMsg registryListForWorkflow() {
             return new TLMsg().setParam(RESULT, registryEntries);

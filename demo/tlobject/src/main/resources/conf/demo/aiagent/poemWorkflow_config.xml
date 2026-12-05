@@ -72,7 +72,7 @@
     默认按值类型走：列表类追加（不丢数据）、标量覆盖（与改造前一致）。
     要改默认，在 <params> 里按合并点声明。合并点怎么指认，两种模式不同：
       · 表达式模式：as 起的名字
-          <expression value="(poetA &amp;&amp; poetB) as m1 -> poetc"/>
+          <expression value="(poetA &amp;&amp; poetB) as m1 -> poetcGate -> poetc"/>
           <merge.m1 value="issues:append"/>
       · 静态节点模式：join 节点的 id 本身就是合并点名字（不需要 as）
           <nodes>
@@ -128,6 +128,17 @@
       与会话断点联动：崩溃后登录/输入 /resume 恢复会话轮时，会先按本轮（roundId）找回被中断
       的工作流、用同一 threadId 续跑（已完成节点不重跑），把产出作为工具结果补回本轮再继续
       对话；断点弹框会提示"该轮包含被中断的工作流"。丢弃断点会把本轮可恢复的 run 一并放弃。
+    · 审批节点（APPROVAL）：把审批当作流程里的一个标准节点（不执行 Agent，只等人工决定）：
+        <approvals>
+            <approval id="poetcGate" message="确认生成总结？"/>
+        </approvals>
+        expression: (poetA && poetB) as m1 -> poetcGate -> poetc
+      审批节点就绪时工作流暂停（INTERRUPTED / APPROVAL_REQUIRED），节点保持 READY；
+      工具调用路径会当场等待：approve 后继续跑完、结果回到原会话；reject 不推进、
+      停在前一节点完成态，可稍后再次批准（/wf approve|reject）。静态/动态节点也可直接
+      写 type="approval"。需要 checkpointEnabled=true（否则无法恢复审批）。
+    · 分叉（Fork）：/wf fork <threadId> [seq] [模块]（或 WebUI 面板「分叉」）从指定快照创建
+      新 run（INTERRUPTED，可再 workflowResume 继续）；原 run 不受影响。
       WebUI 入口：顶栏「🧩 工作流」面板（列表/快照/恢复/放弃）。恢复时会自动切到该 run
       所属会话并实时显示节点进度（该会话需已在本页打开）；恢复结果弹框显示正文与
       UNCERTAIN。RUNNING=正在执行，面板不提供恢复（后端同样拒绝）；放弃只对中断类状态
@@ -169,15 +180,16 @@
              ai_workflow_runs/ai_workflow_checkpoints；崩溃后可 workflowResume 续跑，
              已完成节点不重跑。表结构见 database_config.xml。 -->
         <checkpointEnabled value="true"/>
+        <!-- 审批节点在文件末尾的 <approvals> 段声明（与 <params> 平级） -->
         <!-- 表达式模式（可选替代 <nodes>/<edges>）：语法与规则详见文件头"六、表达式模式" -->
-        <expression value="(poetA &amp;&amp; poetB) as m1 -> poetc"/>
+        <expression value="(poetA &amp;&amp; poetB) as m1 -> poetcGate -> poetc"/>
         <!-- m1 的字段级合并。注意：本 demo 的两个诗人只返回 aiResponse，没有业务字段，
              所以这条对本次运行不产生实际效果（留着示范写法；换成带业务参数的节点即生效） -->
         <merge.m1 value="issues:append"/>
         <!-- 字段级合并（可选）：as 命名合并点 → merge.<名字> 声明策略。本 demo 的诗人
              只返回 aiResponse（正文走【节点名】分段，不受此配置影响），没有需要合并的
              业务字段，所以不命名也不配置。真要定制时的写法：
-             <expression value="(poetA &amp;&amp; poetB) as m1 -> poetc"/>
+             <expression value="(poetA &amp;&amp; poetB) as m1 -> poetcGate -> poetc"/>
              <merge.m1 value="issues:append, score:min"/> -->
     </params>
 
@@ -213,6 +225,12 @@
                 task="请对以上两首诗进行对比分析和评判"
                 />
     </modules>
+
+    <!-- 审批节点声明（与 <nodes>/<edges> 平级）：引用这些 id 的表达式节点会被当成
+         APPROVAL 类型（不执行 Agent，只等人工批准）。不需要审批时删掉整段即可。 -->
+    <approvals>
+        <approval id="poetcGate" message="确认生成总结？"/>
+    </approvals>
 
     <!-- 节点定义：id = <modules> 中的模块名 -->
     <!--nodes>

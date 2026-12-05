@@ -14,7 +14,13 @@ public enum TLWorkflowNodeType {
     /** 汇聚等待节点：等待所有上游完成后合并结果 */
     JOIN,
     /** 扇出节点：一份输入复制到所有下游（显式声明并行） */
-    FANOUT
+    FANOUT,
+    /**
+     * 审批节点：阻断式人工确认。节点就绪后引擎暂停（reason=APPROVAL_REQUIRED）并保持 READY；
+     * 显式 approve（passApproval）后才继续，reject 不推进、仍可再次审批。
+     * 元数据（message 等）放节点 params。
+     */
+    APPROVAL
     // 没有 LOOP：本引擎是纯无环 DAG（拓扑排序 + inDegree 计数都建立在无环前提上），
     // 图级循环会让"节点只执行一次"的 completed 集合、活入边计数、累积式状态合并全部失效。
     // 迭代需求由内部机制承担：agent 的 ReAct 循环 / 组 supervisor 打回重跑 / onFailure=retry。

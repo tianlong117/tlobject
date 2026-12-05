@@ -336,6 +336,19 @@
   </div>
 </div>
 
+<!-- ===== 工作流审批浮层（图级 HITL 暂停时由 msgBus 事件弹出） ===== -->
+<div id="wfApprovalModal" class="modal hidden">
+  <div class="modal-box">
+    <h3>⚖ 工作流等待批准</h3>
+    <div id="wfApprovalDesc" class="muted" style="white-space:pre-wrap;line-height:1.7;"></div>
+    <div class="btn-row">
+      <button class="primary" id="wfApproveBtn">批准执行</button>
+      <button class="del" id="wfApproveRejectBtn">放 弃</button>
+      <button id="wfApproveLaterBtn">稍 后</button>
+    </div>
+  </div>
+</div>
+
 <div id="paramModal" class="modal hidden">
   <div class="modal-box">
     <h3 id="pmTitle"></h3>

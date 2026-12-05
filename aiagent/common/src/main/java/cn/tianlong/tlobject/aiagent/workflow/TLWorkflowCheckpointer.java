@@ -241,6 +241,26 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
         }
     }
 
+    /** 读取指定 seq 的全量快照（Fork 用）。 */
+    public TLWorkflowSnapshot loadSnapshotAt(String threadId, int seq) {
+        if (threadId == null || seq <= 0) return null;
+        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+        p.put("thread_id", threadId);
+        p.put("seq", seq);
+        TLMsg r = caller.putMsg(checkpointsTable, caller.createMsg().setAction(DB_QUERY)
+                .setParam(DB_P_SQL, "select payload from [table] where thread_id=? and seq=?")
+                .setParam(DB_P_PARAMS, p));
+        List<Map<String, Object>> rows = rowsOf(r);
+        if (rows == null || rows.isEmpty()) return null;
+        String payload = str(rows.get(0), "payload");
+        if (payload == null || payload.isEmpty()) return null;
+        try {
+            return TLWorkflowSnapshot.fromJson(payload);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
     /** 状态演进序列（摘要；full=true 附完整 payload）。 */
     public List<Map<String, Object>> trace(String threadId, int fromSeq, int toSeq, boolean full) {
         List<Map<String, Object>> out = new ArrayList<>();

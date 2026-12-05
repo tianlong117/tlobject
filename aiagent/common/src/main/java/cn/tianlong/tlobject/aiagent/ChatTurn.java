@@ -556,11 +556,35 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             List<TLToolExecutor.ToolResult> execResults =
                     (List<TLToolExecutor.ToolResult>) execResult.getListParam("results", null);
             appendToolResults(tasks, execResults);
+            // 图级 HITL：工作流暂停等待人工批准——本轮立即收口，不再让模型继续调工具。
+            // 之前不作为终态时，模型会把"暂停"当未完成，在同一轮再次调用工作流，
+            // 造成批准弹窗还没处理就出现第二个 run（2026-12-05 实测）。
+            String workflowPausedAt = firstPausedNode(execResults);
+            if (workflowPausedAt != null) {
+                String note = "（工作流已暂停在节点 " + workflowPausedAt
+                        + "，等待人工批准。请在「🧩 工作流」审批弹框中批准或放弃后再继续；"
+                        + "本轮不再重复调用工作流。）";
+                history.add(new TLConversationHistory(TLConversationHistory.Role.assistant, note));
+                finalAssistantIdx = history.size() - 1;
+                putLog("[turn:" + seed.roundId + "] workflow paused at " + workflowPausedAt
+                        + ", stop tool loop", LogLevel.INFO);
+                return finish(new TurnOutcome.Completed(note, iteration, tokens(),
+                        reasoningOut(), finalAssistantIdx));
+            }
             deps.committer.checkpoint(record());
         }
 
         return finish(new TurnOutcome.Truncated(
                 "（已达最大迭代次数 " + maxIterations + "，可能未完成）", iteration, tokens()));
+    }
+
+    /** 工具批次里第一个"工作流暂停等待批准"的节点 id；无则 null（供本轮立即收口）。 */
+    static String firstPausedNode(List<TLToolExecutor.ToolResult> results) {
+        if (results == null) return null;
+        for (TLToolExecutor.ToolResult r : results) {
+            if (r != null && r.pausedNode != null && !r.pausedNode.isEmpty()) return r.pausedNode;
+        }
+        return null;
     }
 
     // ==================== 单步 ====================

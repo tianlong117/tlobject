@@ -87,7 +87,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         ACTION_REGISTRY.put("mcpRemove", "卸载 MCP Agent");
         ACTION_REGISTRY.put("mcpInfo", "查看 MCP 包的详细信息");
         ACTION_REGISTRY.put("tasks", "定时任务管理（list|get|stop|resume|delete <task_id>）");
-        ACTION_REGISTRY.put("workflow", "工作流断点管理（list [模块] [status]|resume <threadId> [模块]|trace <threadId> [模块] [full]|abort <threadId> [模块]）");
+        ACTION_REGISTRY.put("workflow", "工作流断点管理（list [模块] [status]|resume <threadId> [模块]|trace <threadId> [模块] [full]|abort <threadId> [模块]|fork <threadId> [seq] [模块]）");
         ACTION_REGISTRY.put("trace", "查看当前会话最新一轮的环节记录（全链追踪）");
         // 注册表键即补全列表里的命令形态——带空格小写，与 /help 一致（dispatch 仍用 traceLlm/traceReplay 字面量）
         ACTION_REGISTRY.put("trace llm", "查看最新一轮完整 LLM 链路（messages → LLM 响应 → 最终输出）");
@@ -996,9 +996,11 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
      */
     private TLMsg doWorkflowCommand(TLMsg msg) {
         String sub = msg.getStringParam("sub", "list");
-        if (!Arrays.asList("list", "modules", "resume", "trace", "abort").contains(sub)) {
+        if (!Arrays.asList("list", "modules", "resume", "approve", "reject",
+                "trace", "abort", "fork").contains(sub)) {
             return fail("未知子命令: /wf " + sub
-                    + "（可用: list、modules、resume <threadId>、trace <threadId>、abort <threadId>）");
+                    + "（可用: list、modules、resume <threadId>、approve <threadId>、reject <threadId>、"
+                    + "trace <threadId>、abort <threadId>、fork <threadId> [seq]）");
         }
         if ("modules".equals(sub)) {
             // 已注册工作流清单（UI 下拉用；不依赖显式模块参数）
@@ -1044,6 +1046,14 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             case "resume":
                 req.setAction("workflowResume").setParam("workflowThreadId", threadId);
                 break;
+            case "approve":
+                req.setAction(TLAgentWorkflow.WORKFLOW_APPROVE)
+                        .setParam("workflowThreadId", threadId);
+                break;
+            case "reject":
+                req.setAction(TLAgentWorkflow.WORKFLOW_REJECT)
+                        .setParam("workflowThreadId", threadId);
+                break;
             case "trace":
                 req.setAction("workflowTrace").setParam("workflowThreadId", threadId)
                         .setParam("full", msg.parseBoolean("full", false))
@@ -1052,6 +1062,12 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 break;
             case "abort":
                 req.setAction("workflowAbort").setParam("workflowThreadId", threadId);
+                break;
+            case "fork":
+                req.setAction(TLAgentWorkflow.WORKFLOW_FORK).setParam("workflowThreadId", threadId);
+                if (msg.getIntParam("seq", 0) > 0) req.setParam("seq", msg.getIntParam("seq", 0));
+                if (msg.containsParam("newThreadId"))
+                    req.setParam("newThreadId", msg.getStringParam("newThreadId", ""));
                 break;
             default:
                 return fail("未知子命令: /wf " + sub);
@@ -1077,12 +1093,30 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             Object entries = r.getParam("entries");
             return ok("工作流快照序列（" + countOf(entries) + " 条）", entries);
         }
+        if ("fork".equals(sub)) {
+            if (!r.parseBoolean(RESULT, false)) return fail(r.getStringParam("error", "fork failed"));
+            java.util.Map<String, Object> data = new java.util.LinkedHashMap<>();
+            data.put("threadId", r.getStringParam("threadId", ""));
+            data.put("sourceThreadId", r.getStringParam("sourceThreadId", threadId));
+            data.put("seq", r.getIntParam("seq", 0));
+            data.put("status", r.getStringParam("status", "INTERRUPTED"));
+            return ok("已分叉运行: " + data.get("threadId") + "（可用 workflowResume 继续）", data);
+        }
         if ("abort".equals(sub)) {
             // abort 存储失败会返回 RESULT=false（无 error），不能伪成功
             if (!r.parseBoolean(RESULT, false)) return fail("放弃运行失败: " + threadId);
             return ok("已放弃运行 " + threadId);
         }
-        // resume：把关键字段带回 UI（response=工作流汇总正文，恢复写诗等场景用户要看到产出）
+        if ("reject".equals(sub)) {
+            if (!r.parseBoolean(RESULT, false)) return fail(r.getStringParam("error", "拒绝失败"));
+            Map<String, Object> data = new LinkedHashMap<>();
+            data.put("threadId", r.getStringParam("threadId", threadId));
+            data.put("rejected", true);
+            data.put("waiting", r.parseBoolean("waiting", false));
+            data.put("pausedNode", r.getStringParam("pausedNode", ""));
+            return ok("已拒绝本次审批（工作流停在前一节点完成态，可稍后再次批准）", data);
+        }
+        // resume / approve：把关键字段带回 UI（response=工作流汇总正文）
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("threadId", r.getStringParam("threadId", threadId));
         data.put("result", r.parseBoolean(RESULT, false));
@@ -1091,8 +1125,71 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         data.put("elapsed", r.getParam("elapsed"));
         data.put("nodeStatus", r.getParam("nodeStatus"));
         data.put("uncertainNodes", r.getParam("uncertainNodes"));
-        // UNCERTAIN 由 UI 从 data.uncertainNodes 渲染（控制台有独立提示行），message 不重复拼接
-        return ok("工作流已恢复: " + r.getStringParam("message", ""), data);
+        data.put("pausedNode", r.getParam("pausedNode"));
+        data.put("pauseReason", r.getStringParam("pauseReason", ""));
+        data.put("waiting", r.parseBoolean("waiting", false));
+        data.put("sessionId", r.getStringParam(AI_P_SESSIONID, ""));
+        data.put("rootSessionId", r.getStringParam("rootSessionId", ""));
+        data.put("sessionPersisted", false);
+        // manual approve（无工具等待者）完成时：把最终产出写回原会话（重登/刷新可见）
+        if ("approve".equals(sub) && !r.parseBoolean("waiting", false)
+                && r.parseBoolean(RESULT, false)) {
+            persistWorkflowResult(msg, r, data);
+        }
+        String label = "approve".equals(sub) ? "审批已通过" : "工作流已恢复";
+        return ok(label + ": " + r.getStringParam("message", ""), data);
+    }
+
+    /**
+     * manual approve 完成后把工作流最终产出写回会话：新建一个 assistant-only 的 completed 结果轮
+     * （roundId 由 threadId 派生，重复批准天然幂等；userMessage 留空不产生用户气泡）。
+     * 写回失败只降级为提示，不影响 approve 成功语义。
+     */
+    private void persistWorkflowResult(TLMsg cmdMsg, TLMsg wfRet, Map<String, Object> data) {
+        String sid = wfRet.getStringParam(AI_P_SESSIONID, "");
+        String root = wfRet.getStringParam("rootSessionId", "");
+        String target = root.isEmpty() ? sid : root;
+        String agent = wfRet.getStringParam(AI_P_AGENTNAME, "");
+        String tid = wfRet.getStringParam("threadId", "");
+        String response = wfRet.getStringParam(AI_P_RESPONSE, "");
+        if (target.isEmpty() || agent.isEmpty() || tid.isEmpty() || response.isEmpty()) {
+            return;
+        }
+        String roundId = "wfresult_" + tid;
+        if (roundId.length() > 64) {
+            roundId = "wfresult_" + Integer.toHexString(tid.hashCode());
+        }
+        String content = "【工作流「" + wfRet.getStringParam("workflowName", "workflow")
+                + "」已完成】\n\n" + response;
+        Object uncertain = wfRet.getParam("uncertainNodes");
+        if (uncertain instanceof List && !((List<?>) uncertain).isEmpty()) {
+            content += "\n\nUNCERTAIN（已重跑，副作用可能重复）: " + uncertain;
+        }
+        List<TLConversationHistory> messages = new ArrayList<>();
+        messages.add(new TLConversationHistory(TLConversationHistory.Role.assistant, content));
+        String owner = wfRet.getStringParam(AI_P_USERID, "");
+        if (owner.isEmpty()) owner = resolveUid(cmdMsg);
+
+        TLMsg base = createMsg()
+                .setParam(AI_P_SESSIONID, target)
+                .setParam(AI_P_USERID, owner)
+                .setParam(AI_P_AGENTNAME, agent)
+                .setParam("roundId", roundId)
+                .setParam("messages", messages)
+                .setParam("userMessage", "");
+        TLMsg up = putSafe(targetSessionManager(cmdMsg),
+                createMsg().setAction("sessionUpdated").addArgs(base.getArgs()));
+        TLMsg fin = putSafe(targetSessionManager(cmdMsg),
+                createMsg().setAction("chatFinished").addArgs(base.getArgs()));
+        boolean ok = up != null && up.parseBoolean(RESULT, false)
+                && fin != null && fin.parseBoolean(RESULT, false);
+        data.put("sessionPersisted", ok);
+        if (ok) {
+            data.put("sessionRoundId", roundId);
+            data.put("sessionContent", content);
+        } else {
+            data.put("sessionPersistError", "结果写回会话失败");
+        }
     }
 
     private static int countOf(Object o) {

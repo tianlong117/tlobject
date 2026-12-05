@@ -1742,6 +1742,15 @@ public class TLAiAgent extends TLBaseModule
                 } else {
                     boolean res = rr.parseBoolean(RESULT, false);
                     String err = rr.getStringParam("error", "");
+                    if (!res && err.contains("workflowApprove")) {
+                        // 审批节点待人工决定：不自动恢复（resume 已被拒绝，无副作用），
+                        // 注入说明保留该轮断点；用户可在工作流面板批准/拒绝
+                        String content = TLWorkflowResumeInjector.buildContent(p.run, false,
+                                "工作流在审批节点等待人工批准，请在「🧩 工作流」面板批准/拒绝",
+                                "", null);
+                        out.addAll(TLWorkflowResumeInjector.buildMessages(p, content));
+                        continue;
+                    }
                     if (!res && isWorkflowInProgressError(err)) {
                         // 别处正在恢复该 run：本次恢复失败，不能注入错误结果污染同一轮
                         ctx.terminalResult = createMsg().setParam(RESULT, false)
