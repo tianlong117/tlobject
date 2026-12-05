@@ -287,7 +287,11 @@ public class TLClaudeProvider extends TLLlmProvider {
 
             // 解析停止原因
             String stopReason = json.has("stop_reason") ? json.get("stop_reason").getAsString() : null;
-            result.setParam("finishReason", stopReason);
+            // 非流式同样映射到框架 finish_reason 语义：max_tokens 截断必须能触发"被截断"告知
+            String mappedFinish = stopReason == null ? null
+                    : "max_tokens".equals(stopReason) ? "length"
+                    : "tool_use".equals(stopReason) ? "tool_calls" : "stop";
+            result.setParam("finishReason", mappedFinish);
             result.setParam("hasToolCalls", "tool_use".equals(stopReason));
 
             // 解析content blocks

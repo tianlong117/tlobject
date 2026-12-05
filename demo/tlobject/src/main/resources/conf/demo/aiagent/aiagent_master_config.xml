@@ -159,6 +159,22 @@
                   apiKey="sk-your-api-key"
                   apiBaseUrl="https://api.deepseek.com"
                   defaultModel="text-embedding-3-small"/>
+
+        <!-- DeepSeek 的 Anthropic 兼容端点：同一把 key、同一个模型，只切协议（Messages API）。
+             切到该 provider：把 agent 的 defaultLlmProvider 改成
+             "aiagent_master:deepseekAnthropicProvider"（或本文件 <params> 的 defaultLlmProvider），
+             key/model 无需改动。enablePromptCaching=false：DeepSeek 兼容端点不保证支持
+             Anthropic 的 prompt-caching beta 头；checkProviderOnStartup 关闭避免启动多打一次模型。 -->
+        <provider name="deepseekAnthropicProvider"
+                  sameClassAs="claudeProvider"
+                  statup="true"
+                  checkProviderOnStartup="false"
+                  debugMode="true"
+                  traceDir="./data/traces"
+                  apiKey="sk-your-api-key"
+                  apiBaseUrl="https://api.deepseek.com/anthropic"
+                  defaultModel="deepseek-v4-flash"
+                  enablePromptCaching="false"/>
     </providers>
 
     <memoryStores>

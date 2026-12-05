@@ -54,6 +54,15 @@ public class TLClaudeThinkingBlocksSelfTest implements TLAiAgentParamString {
                 blocks != null && blocks.size() >= 1
                         && "thinking".equals(blocks.get(0).get("type"))
                         && "sig123".equals(blocks.get(0).get("signature")));
+        TLMsg maxTokens = p.parseResponse(
+                "{\"content\":[],\"stop_reason\":\"max_tokens\"}", new TLMsg());
+        check("非流式 max_tokens 映射 finishReason=length",
+                "length".equals(maxTokens.getStringParam(AI_P_FINISH_REASON, "")));
+        TLMsg toolUse = p.parseResponse(
+                "{\"content\":[],\"stop_reason\":\"tool_use\"}", new TLMsg());
+        check("非流式 tool_use 映射 finishReason=tool_calls",
+                "tool_calls".equals(toolUse.getStringParam(AI_P_FINISH_REASON, "")));
+
         check("redacted_thinking 块保留 data",
                 blocks != null && blocks.size() >= 2
                         && "redacted_thinking".equals(blocks.get(1).get("type"))
