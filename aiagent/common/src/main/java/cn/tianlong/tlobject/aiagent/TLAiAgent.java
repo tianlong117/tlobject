@@ -1,5 +1,6 @@
 package cn.tianlong.tlobject.aiagent;
 
+import cn.tianlong.tlobject.aiagent.workflow.TLWorkflowRunSupport;
 import cn.tianlong.tlobject.base.*;
 import cn.tianlong.tlobject.modules.LogLevel;
 import cn.tianlong.tlobject.utils.TLDataUtils;
@@ -1633,14 +1634,23 @@ public class TLAiAgent extends TLBaseModule
                 }
             } else {
                 // L2: mid-loop checkpoint 恢复 / L1: completed 会话恢复
+                // 会话断点恢复并入工作流恢复：本轮若有一个被中断的工作流工具调用，
+                // 先用同一 threadId 续跑（已完成节点不重跑），把产出补成
+                // assistant(tool_calls)+tool 消息对；它们进入本轮 delta，随 checkpoint 自然落盘。
+                List<TLConversationHistory> injected = recoverInterruptedWorkflows(ctx, loadedHistory);
+                if (ctx.terminalResult != null) return;   // 恢复被阻断（如该轮工作流仍在运行）
+                if (!injected.isEmpty()) loadedHistory.addAll(injected);
                 history = withContextSystem(loadedHistory);
-                msgStartIdx = history.size();
+                msgStartIdx = injected.isEmpty() ? history.size()
+                        : indexOfIdentity(history, injected.get(0), injected.size());
                 model = nonEmpty(msg.getStringParam("resumeModel", ""), model);
                 temperature = msg.getDoubleParam("resumeTemperature", temperature);
                 maxTokens = msg.getIntParam("resumeMaxTokens", maxTokens);
                 resumedFromCheckpoint = true;
                 putLog("Resumed from checkpoint: sessionId=" + sessionId
-                        + " iter=0 historySize=" + history.size(), LogLevel.INFO);
+                        + " iter=0 historySize=" + history.size()
+                        + (injected.isEmpty() ? "" : " injectedWorkflowMessages=" + injected.size()),
+                        LogLevel.INFO);
             }
         } else if (msg.containsParam(AI_P_LLMINPUT)) {
             // LLM 消息直入：调用方已提供完整 messages（如 trace 定点重放）。
@@ -1667,6 +1677,122 @@ public class TLAiAgent extends TLBaseModule
         ctx.temperature = temperature;
         ctx.maxTokens = maxTokens;
         ctx.resumedFromCheckpoint = resumedFromCheckpoint;
+    }
+
+    /**
+     * 会话断点恢复联动：按 (userId, roundId) 找回本轮被中断的工作流 run，
+     * 续跑（或从快照重建已完成产出），返回待注入的 assistant(tool_calls)+tool 消息对。
+     *
+     * <p>依赖 run.input_json 里的原始 toolId 精确配对（崩溃时断点里通常没有这次
+     * assistant(tool_calls)，只补 tool 会被 sanitizeToolPairs 当孤儿删除）。
+     * 返回消息由调用方追加进 loadedHistory 并置于 msgStartIdx 之后，随本轮 checkpoint 落盘。</p>
+     */
+    private List<TLConversationHistory> recoverInterruptedWorkflows(
+            ChatRunContext ctx, List<TLConversationHistory> loadedHistory) {
+        List<TLConversationHistory> out = new ArrayList<>();
+        if (ctx.roundId == null || ctx.roundId.isEmpty()) return out;
+        if (controlCenterName == null || controlCenterName.isEmpty()) {
+            putLog("Workflow resume skipped: controlCenterName not configured", LogLevel.DEBUG);
+            return out;
+        }
+        TLWorkflowRunSupport.FindResult found =
+                TLWorkflowRunSupport.findRuns(this, controlCenterName, ctx.userId, ctx.roundId);
+        if (!found.ok || found.runs.isEmpty()) {
+            if (!found.ok) putLog("Workflow run query failed: " + found.error, LogLevel.DEBUG);
+            return out;
+        }
+        TLWorkflowResumeInjector.PlanResult pr =
+                TLWorkflowResumeInjector.plan(found.runs, loadedHistory, name);
+        if (pr.blockingError != null) {
+            ctx.terminalResult = createMsg().setParam(RESULT, false)
+                    .setParam(AI_P_RESPONSE, pr.blockingError);
+            ctx.terminalAsFinal = true;
+            return out;
+        }
+        for (TLWorkflowResumeInjector.Plan p : pr.plans) {
+            if (p.mode == TLWorkflowResumeInjector.Mode.SKIP) continue;
+            if (ctx.cancelled() || Thread.currentThread().isInterrupted()) {
+                ctx.terminalResult = createMsg().setParam(RESULT, false)
+                        .setParam(AI_P_RESPONSE, "已中断");
+                ctx.terminalAsFinal = true;
+                return out;
+            }
+            boolean ok = false;
+            String message = "";
+            String response = "";
+            Object uncertain = null;
+            String st = p.run.status == null ? "" : p.run.status;
+            if ("COMPLETED".equals(st)) {
+                // 工作流已完成但结果没来得及写进会话（崩溃窗口）：从快照重建产出，不重跑
+                TLMsg oc = TLWorkflowRunSupport.outcome(this, controlCenterName, ctx.userId,
+                        p.run.workflowName, p.run.threadId);
+                if (oc != null && oc.parseBoolean(RESULT, false)) {
+                    ok = true;
+                    message = "completed";
+                    response = oc.getStringParam(AI_P_RESPONSE, "");
+                } else {
+                    message = "工作流已完成但读取产出失败: "
+                            + (oc == null ? "no response" : oc.getStringParam("error", "unknown"));
+                }
+            } else if (TLWorkflowResumeInjector.isResumable(st)) {
+                TLMsg rr = TLWorkflowRunSupport.resume(this, controlCenterName, ctx.userId,
+                        p.run.workflowName, p.run.threadId);
+                if (rr == null) {
+                    message = "工作流恢复无响应（" + p.run.workflowName + "）";
+                } else {
+                    boolean res = rr.parseBoolean(RESULT, false);
+                    String err = rr.getStringParam("error", "");
+                    if (!res && isWorkflowInProgressError(err)) {
+                        // 别处正在恢复该 run：本次恢复失败，不能注入错误结果污染同一轮
+                        ctx.terminalResult = createMsg().setParam(RESULT, false)
+                                .setParam(AI_P_RESPONSE, "工作流正在运行/恢复中，请稍后重试: " + err);
+                        ctx.terminalAsFinal = true;
+                        return out;
+                    }
+                    ok = res;
+                    message = res ? rr.getStringParam("message", "") : err;
+                    // 部分节点成功时 RESULT=false 但仍有正文：保留产出，别退化成纯错误
+                    response = rr.getStringParam(AI_P_RESPONSE, "");
+                    uncertain = rr.getParam("uncertainNodes");
+                }
+            } else if ("ABORTED".equals(st) || "EXPIRED".equals(st)) {
+                message = "工作流已" + st + "，不再恢复";
+            } else {
+                putLog("Workflow resume skip [" + p.run.threadId + "] unexpected status=" + st,
+                        LogLevel.WARN);
+                continue;
+            }
+            String content = TLWorkflowResumeInjector.buildContent(p.run, ok, message, response, uncertain);
+            out.addAll(TLWorkflowResumeInjector.buildMessages(p, content));
+        }
+        if (!out.isEmpty()) {
+            // seq 递增到历史末尾之后：摘要 coverSeq 按 seq 过滤视图，seq=0 会被当成"更早"而丢出视图
+            long seq = 0;
+            for (TLConversationHistory h : loadedHistory) {
+                if (h != null && h.getSeq() > seq) seq = h.getSeq();
+            }
+            for (TLConversationHistory h : out) h.setSeq(++seq);
+            putLog("Workflow resume injected " + out.size() + " message(s) for round " + ctx.roundId,
+                    LogLevel.INFO);
+        }
+        return out;
+    }
+
+    /** 在 history 中按对象同一性定位注入起点；找不到时回退到"末尾前 injectedCount 条"。 */
+    private static int indexOfIdentity(List<TLConversationHistory> history,
+                                       TLConversationHistory first, int injectedCount) {
+        for (int i = 0; i < history.size(); i++) {
+            if (history.get(i) == first) return i;
+        }
+        return Math.max(0, history.size() - injectedCount);
+    }
+
+    private static boolean isWorkflowInProgressError(String err) {
+        if (err == null) return false;
+        return err.contains("resume already in progress")
+                || err.contains("run is running")
+                || err.contains("正在运行")
+                || err.contains("正在执行");
     }
 
     /**

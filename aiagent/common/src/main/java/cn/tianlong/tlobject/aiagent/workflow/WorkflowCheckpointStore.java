@@ -75,6 +75,14 @@ public interface WorkflowCheckpointStore {
     /** 本用户的运行列表。 */
     List<Map<String, Object>> listRuns(String ownerUserId, String status, int limit);
 
+    /**
+     * 按轮次查询运行明细（会话断点恢复联动用）：owner + round_id 过滤，按 created_at 升序，
+     * SELECT 含 round_id 与 input_json（调用方自行解码 toolId/skillInput）。
+     */
+    default List<Map<String, Object>> listRunsForRound(String ownerUserId, String roundId, int limit) {
+        return java.util.Collections.emptyList();
+    }
+
     /** 彻底删除用户数据。 */
     void purgeUser(String ownerUserId);
 }

@@ -86,6 +86,7 @@
     <span id="connState" class="conn" title="事件通道连接状态">●</span>
     <button id="tasksBtn" class="ghost" title="定时任务（查看/暂停/恢复/删除）">📋 定时任务</button>
     <button id="bgTasksBtn" class="ghost" title="后台任务（跨会话查看/停止/删除）">🚀 后台任务</button>
+    <button id="wfBtn" class="ghost" title="工作流断点（查看快照/恢复/放弃）">🧩 工作流</button>
     <button id="autoBtn" class="ghost" title="自动运行：本会话内工具调用免审批">🔒 自动运行</button>
     <button id="permBtn" class="ghost" title="审批授权管理（查看/撤销）">🛡 授权</button>
     <button id="inboxBtn" class="ghost" title="消息箱（离线任务结果与通知）">🔔 消息箱<span id="inboxBadge" class="badge hidden">0</span></button>
@@ -302,6 +303,35 @@
     <div id="permBox" style="max-height:60vh;overflow:auto;"></div>
     <div class="btn-row">
       <button class="ok" onclick="closePermissions()">关 闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 工作流断点管理浮层（顶栏 🧩 打开）===== -->
+<div id="wfModal" class="modal hidden">
+  <div class="modal-box wide">
+    <h3>🧩 工作流断点</h3>
+    <div class="btn-row">
+      <input id="wfModuleInput" list="wfModuleList"
+             placeholder="工作流模块（可留空=自动唯一；如 aiagent_master:poemWorkflow）"
+             style="flex:1;min-width:220px;">
+      <datalist id="wfModuleList"></datalist>
+      <select id="wfStatusSel" title="状态筛选">
+        <option value="">全部状态</option>
+        <option value="RUNNING">RUNNING（执行中）</option>
+        <option value="INTERRUPTED">INTERRUPTED（中断）</option>
+        <option value="PARTIAL">PARTIAL（部分完成）</option>
+        <option value="TIMEOUT">TIMEOUT（超时）</option>
+        <option value="FAILED">FAILED（失败）</option>
+        <option value="COMPLETED">COMPLETED（完成）</option>
+        <option value="ABORTED">ABORTED（放弃）</option>
+        <option value="EXPIRED">EXPIRED（过期）</option>
+      </select>
+      <button class="primary" id="wfRefreshBtn">刷新</button>
+    </div>
+    <div id="wfBox" style="max-height:60vh;overflow:auto;"></div>
+    <div class="btn-row">
+      <button class="ok" id="wfCloseBtn">关 闭</button>
     </div>
   </div>
 </div>

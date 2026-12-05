@@ -831,6 +831,22 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                     System.out.println("  会话ID:   " + pendingCheckpointSessionId);
                     System.out.println("  用户消息: " + pendingCheckpointUserMessage);
                     System.out.println("  中断时间: " + timeStr + " (第 " + iteration + " 轮)");
+                    // 工作流联动：本轮若有"作为工具调用"的未完成工作流，/resume 会先续跑它
+                    Object wfRunsObj = data.get("workflowRuns");
+                    if (wfRunsObj instanceof java.util.List) {
+                        for (Object o : (java.util.List<?>) wfRunsObj) {
+                            if (!(o instanceof Map)) continue;
+                            Map<?, ?> w = (Map<?, ?>) o;
+                            String wfName = String.valueOf(w.get("name"));
+                            String wfStatus = String.valueOf(w.get("status"));
+                            if ("RUNNING".equals(wfStatus)) {
+                                System.out.println("  ⇄ 工作流: " + wfName + "（仍在运行/恢复中，稍后再恢复）");
+                            } else {
+                                System.out.println("  ⇄ 该轮包含被中断的工作流: " + wfName
+                                        + "（" + wfStatus + "）——/resume 将先续跑它再继续对话，已完成节点不重跑");
+                            }
+                        }
+                    }
                     System.out.println("  输入 /resume 继续执行，/discard 丢弃断点，或直接输入新消息开始新对话");
                     System.out.println("═══════════════════════════════════");
                     System.out.println();

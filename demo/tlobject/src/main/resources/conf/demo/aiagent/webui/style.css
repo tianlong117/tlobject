@@ -619,6 +619,18 @@ hr { border: none; border-top: 1px solid var(--border); margin: 10px 0; }
 .workflow-progress .tp-running { color: var(--progress-running); }
 .workflow-progress .tp-done { color: var(--progress-done); }
 .workflow-progress .tp-error { color: var(--progress-error); }
+/* ===== 工作流断点管理浮层（顶栏 🧩） ===== */
+#wfModuleInput, #wfStatusSel {
+  background: var(--bg-input); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 8px; font-size: 13px;
+}
+.wf-status { padding: 1px 8px; border-radius: 10px; font-size: 12px;
+  border: 1px solid var(--border); color: var(--text-dim); white-space: nowrap; }
+.wf-status.wf-completed { color: var(--ok); border-color: var(--ok); }
+.wf-status.wf-interrupted, .wf-status.wf-partial, .wf-status.wf-timeout { color: var(--warn); border-color: var(--warn); }
+.wf-status.wf-failed { color: var(--err); border-color: var(--err); }
+.wf-status.wf-running { color: var(--accent); border-color: var(--accent); }
+.wf-status.wf-aborted, .wf-status.wf-expired { color: var(--text-dim2); }
 /* ===== 后台任务卡片（会话 box 内）+ 详情抽屉（body 级） ===== */
 .task-card { align-self: flex-start; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   background: var(--tool-bg); border: 1px solid var(--tool-border); border-left: 3px solid var(--task-accent);

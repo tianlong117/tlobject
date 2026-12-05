@@ -249,9 +249,14 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
         p.put("thread_id", threadId);
         p.put("from", fromSeq);
         p.put("to", toSeq);
+        // 摘要模式不取 payload（每份快照是全量状态，轮询时别搬大字段）
+        String sql = full
+                ? "select seq,reason,node_id,created_at,payload from [table]"
+                  + " where thread_id=? and seq between ? and ? order by seq"
+                : "select seq,reason,node_id,created_at from [table]"
+                  + " where thread_id=? and seq between ? and ? order by seq";
         TLMsg r = caller.putMsg(checkpointsTable, caller.createMsg().setAction(DB_QUERY)
-                .setParam(DB_P_SQL, "select seq,reason,node_id,created_at,payload from [table]"
-                        + " where thread_id=? and seq between ? and ? order by seq")
+                .setParam(DB_P_SQL, sql)
                 .setParam(DB_P_PARAMS, p));
         List<Map<String, Object>> rows = rowsOf(r);
         if (rows == null) return out;
@@ -269,8 +274,8 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
         int lim = Math.max(1, Math.min(limit <= 0 ? 50 : limit, 200));
         LinkedHashMap<String, Object> p = new LinkedHashMap<>();
         p.put("owner", ownerUserId == null ? "" : ownerUserId);
-        String sql = "select thread_id,workflow_name,status,last_seq,degraded,created_at,updated_at"
-                + " from [table] where owner_user_id=?";
+        String sql = "select thread_id,workflow_name,status,last_seq,degraded,created_at,updated_at,"
+                + "session_id,root_session_id from [table] where owner_user_id=?";
         if (status != null && !status.isEmpty()) {
             sql += " and status=?";
             p.put("st", status);
@@ -279,6 +284,28 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
         p.put("lim", lim);
         TLMsg r = caller.putMsg(runsTable, caller.createMsg().setAction(DB_QUERY)
                 .setParam(DB_P_SQL, sql).setParam(DB_P_PARAMS, p));
+        List<Map<String, Object>> rows = rowsOf(r);
+        if (rows != null) out.addAll(rows);
+        return out;
+    }
+
+    /**
+     * 按轮次查运行明细（会话断点恢复联动）：owner + round_id，created_at 升序；
+     * 带 input_json 供调用方解码原始 toolId/skillInput（仅本方法搬大字段，普通列表不搬）。
+     */
+    public List<Map<String, Object>> listRunsForRound(String ownerUserId, String roundId, int limit) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (roundId == null || roundId.isEmpty()) return out;
+        int lim = Math.max(1, Math.min(limit <= 0 ? 50 : limit, 200));
+        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+        p.put("owner", ownerUserId == null ? "" : ownerUserId);
+        p.put("round", roundId);
+        p.put("lim", lim);
+        TLMsg r = caller.putMsg(runsTable, caller.createMsg().setAction(DB_QUERY)
+                .setParam(DB_P_SQL, "select thread_id,workflow_name,status,round_id,session_id,"
+                        + "root_session_id,last_seq,created_at,updated_at,input_json from [table]"
+                        + " where owner_user_id=? and round_id=? order by created_at asc limit ?")
+                .setParam(DB_P_PARAMS, p));
         List<Map<String, Object>> rows = rowsOf(r);
         if (rows != null) out.addAll(rows);
         return out;

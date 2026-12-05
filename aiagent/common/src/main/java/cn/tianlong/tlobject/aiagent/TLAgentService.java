@@ -13,6 +13,7 @@ import cn.tianlong.tlobject.aiagent.mcp.TLMcpRegistry;
 import cn.tianlong.tlobject.aiagent.mcp.TLMcpRegistryEntry;
 import cn.tianlong.tlobject.aiagent.mcp.TLMcpRuntime;
 import cn.tianlong.tlobject.aiagent.workflow.TLAgentWorkflow;
+import cn.tianlong.tlobject.aiagent.workflow.TLWorkflowRunSupport;
 
 /**
  * AI Agent 公共服务模块——各种 UI（控制台、WebUI 等）与 Agent 框架之间的中介层。
@@ -995,9 +996,28 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
      */
     private TLMsg doWorkflowCommand(TLMsg msg) {
         String sub = msg.getStringParam("sub", "list");
-        if (!Arrays.asList("list", "resume", "trace", "abort").contains(sub)) {
+        if (!Arrays.asList("list", "modules", "resume", "trace", "abort").contains(sub)) {
             return fail("未知子命令: /wf " + sub
-                    + "（可用: list、resume <threadId>、trace <threadId>、abort <threadId>）");
+                    + "（可用: list、modules、resume <threadId>、trace <threadId>、abort <threadId>）");
+        }
+        if ("modules".equals(sub)) {
+            // 已注册工作流清单（UI 下拉用；不依赖显式模块参数）
+            List<Map<String, Object>> items = new ArrayList<>();
+            TLMsg list = registryListForWorkflow();
+            Object entries = list == null ? null : list.getParam(RESULT);
+            if (entries instanceof List) {
+                for (Object o : (List<?>) entries) {
+                    if (!(o instanceof Map)) continue;
+                    Object inst = ((Map<?, ?>) o).get(INSTANCE);
+                    if (!(inst instanceof TLAgentWorkflow)) continue;
+                    TLAgentWorkflow wf = (TLAgentWorkflow) inst;
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("familyName", wf.getFamilyName());
+                    item.put("name", wf.getName());
+                    items.add(item);
+                }
+            }
+            return ok("已注册工作流（" + items.size() + " 个）", items);
         }
         String threadId = msg.getStringParam("threadId", "");
         if (!"list".equals(sub) && (threadId == null || threadId.isEmpty())) {
@@ -1008,7 +1028,8 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         if (!(instance instanceof IObject)) {
             return fail(moduleHint == null || moduleHint.isEmpty()
                     ? "未找到唯一的工作流模块；请用模块家族名指定（如 /wf list aiagent_master:poemWorkflow）"
-                    : "未找到工作流模块: " + moduleHint + "（需要模块家族名，如 aiagent_master:poemWorkflow）");
+                    : "未找到工作流模块: " + moduleHint
+                      + "（可用家族名或实例名，如 aiagent_master:poemWorkflow / poemWorkflow）");
         }
 
         TLMsg req = createMsg();
@@ -1025,7 +1046,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 break;
             case "trace":
                 req.setAction("workflowTrace").setParam("workflowThreadId", threadId)
-                        .setParam("full", msg.parseBoolean("full", false));
+                        .setParam("full", msg.parseBoolean("full", false))
+                        .setParam("fromSeq", msg.getIntParam("fromSeq", 0))
+                        .setParam("toSeq", msg.getIntParam("toSeq", Integer.MAX_VALUE));
                 break;
             case "abort":
                 req.setAction("workflowAbort").setParam("workflowThreadId", threadId);
@@ -1055,13 +1078,17 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             return ok("工作流快照序列（" + countOf(entries) + " 条）", entries);
         }
         if ("abort".equals(sub)) {
+            // abort 存储失败会返回 RESULT=false（无 error），不能伪成功
+            if (!r.parseBoolean(RESULT, false)) return fail("放弃运行失败: " + threadId);
             return ok("已放弃运行 " + threadId);
         }
-        // resume：把关键字段带回 UI
+        // resume：把关键字段带回 UI（response=工作流汇总正文，恢复写诗等场景用户要看到产出）
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("threadId", r.getStringParam("threadId", threadId));
         data.put("result", r.parseBoolean(RESULT, false));
         data.put("message", r.getStringParam("message", ""));
+        data.put("response", r.getStringParam(AI_P_RESPONSE, ""));
+        data.put("elapsed", r.getParam("elapsed"));
         data.put("nodeStatus", r.getParam("nodeStatus"));
         data.put("uncertainNodes", r.getParam("uncertainNodes"));
         // UNCERTAIN 由 UI 从 data.uncertainNodes 渲染（控制台有独立提示行），message 不重复拼接
@@ -1079,19 +1106,26 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             TLMsg r = registryGetForWorkflow(key);
             Object inst = r == null ? null : r.getParam(INSTANCE);
             if (inst instanceof TLAgentWorkflow) return inst;
-            // 兜底：key 与家族名不完全一致时扫描一次按家族名精确匹配
+            // 兜底：显式 key 可能就是实例名（WebUI 列表行传 run.workflow_name）而不是
+            // 家族名；扫描一次：家族名精确优先，其次唯一实例名（同名歧义则拒绝）
             TLMsg list = registryListForWorkflow();
             Object entries = list == null ? null : list.getParam(RESULT);
+            Object byName = null;
+            boolean nameAmbiguous = false;
             if (entries instanceof List) {
                 for (Object o : (List<?>) entries) {
                     if (!(o instanceof Map)) continue;
                     Object candidate = ((Map<?, ?>) o).get(INSTANCE);
                     if (!(candidate instanceof TLAgentWorkflow)) continue;
-                    String family = ((TLAgentWorkflow) candidate).getFamilyName();
-                    if (key.equals(family)) return candidate;
+                    TLAgentWorkflow wf = (TLAgentWorkflow) candidate;
+                    if (key.equals(wf.getFamilyName())) return wf;
+                    if (key.equals(wf.getName())) {
+                        if (byName != null && byName != candidate) nameAmbiguous = true;
+                        else byName = candidate;
+                    }
                 }
             }
-            return null;
+            return nameAmbiguous ? null : byName;
         }
         TLMsg list = registryListForWorkflow();
         Object entries = list == null ? null : list.getParam(RESULT);
@@ -1338,7 +1372,66 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         // 断点态（前端据此显示「放弃该操作」并区分待批语义）
         data.put("state", incompleteResult.getStringParam("state", ""));
         data.put("approvalId", incompleteResult.getStringParam(AI_P_APPROVAL_ID, ""));
+        // 会话断点恢复联动：本轮若有"作为工具调用"的被中断工作流，告知 UI（恢复时会先续跑）
+        String roundId = incompleteResult.getStringParam("roundId", "");
+        data.put("roundId", roundId);
+        if (!roundId.isEmpty()) {
+            java.util.List<java.util.Map<String, Object>> wfRuns =
+                    probeWorkflowRuns(msg.getStringParam("userId", ""), roundId);
+            if (wfRuns != null && !wfRuns.isEmpty()) data.put("workflowRuns", wfRuns);
+        }
         return ok("找到断点会话", data);
+    }
+
+    /** 探测本轮可联动恢复的工作流 run（测试覆盖缝）：只返回"作为工具调用"的 run。 */
+    protected java.util.List<java.util.Map<String, Object>> probeWorkflowRuns(String userId, String roundId) {
+        TLWorkflowRunSupport.FindResult found =
+                TLWorkflowRunSupport.findRuns(this, controlCenterName, userId, roundId);
+        if (!found.ok) return null;
+        java.util.List<java.util.Map<String, Object>> out = new java.util.ArrayList<>();
+        for (java.util.Map<String, Object> r : found.runs) {
+            String toolCallId = String.valueOf(r.getOrDefault("toolCallId", ""));
+            if (toolCallId.isEmpty()) continue;
+            java.util.Map<String, Object> item = new java.util.LinkedHashMap<>();
+            item.put("threadId", r.get("threadId"));
+            item.put("name", r.get("workflowName"));
+            item.put("status", r.get("status"));
+            item.put("resumable", TLWorkflowResumeInjector.isResumable(
+                    String.valueOf(r.get("status"))));
+            out.add(item);
+        }
+        return out;
+    }
+
+    /** 放弃单个工作流 run（测试覆盖缝）。 */
+    protected boolean abortWorkflowRun(String userId, String workflowName, String threadId) {
+        return TLWorkflowRunSupport.abort(this, controlCenterName, userId, workflowName, threadId);
+    }
+
+    /** 丢弃断点后，把本轮关联的可恢复工作流 run 一并标 ABORTED；返回失败 threadId 串（可空）。 */
+    private String abortRunsAfterDiscard(String userId, java.util.List<java.util.Map<String, Object>> runs) {
+        if (runs == null || runs.isEmpty()) return "";
+        StringBuilder err = new StringBuilder();
+        for (java.util.Map<String, Object> r : runs) {
+            String st = String.valueOf(r.getOrDefault("status", ""));
+            if (!TLWorkflowResumeInjector.isResumable(st)) continue;   // RUNNING 后端会拒绝；终态不动
+            boolean ok = abortWorkflowRun(userId, String.valueOf(r.getOrDefault("name", "")),
+                    String.valueOf(r.getOrDefault("threadId", "")));
+            if (!ok) {
+                if (err.length() > 0) err.append("; ");
+                err.append(r.getOrDefault("threadId", ""));
+            }
+        }
+        return err.toString();
+    }
+
+    /** 取会话当前开态轮的 roundId（丢弃联动锁定目标轮用）。 */
+    private String findOpenRoundId(TLMsg msg, String sessionId, String userId) {
+        TLMsg r = putSafe(targetSessionManager(msg), createMsg()
+                .setAction("findIncomplete")
+                .setParam("sessionId", sessionId)
+                .setParam("userId", userId));
+        return r != null && r.parseBoolean(RESULT, false) ? r.getStringParam("roundId", "") : "";
     }
 
     /** 只读查询会话属主（webui claim/stop 内部校验用；不返回会话内容）。 */
@@ -1579,11 +1672,17 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         // 断点丢弃失败（会话已继续/落盘失败）不得被当成功——前端需要知道卡片还在
         boolean checkpointDiscarded = true;
         String checkpointError = "";
+        String discardUserId = resolveUid(msg);
+        String discardRoundId = sessionId.isEmpty() ? ""
+                : findOpenRoundId(msg, sessionId, discardUserId);
+        java.util.List<java.util.Map<String, Object>> discardRuns =
+                discardRoundId.isEmpty() ? null : probeWorkflowRuns(discardUserId, discardRoundId);
         if (!sessionId.isEmpty()) {
             TLMsg d = createMsg().setAction("discardOpenRound")
                     .setParam("sessionId", sessionId)
-                    .setParam("userId", resolveUid(msg))
+                    .setParam("userId", discardUserId)
                     .setParam("state", "pending_approval");
+            if (!discardRoundId.isEmpty()) d.setParam("expectedRoundId", discardRoundId);
             d.setSystemParam(IGNOREMODULEISNULL, true);
             TLMsg dr = putSafe(targetSessionManager(msg), d);
             if (dr == null) {
@@ -1598,6 +1697,11 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         TLMsg okMsg = ok("已放弃该操作" + (abandoned > 0 ? "（撤销 " + abandoned + " 条待批审批）" : ""));
         okMsg.setParam("checkpointDiscarded", checkpointDiscarded);
         if (!checkpointDiscarded) okMsg.setParam("checkpointError", checkpointError);
+        if (checkpointDiscarded) {
+            // 丢弃联动：本轮关联的可恢复工作流 run 一并放弃
+            String abortErr = abortRunsAfterDiscard(discardUserId, discardRuns);
+            if (!abortErr.isEmpty()) okMsg.setParam("workflowAbortError", abortErr);
+        }
         return okMsg;
     }
 
@@ -1607,10 +1711,16 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         if (sessionId.isEmpty()) return fail("缺少参数: sessionId");
         String ownErr = checkSessionOwnership(msg, sessionId);
         if (ownErr != null) return fail(ownErr);
+        String userId = resolveUid(msg);
+        // 丢弃联动：先锁定开态轮并探测本轮可恢复的工作流 run（目标轮随 expectedRoundId 锁定）
+        String roundId = findOpenRoundId(msg, sessionId, userId);
+        java.util.List<java.util.Map<String, Object>> wfRuns =
+                roundId.isEmpty() ? null : probeWorkflowRuns(userId, roundId);
         TLMsg d = createMsg().setAction("discardOpenRound")
                 .setParam("sessionId", sessionId)
-                .setParam("userId", resolveUid(msg))
+                .setParam("userId", userId)
                 .setParam("state", "checkpoint");
+        if (!roundId.isEmpty()) d.setParam("expectedRoundId", roundId);
         d.setSystemParam(IGNOREMODULEISNULL, true);
         TLMsg dr = putSafe(targetSessionManager(msg), d);
         boolean discarded = dr != null && dr.parseBoolean(RESULT, false);
@@ -1620,6 +1730,10 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         out.setParam("checkpointDiscarded", discarded);
         if (!discarded) out.setParam("checkpointError",
                 dr == null ? "sessionManager 无响应" : dr.getStringParam("error", ""));
+        if (discarded) {
+            String abortErr = abortRunsAfterDiscard(userId, wfRuns);
+            if (!abortErr.isEmpty()) out.setParam("workflowAbortError", abortErr);
+        }
         return out;
     }
 

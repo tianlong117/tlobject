@@ -138,6 +138,28 @@ public class TLBaseSessionManagerDiscardSelfTest implements TLAiAgentParamString
                 && SESSION_STATE_CHECKPOINT.equals(
                         String.valueOf(stateG.latest("sg", "r2").get("state"))));
 
+        // H) findIncomplete 返回开态轮 roundId（会话断点恢复联动按它查工作流 run）
+        IncompleteFake inc = new IncompleteFake();
+        inc.addRound("sh", "r7", 7, SESSION_STATE_CHECKPOINT);
+        TLMsg fi = inc.findIncomplete("uh", "sh");
+        check("H findIncomplete 返回 roundId", fi != null && fi.parseBoolean(RESULT, false)
+                && "r7".equals(fi.getStringParam("roundId", "")));
+
+        // I) expectedRoundId 不匹配 → 拒绝丢弃（目标轮漂移保护）
+        FakeSessionManager expMismatch = new FakeSessionManager();
+        expMismatch.addRound("si", "r1", 1, SESSION_STATE_CHECKPOINT);
+        TLMsg di = expMismatch.discardOpenExpected("si", "ui", "other-round");
+        check("I expectedRoundId 不匹配拒绝", di != null && !di.parseBoolean(RESULT, false)
+                && di.getStringParam("error", "").contains("目标轮")
+                && SESSION_STATE_CHECKPOINT.equals(
+                        String.valueOf(expMismatch.latest("si", "r1").get("state"))));
+
+        // J) expectedRoundId 匹配 → 正常丢弃
+        TLMsg dj = expMismatch.discardOpenExpected("si", "ui", "r1");
+        check("J expectedRoundId 匹配成功", dj != null && dj.parseBoolean(RESULT, false)
+                && SESSION_STATE_COMPLETED.equals(
+                        String.valueOf(expMismatch.latest("si", "r1").get("state"))));
+
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
     }
@@ -190,6 +212,17 @@ public class TLBaseSessionManagerDiscardSelfTest implements TLAiAgentParamString
             return checkMsgAction(null, m);
         }
 
+        TLMsg findIncomplete(String userId, String sessionId) {
+            return checkMsgAction(null, createMsg().setAction("findIncomplete")
+                    .setParam("userId", userId).setParam("sessionId", sessionId));
+        }
+
+        TLMsg discardOpenExpected(String sessionId, String userId, String expectedRoundId) {
+            return checkMsgAction(null, createMsg().setAction("discardOpenRound")
+                    .setParam("sessionId", sessionId).setParam("userId", userId)
+                    .setParam("expectedRoundId", expectedRoundId));
+        }
+
         TLMsg assemble(String sessionId, String userId) {
             return assembleSession(sessionId, userId);
         }
@@ -224,6 +257,21 @@ public class TLBaseSessionManagerDiscardSelfTest implements TLAiAgentParamString
         }
         @Override protected boolean setSessionPinned(String sessionId, String userId, boolean pinned) {
             return false;
+        }
+    }
+
+    /** findIncompleteMeta 不带 roundId（模拟 DB 汇总表兜底路径）：roundId 必须从开态轮补取。 */
+    static class IncompleteFake extends FakeSessionManager {
+        @Override
+        protected Map<String, Object> findIncompleteMeta(String userId, String sessionId) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("sessionId", sessionId == null ? "" : sessionId);
+            m.put("state", SESSION_STATE_CHECKPOINT);
+            m.put("agentName", "a");
+            m.put("userMessage", "hi");
+            m.put("savedAt", 1L);
+            m.put("roundSeq", 1);
+            return m;
         }
     }
 

@@ -241,14 +241,25 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
                     meta.put(AI_P_APPROVAL_ID, String.valueOf(aid));
             }
         }
+        // roundId：会话断点恢复联动按 (userId, roundId) 找回本轮中断的工作流 run。
+        // findIncompleteMeta 的两种来源不一定带 roundId（DB 汇总表兜底没有），
+        // 缺时从开态轮补取（只在探测路径发生，代价可接受）。
+        String roundId = String.valueOf(meta.getOrDefault("roundId", ""));
+        String metaSid = String.valueOf(meta.getOrDefault("sessionId", ""));
+        if (roundId.isEmpty() && !metaSid.isEmpty()) {
+            java.util.Map<String, Object> open =
+                    findOpenRoundByState(loadRoundData(metaSid, userId), state);
+            if (open != null) roundId = String.valueOf(open.getOrDefault("roundId", ""));
+        }
         return createMsg()
                 .setParam(RESULT, true)
-                .setParam("sessionId", meta.getOrDefault("sessionId", ""))
+                .setParam("sessionId", metaSid)
                 .setParam("agentName", meta.getOrDefault("agentName", ""))
                 .setParam("userMessage", meta.getOrDefault("userMessage", ""))
                 .setParam("savedAt", meta.getOrDefault("savedAt", 0L))
                 .setParam("iteration", meta.getOrDefault("roundSeq", 0))
                 .setParam("state", state)
+                .setParam("roundId", roundId)
                 .setParam(AI_P_APPROVAL_ID, meta.getOrDefault(AI_P_APPROVAL_ID, ""));
     }
 
@@ -277,6 +288,14 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
             return createMsg().setParam(RESULT, false)
                     .setParam("error", SESSION_STATE_PENDING_APPROVAL.equals(wantState)
                             ? "no pending_approval round" : "no open checkpoint round");
+        }
+        // 目标轮锁定（会话断点恢复联动）：调用方基于某个 roundId 探测到工作流 run 后再来丢弃，
+        // 窗口内目标轮若已变化（另一个断点先写入），不能错关到别的轮次
+        String expectRoundId = msg.getStringParam("expectedRoundId", "");
+        if (expectRoundId != null && !expectRoundId.isEmpty()
+                && !expectRoundId.equals(String.valueOf(target.get("roundId")))) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "断点状态已变化（目标轮不匹配），未执行丢弃");
         }
         target.put("state", SESSION_STATE_COMPLETED);
         // 残留的 pendingToolCall/approvalId 会被恢复路径（assembleSession/doLoadRound）重新暴露——被取消的工具调用不得复活

@@ -13,10 +13,16 @@
 > `workflowTrace` / `workflowListRuns` / `workflowAbort`、归属校验、TTL、启动清扫、
 > `IUserDataPurgeable`（runtime 阶段）；`database_config.xml` 已声明
 > `aiWorkflowRuns`/`aiWorkflowCheckpoints`（SQLite + MySQL 变体）；poemWorkflow 已启用
-> `checkpointEnabled`。守护 SelfTest：`WorkflowMsgCodecSelfTest`(38)、
-> `WorkflowGraphCodecSelfTest`(28)、`WorkflowSnapshotCodecSelfTest`(13)、
-> `WorkflowSnapshotResumeSelfTest`(37)、`WorkflowCheckpointerSelfTest`(25)、
-> `WorkflowCheckpointHostSelfTest`(25) + 既有工作流 3 个（28/24/14）。
+> `checkpointEnabled`。**WebUI（同日）**：顶栏「🧩 工作流」面板（`#wfBtn/#wfModal`，两页同构），
+> 经 `/api/command {action:"workflow"}` 复用本方案 action（`handleCommand` 同时写 args/systemArgs
+> userId）；list 带 `session_id/root_session_id`；恢复时关闭浮层、切到 run 所属会话（root 优先）、
+> 以 `workflowResuming`（非 busy）放行节点进度并禁用发送；结果弹框带 `response` 正文与
+> UNCERTAIN。RUNNING 不可恢复（后端拒绝 + 前端不提供按钮）；abort 拒绝 RUNNING/终态。
+> 守护 SelfTest：`WorkflowMsgCodecSelfTest`(38)、`WorkflowGraphCodecSelfTest`(28)、
+> `WorkflowSnapshotCodecSelfTest`(13)、`WorkflowSnapshotResumeSelfTest`(38)、
+> `WorkflowCheckpointerSelfTest`(28)、`WorkflowCheckpointHostSelfTest`(31)、
+> `TLAgentServiceWorkflowCommandSelfTest`(24)、`TLWebChatModuleWorkflowCommandSelfTest`(13)、
+> `smoke/webui_workflow_check.py`(33) + 既有工作流 3 个（28/24/14）。
 > **P2（图级 HITL）与 P3（fork/幂等键）未实现**（按方案缓行）。
 >
 > **v1.1 修订说明（相对 v1.0，按 2026-12-05 评审核实）**：
@@ -413,6 +419,9 @@ workflowAbort    入参: threadId
 
 现有 `doWorkflow` / `doWorkflowAsTool` 行为不变；`checkpointEnabled=false`（默认）时上述 action 返回明确错误（未启用）。
 
+入口：控制台 `/wf list|resume|trace|abort`；WebUI 顶栏「🧩 工作流」面板（agentService
+`workflow` action 再包一层，含 `sub=modules` 供下拉）。WebUI 恢复流程的额外约束见 §6.5。
+
 ### 6.2 恢复算法
 
 ```java
@@ -421,8 +430,13 @@ TLMsg doWorkflowResume(TLMsg msg) {
     // 0. 启用校验 + 归属校验（§9）：run.owner_user_id 必须与调用者 userId 一致（fail-closed）
     RunRecord run = checkpointer.loadRun(threadId);
     if (run == null) return err("no checkpoint for threadId=" + threadId);
+    if (run.workflowName != null && !run.workflowName.equals(name))
+        return err("run belongs to workflow '" + run.workflowName + "'");   // 错模块 fail-closed
+    if ("RUNNING".equals(run.status)) return err("run is running");        // 本进程正在执行
     if ("COMPLETED".equals(run.status) || "ABORTED".equals(...) || "EXPIRED".equals(...))
         return err("run is terminal: " + run.status);
+    if (!resumingThreadIds.add(threadId)) return err("resume already in progress");
+    try { /* 置 RUNNING → 执行 → 终态；finally 移除 guard */ } finally { resumingThreadIds.remove(threadId); }
     if (interrupted && now - run.updatedAt > ttl) { mark EXPIRED; return err("审批/暂停已过期"); }
 
     // 1. 图：以快照为准（决策 5）
@@ -464,6 +478,27 @@ TLMsg doWorkflowResume(TLMsg msg) {
 ### 6.4 恢复后 `warnings` 的处理
 
 恢复时以快照中的 warnings 为基（按 seq 顺序拼接去重），新产生的追加。`drainWarnings()` 语义不变。
+
+### 6.5 WebUI 恢复交互约束（2026-12-05）
+
+- 复用 `/api/command {action:"workflow"}`；`handleCommand` 必须把登录 userId **同时**写入 args 与 systemArgs（工作流归属只信 systemArgs）。
+- list 返回 `session_id/root_session_id`；恢复时按 **root 优先**切到 run 所属会话——但仅当该会话视图已在本页加载过，且**绝不调用 `continue`/`switchSession`**（会触发聊天断点续跑、重新调用工作流工具）。未加载时只显示结果摘要。
+- 恢复前必须先关浮层（模态框遮挡聊天窗）；进度门禁为 `busy || workflowResuming`（`workflowResuming` 不显示停止按钮、禁用该会话发送）；恢复产出不写入聊天历史，结果弹框展示 `data.response` 与 uncertainNodes，成败以 `data.result` 为准。
+- 请求中断（关页/断网）不视为失败：服务端继续执行并落快照；UI 以 list 的 RUNNING 状态决定是否保留 `workflowResuming`。
+
+### 6.6 与会话断点恢复的联动（2026-12-05）
+
+**问题**：崩溃发生在工作流工具执行中时，会话断点的最后一次写入在"本轮 LLM 返回之前"——持久化的 checkpoint 里没有这次 `assistant(tool_calls)`。点会话「断点恢复」时模型看不到调用，会重新发起工作流（新 threadId、从头跑），且工作流产出进不了会话。
+
+**机制**（`TLAiAgent.prepareHistory` 的 checkpoint 分支，位于会话锁内）：
+1. 按 `(userId, roundId)` 经 `workflowFindRuns` 找本轮 run（owner + round_id 查询，返回 `input_json` 解码后的**原始 toolId / skillInput / callerAgent**）。只有作为工具调用（有 toolId）且 callerAgent 匹配当前 agent 的 run 参与联动。
+2. 按状态处理：`INTERRUPTED/TIMEOUT/PARTIAL/FAILED` → `workflowResume`（同 threadId）；`COMPLETED`（结果未入会话的崩溃窗口）→ `workflowOutcome` 从最新快照重建正文、不重跑；`RUNNING` 或并发恢复中的错误 → 本次恢复失败并提示稍后重试；`ABORTED/EXPIRED/损坏/无快照` → 注入说明性结果。
+3. 产出补成 `assistant(tool_calls)+tool` 消息对（幂等：轮内已有同 toolId 的结果则跳过；仅有 assistant 则只补 tool），追加到 `loadedHistory` 末尾并令 `msgStartIdx` 指向注入起点——注入对进入本轮 delta，随首个 `sessionUpdated` 与最终 `roundMessages()` 自然落盘（**不做全量 sessionUpdated 重写**）。`seq` 递增到历史末尾之后，防止摘要 coverSeq 把注入消息当"更早"过滤掉。tool 正文超过 8000 字做头尾截断并注明"完整产出见工作流快照"。
+4. 模型基于补回的工具结果给出最终答复，本轮正常 `chatFinished` 收口——会话不再停留在"断轮"。
+
+**丢弃联动**：断点弹框「丢弃断点」时，`discardOpenRound` 带 `expectedRoundId` 锁定目标轮（不匹配拒绝），成功后把该轮非终态（可恢复）run 一并 `workflowAbort`；abort 失败仅放 `workflowAbortError` warning，不影响丢弃成功语义。
+
+**边界**：手动「🧩 工作流」面板的 resume 保持不变（只弹结果、不写会话）；主动 stop 会把聊天轮直接收口（无开态断点），因此登录恢复不会自动续跑它；`directOutput` 工作流在联动恢复路径由主 Agent 答复（可能转述，非直出原文）。
 
 ---
 

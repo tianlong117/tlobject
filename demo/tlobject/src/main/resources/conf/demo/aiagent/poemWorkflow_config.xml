@@ -125,10 +125,18 @@
       全部校验 owner：run.owner_user_id 必须等于调用者 systemArgs.userId。
       控制台入口：/wf list|resume <threadId>|trace <threadId> [full]|abort <threadId> [模块]
       （模块=工作流家族名，注册表恰好一个工作流时可省略；详见 /help）。
+      与会话断点联动：崩溃后登录/输入 /resume 恢复会话轮时，会先按本轮（roundId）找回被中断
+      的工作流、用同一 threadId 续跑（已完成节点不重跑），把产出作为工具结果补回本轮再继续
+      对话；断点弹框会提示"该轮包含被中断的工作流"。丢弃断点会把本轮可恢复的 run 一并放弃。
+      WebUI 入口：顶栏「🧩 工作流」面板（列表/快照/恢复/放弃）。恢复时会自动切到该 run
+      所属会话并实时显示节点进度（该会话需已在本页打开）；恢复结果弹框显示正文与
+      UNCERTAIN。RUNNING=正在执行，面板不提供恢复（后端同样拒绝）；放弃只对中断类状态
+      生效（RUNNING/终态拒绝），且不会终止正在执行的任务。
     · 状态机：RUNNING → COMPLETED / PARTIAL / INTERRUPTED / TIMEOUT / FAILED；
       另有 ABORTED（主动放弃）、EXPIRED（暂停超 TTL）。
-      可 resume：RUNNING 遗留 / INTERRUPTED / PARTIAL / TIMEOUT / FAILED；
-      同一 threadId 重复执行：RUNNING→拒绝（先 resume/abort），中断类→提示 resume，
+      可 resume：INTERRUPTED / PARTIAL / TIMEOUT / FAILED
+      （RUNNING=本进程正在执行，拒绝恢复；跨进程遗留由启动清扫收口为 INTERRUPTED）。
+      同一 threadId 重复执行：RUNNING→拒绝（先等结束/abort），中断类→提示 resume，
       终态→拒绝（换新幂等键）。
     · resume 语义：图以存档快照为权威（动态图没有"当前配置图"可比）；
       graphHash 只做完整性校验；当前 XML 图与快照不一致只 WARN、仍按快照执行。

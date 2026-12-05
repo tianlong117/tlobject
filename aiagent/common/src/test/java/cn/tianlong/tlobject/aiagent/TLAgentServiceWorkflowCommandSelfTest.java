@@ -25,13 +25,18 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
         listAutoSelectsUniqueWorkflow();
         listRequiresModuleWhenAmbiguous();
         explicitModuleResolvedByKey();
+        moduleResolvedByInstanceName();
+        ambiguousInstanceNameFails();
         unknownModuleFails();
         unknownSubcommandFails();
         resumeRequiresThreadId();
         resumeMapsRequestAndResponse();
         resumeErrorPassthrough();
         traceMapsRequest();
+        tracePassesRange();
         abortMapsRequest();
+        abortFailurePropagated();
+        modulesListsRegisteredWorkflows();
 
         System.out.println("\n结果: 通过=" + passed + ", 失败=" + failed);
         if (failed > 0) System.exit(1);
@@ -76,6 +81,26 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
         check("显式模块按家族名解析", r.parseBoolean("success", false) && wf.request != null);
     }
 
+    private static void moduleResolvedByInstanceName() {
+        // WebUI 列表行用 run.workflow_name（实例名 poemWorkflow）当模块参数：
+        // 注册表 key 是家族名 aiagent_master:poemWorkflow → 必须按实例名兜底命中
+        TestService svc = new TestService();
+        FakeWorkflow wf = new FakeWorkflow("poemWorkflow", "aiagent_master:poemWorkflow");
+        wf.response = new TLMsg().setParam(RESULT, true).setParam("runs", List.of());
+        svc.registryEntries.add(entry("aiagent_master:poemWorkflow", wf));
+        TLMsg r = svc.checkMsgAction(null, cmd("list").setParam("module", "poemWorkflow"));
+        check("实例名解析到对应工作流", r.parseBoolean("success", false) && wf.request != null);
+    }
+
+    private static void ambiguousInstanceNameFails() {
+        TestService svc = new TestService();
+        svc.registryEntries.add(entry("a:same", new FakeWorkflow("same", "a:same")));
+        svc.registryEntries.add(entry("b:same", new FakeWorkflow("same", "b:same")));
+        TLMsg r = svc.checkMsgAction(null, cmd("list").setParam("module", "same"));
+        check("同名实例歧义时拒绝（要求家族名）", !r.parseBoolean("success", true)
+                && r.getStringParam("error", "").contains("未找到工作流模块"));
+    }
+
     private static void unknownModuleFails() {
         TestService svc = new TestService();
         TLMsg r = svc.checkMsgAction(null, cmd("list").setParam("module", "nobody:nothing"));
@@ -106,6 +131,8 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
         wf.response = new TLMsg().setParam(RESULT, true)
                 .setParam("message", "completed")
                 .setParam("resumed", true)
+                .setParam("aiResponse", "【poetA】床前明月光……")
+                .setParam("elapsed", 1234L)
                 .setParam("uncertainNodes", List.of("poetB"))
                 .setParam("nodeStatus", Map.of("poetA", "DONE", "poetB", "DONE"))
                 .setParam("threadId", "th-1");
@@ -123,6 +150,9 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
         check("data 带 threadId/uncertain", data != null
                 && "th-1".equals(data.get("threadId"))
                 && data.get("uncertainNodes") instanceof List);
+        check("data 带工作流正文与耗时（恢复后能看到诗）", data != null
+                && String.valueOf(data.get("response")).contains("床前明月光")
+                && data.get("elapsed") != null);
     }
 
     private static void resumeErrorPassthrough() {
@@ -149,6 +179,47 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
                 && wf.request.parseBoolean("full", false));
         check("trace 成功返回 entries", r.parseBoolean("success", false)
                 && r.getParam("data") instanceof List);
+    }
+
+    private static void tracePassesRange() {
+        TestService svc = new TestService();
+        FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
+        wf.response = new TLMsg().setParam(RESULT, true).setParam("entries", List.of());
+        svc.registryEntries.add(entry("aiagent_master:poemWorkflow", wf));
+        svc.checkMsgAction(null, cmd("trace").setParam("threadId", "th-r")
+                .setParam("fromSeq", 2).setParam("toSeq", 5));
+        check("trace 透传 fromSeq/toSeq", wf.request != null
+                && wf.request.getIntParam("fromSeq", -1) == 2
+                && wf.request.getIntParam("toSeq", -1) == 5);
+    }
+
+    private static void abortFailurePropagated() {
+        TestService svc = new TestService();
+        FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
+        wf.response = new TLMsg().setParam(RESULT, false);   // 无 error，仅 RESULT=false
+        svc.registryEntries.add(entry("aiagent_master:poemWorkflow", wf));
+        TLMsg r = svc.checkMsgAction(null, cmd("abort").setParam("threadId", "th-5"));
+        check("abort 失败不再伪成功", !r.parseBoolean("success", true)
+                && !r.getStringParam("error", "").isEmpty());
+    }
+
+    private static void modulesListsRegisteredWorkflows() {
+        TestService svc = new TestService();
+        svc.registryEntries.add(entry("aiagent_master:poemWorkflow", new FakeWorkflow("poemWorkflow")));
+        svc.registryEntries.add(entry("demoWorkflow", new FakeWorkflow("demoWorkflow")));
+        svc.registryEntries.add(entry("notWorkflow", new Object()));
+        TLMsg r = svc.checkMsgAction(null, cmd("modules"));
+        check("modules 成功", r.parseBoolean("success", false));
+        @SuppressWarnings("unchecked")
+        List<Object> data = (List<Object>) r.getParam("data");
+        check("modules 只列工作流实例（2 个）", data != null && data.size() == 2);
+        boolean found = false;
+        if (data != null) {
+            for (Object o : data) {
+                if (o instanceof Map && "poemWorkflow".equals(((Map<?, ?>) o).get("name"))) found = true;
+            }
+        }
+        check("modules 含 name 字段", found);
     }
 
     private static void abortMapsRequest() {
@@ -183,10 +254,18 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
     }
 
     static class FakeWorkflow extends TLAgentWorkflow {
+        private final String family;
         TLMsg request;
         TLMsg response;
 
-        FakeWorkflow(String name) { super(name); }
+        FakeWorkflow(String name) { this(name, name); }
+
+        FakeWorkflow(String name, String family) {
+            super(name);
+            this.family = family;
+        }
+
+        @Override public String getFamilyName() { return family; }
 
         @Override protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
             request = msg;

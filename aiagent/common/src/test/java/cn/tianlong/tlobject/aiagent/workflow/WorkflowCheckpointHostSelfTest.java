@@ -27,6 +27,8 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
         normalRunWritesCheckpoints();
         duplicateThreadIdRejected();
         resumePreconditions();
+        resumeRejectsRunningAndWrongWorkflow();
+        abortGuards();
         resumeSuccessRerunsRemaining();
         traceListAbortAndAuth();
         purgeHandlesRuntimePhaseOnly();
@@ -95,6 +97,53 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
                 && "EXPIRED".equals(h.store.statusOf(tid)));
     }
 
+    private static void resumeRejectsRunningAndWrongWorkflow() {
+        Harness h = new Harness();
+        String tid = h.wf.doWorkflow(h.runMsg(null, "u1")).getStringParam("threadId", "");
+        WorkflowCheckpointStore.RunRecord rec = h.store.runs.get(tid);
+
+        // 本进程正在执行：RUNNING 行恢复会并行起第二套引擎 → 拒绝
+        rec.status = "RUNNING";
+        TLMsg running = h.wf.doWorkflowResume(h.resumeMsg(tid, "u1"));
+        check("RUNNING 拒绝恢复", !running.parseBoolean(RESULT, true)
+                && running.getStringParam("error", "").contains("running"));
+
+        // 用错误的工作流实例恢复：节点模块/graph 不匹配 → fail-closed
+        rec.status = "INTERRUPTED";
+        rec.workflowName = "otherWorkflow";
+        TLMsg wrong = h.wf.doWorkflowResume(h.resumeMsg(tid, "u1"));
+        check("workflowName 不符拒绝", !wrong.parseBoolean(RESULT, true)
+                && wrong.getStringParam("error", "").contains("otherWorkflow"));
+    }
+
+    private static void abortGuards() {
+        Harness h = new Harness();
+        String tid = h.wf.doWorkflow(h.runMsg(null, "u1")).getStringParam("threadId", "");
+        WorkflowCheckpointStore.RunRecord rec = h.store.runs.get(tid);
+
+        TLMsg completed = h.wf.doWorkflowAbort(h.msgWith("workflowAbort", tid, "u1"));
+        check("终态拒绝放弃", !completed.parseBoolean(RESULT, true)
+                && completed.getStringParam("error", "").contains("terminal"));
+
+        rec.status = "RUNNING";
+        TLMsg running = h.wf.doWorkflowAbort(h.msgWith("workflowAbort", tid, "u1"));
+        check("RUNNING 拒绝放弃（不终止执行）", !running.parseBoolean(RESULT, true)
+                && running.getStringParam("error", "").contains("running"));
+
+        rec.status = "INTERRUPTED";
+        TLMsg ok = h.wf.doWorkflowAbort(h.msgWith("workflowAbort", tid, "u1"));
+        check("INTERRUPTED 可放弃", ok.parseBoolean(RESULT, false)
+                && "ABORTED".equals(h.store.statusOf(tid)));
+
+        // store.abort 失败必须如实返回 RESULT=false（不伪成功）
+        Harness h2 = new Harness();
+        String tid2 = h2.wf.doWorkflow(h2.runMsg(null, "u1")).getStringParam("threadId", "");
+        h2.store.runs.get(tid2).status = "INTERRUPTED";
+        h2.store.abortFail = true;
+        TLMsg fail = h2.wf.doWorkflowAbort(h2.msgWith("workflowAbort", tid2, "u1"));
+        check("abort 存储失败不伪成功", !fail.parseBoolean(RESULT, true));
+    }
+
     // ======================== 3. resume 成功 ========================
 
     private static void resumeSuccessRerunsRemaining() {
@@ -147,6 +196,8 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
         check("listRuns 他人不可见", listEmpty.parseBoolean(RESULT, false)
                 && ((List<?>) listEmpty.getParam("runs")).isEmpty());
 
+        // 终态不可放弃（新的守卫）：把状态改成中断态再放弃
+        h.store.runs.get(tid).status = "INTERRUPTED";
         TLMsg abort = h.wf.doWorkflowAbort(h.msgWith("workflowAbort", tid, "u1"));
         check("abort 成功", abort.parseBoolean(RESULT, false));
         check("run 变 ABORTED", "ABORTED".equals(h.store.statusOf(tid)));
@@ -299,7 +350,10 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
             if (r != null) { r.status = status; r.updatedAt = System.currentTimeMillis(); }
         }
 
+        boolean abortFail = false;
+
         @Override public boolean abort(String threadId) {
+            if (abortFail) return false;
             finishRun(threadId, "ABORTED", "");
             return runs.containsKey(threadId);
         }

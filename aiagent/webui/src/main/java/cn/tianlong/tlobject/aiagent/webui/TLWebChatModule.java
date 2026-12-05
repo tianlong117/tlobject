@@ -555,7 +555,13 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         // 任何 action 都不允许代他人发起）。此前"缺省才补"——客户端只要在 params 里带上
         // userId（如 createBackgroundTask），就能以他人身份建任务/读他人会话（越权）。
         // userId 来自 doLogin 写入 HttpSession（servlet sessionUserId / 本模块 currentUserId）。
-        if (userId != null) msg.setParam("userId", userId);
+        if (userId != null) {
+            msg.setParam("userId", userId);
+            // 身份双通道：工作流断点等命令只信任 systemArgs 里的 userId（归属 fail-closed
+            // 校验）。只写 args 会导致 list 空结果 / resume forbidden。登录态同时覆盖两处，
+            // 客户端 params 里伪造的 userId 在 args 处已被覆盖，systemArgs 无客户端入口。
+            msg.setSystemParam("userId", userId);
+        }
         TLMsg result;
         try {
             result = putMsg(serviceModule, msg);

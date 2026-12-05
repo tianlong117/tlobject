@@ -32,6 +32,7 @@ public class WorkflowCheckpointerSelfTest implements TLParamString, TLAiAgentPar
         finishAndAbortUpdateStatus();
         traceStripsPayloadUnlessFull();
         listRunsPassesOwnerAndLimit();
+        listRunsForRoundSql();
         purgeUserDeletesBothTables();
         sweepMarksStaleRunning();
 
@@ -195,8 +196,14 @@ public class WorkflowCheckpointerSelfTest implements TLParamString, TLAiAgentPar
         };
         List<Map<String, Object>> brief = f.cp.trace("th-8", 0, 10, false);
         check("trace 摘要不含 payload", brief.size() == 1 && !brief.get(0).containsKey("payload"));
+        TLMsg briefQ = f.checkpoints.lastOf(DB_QUERY);
+        check("trace 摘要 SQL 不取 payload（避免轮询搬大字段）",
+                briefQ != null && !String.valueOf(briefQ.getStringParam(DB_P_SQL, "")).contains("payload"));
         List<Map<String, Object>> full = f.cp.trace("th-8", 0, 10, true);
         check("trace full 含 payload", full.size() == 1 && full.get(0).containsKey("payload"));
+        TLMsg fullQ = f.checkpoints.lastOf(DB_QUERY);
+        check("trace full SQL 取 payload",
+                fullQ != null && String.valueOf(fullQ.getStringParam(DB_P_SQL, "")).contains("payload"));
     }
 
     private static void listRunsPassesOwnerAndLimit() {
@@ -207,6 +214,25 @@ public class WorkflowCheckpointerSelfTest implements TLParamString, TLAiAgentPar
         check("listRuns 按 owner 过滤", q != null && params != null
                 && "u1".equals(params.get("owner")));
         check("limit 夹紧并传入", params.get("lim") instanceof Number);
+        check("listRuns 返回会话列（供 WebUI 恢复时切会话）", q != null
+                && String.valueOf(q.getStringParam(DB_P_SQL, "")).contains("session_id")
+                && String.valueOf(q.getStringParam(DB_P_SQL, "")).contains("root_session_id"));
+    }
+
+    private static void listRunsForRoundSql() {
+        Fixture f = new Fixture();
+        f.cp.listRunsForRound("u1", "round-9", 20);
+        TLMsg q = f.runs.lastOf(DB_QUERY);
+        String sql = q == null ? "" : String.valueOf(q.getStringParam(DB_P_SQL, ""));
+        check("listRunsForRound SQL：owner+round 过滤", sql.contains("owner_user_id=?")
+                && sql.contains("round_id=?"));
+        check("listRunsForRound SQL：含 round_id/input_json 且按 created_at 升序",
+                sql.contains("round_id") && sql.contains("input_json")
+                        && sql.contains("order by created_at asc"));
+        Map<String, Object> params = paramsOf(q);
+        check("listRunsForRound 参数按占位符顺序", params != null
+                && "u1".equals(params.get("owner")) && "round-9".equals(params.get("round"))
+                && ((Number) params.getOrDefault("lim", 0)).intValue() == 20);
     }
 
     // ======================== 6. purge / sweep ========================

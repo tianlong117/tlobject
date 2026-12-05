@@ -36,7 +36,8 @@ function viewOf(sid) {
       kicked: false,         // 被其他设备接管 → 本会话禁输入（切回来也不解锁；点「接管」夺回后清除）
       canSend: true,         // 当前登录是否有发送权（continue 返回；false=只读，接管后置 true）
       todo: null,            // 最近一次任务清单事件（todo 技能推送；null=无清单 → 清单条隐藏）
-      todoExpanded: false    // 清单条展开态（按会话记忆，切回来保持）
+      todoExpanded: false,   // 清单条展开态（按会话记忆，切回来保持）
+      workflowResuming: false // 工作流断点恢复中：放行进度渲染、禁用发送（与 busy 分离，不显示停止）
     };
   }
   return state.sessions[sid];
@@ -362,6 +363,8 @@ async function apiJson(path, body) {
 // ======================== 登录 ========================
 function showLogin() {
   showView('login');
+  closeWorkflowRuns();                                 // 登出/401：关工作流浮层并清轮询定时器
+  wfResumingThreadId = null;
   if (state.events) { state.events.close(); state.events = null; }
   state.drawer = null;                                 // 登出收起任务详情抽屉（否则残留并挡住登录页）
   $('#taskDrawer').classList.add('hidden');
@@ -1048,7 +1051,8 @@ function applyWorkflowProgress(evt) {
       : (known(evt.rootSessionId) ? evt.rootSessionId : '');
   if (!sid) return;
   const v = viewOf(sid);
-  if (!v.box || !v.busy) return;
+  // 工作流断点恢复时 busy 为 false（不是聊天轮）：用 workflowResuming 放行节点进度渲染
+  if (!v.box || (!v.busy && !v.workflowResuming)) return;
 
   const runId = evt.runId || evt.workflowName || 'workflow';
   v.workflowPanels = v.workflowPanels || {};
@@ -1370,6 +1374,7 @@ async function sendMessage() {
   if (!msg) return;
   if (view.kicked) { toast('该会话正被其他设备使用，请开新会话，或点该会话的「接管」夺回', 'err'); return; }
   if (view.canSend === false) { toast('该会话为只读（其他登录正在使用），点该会话「接管」后可发送', 'err'); return; }
+  if (view.workflowResuming) { toast('工作流恢复中，此会话暂不能发送', 'err'); return; }
   if (view.busy) return steerMessage(msg);   // 轮内插话：不新开一轮，等安全点注入
   // 后台执行开关：本条消息不阻塞对话，挂到后台任务（结果稍后以事件/卡片回本会话）。
   // 在这个位置处理：输入已校验、kicked 守卫已过，尚未渲染用户气泡（后台任务不走对话流）。
@@ -1620,6 +1625,11 @@ function setBusy(b, sid) {
 }
 /** 发送按钮可用性：被接管或只读观看（canSend=false）时禁用；文案与忙碌态由 setBusy 管。 */
 function applySendState(v) {
+  if (v.workflowResuming) {   // 工作流断点恢复中：本会话暂不能发送（不影响其他会话）
+    $('#sendBtn').disabled = true;
+    $('#sendBtn').title = '工作流恢复中…';
+    return;
+  }
   const canSend = !v.kicked && v.canSend !== false;
   $('#sendBtn').disabled = !canSend;
   $('#sendBtn').title = canSend ? '' : '只读（接管后可插话）';
@@ -2178,6 +2188,16 @@ function bindEvents() {
   // 顶栏功能图标：定时任务 / 后台任务 / 消息箱（应用级功能 → 浮层；右侧面板留调试/测试）
   $('#tasksBtn').onclick = openTasks;
   $('#bgTasksBtn').onclick = openBgTasks;
+  // 顶栏工作流断点浮层（列表/快照/恢复/放弃）
+  $('#wfBtn').onclick = openWorkflowRuns;
+  $('#wfRefreshBtn').onclick = loadWorkflowRuns;
+  $('#wfCloseBtn').onclick = closeWorkflowRuns;
+  $('#wfModuleInput').value = localStorage.getItem('tlweb_wf_module') || '';
+  $('#wfModuleInput').addEventListener('change', () => {
+    localStorage.setItem('tlweb_wf_module', $('#wfModuleInput').value.trim());
+    loadWorkflowRuns();
+  });
+  $('#wfStatusSel').addEventListener('change', loadWorkflowRuns);
   $('#inboxBtn').onclick = openInbox;
   // 消息箱单条删除（列表动态渲染 → 容器级委托）
   $('#inboxBox').addEventListener('click', e => {
@@ -2194,6 +2214,7 @@ function bindEvents() {
   // 任务/后台任务/消息箱浮层：点遮罩关闭
   $('#tasksModal').addEventListener('click', e => { if (e.target === $('#tasksModal')) closeTasks(); });
   $('#bgTasksModal').addEventListener('click', e => { if (e.target === $('#bgTasksModal')) closeBgTasks(); });
+  $('#wfModal').addEventListener('click', e => { if (e.target === $('#wfModal')) closeWorkflowRuns(); });
   $('#inboxModal').addEventListener('click', e => { if (e.target === $('#inboxModal')) closeInbox(); });
   $('#permModal').addEventListener('click', e => { if (e.target === $('#permModal')) closePermissions(); });
   // 资料弹框：点遮罩关闭（同时重置未提交的头像/密码输入）
@@ -2205,6 +2226,7 @@ function bindEvents() {
     if (e.key !== 'Escape') return;
     if (!$('#bgTasksModal').classList.contains('hidden')) { closeBgTasks(); return; }
     if (!$('#tasksModal').classList.contains('hidden')) { closeTasks(); return; }
+    if (!$('#wfModal').classList.contains('hidden')) { closeWorkflowRuns(); return; }
     if (!$('#inboxModal').classList.contains('hidden')) { closeInbox(); return; }
     if (!$('#permModal').classList.contains('hidden')) { closePermissions(); return; }
     if (!$('#profileModal').classList.contains('hidden')) { closeProfile(); return; }
@@ -2604,6 +2626,278 @@ async function bgTaskDelete(tid) {
   });
   toast('已删除任务', 'ok');
   loadBgTasks(); refreshSessionList();
+}
+
+// ======================== 工作流断点管理（顶栏 🧩） ========================
+// 后端复用 agentService 的 workflow action（list/modules/trace/resume/abort），
+// 经 /api/command 转发（CSRF 由 command action 覆盖）。
+let wfRunsTimer = null;
+let wfListSeq = 0;
+let wfRowsCache = [];
+let wfResumingThreadId = null;   // 同一时间只允许一个恢复（防双击/多行并发）
+let wfFamilyByName = {};         // 实例名(workflow_name) → 家族名（注册表 key），列表行操作优先用它
+
+const WF_STATUS_TEXT = {
+  RUNNING: '执行中', INTERRUPTED: '已中断', PARTIAL: '部分完成', TIMEOUT: '超时',
+  FAILED: '失败', COMPLETED: '已完成', ABORTED: '已放弃', EXPIRED: '已过期'
+};
+// 可恢复状态：RUNNING=本进程正在执行（后端拒绝）；COMPLETED/ABORTED/EXPIRED 终态
+const WF_RESUMABLE = new Set(['INTERRUPTED', 'PARTIAL', 'TIMEOUT', 'FAILED']);
+
+function wfModule() {
+  const el = $('#wfModuleInput');
+  return el ? el.value.trim() : '';
+}
+
+/** 列表行操作的模块参数：手填优先；否则用 modules 列表把实例名映射成家族名
+ *  （run.workflow_name 存的是实例名 poemWorkflow，注册表 key 是 aiagent_master:poemWorkflow）。 */
+function moduleForRow(row) {
+  const typed = wfModule();
+  if (typed) return typed;
+  const name = String((row && row.workflow_name) || '');
+  return wfFamilyByName[name] || name;
+}
+
+function openWorkflowRuns() {
+  $('#wfModal').classList.remove('hidden');
+  loadWorkflowModules();
+  loadWorkflowRuns();
+  if (wfRunsTimer) clearInterval(wfRunsTimer);
+  // 打开期间 5s 轮询（恢复中暂停，避免与长请求交错）
+  wfRunsTimer = setInterval(() => {
+    if (!wfResumingThreadId && !$('#wfModal').classList.contains('hidden')) loadWorkflowRuns();
+  }, 5000);
+}
+
+function closeWorkflowRuns() {
+  $('#wfModal').classList.add('hidden');
+  if (wfRunsTimer) { clearInterval(wfRunsTimer); wfRunsTimer = null; }
+}
+
+async function loadWorkflowModules() {
+  try {
+    const r = await apiCommand('workflow', { sub: 'modules' });
+    if (!r || !r.success || !Array.isArray(r.data)) return;
+    const dl = $('#wfModuleList');
+    dl.innerHTML = '';
+    wfFamilyByName = {};
+    for (const it of r.data) {
+      if (!it || !it.familyName) continue;
+      if (it.name) wfFamilyByName[it.name] = it.familyName;
+      const opt = document.createElement('option');
+      opt.value = it.familyName;
+      opt.label = it.name || it.familyName;
+      dl.appendChild(opt);
+    }
+  } catch (e) { /* 下拉只是便利功能，失败不阻断列表 */ }
+}
+
+async function loadWorkflowRuns() {
+  const seq = ++wfListSeq;
+  const box = $('#wfBox');
+  const keepScroll = box.scrollTop;
+  try {
+    const params = { sub: 'list' };
+    const mod = wfModule();
+    if (mod) params.module = mod;
+    const status = $('#wfStatusSel') ? $('#wfStatusSel').value : '';
+    if (status) params.status = status;
+    const r = await apiCommand('workflow', params);
+    if (seq !== wfListSeq) return;   // 弃旧响应（手动刷新与轮询可能乱序）
+    if (!r || !r.success) {
+      box.innerHTML = '';
+      const div = document.createElement('div');
+      div.className = 'muted';
+      div.textContent = (r && (r.error || r.message)) || '加载工作流运行记录失败';
+      box.appendChild(div);
+      return;
+    }
+    wfRowsCache = Array.isArray(r.data) ? r.data : [];
+    renderWorkflowRuns(wfRowsCache);
+    box.scrollTop = keepScroll;
+  } catch (e) {
+    if (seq === wfListSeq) toast('[错误] ' + e.message, 'err');
+  }
+}
+
+function renderWorkflowRuns(rows) {
+  const box = $('#wfBox');
+  box.innerHTML = '';
+  if (!rows.length) {
+    const div = document.createElement('div');
+    div.className = 'muted';
+    div.textContent = '（无运行记录；检查该工作流是否 checkpointEnabled=true，或先发一条消息完成工具注册）';
+    box.appendChild(div);
+    return;
+  }
+  const table = document.createElement('table');
+  table.className = 'tbl';
+  const head = document.createElement('tr');
+  ['thread_id', '工作流', '状态', '快照数', '更新时间', '操作'].forEach(h => {
+    const th = document.createElement('th');
+    th.textContent = h;
+    head.appendChild(th);
+  });
+  table.appendChild(head);
+  for (const row of rows) {
+    const tr = document.createElement('tr');
+    const tid = String(row.thread_id || '');
+    const st = String(row.status || '');
+    const mod = String(row.workflow_name || '');
+    const tdTid = document.createElement('td');
+    tdTid.textContent = tid.length > 18 ? tid.slice(0, 18) + '…' : tid;
+    tdTid.title = tid;
+    tr.appendChild(tdTid);
+    const tdWf = document.createElement('td');
+    tdWf.textContent = mod;
+    tr.appendChild(tdWf);
+    const tdSt = document.createElement('td');
+    const span = document.createElement('span');
+    span.className = 'wf-status wf-' + st.toLowerCase();
+    span.textContent = (WF_STATUS_TEXT[st] || st) + (Number(row.degraded) ? '（降级）' : '');
+    tdSt.appendChild(span);
+    tr.appendChild(tdSt);
+    const tdSeq = document.createElement('td');
+    tdSeq.textContent = row.last_seq != null ? String(row.last_seq) : '-';
+    tr.appendChild(tdSeq);
+    const tdTime = document.createElement('td');
+    tdTime.textContent = row.updated_at ? fmtTs(row.updated_at) : '-';
+    tr.appendChild(tdTime);
+    const tdOps = document.createElement('td');
+    const bTrace = document.createElement('button');
+    bTrace.className = 'ghost';
+    bTrace.textContent = '快照';
+    bTrace.onclick = () => doWfTrace(tid, moduleForRow(row));
+    tdOps.appendChild(bTrace);
+    if (WF_RESUMABLE.has(st)) {
+      const bResume = document.createElement('button');
+      bResume.className = 'primary';
+      bResume.textContent = wfResumingThreadId === tid ? '恢复中…' : '恢复';
+      bResume.disabled = !!wfResumingThreadId;
+      bResume.onclick = () => doWfResume(row);
+      tdOps.appendChild(bResume);
+      const bAbort = document.createElement('button');
+      bAbort.className = 'del';
+      bAbort.textContent = '放弃';
+      bAbort.disabled = !!wfResumingThreadId;
+      bAbort.onclick = () => doWfAbort(row);
+      tdOps.appendChild(bAbort);
+    }
+    tr.appendChild(tdOps);
+    table.appendChild(tr);
+  }
+  box.appendChild(table);
+}
+
+async function doWfTrace(threadId, moduleName) {
+  try {
+    const params = { sub: 'trace', threadId: threadId, full: true };
+    const mod = moduleName || wfModule();
+    if (mod) params.module = mod;
+    const r = await apiCommand('workflow', params);
+    if (!r || !r.success) {
+      toast((r && (r.error || r.message)) || '读取快照失败', 'err');
+      return;
+    }
+    const entries = Array.isArray(r.data) ? r.data : [];
+    let text = entries.length ? 'seq\treason\tnode\t时间\n' : '（无快照）';
+    let budget = 200 * 1024;   // payload 总量上限：超长工作流也不至于卡死弹框
+    for (const e of entries) {
+      text += (e.seq != null ? e.seq : '-') + '\t' + (e.reason || '-') + '\t'
+            + (e.node_id || '-') + '\t' + (e.created_at ? fmtTs(e.created_at) : '-') + '\n';
+      if (e.payload != null) {
+        let p = String(e.payload);
+        if (p.length > 4096) p = p.slice(0, 4096) + '…（已截断）';
+        if (budget - p.length <= 0) { text += '[payload 总量超限，后续省略]\n'; break; }
+        budget -= p.length;
+        text += '  payload: ' + p + '\n';
+      }
+    }
+    showViewModal('工作流快照 ' + threadId, text);   // textContent 渲染，payload 中的 HTML 不会执行
+  } catch (e) {
+    toast('[错误] ' + e.message, 'err');
+  }
+}
+
+async function doWfResume(row) {
+  const threadId = String(row.thread_id || '');
+  const mod = moduleForRow(row);
+  if (!threadId || wfResumingThreadId) { toast('已有恢复在进行中', 'err'); return; }
+  const ok = await confirmDialog('恢复工作流',
+    '从最近快照恢复 ' + threadId + '？\n已完成节点不会重跑；中断瞬间在跑的节点会重跑，其副作用可能重复。\n恢复期间该会话暂不能发送消息。', '恢复到该会话');
+  if (!ok) return;
+  // 目标会话优先 root_session_id（嵌套/合成会话 wf_节点:父 不可直接路由）
+  const targetSid = String(row.root_session_id || row.session_id || '');
+  const knownView = targetSid ? state.sessions[targetSid] : null;
+  if (knownView) {
+    closeWorkflowRuns();   // 模态框会挡住聊天窗，恢复前必须关掉才能看到节点进度
+    switchSessionView(targetSid);
+    viewOf(targetSid).workflowResuming = true;
+    applySendState(viewOf(targetSid));
+  } else {
+    // 视图未加载时绝不走 continue（会触发会话断点续跑、重调工作流）：只等结果摘要
+    toast('该运行所属会话未在本页打开，恢复过程不显示实时进度', 'err');
+  }
+  wfResumingThreadId = threadId;
+  renderWorkflowRuns(wfRowsCache);
+  const params = { sub: 'resume', threadId: threadId };
+  if (mod) params.module = mod;
+  let interrupted = false;
+  try {
+    const r = await apiCommand('workflow', params);
+    if (!r || !r.success) {
+      toast((r && (r.error || r.message)) || '恢复请求失败', 'err');
+    } else {
+      const data = r.data || {};
+      const okResult = !!data.result;   // 顶层 success 只代表命令执行；以 data.result 判工作流成败
+      const text = '状态: ' + (okResult ? '完成' : '部分完成/失败') + '\n'
+        + '消息: ' + (data.message || '') + '\n'
+        + (data.uncertainNodes && data.uncertainNodes.length
+            ? 'UNCERTAIN（已重跑，副作用可能重复）: ' + data.uncertainNodes.join(', ') + '\n' : '')
+        + (data.response ? '\n' + data.response : '');
+      showViewModal('工作流恢复结果', text);
+      toast(okResult ? '工作流已恢复完成' : '工作流恢复结束（部分完成/失败）', okResult ? 'ok' : 'err');
+    }
+  } catch (e) {
+    interrupted = true;
+    toast('请求中断，恢复可能仍在后台执行，请刷新列表确认', 'err');
+  } finally {
+    wfResumingThreadId = null;
+    const v = targetSid ? state.sessions[targetSid] : null;
+    if (v && !interrupted) { v.workflowResuming = false; applySendState(v); }
+    if (interrupted) setTimeout(() => settleWorkflowResumeFlag(threadId, targetSid, mod), 800);
+    loadWorkflowRuns();
+  }
+}
+
+/** 恢复请求中断后的收口：以列表状态为准（仍 RUNNING 保持 workflowResuming，其余清除）。 */
+async function settleWorkflowResumeFlag(threadId, sid, moduleName) {
+  try {
+    const params = { sub: 'list' };
+    if (moduleName) params.module = moduleName;
+    const r = await apiCommand('workflow', params);
+    if (!r || !r.success || !Array.isArray(r.data)) return;   // 查询失败保留 flag，等用户刷新
+    const row = r.data.find(x => String(x.thread_id) === threadId);
+    const st = row ? String(row.status || '') : '';
+    const v = sid ? state.sessions[sid] : null;
+    if (v && st !== 'RUNNING') { v.workflowResuming = false; applySendState(v); }
+  } catch (e) { /* 保留，等下次列表刷新 */ }
+}
+
+async function doWfAbort(row) {
+  const threadId = String(row.thread_id || '');
+  const ok = await confirmDialog('放弃运行',
+    '把 ' + threadId + ' 标记为放弃？\n只标记状态、不终止正在执行的任务；之后不能再恢复。', '放 弃');
+  if (!ok) return;
+  try {
+    const params = { sub: 'abort', threadId: threadId };
+    const mod = moduleForRow(row);
+    if (mod) params.module = mod;
+    const r = await apiCommand('workflow', params);
+    toast((r && (r.success ? r.message : (r.error || r.message))) || '放弃失败',
+          r && r.success ? 'ok' : 'err');
+    loadWorkflowRuns();
+  } catch (e) { toast('[错误] ' + e.message, 'err'); }
 }
 
 // ======================== 侧栏：会话列表 ========================
@@ -3290,11 +3584,21 @@ async function promptCheckpoint() {
     // 只预览消息开头：断点若落在"后台任务回执"这类长消息上，全文会把弹框撑满整屏（2026-10-06 卡死事故）
     const um = String(d.userMessage || '');
     const umPreview = um.length > 160 ? um.slice(0, 160) + '…（完整内容见会话）' : um;
+    // 工作流联动：本轮若有"作为工具调用"的未完成工作流，恢复会先续跑它（已完成节点不重跑）
+    let wfLine = '';
+    if (Array.isArray(d.workflowRuns) && d.workflowRuns.length) {
+      const names = d.workflowRuns.map(w => {
+        const st = String(w.status || '');
+        return String(w.name || 'workflow') + (st === 'RUNNING' ? '（仍在运行/恢复中）' : '（' + st + '）');
+      }).join('、');
+      wfLine = '\n工作流:   ' + names + '\n' +
+                '恢复将先续跑被中断的工作流（已完成节点不重跑），把产出补回本轮后继续对话。';
+    }
     $('#cpDesc').textContent =
       'Agent:    ' + (d.agentName || '未知') + '\n' +
       '会话ID:   ' + d.sessionId + '\n' +
       '用户消息: ' + umPreview + '\n' +
-      '中断时间: ' + timeStr + ' (第 ' + (d.iteration || '?') + ' 轮)\n\n' +
+      '中断时间: ' + timeStr + ' (第 ' + (d.iteration || '?') + ' 轮)' + wfLine + '\n\n' +
       '恢复将以断点时的用户消息继续执行（流式输出）；忽略则开始新对话' +
       (canDiscard && !isPending ? '；可点「丢弃断点」永久清除。' : '。');
     $('#checkpointModal').classList.remove('hidden');
