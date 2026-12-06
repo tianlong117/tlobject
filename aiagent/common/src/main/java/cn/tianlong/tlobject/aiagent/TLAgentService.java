@@ -910,8 +910,14 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             boolean reloadable = Boolean.TRUE.equals(m.get("reloadable"));
             String name = String.valueOf(m.get("name"));
             String family = m.get("familyName") == null ? "" : String.valueOf(m.get("familyName"));
+            String human = oneLine(viewStr(m.get(MODULE_P_DISPLAYNAME)));
+            String summary = oneLine(viewStr(m.get(MODULE_P_SUMMARY)));
             String display = family.isEmpty() || family.equals(name) ? name : name + "（" + family + "）";
-            sb.append("\n  ").append(reloadable ? "✓ " : "✗ ").append(display);
+            // 人读名称与程序名不同时才前置，避免重复；程序名/家族名保留用于定位
+            String label = human.isEmpty() || human.equals(name) || human.equals(family)
+                    ? display : human + "（" + display + "）";
+            sb.append("\n  ").append(reloadable ? "✓ " : "✗ ").append(label);
+            if (!summary.isEmpty()) sb.append("  — ").append(summary);
             if (reloadable) {
                 sb.append("  可重载  ")
                         .append(m.get("configFile") == null ? "" : m.get("configFile"));
@@ -956,6 +962,64 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         return existing instanceof TLBaseModule ? (TLBaseModule) existing : null;
     }
 
+    // ======================== 人读元数据（displayName / summary） ========================
+
+    /** 列表「说明」最大展示长度（Unicode 码点）；超出截断并加省略号 */
+    private static final int SUMMARY_MAX_CODEPOINTS = 100;
+
+    /**
+     * 列表摘要：显式 summary 优先；否则回退 Agent/Skill 的 LLM 描述首个有效行。
+     * 仅供人读展示，绝不回写 description/skillDescription，也不进入 LLM 提示词。
+     */
+    static String listSummary(TLBaseModule module) {
+        if (module == null) return "";
+        String explicit = module.getSummary();
+        if (!explicit.isEmpty()) return oneLine(explicit);
+        return firstLineSummary(llmDescriptionOf(module));
+    }
+
+    /** 各 Agent 类型/技能现有的 LLM 描述来源（仅用于人读回退展示）。 */
+    private static String llmDescriptionOf(TLBaseModule module) {
+        if (module instanceof TLAiAgent) return ((TLAiAgent) module).getAgentDescription();
+        if (module instanceof TLAgentGroup) return ((TLAgentGroup) module).getAgentDescription();
+        if (module instanceof TLAgentWorkflow) return ((TLAgentWorkflow) module).getAgentDescription();
+        if (module instanceof TLMcpAgent) return ((TLMcpAgent) module).getAgentDescription();
+        if (module instanceof TLBaseSkill) return ((TLBaseSkill) module).getSkillDescription();
+        return null;
+    }
+
+    /** 取首个有效行：去 markdown 前缀/强调符，压成单行，超长按码点截断。 */
+    private static String firstLineSummary(String text) {
+        if (text == null) return "";
+        for (String raw : text.split("\\R")) {
+            String line = raw.trim();
+            if (line.isEmpty()) continue;
+            line = line.replaceFirst("^(?:#{1,6}\\s*|>\\s*|[-*+]\\s+|\\d+[.)]\\s+)+", "")
+                    .replace("**", "").replace("__", "").replace("`", "");
+            line = oneLine(line);
+            if (line.isEmpty()) continue;
+            int codePoints = line.codePointCount(0, line.length());
+            if (codePoints > SUMMARY_MAX_CODEPOINTS) {
+                int end = line.offsetByCodePoints(0, SUMMARY_MAX_CODEPOINTS);
+                line = line.substring(0, end).trim() + "…";
+            }
+            return line;
+        }
+        return "";
+    }
+
+    private static String oneLine(String s) {
+        return s == null ? "" : s.trim().replaceAll("\\s+", " ");
+    }
+
+    /** 追加人读名称/说明（仅非空时输出，空元数据输出保持原样）。 */
+    private void appendHumanMeta(StringBuilder sb, Map<String, Object> data) {
+        String displayName = oneLine(viewStr(data.get(MODULE_P_DISPLAYNAME)));
+        String summary = oneLine(viewStr(data.get(MODULE_P_SUMMARY)));
+        if (!displayName.isEmpty()) sb.append("\n名称: ").append(displayName);
+        if (!summary.isEmpty()) sb.append("\n说明: ").append(summary);
+    }
+
     // ======================== 查询 ========================
 
     /** 列出 Agent */
@@ -976,6 +1040,11 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             if (inst instanceof IAgentCapable) {
                 Map<String, Object> enriched = new LinkedHashMap<>(m);
                 enriched.put("className", inst.getClass().getName());
+                if (inst instanceof TLBaseModule) {
+                    TLBaseModule module = (TLBaseModule) inst;
+                    enriched.put(MODULE_P_DISPLAYNAME, module.getDisplayName());
+                    enriched.put(MODULE_P_SUMMARY, listSummary(module));
+                }
                 filtered.add(enriched);
             }
         }
@@ -1361,6 +1430,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             if (inst instanceof TLBaseSkill) {
                 Map<String, Object> enriched = new LinkedHashMap<>(m);
                 enriched.put("className", inst.getClass().getName());
+                TLBaseSkill skill = (TLBaseSkill) inst;
+                enriched.put(MODULE_P_DISPLAYNAME, skill.getDisplayName());
+                enriched.put(MODULE_P_SUMMARY, listSummary(skill));
                 filtered.add(enriched);
             }
         }
@@ -2589,8 +2661,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     /** 控制台 /config 文案：元信息 + 最近重载 + 原文。 */
     private String formatConfigView(Map<String, Object> data) {
         StringBuilder sb = new StringBuilder();
-        sb.append("模块: ").append(viewStr(data.get("module")))
-                .append("\n配置文件: ").append(viewStr(data.get("configFile")))
+        sb.append("模块: ").append(viewStr(data.get("module")));
+        appendHumanMeta(sb, data);
+        sb.append("\n配置文件: ").append(viewStr(data.get("configFile")))
                 .append("\n修改时间: ").append(viewFmtTime(data.get("modifiedAt")))
                 .append("\n大小: ").append(viewStr(data.get("size")))
                 .append(" 字节    SHA-256: ").append(viewStr(data.get("sha256")));
@@ -2610,6 +2683,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     private String formatParamsView(Map<String, Object> data) {
         StringBuilder sb = new StringBuilder();
         sb.append("模块: ").append(viewStr(data.get("module")));
+        appendHumanMeta(sb, data);
         appendLastReload(sb, data.get("lastReload"));
         Map<String, Object> params = data.get("params") instanceof Map
                 ? (Map<String, Object>) data.get("params") : new LinkedHashMap<>();

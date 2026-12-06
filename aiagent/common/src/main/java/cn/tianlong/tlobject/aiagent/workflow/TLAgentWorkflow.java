@@ -565,6 +565,13 @@ public class TLAgentWorkflow extends TLBaseModule
     @Override
     protected TLBaseModule init() { return this; }
 
+    /** 本工作流描述；AGENT_GETDESCRIPTION 与列表展示共用同一来源。 */
+    public String getAgentDescription() {
+        return description != null ? description
+                : "Workflow: " + name + " (" + configuredNodes.size() + " nodes, "
+                + configuredEdges.size() + " edges)";
+    }
+
 
     @Override
     protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
@@ -577,11 +584,7 @@ public class TLAgentWorkflow extends TLBaseModule
                 return doWorkflowAsTool(msg);
             case AGENT_GETDESCRIPTION:
                 return createMsg().setParam(RESULT, true)
-                        .setParam(AI_P_AGENTDESCRIPTION,
-                                description != null ? description
-                                        : "Workflow: " + name + " ("
-                                        + configuredNodes.size() + " nodes, "
-                                        + configuredEdges.size() + " edges)");
+                        .setParam(AI_P_AGENTDESCRIPTION, getAgentDescription());
             case AGENT_STOPCHAT:
                 putLog("Workflow [" + name + "] stop requested", LogLevel.INFO);
                 return createMsg().setParam(RESULT, true);

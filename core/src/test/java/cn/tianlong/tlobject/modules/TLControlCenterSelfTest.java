@@ -133,6 +133,10 @@ public class TLControlCenterSelfTest {
         check("未运行不可重载", Boolean.FALSE.equals(mGhost.get("reloadable"))
                 && Boolean.FALSE.equals(mGhost.get("running"))
                 && String.valueOf(mGhost.get("reason")).contains("未运行"));
+        check("reloadableList displayName 回退 name", "allowed".equals(mAllowed.get("displayName")));
+        check("reloadableList 未配置 summary 为空", "".equals(mAllowed.get("summary")));
+        check("reloadableList 未运行条目 displayName 回退白名单名",
+                "ghost".equals(mGhost.get("displayName")));
 
         cc.reloadableModules = "family";
         TLMsg rlFamily = cc.checkMsgAction(null, new TLMsg().setAction("reloadableList"));
@@ -191,7 +195,8 @@ public class TLControlCenterSelfTest {
         String cfgText = "<moduleConfig><params><a value=\"1\"/></params></moduleConfig>";
         Files.write(cfgFile.toPath(), cfgText.getBytes(StandardCharsets.UTF_8));
         FakeModule viewMod = new FakeModule("viewMod", cfgFile.getAbsolutePath(), new TLMsg());
-        viewMod.setTestParams(Map.of("alpha", "1", "beta", "2"));
+        viewMod.setTestParams(Map.of("alpha", "1", "beta", "2",
+                "displayName", "配置查看模块", "summary", "用于查看自测"));
         cc.checkMsgAction(null, new TLMsg().setAction("register")
                 .setParam("key", "viewMod").setParam("instance", viewMod));
 
@@ -213,6 +218,10 @@ public class TLControlCenterSelfTest {
                 && Long.parseLong(String.valueOf(cvData.get("size")))
                 == cfgText.getBytes(StandardCharsets.UTF_8).length);
         check("无重载记录时不带 lastReload", cvData != null && !cvData.containsKey("lastReload"));
+        check("configView 带人读名称", cvData != null
+                && "配置查看模块".equals(cvData.get("displayName")));
+        check("configView 带人读说明", cvData != null
+                && "用于查看自测".equals(cvData.get("summary")));
 
         TLMsg pv = cc.checkMsgAction(null, new TLMsg().setAction("paramsView")
                 .setParam("name", "viewMod").setParam("userId", "u7"));
@@ -221,6 +230,10 @@ public class TLControlCenterSelfTest {
         Map<?, ?> viewParams = pvData == null ? null : (Map<?, ?>) pvData.get("params");
         check("运行参数内容完整", viewParams != null && "1".equals(viewParams.get("alpha"))
                 && "2".equals(viewParams.get("beta")));
+        check("paramsView 带人读名称", pvData != null
+                && "配置查看模块".equals(pvData.get("displayName")));
+        check("paramsView 带人读说明", pvData != null
+                && "用于查看自测".equals(pvData.get("summary")));
 
         cc.viewableModules = "other";
         TLMsg cvDenied = cc.checkMsgAction(null, new TLMsg().setAction("configView")
@@ -293,16 +306,20 @@ public class TLControlCenterSelfTest {
         cc.viewableModules = "viewMod";
         TLMsg rl2 = cc.checkMsgAction(null, new TLMsg().setAction("reloadableList"));
         List<?> rl2Rows = (List<?>) rl2.getParam("data");
-        boolean viewableFlag = false, notViewableFlag = false;
+        boolean viewableFlag = false, notViewableFlag = false, metaFlag = false;
         for (Object o : rl2Rows) {
             Map<?, ?> m = (Map<?, ?>) o;
             if ("viewMod".equals(m.get("name")) && Boolean.TRUE.equals(m.get("viewable")))
                 viewableFlag = true;
             if ("allowed".equals(m.get("name")) && Boolean.FALSE.equals(m.get("viewable")))
                 notViewableFlag = true;
+            if ("viewMod".equals(m.get("name")) && "配置查看模块".equals(m.get("displayName"))
+                    && "用于查看自测".equals(m.get("summary")))
+                metaFlag = true;
         }
         check("reloadableList 带 viewable=true", viewableFlag);
         check("reloadableList 带 viewable=false", notViewableFlag);
+        check("reloadableList 带人读名称/说明", metaFlag);
         cc.reloadableModules = "allowed;cc:allowed;bad";
 
         // 查看操作写审计（成功 + 拒绝）
@@ -441,6 +458,7 @@ public class TLControlCenterSelfTest {
 
         void setTestParams(Map<String, String> p) {
             this.params = new HashMap<>(p);
+            setHumanMetaParams();
         }
 
         @Override protected TLMsg reloadConfig(Object fromWho, TLMsg msg) { return reloadResponse; }

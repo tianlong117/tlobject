@@ -287,6 +287,8 @@ public class TLControlCenter extends TLBaseModule {
                 m.put("name", name);
                 m.put("familyName", target == null || target.getFamilyName() == null
                         ? "" : target.getFamilyName());
+                m.put(MODULE_P_DISPLAYNAME, target == null ? name : target.getDisplayName());
+                m.put(MODULE_P_SUMMARY, target == null ? "" : target.getSummary());
                 m.put("running", target != null);
                 m.put("configFile", configFile);
                 m.put("reloadable", reloadable);
@@ -354,6 +356,8 @@ public class TLControlCenter extends TLBaseModule {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("module", name);
         data.put("familyName", target.getFamilyName() == null ? "" : target.getFamilyName());
+        data.put(MODULE_P_DISPLAYNAME, target.getDisplayName());
+        data.put(MODULE_P_SUMMARY, target.getSummary());
         String summary;
         if (config) {
             Object file = result.getParam("configFile");

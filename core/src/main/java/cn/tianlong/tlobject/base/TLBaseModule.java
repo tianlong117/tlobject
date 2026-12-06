@@ -52,6 +52,10 @@ public abstract class TLBaseModule extends TLBaseObject {
     protected ConcurrentHashMap<String, ArrayList<TLMsg>> afterMsgTable;          //方法运行后执行的msg列表
     protected TLObjectFactory moduleFactory;
     protected HashMap<String, String> params;  //模块参数，在配置文件中设定
+    /** 人读名称（params.displayName；未配置为 null，getter 回退 name） */
+    protected String displayName;
+    /** 一句话人读说明（params.summary；未配置为 null，getter 返回空串） */
+    protected String summary;
     protected String configFile;
     protected TLModuleConfig mconfig;
     protected boolean destroy = true;       //工厂发出销毁命令时，返回的销毁标志
@@ -111,6 +115,24 @@ public abstract class TLBaseModule extends TLBaseObject {
         return familyName != null ? familyName : name;
     }
 
+    /**
+     * 人读名称：params.displayName；未配置/空白回退模块短名 name。
+     * 仅供展示（列表、配置头部），不用于路由/白名单/LLM 提示词。
+     * 由基类 setSystemParams() 末尾统一解析（此时工厂参数、模块 own &lt;params&gt;、
+     * msgTable 参数均已合并），热更新路径 setParam() 同步刷新。
+     */
+    public String getDisplayName() {
+        return displayName != null ? displayName : (name != null ? name : "");
+    }
+
+    /**
+     * 一句话人读功能说明：params.summary；未配置/空白返回空串。
+     * 仅供人读展示，不进入 LLM 提示词（LLM 侧仍用 description/skillDescription）。
+     */
+    public String getSummary() {
+        return summary != null ? summary : "";
+    }
+
     public String getConfigFile() {
         return configFile;
     }
@@ -153,12 +175,11 @@ public abstract class TLBaseModule extends TLBaseObject {
 
     protected void configure() {
         setConfig();
-        setSystemParams();
         initProperty();
+        setSystemParams();
         setfieldFromModule();
         reMakeProperty() ;
         setModuleParams();
-
     }
     protected Object setConfig() {
         // 只有显式指定的 configfile（或热加载时已解析出的路径）才报缺失；
@@ -179,6 +200,42 @@ public abstract class TLBaseModule extends TLBaseObject {
             configFile =parseFile ;
         return  mconfig;
     }
+
+    private void setSystemParams() {
+        if (params != null && !params.isEmpty()) {
+            if (params.get("applicationId") != null)
+                applicationId = params.get("applicationId");
+            if (params.get(IFDOMSGTRANSFERACTION) != null)
+                ifDoMsgTransfer = Boolean.parseBoolean(params.get(IFDOMSGTRANSFERACTION));
+            if (params.get("ifMonitor") != null)
+                ifMonitor = Boolean.parseBoolean(params.get("ifMonitor"));
+            if (params.get("autoConfig") != null)
+                autoConfig = Boolean.parseBoolean(params.get("autoConfig"));
+            if (params.get("exceptionHandler") != null)
+                exceptionHandler =params.get("exceptionHandler");
+            if (params.get("ifExceptionHandle") != null)
+                ifExceptionHandle =Boolean.parseBoolean(params.get("ifExceptionHandle"));
+            String ifLogStr = params.get("ifLog");
+            if (ifLogStr != null && !ifLogStr.isEmpty())
+                ifLog = Boolean.parseBoolean(ifLogStr);
+            String logWaitStr = params.get("logWait");
+            if (logWaitStr != null && !logWaitStr.isEmpty())
+                logWait = Boolean.parseBoolean(logWaitStr);
+            String loglevelstr = params.get("loglevel");
+            if (loglevelstr != null && !loglevelstr.isEmpty())
+                defaultLoglevel = LogLevel.valueOf(params.get("loglevel").toUpperCase());
+            String logTagsStr = params.get("logtags");
+            logTags =TLDataUtils.splitStrToList(logTagsStr,FENHAO) ;
+            String nologTagsStr = params.get("nologtags");
+            nologTags =TLDataUtils.splitStrToList(nologTagsStr,FENHAO) ;
+            // 家族名字，由工厂创建时通过 cparams 传入；未传入则保持构造默认值（= name）
+            if (params.get("familyName") != null) {
+                this.familyName = params.get("familyName");
+            }
+        }
+        setHumanMetaParams();
+    }
+
 
     protected void initProperty() {
         if (mconfig != null)
@@ -513,39 +570,19 @@ public abstract class TLBaseModule extends TLBaseObject {
     protected abstract TLBaseModule init();
     protected void setModuleParams() {
     }
-    private void setSystemParams() {
-        if (params != null && !params.isEmpty()) {
-            if (params.get("applicationId") != null)
-                applicationId = params.get("applicationId");
-            if (params.get(IFDOMSGTRANSFERACTION) != null)
-                ifDoMsgTransfer = Boolean.parseBoolean(params.get(IFDOMSGTRANSFERACTION));
-            if (params.get("ifMonitor") != null)
-                ifMonitor = Boolean.parseBoolean(params.get("ifMonitor"));
-            if (params.get("autoConfig") != null)
-                autoConfig = Boolean.parseBoolean(params.get("autoConfig"));
-            if (params.get("exceptionHandler") != null)
-                exceptionHandler =params.get("exceptionHandler");
-            if (params.get("ifExceptionHandle") != null)
-                ifExceptionHandle =Boolean.parseBoolean(params.get("ifExceptionHandle"));
-            String ifLogStr = params.get("ifLog");
-            if (ifLogStr != null && !ifLogStr.isEmpty())
-                ifLog = Boolean.parseBoolean(ifLogStr);
-            String logWaitStr = params.get("logWait");
-            if (logWaitStr != null && !logWaitStr.isEmpty())
-                logWait = Boolean.parseBoolean(logWaitStr);
-            String loglevelstr = params.get("loglevel");
-            if (loglevelstr != null && !loglevelstr.isEmpty())
-                defaultLoglevel = LogLevel.valueOf(params.get("loglevel").toUpperCase());
-            String logTagsStr = params.get("logtags");
-            logTags =TLDataUtils.splitStrToList(logTagsStr,FENHAO) ;
-            String nologTagsStr = params.get("nologtags");
-            nologTags =TLDataUtils.splitStrToList(nologTagsStr,FENHAO) ;
-            // 家族名字，由工厂创建时通过 cparams 传入；未传入则保持构造默认值（= name）
-            if (params.get("familyName") != null) {
-                this.familyName = params.get("familyName");
-            }
-        }
+
+    /**
+     * 统一解析人读元数据（displayName/summary）。
+     * configure() 顺序已为 initProperty → setSystemParams，本方法由 setSystemParams()
+     * 末尾调用（start/reload/setParam 三条路径均覆盖）；此时工厂参数、模块 own
+     * &lt;params&gt;、msgTable 参数都已合并。子类覆盖 setModuleParams() 大多不调 super，
+     * 不能把解析放在那里。
+     */
+    protected void setHumanMetaParams() {
+        displayName = getParamNonEmpty(MODULE_P_DISPLAYNAME);
+        summary = getParamNonEmpty(MODULE_P_SUMMARY);
     }
+
 
     protected void runInitMsg() {
         if (initMsgTable != null)
@@ -1988,7 +2025,17 @@ public abstract class TLBaseModule extends TLBaseObject {
                 .setParam(LOG_P_LOGLEVEL, logLevel)
                 .setParam(LOG_P_LOGTAG, tag)
                 .setParam(LOG_P_LOGONTENT, content);
-        if(logWait ==false || ifWait ==false ||threadPool !=null)
+        boolean asyncLog = logWait == false || ifWait == false || threadPool != null;
+        if (asyncLog) {
+            String poolName = threadPool != null ? threadPool : DEFAULTLOGTTHREADPOOL;
+            // 日志线程池尚未注册时不能走异步：putMsg(池名) 会现场 getModule 创建它，
+            // 而池创建过程本身的日志又回到这里 —— 无限递归到 StackOverflowError
+            // （configure 顺序修正后，工厂 own <params> 的 logWait=false 首次启动生效即触发）。
+            // 降级同步写日志；factoryBoot 创建 logThreadPool 后自动恢复异步。
+            if (moduleFactory != null && !moduleFactory.containsModule(poolName))
+                asyncLog = false;
+        }
+        if (asyncLog)
         {
             msg.setAction("log");
             msg.setWaitFlag(false);

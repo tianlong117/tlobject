@@ -134,6 +134,11 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
         return this;
     }
 
+    /** 本组描述（XML description + md frontmatter），master 与列表展示读取。 */
+    public String getAgentDescription() {
+        return agentDescription;
+    }
+
     @Override
     public void runStartMsg() {
         initMembers();

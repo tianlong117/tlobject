@@ -107,6 +107,10 @@ public interface TLParamString {
     final String MODULE_CONFIGDIR = "configdir";
     final String MODULE_CLASSFILE = "classfile";
     final String MODULE_PARAMS = "params";
+    /** 人读模块名（可选；未配置回退模块 name）。仅展示，不参与路由/LLM 提示词 */
+    final String MODULE_P_DISPLAYNAME = "displayName";
+    /** 一句话人读功能说明（可选）。仅展示，不进入 LLM 提示词 */
+    final String MODULE_P_SUMMARY = "summary";
     final String MODULE_SINGLETON = "singleton";
     final String MODULE_ISNECESSARY = "necessary";
     final String MODULE_ADDMSGTABLE = "addMsgTable";

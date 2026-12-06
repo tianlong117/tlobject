@@ -525,6 +525,15 @@ table.tbl td button:hover { background: var(--bg-hover); }
 table.tbl td button.del { color: var(--err); }
 table.tbl td button.del:hover { background: var(--danger-soft-bg); }
 table.tbl tr.cur td { background: var(--bg-current); }
+/* Agent/Skill 列表：名称/家族名两行、说明单行省略；窄面板下可横向滚动 */
+#agentsBox { overflow-x: auto; }
+#agentsBox table.tbl td:first-child { max-width: 190px; }
+#agentsBox table.tbl td:nth-child(2) {
+  max-width: 190px; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; word-break: normal;
+}
+#agentsBox .cell-sub { margin-top: 2px; font-size: 11px; color: var(--text-faint); word-break: break-all; }
+body.mobile #agentsBox table.tbl td:nth-child(2) { white-space: normal; word-break: break-all; }
 /* 后台任务明细行（每行「查看」展开）：结果/错误/快照全文，限高滚动 */
 .bg-detail td { background: var(--bg-pane); }
 .bg-detail .sess-meta { white-space: normal; }   /* 头部元信息/【部分输出】标注允许折行（sess-meta 默认单行省略） */

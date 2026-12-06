@@ -2290,6 +2290,10 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
         }
     }
 
+    private static String valueOfParam(Object v) {
+        return v == null ? "" : String.valueOf(v).trim();
+    }
+
     @SuppressWarnings("unchecked")
     private void printModuleList(Object data, String type) {
         String label = "agents".equals(type) ? "Agent" : "Skill";
@@ -2304,7 +2308,13 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
             // agent skill 格式
             for (Object obj : rawList) {
                 Map<String, Object> m = (Map<String, Object>) obj;
-                System.out.println("  - " + m.get("name") + ": " + m.getOrDefault("description", ""));
+                String name = m.get("name") == null ? "?" : String.valueOf(m.get("name"));
+                String display = valueOfParam(m.get(MODULE_P_DISPLAYNAME));
+                String summary = valueOfParam(m.get(MODULE_P_SUMMARY));
+                String lineLabel = display.isEmpty() || display.equals(name)
+                        ? name : display + "（" + name + "）";
+                System.out.println("  - " + lineLabel + ": "
+                        + (summary.isEmpty() ? m.getOrDefault("description", "") : summary));
             }
         } else {
             // registry 格式
@@ -2312,7 +2322,11 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                 Map<String, Object> m = (Map<String, Object>) obj;
                 String key = (String) m.get(REGISTRY_P_KEY);
                 String clazz = m.get(INSTANCE) != null ? m.get(INSTANCE).getClass().getSimpleName() : "?";
-                System.out.println("  " + key + "  [" + clazz + "]");
+                String display = valueOfParam(m.get(MODULE_P_DISPLAYNAME));
+                String summary = valueOfParam(m.get(MODULE_P_SUMMARY));
+                String prefix = !display.isEmpty() && !display.equals(key) ? display + "  " : "";
+                System.out.println("  " + prefix + key + "  [" + clazz + "]"
+                        + (summary.isEmpty() ? "" : "  — " + summary));
             }
         }
     }

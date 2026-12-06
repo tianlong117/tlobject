@@ -301,6 +301,14 @@ function appendReport(box, d) {
   box.appendChild(wrap);
   renderMarkdown(wrap, d.reportMarkdown);
 }
+function renderCell(v) {
+  // 支持 {text, sub} 复合单元（如「名称 + 家族名」两行），其余按纯文本转义
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    return esc(v.text == null ? '' : v.text)
+        + (v.sub ? '<div class="cell-sub">' + esc(v.sub) + '</div>' : '');
+  }
+  return v == null ? '' : esc(v);
+}
 function renderTable(container, headers, rows, curKey) {
   container.innerHTML = '';
   if (!rows || rows.length === 0) {
@@ -310,7 +318,7 @@ function renderTable(container, headers, rows, curKey) {
   let h = '<table class="tbl"><tr>' + headers.map(x => '<th>' + esc(x[1]) + '</th>').join('') + '</tr>';
   rows.forEach(r => {
     const cur = curKey && r[curKey] === state.sessionId ? ' class="cur"' : '';
-    h += '<tr' + cur + '>' + headers.map(x => '<td>' + (r[x[0]] == null ? '' : esc(r[x[0]])) + '</td>').join('') + '</tr>';
+    h += '<tr' + cur + '>' + headers.map(x => '<td>' + renderCell(r[x[0]]) + '</td>').join('') + '</tr>';
   });
   container.innerHTML = h + '</table>';
 }
@@ -3821,10 +3829,16 @@ async function loadAgents() {
     const r = await apiCommand('agents', {});
     const rows = (r.data || []).map(m => {
       const key = m.key != null ? m.key : (m.name || '?');
+      const displayName = String(m.displayName || key).trim() || key;
       const cls = m.className ? m.className.split('.').pop() : '?';
-      return { key, cls, type: 'agent' };
+      return {
+        name: { text: displayName, sub: displayName === key ? '' : key },
+        summary: String(m.summary || '').trim(),
+        cls, key, type: 'agent'
+      };
     });
-    renderTable(box, [['key', '家族名'], ['cls', '类']], rows);
+    renderTable(box, [['name', '名称 / 家族名'], ['summary', '说明'], ['cls', '类']], rows);
+    attachModuleCellTitles(box, rows);
     attachToolOps(box, rows);
   } catch (e) { box.innerHTML = '<div class="fail-msg">' + esc(e.message) + '</div>'; }
 }
@@ -3835,14 +3849,34 @@ async function loadSkills() {
     const r = await apiCommand('skills', {});
     const rows = (r.data || []).map(m => {
       const key = m.key != null ? m.key : (m.name || '?');
+      const displayName = String(m.displayName || key).trim() || key;
       const cls = m.className ? m.className.split('.').pop() : '?';
       // 目录脚本 skill 的实例类固定为 TLScriptExecutionSkill → 操作 type=skill；其余 Java 类 skill → baseSkill
       const type = cls === 'TLScriptExecutionSkill' ? 'skill' : 'baseSkill';
-      return { key, cls, type };
+      return {
+        name: { text: displayName, sub: displayName === key ? '' : key },
+        summary: String(m.summary || '').trim(),
+        cls, key, type
+      };
     });
-    renderTable(box, [['key', '家族名'], ['cls', '类']], rows);
+    renderTable(box, [['name', '名称 / 家族名'], ['summary', '说明'], ['cls', '类']], rows);
+    attachModuleCellTitles(box, rows);
     attachToolOps(box, rows);
   } catch (e) { box.innerHTML = '<div class="fail-msg">' + esc(e.message) + '</div>'; }
+}
+
+/** 名称/说明列悬浮显示全文（DOM 属性赋值，避免拼接未转义 HTML）。 */
+function attachModuleCellTitles(box, rows) {
+  const trs = [...box.querySelectorAll('table.tbl tr')];
+  trs.slice(1).forEach((tr, i) => {
+    const r = rows[i] || {};
+    const tds = tr.children;
+    if (tds[0]) {
+      const n = r.name || {};
+      tds[0].title = n.sub ? (n.text + '  ' + n.sub) : (n.text || '');
+    }
+    if (tds[1] && r.summary) tds[1].title = r.summary;
+  });
 }
 
 // ======================== 面板：配置重载 ========================
@@ -3864,19 +3898,26 @@ async function loadReloadables() {
       return;
     }
     const modules = d.modules || [];
-    const rows = modules.map(m => ({
-      name: m.familyName && m.familyName !== m.name
-        ? (m.name + '（' + m.familyName + '）') : m.name,
-      status: m.reloadable ? '✓ 可重载' : ('✗ ' + (m.reason || '不可重载')),
-      file: m.configFile || '—',
-      _op: ''
-    }));
+    const rows = modules.map(m => {
+      const prog = m.familyName && m.familyName !== m.name
+        ? (m.name + '（' + m.familyName + '）') : m.name;
+      const human = String(m.displayName || '').trim();
+      return {
+        name: human && human !== m.name && human !== m.familyName
+          ? human + '（' + prog + '）' : prog,
+        status: m.reloadable ? '✓ 可重载' : ('✗ ' + (m.reason || '不可重载')),
+        file: m.configFile || '—',
+        _op: ''
+      };
+    });
     const wrap = document.createElement('div');
     renderTable(wrap, [['name', '模块'], ['status', '状态'], ['file', '配置文件'], ['_op', '操作']], rows);
     const trs = wrap.querySelectorAll('table.tbl tr');
     modules.forEach((m, idx) => {
       const tr = trs[idx + 1];
       if (!tr) return;
+      const summary = String(m.summary || '').trim();
+      if (summary && tr.children[0]) tr.children[0].title = summary;
       const cell = tr.lastElementChild;
       cell.innerHTML = '';
       const mkBtn = (label, enabled, handler, disabledTitle) => {

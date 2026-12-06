@@ -31,7 +31,6 @@ public abstract class TLBaseLog extends TLBaseModule {
     @Override
     protected void initProperty(){
         super.initProperty();
-        ifLog=false ;
         if(params!=null )
         {
             if (params.get("ifStartLog") != null)
@@ -45,6 +44,17 @@ public abstract class TLBaseLog extends TLBaseModule {
         }
         doLogModuleToArray();
     }
+    /**
+     * 日志模块自身不产生日志（防自转发/自循环）。
+     * configure() 顺序为 initProperty → setSystemParams，commonParams 的 ifLog=true 会在
+     * setSystemParams 生效；这里在全部参数解析完成后最后兜底（start/reload/setParam 均经过）。
+     */
+    @Override
+    protected void configure() {
+        super.configure();
+        ifLog = false;
+    }
+
     @Override
     protected TLBaseModule init() {
         return  this ;
