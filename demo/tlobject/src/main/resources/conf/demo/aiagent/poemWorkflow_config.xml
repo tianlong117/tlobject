@@ -186,6 +186,8 @@
          （随后被"空正文提升"兜底把英文思考当点评返回）。写诗/评判是生成任务，关掉后预算全给正文 -->
     <modules>
         <module name="poetA" sameClassAs="aiagent"
+                displayName="浪漫诗人"
+                summary="以浪漫主义风格创作诗歌"
                 defaultLlmProvider="aiagent_master:openAiProvider"
                 noHistory="true"
                 reasoningMode="disabled"
@@ -193,6 +195,8 @@
                 task="只输出诗作正文，不要写点评、分析或说明。"
                 temperature="0.9"/>
         <module name="poetB" sameClassAs="aiagent"
+                displayName="现实诗人"
+                summary="以现实主义风格创作诗歌"
                 defaultLlmProvider="aiagent_master:openAiProvider"
                 noHistory="true"
                 reasoningMode="disabled"
@@ -203,6 +207,8 @@
              <agents> 段（factoryShared 共享主工厂实例）——工具模块不能作为工作流节点。
              task 参数：通用 agent 参数，固定任务前缀（systemMessage 管人设，task 管工作） -->
         <module name="poetc" sameClassAs="aiagent"
+                displayName="诗歌评判"
+                summary="对比两首诗并写出分析评论"
                 configfile="poetc_config.xml"
                 defaultLlmProvider="aiagent_master:openAiProvider"
                 noHistory="true"

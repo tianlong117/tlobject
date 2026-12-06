@@ -13,6 +13,8 @@
     <agents>
         <agent name="filesystemMcpWrite"
                statup="true"
+               displayName="文件写入MCP"
+               summary="通过 MCP 把文本写入工作区文件"
                factoryShared="true"
                type="mcp"
                tools="write_file"

@@ -5,6 +5,9 @@
     <!-- 子Agent的"tools" = delegate_to_fileAgent, delegate_to_dbAgent -->
 
     <params>
+        <!-- 人读元数据：/agents /skills 与 WebUI 列表展示；不进入 LLM 提示词 -->
+        <displayName value="主控助手"/>
+        <summary value="统一调度子 Agent、工具与会话的总控助手"/>
         <!-- defaultLlmProvider: 默认LLM Provider模块名 -->
         <defaultLlmProvider value="openAiProvider"/>
         <!-- maxToolCallIterations: LLM tool-call最大迭代轮次。
@@ -227,11 +230,15 @@
                sameClassAs="aiagent"
                configfile="codeAgent_config.xml"
                statup="true"
+               displayName="代码执行"
+               summary="执行 Python/JS 代码片段或脚本，完成一次性计算任务"
                description="代码执行专家，执行 Python/JS 代码和脚本文件。仅用于需要写代码才能完成的计算/分析/算法任务。仅用于一次性执行、不需要迭代调试；需要&quot;改到跑通&quot;的编码任务用 codingAgent。网页访问请用 browser，文件操作请用 fileAgent。"/>
 
         <agent name="codingAgent"
                sameClassAs="aiagent"
                statup="true"
+               displayName="编程助手"
+               summary="编写、修改并运行验证代码，自带调试循环"
                description="编码专家：编写、修改、运行并验证代码（自带调试循环）。当任务需要写程序、改代码、跑通验证时使用；单纯文件读写用 fileAgent，一次性计算/生成脚本用 codeAgent。"/>
 
         <agent name="priceTeam"
@@ -261,6 +268,8 @@
         <agent name="dbAgent"
                sameClassAs="aiagent"
                statup="false"
+               displayName="数据库助手"
+               summary="数据库查询、数据操作与表管理"
                description="数据库处理专家，负责SQL查询、数据操作、表管理等。当用户请求涉及数据库操作时使用此Agent。"/>
 
         <agent name="planTask"
@@ -270,21 +279,29 @@
                maxToolCallIterations="1"
                defaultTemperature="0.3"
                defaultMaxTokens="2048"
+               displayName="任务规划"
+               summary="把复杂任务拆成 3-7 个可执行步骤并跟踪进度"
                description="将复杂任务分解为带进度标记的可执行子任务清单（3-7项）。仅当用户需求涉及多步骤、且无法直接委托现有子Agent独立完成时使用（如未知流程编排）。如果子任务已有对应的Agent（如poemWorkflow写诗、priceTeam询价、fileAgent文件操作、codeAgent代码执行），请直接并行委托这些Agent，无需调用本Agent。"/>
 
     </agents>
     <skills>
         <skill name="viewImageSkill"
                sameClassAs="viewImageSkill"
-               statup="true"/>
+               statup="true"
+               displayName="查看图片"
+               summary="查看工作区图片，让模型理解图像内容"/>
 
         <skill name="skillmd_test"
                classfile="cn.tianlong.java.demo.aiagent.skills.TLSkillMdTestSkill"
                configfile="skillmd_test_config.xml"
-               statup="true"/>
+               statup="true"
+               displayName="技能MD测试"
+               summary="测试 SKILL.md 自动加载与回显"/>
         <skill name="skillInstallerSkill"
                sameClassAs="skillInstallerSkill"
                statup="true"
+               displayName="技能安装"
+               summary="把脚本安装为可复用技能并生成 SKILL.md"
                skillName="install_skill"
                skillDescription="将脚本文件安装为可复用的 AI Agent Skill。当用户想把某个脚本（Python/Shell/JS等）安装为 Skill 时使用。"/>
 
@@ -292,6 +309,8 @@
         <skill name="todoSkill"
                sameClassAs="todoSkill"
                statup="true"
+               displayName="任务清单"
+               summary="维护多步骤任务的进度清单"
                skillName="todo"
                skillDescription="维护当前任务的多步清单。operation=write 全量重写清单（items 为 [{text,status}]，status: pending/in_progress/completed/failed；每完成一步就带完整列表重写一次）；operation=read 读回当前清单（任务接续/对齐进度时先读）。多步任务开始时，把计划清单写入。"/>
 
@@ -301,6 +320,8 @@
         <skill name="sessionHistorySkill"
                sameClassAs="sessionHistorySkill"
                statup="true"
+               displayName="历史检索"
+               summary="检索当前会话更早轮次的原文"
                skillName="session_history"
                sessionManager="dbSessionManager"
                skillDescription="只读检索当前会话的历史轮次（更早的对话，包括已被上下文窗口裁掉的内容）。当用户提到“之前/上次/刚才/那个会话里你给的…”且当前上下文看不到原文，或要求导出/复用/继续加工旧回答时使用。operation=search 用 1-3 个关键词查找；operation=read 用 roundSeq 或 roundId 读回该轮原文。只查当前会话，不能跨会话；不要用它查工作区文件或外部信息。"/>
@@ -328,6 +349,8 @@
         <skill name="schedule_task"
                sameClassAs="scheduleTaskSkill"
                statup="true"
+               displayName="定时任务"
+               summary="创建、管理和执行定时或后台任务"
                ownerAgent="aiagent_master"
                msgTaskModule="taskScheduler"
                maxConcurrentTasks="3"
@@ -353,6 +376,8 @@
         <skill name="browser"
                sameClassAs="browserJavaSkill"
                statup="true"
+               displayName="浏览器"
+               summary="打开网页、点击并读取页面内容"
                interpreter="python"
                maxExecutionTime="60"
                idleTimeoutSeconds="300"
@@ -372,12 +397,16 @@
         <skill name="desktop"
                sameClassAs="desktopJavaSkill"
                statup="true"
+               displayName="桌面控制"
+               summary="截屏、点击与键盘输入操作桌面"
                maxExecutionTime="30"
                maxShotHeight="0"/>
         <!-- 通用翻译出书：docx 提取段落、合并硬折行、按书籍规格导出纯中文版或中英对照版 Word。脚本在 skills/tlbook/scripts。 -->
         <skill name="tlbook"
                sameClassAs="scriptExecutionSkill"
                statup="true"
+               displayName="翻译出书"
+               summary="把英文 Word 书稿译成中文或中英对照版"
                interpreter="python"
                maxExecutionTime="600"
                allowedScriptDir="skills/tlbook/scripts"

@@ -35,8 +35,14 @@
     </params>
 
     <agents>
-        <agent name="hamburgerAgent" sameClassAs="aiagent"/>
-        <agent name="pizzaAgent" sameClassAs="aiagent"/>
-        <agent name="priceReviewer" sameClassAs="aiagent" role="supervisor"/>
+        <agent name="hamburgerAgent" sameClassAs="aiagent"
+               displayName="汉堡询价员"
+               summary="询问并计算汉堡价格"/>
+        <agent name="pizzaAgent" sameClassAs="aiagent"
+               displayName="披萨询价员"
+               summary="询问并计算披萨价格"/>
+        <agent name="priceReviewer" sameClassAs="aiagent" role="supervisor"
+               displayName="询价监理"
+               summary="审核两家报价并汇总成统一报价单"/>
     </agents>
 </moduleConfig>

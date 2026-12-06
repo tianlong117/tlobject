@@ -21,6 +21,8 @@
         <skill name="priceCalc"
                classfile="cn.tianlong.java.demo.aiagent.skills.TLPriceCalculatorSkill"
                statup="true"
+               displayName="价格计算"
+               summary="按购买数量计算汉堡总价"
                skillName="calculate_price"
                itemName="汉堡"
                unitPrice="2"/>
@@ -34,6 +36,8 @@
              内放行，跨用户路径由 TLMcpAgent 直接拒绝（approvalGate 不再为 write_file 配规则）。 -->
         <agent name="filesystemMcpWrite"
                statup="true"
+               displayName="文件写入MCP"
+               summary="通过 MCP 把文本写入工作区文件"
                factoryShared="true"
                type="mcp"
                tools="write_file"

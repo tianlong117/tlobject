@@ -37,6 +37,8 @@
         <skill name="codeExecutionSkill"
                sameClassAs="codeExecutionSkill"
                statup="true"
+               displayName="代码执行"
+               summary="执行 Python/JS 代码片段并返回结果"
                skillName="code_execution"
                workspaceMode="true"
                skillDescription="Execute inline code snippets in Python or JavaScript. Python stdout is UTF-8; when reading files, pass the correct encoding to open() (e.g. encoding='gbk' for GBK files)."/>
@@ -49,6 +51,8 @@
         <skill name="scriptExecutionSkill"
                sameClassAs="scriptExecutionSkill"
                statup="true"
+               displayName="脚本执行"
+               summary="运行现有脚本文件并返回输出"
                skillName="run_script"
                workspaceMode="true"
                skillDescription="Execute an existing script file (.py, .sh, .js etc.) and return its output."/>
