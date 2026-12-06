@@ -23,7 +23,7 @@ import java.util.*;
  * A && B -> C                              // A、B 并行，都完成后 C（合并 A/B 产出）
  * (A || B) -> C                            // A 失败则回退 B，C 收活分支结果
  * A -> if (A.conf >= 0.5) B else C         // 值分支（条件自动等 A 产出）
- * (A && B) as m1 -> C                      // 给汇聚点命名，供 &lt;params&gt; 的 merge.m1 声明合并策略
+ * (A &amp;&amp; B) as mergedPoems -> C            // 给汇聚点命名，供 &lt;modules&gt; 的 mergeNode 模块声明策略
  * }</pre>
  *
  * <h3>语义要点</h3>
@@ -35,7 +35,8 @@ import java.util.*;
  *       由引擎拓扑排序检测报 CYCLE_DETECTED</li>
  *   <li>生成节点 id 形如 __e1（用户 IDENT 禁止 __ 前缀）；
  *       {@code (A && B) as m1} 把自动生成的汇聚点改名 m1，供 {@code <params>} 的
- *       {@code merge.<节点名>} 声明字段级合并策略（见 {@link TLStateReducer}）。
+ *       {@code <module name="汇聚点名" sameClassAs="mergeNode" mergeFields="..."/>}
+ *       声明字段级合并策略（见 {@link TLStateReducer}）。
  *       m1 必须解析为一个汇聚点（&& / || / if 生成），否则报错——命名一个不存在的合并点
  *       会静默失效，不如当场报出来</li>
  * </ul>
@@ -301,7 +302,7 @@ public class TLWorkflowExprParser {
     }
 
     /**
-     * "as" IDENT —— 给括号表达式的出口汇聚点改名，供 merge.&lt;名字&gt; 声明合并策略。
+     * "as" IDENT —— 给括号表达式的出口汇聚点改名，供 &lt;modules&gt; 中同名 mergeNode 模块声明策略。
      * 出口不是 JOIN（如 {@code (if (C.x > 1) A else B)} 的出口是合流节点，括号内是单节点时出口是它自己）
      * 时直接报错：命名一个不存在的合并点会静默失效，不如当场报出来。
      */

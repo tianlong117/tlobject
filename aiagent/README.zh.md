@@ -1775,20 +1775,31 @@ MCP（Model Context Protocol）工具包市场：将外部 MCP 服务器安装�
 
 ### 工作流编排与字段级合并（TLAgentWorkflow）
 
-**工作流**用 DAG 描述多 Agent 流水线：每个节点是一个 AGENT（对应 `<modules>` 里的私有实例），
-边声明依赖，引擎自动推导执行顺序。节点/边有三种来源（优先级从高到低）：
+**工作流**用 DAG 描述多 Agent 流水线：每个节点都有 `<modules>` 里的具体模块声明
+（Agent / 合并 `mergeNode` / 审批 `approvalNode`），边声明依赖，引擎自动推导执行顺序。
+节点/边来源优先级从高到低：
 
 ```
-msg.expression > msg.nodes/edges > XML <expression> > XML <nodes>/<edges>
+msg.expression > msg.nodes/edges > workflow <expression> > workflow <nodes>/<edges>
 ```
 
-表达式是最常用的入口，比手写 nodes/edges 简洁：
+表达式是最常用的入口，比手写 nodes/edges 简洁；图定义放在顶层 `<workflow>` 块：
 
 ```xml
-<params>
-    <expression value="(poetA &amp;&amp; poetB) -> poetc"/>
-</params>
+<modules>
+    <module name="poetA" sameClassAs="aiagent" .../>
+    <module name="poetB" sameClassAs="aiagent" .../>
+    <module name="poetc" sameClassAs="aiagent" .../>
+    <module name="mergedPoems" sameClassAs="mergeNode"/>   <!-- 合并点 -->
+</modules>
+
+<workflow>
+    <expression value="(poetA &amp;&amp; poetB) as mergedPoems -> poetc"/>
+</workflow>
 ```
+
+> `mergeNode` / `approvalNode` 是具体的内置控制节点模块类（已注册别名），但不执行 Agent/不调 LLM：宿主在初始化前按模块类型把同名节点标成 JOIN/APPROVAL；引擎执行到控制节点时调用模块的 `merge`/`evaluate` 动作（合并与审批判定在模块里实现），暂停/快照等图语义仍由引擎负责。
+> 表达式里每个 id 都应有 `<modules>` 声明，与普通节点保持一致。
 
 | 语法 | 含义 |
 |------|------|
@@ -1796,7 +1807,7 @@ msg.expression > msg.nodes/edges > XML <expression> > XML <nodes>/<edges>
 | `A \|\| B` | 回退：A 失败才跑 B |
 | `A -> B` | 顺序：B 等 A 完成，且 A 的产出正文并入 B 的提示词 |
 | `if (A.score > 0.5) B else C` | 值分支 |
-| `(A && B) as m1` | 给汇聚点命名，供字段级合并指向它（见下） |
+| `(A && B) as mergedPoems` | 给汇聚点命名；在 `<modules>` 用 `sameClassAs="mergeNode"` 声明策略（见下） |
 
 > **没有循环**：引擎是纯无环 DAG（拓扑排序 + 入度计数都建立在无环前提上，回边会让
 > "节点只执行一次"的完成集合、活入边计数、累积式状态合并全部失效）。迭代需求由
@@ -1818,29 +1829,30 @@ msg.expression > msg.nodes/edges > XML <expression> > XML <nodes>/<edges>
 前缀区分来源，下游节点把它们拼成 `userMessage`。这是框架硬编码的，与是否配置 Reducer 无关。
 poetA/poetB 这类**普通 agent 只产出 `aiResponse`**，所以它们的结果实际走的是 ② 这条通道。
 
-#### 字段级合并：改的是通道 ①
+#### 字段级合并（mergeFields）：改的是通道 ①
 
 多个上游产出**同名参数**时（如两个检查节点各自返回 `issues`），通道 ① 默认是覆盖——
-后面的把前面的盖掉。声明合并策略可以让它们累加：
+后面的把前面的盖掉。合并点声明为 mergeNode 控制模块并配 `mergeFields` 即可累加：
 
 ```xml
-<params>
-    <expression value="(poetA &amp;&amp; poetB) as m1 -> poetc"/>
-    <merge.m1 value="issues:append, score:min"/>
-</params>
+<modules>
+    <module name="mergedPoems" sameClassAs="mergeNode"
+            mergeFields="issues:append, score:min"/>
+</modules>
+<workflow>
+    <expression value="(poetA &amp;&amp; poetB) as mergedPoems -> poetc"/>
+</workflow>
 ```
 
-格式 `merge.<合并点名> = <字段>:<策略>(, <字段>:<策略>)*`，合并点名即 `as` 里的名字。
-
-合并点的指认方式两种模式不同（策略写法完全一样）：
+格式 `mergeFields="字段:策略(, 字段:策略)*"`；合并点即 `as` 起的名字，或静态 join 节点 id。
+两种模式都必须有对应的 `<module sameClassAs="mergeNode" .../>` 声明：
 
 | 模式 | 合并点怎么来 | 怎么指认 |
 |------|-------------|---------|
-| 表达式 | `&&` / `\|\|` / `if` 自动生成 | `(A && B) as m1` 起名 → `merge.m1` |
-| 静态节点 | 手写 `<node id="merge" type="join"/>` | **id 即名字** → `merge.merge` |
+| 表达式 | `&&` / `\|\|` / `if` 自动生成 | `(A && B) as mergedPoems` → 声明 `mergedPoems` 的 mergeNode 模块 |
+| 静态节点 | 手写 `<node id="merge" type="join"/>` | 声明 `merge` 的 mergeNode 模块（id 即名字） |
 
-静态节点模式不需要 `as`（那是表达式模式的语法，因为编译器生成的 `__e1` 没法指认）；
-不写 `merge.*` 也不会告警——那里不存在"起了名却没配"这回事。
+静态节点模式不需要 `as`；不声明 mergeNode 模块时走默认合并，不存在"起了名却没配"的告警。
 
 | 策略 | 行为 |
 |------|------|
@@ -1870,13 +1882,32 @@ public class LongestReducer implements TLStateReducer {
 ```
 
 ```xml
-<merge.m1 value="issues:cn.your.pkg.LongestReducer"/>
+<module name="mergedPoems" sameClassAs="mergeNode"
+        mergeFields="issues:cn.your.pkg.LongestReducer"/>
 ```
 
 判定规则：含 `.` 的配置值当类名加载，不含的按内置策略名解析——所以把 `append`
 拼成 `appendd` 仍会提示可用内置名，不会被误当成类名。
 
 **未声明的字段走默认（adaptive）**：列表类追加不丢数据，标量仍覆盖（与改造前一致）。
+
+#### 审批节点（approvalNode）
+
+审批点同样是 `<modules>` 里的具体控制模块（`approvalNode`），`message` 显示在审批弹框：
+
+```xml
+<modules>
+    <module name="confirmSummary" sameClassAs="approvalNode"
+            message="确认生成总结？"/>
+</modules>
+<workflow>
+    <expression value="(poetA &amp;&amp; poetB) as mergedPoems -> confirmSummary -> poetc"/>
+</workflow>
+```
+
+引擎在提交该节点前暂停（`INTERRUPTED` / `APPROVAL_REQUIRED`，节点保持 READY）；
+工具调用路径会当场等待人工 approve/reject：批准后继续跑完、结果回到原会话，
+拒绝则停在前一节点完成态、可稍后再次批准。含审批节点的工作流必须 `checkpointEnabled=true`。 审批弹窗的「审批内容」由 approvalNode 的 `buildApprovalContext` 生成（默认展示上游/合并正文与 merge 字段），可继承 `TLWorkflowApprovalNode` 自定义（demo 的 `PoemApprovalNode` 示例：每份诗稿行数/字数+正文）；内容不进快照。
 
 #### 上游类型契约
 
@@ -1904,12 +1935,13 @@ public class LongestReducer implements TLStateReducer {
 
 #### 三个容易踩的点
 
-1. **`as` 命名了却没配 `merge.<名字>`** —— 命名本身就是「我要配它」的声明，只命名不配置
-   等于白命名，启动时 WARN 提示。不需要定制就别写 `as`。
+1. **`as` 命名了却没有 mergeNode 模块** —— 命名本身表达「我要配它」，但没有
+   `<module name="<名字>" sameClassAs="mergeNode" mergeFields="..."/>` 时启动 WARN，
+   按默认合并执行；不需要定制就别写 `as`。
 2. **`as` 只能命名汇聚点** —— 后面必须解析到一个 `JOIN`（`&&`/`||`/`if` 生成的），
    命名单个节点或条件节点会编译报错。
-3. **表达式模式和静态节点模式通用** —— `as` 给生成节点命名；静态模式则直接用
-   `<node id="...">` 的 id 作为合并点名。
+3. **表达式模式和静态节点模式通用** —— `as` 给生成节点命名；静态模式直接用
+   `<node id="...">` 的 id 作为合并点名。两种模式都需对应的 mergeNode 模块声明策略。
 
 配置错误都在**加载期**报错或告警（未知策略名 / 保留字段 / 找不到同名合并点 / 白命名），
 不会等到运行期才以「字段被悄悄覆盖」的形式暴露。

@@ -2226,9 +2226,7 @@ function bindEvents() {
   $('#tasksModal').addEventListener('click', e => { if (e.target === $('#tasksModal')) closeTasks(); });
   $('#bgTasksModal').addEventListener('click', e => { if (e.target === $('#bgTasksModal')) closeBgTasks(); });
   $('#wfModal').addEventListener('click', e => { if (e.target === $('#wfModal')) closeWorkflowRuns(); });
-  $('#wfApprovalModal').addEventListener('click', e => {
-    if (e.target === $('#wfApprovalModal')) dismissWorkflowApproval();
-  });
+  // 审批浮层：只能由「同意/拒绝/稍后」明确操作关闭；点遮罩不关闭（防误点丢决策）
   $('#inboxModal').addEventListener('click', e => { if (e.target === $('#inboxModal')) closeInbox(); });
   $('#permModal').addEventListener('click', e => { if (e.target === $('#permModal')) closePermissions(); });
   // 资料弹框：点遮罩关闭（同时重置未提交的头像/密码输入）
@@ -2241,7 +2239,7 @@ function bindEvents() {
     if (!$('#bgTasksModal').classList.contains('hidden')) { closeBgTasks(); return; }
     if (!$('#tasksModal').classList.contains('hidden')) { closeTasks(); return; }
     if (!$('#wfModal').classList.contains('hidden')) { closeWorkflowRuns(); return; }
-    if (!$('#wfApprovalModal').classList.contains('hidden')) { dismissWorkflowApproval(); return; }
+    // 审批浮层不响应 ESC：必须明确选择同意/拒绝/稍后
     if (!$('#inboxModal').classList.contains('hidden')) { closeInbox(); return; }
     if (!$('#permModal').classList.contains('hidden')) { closePermissions(); return; }
     if (!$('#profileModal').classList.contains('hidden')) { closeProfile(); return; }
@@ -2971,10 +2969,34 @@ function showWorkflowApproval(evt) {
   $('#wfApprovalDesc').textContent =
     '工作流「' + name + '」在审批节点「' + node + '」等待批准' + hint + '。\n' +
     (isApprovalNode
-      ? '批准后从该节点继续执行，最终结果回到当前会话；拒绝则停在前一节点，可稍后再次批准。\n'
-      : '批准后从暂停点继续执行（已完成节点不重跑）；结果可在「🧩 工作流」面板查看。\n') +
+      ? '同意后从该节点继续执行，最终结果回到当前会话；拒绝则停在前一节点，可稍后再次同意。\n'
+      : '同意后从暂停点继续执行（已完成节点不重跑）；结果可在「🧩 工作流」面板查看。\n') +
+    '请明确选择「同意 / 拒绝 / 稍后」；点击空白处不会关闭。\n' +
     'threadId: ' + (evt.threadId || '');
+  renderWorkflowApprovalContext(evt);
   $('#wfApprovalModal').classList.remove('hidden');
+  const primary = $('#wfApproveBtn');
+  if (primary) primary.focus();
+}
+
+/** 审批内容由审批模块生成（approvalContext）；缺失/空时隐藏并清空，防上次残留。 */
+function renderWorkflowApprovalContext(evt) {
+  const box = $('#wfApprovalContextBox');
+  if (!box) return;
+  const raw = evt ? evt.approvalContext : null;
+  let text = '';
+  if (Array.isArray(raw)) text = raw.filter(x => x != null).join('\n\n');
+  else if (typeof raw === 'string') text = raw;
+  const pre = box.querySelector('pre');
+  if (!text || !text.trim()) {
+    box.classList.add('hidden');
+    box.open = false;
+    if (pre) pre.textContent = '';
+    return;
+  }
+  if (pre) pre.textContent = text;       // textContent：审批内容按纯文本显示，防 XSS
+  box.classList.remove('hidden');
+  box.open = true;
 }
 
 function dismissWorkflowApproval() {
@@ -3004,7 +3026,7 @@ function applyWorkflowResultToSession(d) {
 function handleWorkflowApproveResult(d, title) {
   if (!d) return false;
   if (d.waiting) {
-    toast('已批准，工作流继续执行，最终结果会出现在当前会话', 'ok');
+    toast('已同意，工作流继续执行，最终结果会出现在当前会话', 'ok');
     return true;
   }
   if (applyWorkflowResultToSession(d)) {
@@ -3032,7 +3054,7 @@ async function approveWorkflowRun() {
     dismissWorkflowApproval();
     const r = await apiCommand('workflow', params);
     if (!r || !r.success) {
-      toast((r && (r.error || r.message)) || '批准执行失败', 'err');
+      toast((r && (r.error || r.message)) || '同意失败', 'err');
       return;
     }
     const d = r.data || {};

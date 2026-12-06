@@ -191,7 +191,7 @@ AGENT 节点 = LLM 调用 + 可能的工具副作用。崩溃瞬间 `running` �
 
 ### 决策 5：`graphHash` = 快照完整性校验；恢复以**快照**为权威
 
-工作流节点/边可能来自四处（`doWorkflow:450-490`）：`msg.expression` > `msg.nodes/edges` > XML expression > XML nodes/edges。**动态来源意味着两次运行的图可能不同**，且 `WORKFLOW_RESUME` 呼叫方不会重新提供原图——**恢复只能以运行时保存的 `graphSnapshot` 重建图**。
+工作流节点/边可能来自四处：`msg.expression` > `msg.nodes/edges` > `<workflow><expression>` > `<workflow><nodes>/<edges>`（按来源整体选取）。**动态来源意味着两次运行的图可能不同**，且 `WORKFLOW_RESUME` 呼叫方不会重新提供原图——**恢复只能以运行时保存的 `graphSnapshot` 重建图**。
 
 设计：
 
@@ -504,7 +504,7 @@ TLMsg doWorkflowResume(TLMsg msg) {
 
 ## 7. 图级 HITL（审批节点）设计
 
-> **实现状态（2026-12-05）**：审批是一等节点 `APPROVAL`（静态/动态 `type="approval"`；表达式用 `<approvals><approval id="gate" message="..."/></approvals>` 覆盖编译节点类型，必须在 `initExprNodeModules` 前应用）。引擎提交前遇到未批准审批节点：不提交、不写 NODE_STARTED、节点保持 READY，落 `INTERRUPTED` 快照（reason=`APPROVAL_REQUIRED`、nodeId）并 partial 返回；`workflowApprove` 显式 `passApproval` 后才继续；`workflowReject` 不执行、不标失败、不改状态（停在前一节点完成态，可再次批准）；`workflowResume` 对审批暂停拒绝。**工具审批式等待**：工具路径暂停时先注册 waiter 再发 msgBus `workflowApproval`（带 `waiting`/`pauseReason`），有接收者（msgBus ack）才等 `approvalWaitMs`（0=一直等）；approve 由 action 线程同步续跑并把结果交回工具线程 → 工具调用拿到完整产出，主 Agent 在同一聊天轮继续，结果自然写入原会话/原轮；reject → 工具返回 `rejected`；无 ack/超时/中断 → partial（panel/manual 可再批）。**interrupt 机制已整体删除**。UI：WebUI 浮层对 APPROVAL_REQUIRED 调 approve/reject（工具等待只 toast，结果随聊天出现）；**manual approve（拒绝后再批/面板）完成时把产出写回会话**：新建 assistant-only completed 结果轮（`wfresult_<threadId>`，sessionUpdated+chatFinished，空 userMessage），前端即时 append/dirty，写回失败回退结果框；控制台 `/wf approve|reject`；会话断点恢复遇 APPROVAL_REQUIRED 不自动 resume，注入提示。**approvalGate 对接仍未做**。守护：`WorkflowHitlSelfTest`(35) + `WorkflowGraphCodecSelfTest`(30) + `TLAgentServiceWorkflowCommandSelfTest`(38) + `TLChatConsoleWorkflowCommandSelfTest`(20) + `TLWebChatModuleProgressSelfTest`(19) + `ChatTurnWorkflowPauseSelfTest`(4) + `smoke/webui_workflow_check.py`(50)。
+> **实现状态（2026-12-05）**：审批是一等节点 `APPROVAL`（静态/动态 `type="approval"`；表达式模式在 `<modules>` 声明控制模块 `<module name="confirmSummary" sameClassAs="approvalNode" message="..."/>`，宿主在 `setModuleParams` 读 `modulesClass` 后于 `initExprNodeModules` 前把同名节点标成 APPROVAL）。合并点同理用 `<module sameClassAs="mergeNode" mergeFields="字段:策略,..."/>`；**审批依据由审批模块生成**：`approvalNode.evaluate` 收到上游 `upstream/upstreamInput/mergeFieldNames`，`buildApprovalContext` 默认输出正文+merge 字段（单条2000/总8000/10条），子类可覆盖；事件透传 `approvalContext`，WebUI 浮层「审批内容」区显示、控制台预览600字；内容不进快照；图定义集中在 `<workflow>`（expression 或 nodes/edges），旧 `<approvals>`/`<params><expression>`/`<merge.*>` 已删除。引擎提交前遇到未批准审批节点：不提交、不写 NODE_STARTED、节点保持 READY，落 `INTERRUPTED` 快照（reason=`APPROVAL_REQUIRED`、nodeId）并 partial 返回；`workflowApprove` 显式 `passApproval` 后才继续；`workflowReject` 不执行、不标失败、不改状态（停在前一节点完成态，可再次批准）；`workflowResume` 对审批暂停拒绝。**工具审批式等待**：工具路径暂停时先注册 waiter 再发 msgBus `workflowApproval`（带 `waiting`/`pauseReason`），有接收者（msgBus ack）才等 `approvalWaitMs`（0=一直等）；approve 由 action 线程同步续跑并把结果交回工具线程 → 工具调用拿到完整产出，主 Agent 在同一聊天轮继续，结果自然写入原会话/原轮；reject → 工具返回 `rejected`；无 ack/超时/中断 → partial（panel/manual 可再批）。**interrupt 机制已整体删除**。UI：WebUI 浮层对 APPROVAL_REQUIRED 调 approve/reject（工具等待只 toast，结果随聊天出现）；**manual approve（拒绝后再批/面板）完成时把产出写回会话**：新建 assistant-only completed 结果轮（`wfresult_<threadId>`，sessionUpdated+chatFinished，空 userMessage），前端即时 append/dirty，写回失败回退结果框；控制台 `/wf approve|reject`；会话断点恢复遇 APPROVAL_REQUIRED 不自动 resume，注入提示。**approvalGate 对接仍未做**。守护：`WorkflowConfigSelfTest`(21) + `WorkflowHitlSelfTest`(36) + `WorkflowGraphCodecSelfTest`(30) + `TLAgentServiceWorkflowCommandSelfTest`(38) + `TLChatConsoleWorkflowCommandSelfTest`(20) + `TLWebChatModuleProgressSelfTest`(19) + `ChatTurnWorkflowPauseSelfTest`(4) + `smoke/webui_workflow_check.py`(55)。
 
 > **v1.2 定位：P2 已按"审批节点"落地；不复用 approvalGate 的"重执行 pendingToolCall"语义。**
 
@@ -514,7 +514,9 @@ TLMsg doWorkflowResume(TLMsg msg) {
 |---|---|
 | `<node id="gate" type="approval"><param name="message" value="..."/></node>` | 静态审批节点 |
 | 动态 `{"type":"APPROVAL","message":"..."}` | 编程式审批节点 |
-| `<approvals><approval id="gate" message="..."/></approvals>` + 表达式引用 `gate` | 表达式模式审批节点（后置类型覆盖） |
+| `<module name="confirmSummary" sameClassAs="approvalNode" message="..."/>` + 表达式引用它 | 表达式模式审批节点（控制模块声明，宿主标 APPROVAL） |
+| `<module name="mergedPoems" sameClassAs="mergeNode" mergeFields="..."/>` + `as mergedPoems` | 表达式模式合并点（控制模块声明 + 字段策略） |
+| `<workflow><expression value="..."/></workflow>` / `<nodes><edges>` | 图定义块（旧 params expression/顶层 nodes 已删除） |
 | `approvalWaitMs` | 工具路径等待上限（毫秒，0=有接收者时一直等） |
 | 节点内 `request_approval` 工具 | 动态审批（属于会话级审批，不在此列） |
 

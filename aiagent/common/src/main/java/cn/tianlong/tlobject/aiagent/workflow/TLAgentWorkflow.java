@@ -27,14 +27,16 @@ import java.util.concurrent.ConcurrentHashMap;
  * - condition: 条件分支（表达式求值）
  * - join:      汇聚等待（多上游合并）
  * - fanout:    扇出（一份输入 → 多下游并行）
+ * - approval:  人工审批控制节点（暂停/批准/拒绝，不调 LLM）
  *
  * 配置方式：
- * 1. XML 配置文件（{name}_config.xml）
+ * 1. XML 配置文件（{name}_config.xml）：图定义在顶层 &lt;workflow&gt;；
+ *    合并/审批控制节点在 &lt;modules&gt; 用 mergeNode/approvalNode 声明
  * 2. 编程式：doWorkflow msg 中传入 nodes + edges 参数动态构建
- * 3. 表达式式：msg 参数 expression 或 XML &lt;param name="expression"/&gt;，
+ * 3. 表达式式：msg 参数 expression 或 &lt;workflow&gt;&lt;expression value="..."/&gt;，
  *    经 {@link TLWorkflowExprParser} 编译成 DAG（如 "A && B -> C"、"if(c) X else Y"）
  *
- * 节点/边来源优先级：msg.expression &gt; msg.nodes/edges &gt; XML expression &gt; XML nodes/edges
+ * 节点/边来源优先级：msg.expression &gt; msg.nodes/edges &gt; workflow expression &gt; workflow nodes/edges
  *
  * 与 TLAgentGroup 互补：Group 是"一个团队"，Workflow 是"一条流水线"。
  * 流水线的每个工位可以是 Agent，也可以是 Group（对 Workflow 透明）。
@@ -78,11 +80,20 @@ public class TLAgentWorkflow extends TLBaseModule
      */
     private boolean progressToBus = true;
 
-    /**
-     * 字段级合并策略（合并点名 → 字段 → 策略），来自 &lt;params&gt; 的 merge.&lt;合并点名&gt;。
-     * 适用于静态节点和表达式生成的节点。
-     */
-    private Map<String, Map<String, TLStateReducer>> mergeReducers = new HashMap<>();
+    /** 工作流控制节点模块（配置声明，宿主标成 JOIN/APPROVAL，永不执行 Agent） */
+    static final String MERGE_NODE_ALIAS = "mergeNode";
+    static final String APPROVAL_NODE_ALIAS = "approvalNode";
+    static final String MERGE_NODE_CLASS_SUFFIX = "TLWorkflowMergeNode";
+    static final String APPROVAL_NODE_CLASS_SUFFIX = "TLWorkflowApprovalNode";
+
+    /** <modules> 中 mergeNode 模块：节点 id → 字段 → 策略 */
+    private Map<String, Map<String, TLStateReducer>> moduleMergeReducers = new LinkedHashMap<>();
+    /** <modules> 中 approvalNode 模块：节点 id → 非框架属性（message 等） */
+    private Map<String, Map<String, String>> moduleApprovalParams = new LinkedHashMap<>();
+    /** <workflow><expression value="..."/> 原文（启动期编译） */
+    private String workflowExpression;
+    private boolean legacyConfigDetected;
+    private boolean expressionCompileFailed;
 
     // ======================== Checkpoint（图级断点恢复） ========================
 
@@ -132,14 +143,6 @@ public class TLAgentWorkflow extends TLBaseModule
 
     private static final Gson CHECKPOINT_GSON = new GsonBuilder().disableHtmlEscaping().create();
 
-    /**
-     * 审批节点声明（表达式模式友好）：
-     * {@code <approvals><approval id="gate" message="..."/></approvals>}。
-     * 编译/解析后按 id 把节点类型覆盖为 APPROVAL 并合并属性到节点 params；
-     * 静态/动态节点也可直接写 type="approval"。
-     */
-    private Map<String, Map<String, String>> approvalConfig = new LinkedHashMap<>();
-
     private volatile WorkflowCheckpointStore checkpointStore;
     private volatile boolean checkpointStoreInitFailed;
 
@@ -172,8 +175,22 @@ public class TLAgentWorkflow extends TLBaseModule
     /** 工厂 commonParams 中的控制中心名；未配置为 null（启动时解析一次） */
     private String controlCenterName;
 
+    // 包级只读探针（自测检查解析/控制模块应用；不改变运行语义）
+    Map<String, TLWorkflowNode> exprNodesView() { return xmlExprNodes; }
+    List<TLWorkflowEdge> exprEdgesView() { return xmlExprEdges; }
+    Map<String, Map<String, TLStateReducer>> moduleMergeReducersView() {
+        return moduleMergeReducers;
+    }
+    Map<String, Map<String, String>> moduleApprovalParamsView() {
+        return moduleApprovalParams;
+    }
+    boolean legacyConfigDetectedView() { return legacyConfigDetected; }
+    void initNodeModulesForTest() { initNodeModules(); }
+    void initExprNodeModulesForTest() { initExprNodeModules(); }
+
     @Override
     protected void setModuleParams() {
+        boolean legacyParams = false;
         if (params != null) {
             controlCenterName = getParamNonEmpty(CONTROLCENTER_NAME);
             if (params.get("maxParallel") != null) {
@@ -202,94 +219,177 @@ public class TLAgentWorkflow extends TLBaseModule
                 try { approvalWaitMs = Long.parseLong(params.get("approvalWaitMs").trim()); }
                 catch (NumberFormatException ignored) {}
             }
-            // 审批节点由独立 <approvals> 段声明（见下方 mconfig instanceof 块）
-            // 字段级合并策略（merge.<合并点名>）：配置在 <params> 段，适用于静态节点和
-            // 表达式生成的节点——后者拿不到 <node> 子元素，不能只挂在节点解析路径上
-            mergeReducers = parseMergeConfig(params);
-            // XML 表达式模式：启动期编译一次并缓存（失败回退 XML nodes/edges）
-            String expression = getParamNonEmpty("expression");
-            if (expression != null) {
-                try {
-                    TLWorkflowExprParser.Compiled compiled =
-                            TLWorkflowExprParser.compile(expression);
-                    xmlExprNodes = compiled.nodes;
-                    xmlExprEdges = compiled.edges;
-                    applyMergeConfig(xmlExprNodes, compiled.namedByUser);
-                    putLog("Workflow [" + name + "] expression compiled: "
-                            + expression, LogLevel.DEBUG);
-                } catch (RuntimeException e) {
-                    putLog("Workflow [" + name + "] expression parse failed: " + e.getMessage()
-                            + " (fallback to XML nodes/edges)", LogLevel.ERROR);
+            // 旧写法：<params><expression> / <merge.xxx> 已迁移到 <workflow>/<modules>
+            if (params.containsKey("expression")) {
+                putLog("Workflow [" + name + "] <params><expression> 已废弃，请使用"
+                        + " <workflow><expression value=\"...\"/>；本次已忽略", LogLevel.WARN);
+                legacyParams = true;
+            }
+            for (String key : params.keySet()) {
+                if (key != null && key.startsWith(TLWorkflowNode.MERGE_KEY_PREFIX)) {
+                    putLog("Workflow [" + name + "] <params> 中的 " + key
+                            + " 已废弃，请改为 <modules> 中 mergeNode 模块的"
+                            + " mergeFields 属性；本次已忽略", LogLevel.WARN);
+                    legacyParams = true;
                 }
             }
         }
-        // mconfig 可能被 super.setConfig() 置 null（configfile 缺失/读不出）——
-        // 直接强转是 NPE，不是"配置加载失败"该有的表现
-        approvalConfig = new LinkedHashMap<>();
-        if (mconfig instanceof myConfig) {
-            configuredNodes = ((myConfig) mconfig).getNodes();
-            configuredEdges = ((myConfig) mconfig).getEdges();
-            // 审批节点声明：表达式编译产物在 initExprNodeModules 之前先打标，
-            // 避免启动期把 APPROVAL 节点当 AGENT 模块初始化
-            approvalConfig = new LinkedHashMap<>(((myConfig) mconfig).getApprovals());
-            applyApprovalConfig(xmlExprNodes);
+        // 每次重算派生状态（reload/setParam 可重入，不能残留旧图/旧策略）
+        configuredNodes = new LinkedHashMap<>();
+        configuredEdges = new ArrayList<>();
+        xmlExprNodes = null;
+        xmlExprEdges = null;
+        workflowExpression = null;
+        moduleMergeReducers = new LinkedHashMap<>();
+        moduleApprovalParams = new LinkedHashMap<>();
+        legacyConfigDetected = legacyParams;
+        expressionCompileFailed = false;
+
+        myConfig cfg = mconfig instanceof myConfig ? (myConfig) mconfig : null;
+        if (cfg != null) {
+            configuredNodes = cfg.getNodes();
+            configuredEdges = cfg.getEdges();
+            workflowExpression = cfg.getExpression();
+            legacyConfigDetected = legacyConfigDetected || cfg.hasLegacyConfig();
+            collectControlModules(cfg.getModulesClass());
+        }
+
+        // 启动期编译 <workflow><expression>（params 块外，允许无 <params> 段）
+        if (workflowExpression != null && !workflowExpression.trim().isEmpty()) {
+            try {
+                TLWorkflowExprParser.Compiled compiled =
+                        TLWorkflowExprParser.compile(workflowExpression.trim());
+                xmlExprNodes = compiled.nodes;
+                xmlExprEdges = compiled.edges;
+                applyControlModules(xmlExprNodes, compiled.namedByUser, true);
+                putLog("Workflow [" + name + "] expression compiled: "
+                        + workflowExpression, LogLevel.DEBUG);
+            } catch (RuntimeException e) {
+                expressionCompileFailed = true;
+                putLog("Workflow [" + name + "] expression parse failed: " + e.getMessage()
+                        + " (fallback to <workflow><nodes>/<edges>)", LogLevel.ERROR);
+            }
+            if (!configuredNodes.isEmpty() && xmlExprNodes != null) {
+                putLog("Workflow [" + name + "] <workflow> 同时配置 expression 与"
+                        + " nodes/edges，按 expression 执行", LogLevel.WARN);
+            }
         }
 
         if (!configuredNodes.isEmpty()) {
-            applyMergeConfig(configuredNodes, java.util.Collections.emptySet());
+            applyControlModules(configuredNodes, java.util.Collections.emptySet(), true);
             putLog("Workflow [" + name + "] loaded: " + configuredNodes.size()
                     + " nodes, " + configuredEdges.size() + " edges", LogLevel.DEBUG);
         }
     }
 
+    /** <modules> 中框架保留属性：不并入审批节点 params */
+    private static final java.util.Set<String> MODULE_RESERVED_KEYS = java.util.Set.of(
+            "name", "classfile", "sameClassAs", "configfile", "singleton",
+            "onFactory", "toModule");
+
     /**
-     * 解析字段级合并策略：{@code <merge.<合并点名> value="<字段>:<策略>, ..."/>}。
-     * 合并点名 = 表达式的 {@code as m1} 名字，或静态节点的 id。
-     * 策略名不合法加载时就报警——否则要等运行到该合并点才以"字段被覆盖"的形式暴露，很难查。
+     * 从 &lt;modules&gt; 收集控制节点模块：
+     * mergeNode（或 classfile 以 TLWorkflowMergeNode 结尾）→ JOIN + mergeFields；
+     * approvalNode（或 classfile 以 TLWorkflowApprovalNode 结尾）→ APPROVAL + message 等。
      */
-    private Map<String, Map<String, TLStateReducer>> parseMergeConfig(Map<String, String> params) {
-        Map<String, Map<String, TLStateReducer>> all = new HashMap<>();
-        if (params == null) return all;
-        for (Map.Entry<String, String> e : params.entrySet()) {
-            String key = e.getKey();
-            if (!key.startsWith(TLWorkflowNode.MERGE_KEY_PREFIX)) continue;
-            String pointId = key.substring(TLWorkflowNode.MERGE_KEY_PREFIX.length());
-            Map<String, TLStateReducer> reducers = new HashMap<>();
-            for (String pair : (e.getValue() != null ? e.getValue() : "").split(",")) {
-                int colon = pair.indexOf(':');
-                if (colon <= 0) {
-                    if (!pair.trim().isEmpty()) {
-                        putLog("Workflow [" + name + "] merge." + pointId + " 格式应为"
-                                + " <字段>:<策略>，忽略: " + pair.trim(), LogLevel.WARN);
-                    }
-                    continue;
-                }
-                String field = pair.substring(0, colon).trim();
-                String strategy = pair.substring(colon + 1).trim();
-                if ("aiResponse".equals(field)) {
-                    putLog("Workflow [" + name + "] merge." + pointId + " 字段 'aiResponse'"
-                            + " 是节点正文（由 upstreamResponses 收集，字段级策略不生效）；"
-                            + "正文投票/择优请用 Agent 组 mode=vote", LogLevel.WARN);
-                    continue;
-                }
-                if (TLWorkflowEngine.RESERVED_MERGE_FIELDS.contains(field)) {
-                    putLog("Workflow [" + name + "] merge." + pointId + " 字段 '" + field
-                            + "' 由框架独占（正文收集逻辑覆盖），配置无效已忽略", LogLevel.WARN);
-                    continue;
-                }
-                TLStateReducer reducer = resolveReducer(strategy);
-                if (reducer == null) {
-                    putLog("Workflow [" + name + "] merge." + pointId + " 字段 '" + field
-                            + "' 的策略 '" + strategy + "' 未知，回落默认策略。可用内置: "
-                            + TLReducers.knownNames() + "，或自定义类的全限定名（须实现 TLStateReducer）",
-                            LogLevel.WARN);
-                    continue;
-                }
-                reducers.put(field, reducer);
+    private void collectControlModules(Map<String, ? extends Map<String, String>> modules) {
+        if (modules == null || modules.isEmpty()) return;
+        for (Map.Entry<String, ? extends Map<String, String>> e : modules.entrySet()) {
+            String id = e.getKey();
+            Map<String, String> attrs = e.getValue();
+            if (id == null || attrs == null) continue;
+            String same = attrs.get("sameClassAs");
+            String classfile = attrs.get("classfile");
+            boolean merge = MERGE_NODE_ALIAS.equals(same)
+                    || (classfile != null && classfile.endsWith("." + MERGE_NODE_CLASS_SUFFIX));
+            boolean approval = APPROVAL_NODE_ALIAS.equals(same) || isApprovalNodeClass(classfile);
+            if (!merge && !approval) continue;
+            if (merge && approval) {
+                putLog("Workflow [" + name + "] module " + id
+                        + " 同时像 mergeNode/approvalNode，按 approvalNode 处理", LogLevel.WARN);
+                merge = false;
             }
-            if (!reducers.isEmpty()) all.put(pointId, reducers);
+            if (merge) {
+                moduleMergeReducers.put(id,
+                        parseMergeFields(id, attrs.get("mergeFields")));
+            } else {
+                Map<String, String> params = new LinkedHashMap<>();
+                for (Map.Entry<String, String> a : attrs.entrySet()) {
+                    if (a.getKey() == null || MODULE_RESERVED_KEYS.contains(a.getKey())) continue;
+                    if (a.getValue() != null) params.put(a.getKey(), a.getValue());
+                }
+                moduleApprovalParams.put(id, params);
+            }
         }
-        return all;
+    }
+
+    /** 审批模块允许继承定制：classfile 必须可赋值给 TLWorkflowApprovalNode。 */
+    private boolean isApprovalNodeClass(String classfile) {
+        if (classfile == null || classfile.trim().isEmpty()) return false;
+        try {
+            Class<?> cls = Class.forName(classfile.trim(), false, getClass().getClassLoader());
+            return TLWorkflowApprovalNode.class.isAssignableFrom(cls);
+        } catch (Throwable t) {
+            boolean suffix = classfile.endsWith("." + APPROVAL_NODE_CLASS_SUFFIX);
+            if (!suffix) {
+                putLog("Workflow [" + name + "] approval classfile 无法加载或不是"
+                        + " TLWorkflowApprovalNode 子类: " + classfile, LogLevel.WARN);
+            }
+            return suffix;
+        }
+    }
+
+    /** 解析 mergeNode 模块的 {@code mergeFields="字段:策略, 字段:策略"}。 */
+    private Map<String, TLStateReducer> parseMergeFields(String pointId, String spec) {
+        Map<String, TLStateReducer> reducers = new LinkedHashMap<>();
+        if (spec == null || spec.trim().isEmpty()) return reducers;
+        for (String pair : spec.split(",")) {
+            int colon = pair.indexOf(':');
+            if (colon <= 0) {
+                if (!pair.trim().isEmpty()) {
+                    putLog("Workflow [" + name + "] mergeNode " + pointId
+                            + " 的 mergeFields 格式应为 <字段>:<策略>，忽略: "
+                            + pair.trim(), LogLevel.WARN);
+                }
+                continue;
+            }
+            putMergeField(reducers, pointId,
+                    pair.substring(0, colon).trim(), pair.substring(colon + 1).trim());
+        }
+        return reducers;
+    }
+
+    /** 单个字段策略校验 + 解析（mergeNode.mergeFields 与动态 JOIN 共用）。 */
+    private void putMergeField(Map<String, TLStateReducer> reducers, String pointId,
+                               String field, String strategy) {
+        if (field.isEmpty() || strategy.isEmpty()) {
+            putLog("Workflow [" + name + "] mergeNode " + pointId
+                    + " 字段/策略为空，忽略", LogLevel.WARN);
+            return;
+        }
+        if ("aiResponse".equals(field)) {
+            putLog("Workflow [" + name + "] mergeNode " + pointId + " 字段 'aiResponse'"
+                    + " 是节点正文（由 upstreamResponses 收集，字段级策略不生效）；"
+                    + "正文投票/择优请用 Agent 组 mode=vote", LogLevel.WARN);
+            return;
+        }
+        if (TLWorkflowEngine.RESERVED_MERGE_FIELDS.contains(field)) {
+            putLog("Workflow [" + name + "] mergeNode " + pointId + " 字段 '" + field
+                    + "' 由框架独占（正文收集逻辑覆盖），配置无效已忽略", LogLevel.WARN);
+            return;
+        }
+        TLStateReducer reducer = resolveReducer(strategy);
+        if (reducer == null) {
+            putLog("Workflow [" + name + "] mergeNode " + pointId + " 字段 '" + field
+                    + "' 的策略 '" + strategy + "' 未知，回落默认策略。可用内置: "
+                    + TLReducers.knownNames() + "，或自定义类的全限定名（须实现 TLStateReducer）",
+                    LogLevel.WARN);
+            return;
+        }
+        if (reducers.put(field, reducer) != null) {
+            putLog("Workflow [" + name + "] mergeNode " + pointId + " field=" + field
+                    + " 重复配置，后者覆盖", LogLevel.WARN);
+        }
     }
 
     /**
@@ -334,34 +434,55 @@ public class TLAgentWorkflow extends TLBaseModule
     }
 
     /**
-     * 把合并策略挂到节点上（表达式生成的节点也走这里）。
+     * 把 &lt;modules&gt; 的控制节点声明应用到图：
+     * mergeNode → JOIN + fieldReducers；approvalNode → APPROVAL + params。
+     * 同时解析静态/动态 JOIN 节点自带的 {@code mergeFields} 属性。
      *
-     * @param namedByUser 用户用 {@code as} 显式命名的合并点。静态节点模式传空集——
-     *                    那里的合并点就是节点自身，不存在"白命名"，不该告警
+     * @param namedByUser 用户用 {@code as} 显式命名的合并点；没有对应 mergeNode 模块时提示走默认
+     * @param warnMissing true=模块声明了但图中没有同名节点时告警（启动期/运行时 expression）
      */
-    private void applyMergeConfig(Map<String, TLWorkflowNode> target, Set<String> namedByUser) {
-        if (target == null || target.isEmpty()) return;
-        // 一个 merge 配置都没写、却有 as 命名的合并点：命名本身就是"我要配它"的声明，
-        // 而 merge.* 是唯一入口——只命名不配置等于白命名（走默认），提示一下
-        if (mergeReducers.isEmpty()) {
-            if (namedByUser != null && !namedByUser.isEmpty()) {
-                putLog("Workflow [" + name + "] 以下合并点已用 as 命名但未配置合并策略，"
-                        + "走默认（列表追加 / 标量覆盖）: " + namedByUser
-                        + "。不需要定制就去掉 as，需要则加 <merge.<名字> value=\"字段:策略\"/>",
-                        LogLevel.WARN);
-            }
-            return;
-        }
-        for (Map.Entry<String, Map<String, TLStateReducer>> e : mergeReducers.entrySet()) {
+    private void applyControlModules(Map<String, TLWorkflowNode> target,
+                                     Set<String> namedByUser, boolean warnMissing) {
+        if (target == null) return;
+        for (Map.Entry<String, Map<String, TLStateReducer>> e : moduleMergeReducers.entrySet()) {
             TLWorkflowNode node = target.get(e.getKey());
             if (node == null) {
-                putLog("Workflow [" + name + "] merge." + e.getKey()
-                        + " 找不到同名合并点（拼写错误？），配置未生效", LogLevel.WARN);
+                if (warnMissing) {
+                    putLog("Workflow [" + name + "] mergeNode 模块 " + e.getKey()
+                            + " 未出现在图中，已忽略", LogLevel.WARN);
+                }
                 continue;
             }
+            node.setType(TLWorkflowNodeType.JOIN);
             node.getFieldReducers().putAll(e.getValue());
-            putLog("Workflow [" + name + "] merge." + e.getKey() + " 已生效: " + e.getValue().keySet(),
-                    LogLevel.DEBUG);
+        }
+        for (Map.Entry<String, Map<String, String>> e : moduleApprovalParams.entrySet()) {
+            TLWorkflowNode node = target.get(e.getKey());
+            if (node == null) {
+                if (warnMissing) {
+                    putLog("Workflow [" + name + "] approvalNode 模块 " + e.getKey()
+                            + " 未出现在图中，已忽略", LogLevel.WARN);
+                }
+                continue;
+            }
+            node.setType(TLWorkflowNodeType.APPROVAL);
+            if (e.getValue() != null) node.getParams().putAll(e.getValue());
+        }
+        // 动态/静态 JOIN 节点自带的 mergeFields（例如 msg.nodes 的属性或 <param>）
+        for (TLWorkflowNode node : target.values()) {
+            if (node.getType() != TLWorkflowNodeType.JOIN || node.getParams() == null) continue;
+            String spec = node.getParams().get("mergeFields");
+            if (spec == null || spec.trim().isEmpty()) continue;
+            node.getFieldReducers().putAll(parseMergeFields(node.getId(), spec));
+        }
+        if (namedByUser != null && !namedByUser.isEmpty()) {
+            for (String nid : namedByUser) {
+                if (!moduleMergeReducers.containsKey(nid)) {
+                    putLog("Workflow [" + name + "] as 命名的合并点 " + nid
+                            + " 没有对应的 mergeNode 模块，使用默认合并（列表追加/标量覆盖）",
+                            LogLevel.WARN);
+                }
+            }
         }
     }
 
@@ -371,8 +492,15 @@ public class TLAgentWorkflow extends TLBaseModule
         initExprNodeModules();
         super.runStartMsg();
         if (configuredNodes.isEmpty() && xmlExprNodes == null) {
-            putLog("Workflow [" + name + "] has no statically configured nodes, "
-                    + "will use dynamic nodes from doWorkflow message", LogLevel.DEBUG);
+            if (legacyConfigDetected) {
+                putLog("Workflow [" + name + "] 检测到旧版工作流配置（<params><expression> /"
+                        + " <merge.*> / 顶层 nodes|edges|approvals），已不再支持；"
+                        + "请迁移到 <workflow> 与 <modules>（approvalNode/mergeNode）",
+                        LogLevel.ERROR);
+            } else {
+                putLog("Workflow [" + name + "] has no statically configured nodes, "
+                        + "will use dynamic nodes from doWorkflow message", LogLevel.DEBUG);
+            }
         }
     }
 
@@ -589,51 +717,83 @@ public class TLAgentWorkflow extends TLBaseModule
      */
     @SuppressWarnings("unchecked")
     TLMsg doWorkflow(TLMsg msg, boolean toolWait) {
-        // 节点/边来源优先级：msg.expression > msg.nodes/edges > XML expression > XML nodes/edges
-        Map<String, TLWorkflowNode> workflowNodes;
-        List<TLWorkflowEdge> workflowEdges;
+        // 图来源优先级：msg.expression > msg.nodes/edges > workflow expression > workflow nodes/edges，
+        // 按来源整体选取（不再把动态 nodes 与配置 edges 混搭）
+        Map<String, TLWorkflowNode> workflowNodes = null;
+        List<TLWorkflowEdge> workflowEdges = null;
+        Set<String> namedByUser = java.util.Collections.emptySet();
         Object exprParam = msg.getParam("expression");
-        if (exprParam instanceof String && !((String) exprParam).trim().isEmpty()) {
+        boolean runtimeExpr = exprParam instanceof String && !((String) exprParam).trim().isEmpty();
+        Object dynamicNodes = msg.getParam("nodes");
+        boolean runtimeNodes = dynamicNodes instanceof Map;
+
+        if (runtimeExpr) {
+            if (runtimeNodes) {
+                putLog("Workflow [" + name + "] msg.expression 与 msg.nodes 同时提供，"
+                        + "expression 优先", LogLevel.WARN);
+            }
             try {
                 TLWorkflowExprParser.Compiled compiled =
                         TLWorkflowExprParser.compile((String) exprParam);
                 workflowNodes = compiled.nodes;
                 workflowEdges = compiled.edges;
-                applyMergeConfig(workflowNodes, compiled.namedByUser);
+                namedByUser = compiled.namedByUser;
+                applyControlModules(workflowNodes, namedByUser, true);
                 putLog("Workflow [" + name + "] expression run: "
                         + ((String) exprParam).trim(), LogLevel.DEBUG);
             } catch (RuntimeException e) {
+                String msgText = "expression parse failed: " + e.getMessage();
                 return createMsg().setParam(RESULT, false)
-                        .setParam("error", "expression parse failed: " + e.getMessage());
+                        .setParam("error", msgText)
+                        .setParam(AI_P_RESPONSE, msgText)
+                        .setParam("errorCode", "workflow_config_invalid");
             }
-        } else {
-            // 解析节点
-            Object dynamicNodes = msg.getParam("nodes");
-            if (dynamicNodes instanceof Map) {
-                workflowNodes = parseDynamicNodes((Map<String, Map<String, String>>) dynamicNodes);
-            } else if (xmlExprNodes != null) {
-                workflowNodes = xmlExprNodes;
-            } else {
-                workflowNodes = new LinkedHashMap<>(configuredNodes);
-            }
-
-            // 解析边
+        } else if (runtimeNodes) {
+            workflowNodes = parseDynamicNodes((Map<String, Map<String, String>>) dynamicNodes);
             Object dynamicEdges = msg.getParam("edges");
             if (dynamicEdges instanceof List) {
                 workflowEdges = parseDynamicEdges((List<Map<String, String>>) dynamicEdges);
-            } else if (xmlExprEdges != null) {
-                workflowEdges = xmlExprEdges;
             } else {
-                workflowEdges = new ArrayList<>(configuredEdges);
+                workflowEdges = new ArrayList<>();
+                putLog("Workflow [" + name + "] msg.nodes 未提供 msg.edges，按无边图执行",
+                        LogLevel.WARN);
             }
+            applyControlModules(workflowNodes, java.util.Collections.emptySet(), false);
+        } else if (xmlExprNodes != null) {
+            workflowNodes = xmlExprNodes;
+            workflowEdges = xmlExprEdges;
+        } else if (!configuredNodes.isEmpty()) {
+            workflowNodes = new LinkedHashMap<>(configuredNodes);
+            workflowEdges = new ArrayList<>(configuredEdges);
+        } else {
+            String code = legacyConfigDetected ? "workflow_config_legacy"
+                    : expressionCompileFailed ? "workflow_config_invalid"
+                    : "workflow_config_empty";
+            String msgText = legacyConfigDetected
+                    ? "检测到旧版工作流配置（<params><expression>/<merge.*>/顶层 nodes|edges|approvals），"
+                      + "已不再支持；请迁移到 <workflow> 与 <modules>"
+                    : expressionCompileFailed
+                    ? "<workflow><expression> 编译失败且未配置静态图"
+                    : "工作流未定义：请在 <workflow> 中配置 <expression> 或 <nodes>/<edges>";
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", msgText)
+                    .setParam(AI_P_RESPONSE, msgText)
+                    .setParam("errorCode", code);
         }
+        if (workflowNodes.isEmpty()) {
+            String msgText = "工作流图为空：请在 <workflow> 中配置 <expression> 或 <nodes>/<edges>";
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", msgText)
+                    .setParam(AI_P_RESPONSE, msgText)
+                    .setParam("errorCode", "workflow_config_empty");
+        }
+        // 配置图在启动期已应用；这里再跑一次保证运行时 expression/动态图也拿到控制模块声明
+        applyControlModules(workflowNodes, namedByUser, false);
 
         TLMsg input = buildWorkflowInput(msg);
         // 同一轮已有待批准的 run → 拒绝重复发起（模型把暂停当未完成会重试出第二个 run）
         TLMsg pending = rejectIfPendingApproval(input);
         if (pending != null) return pending;
-        // 审批节点声明：覆盖表达式/动态/静态图（静态节点也可直接 type="approval"）
-        applyApprovalConfig(workflowNodes);
         if (hasApprovalNode(workflowNodes) && getCheckpointStore() == null) {
             return createMsg().setParam(RESULT, false)
                     .setParam("error", "工作流包含审批节点，需要 checkpointEnabled=true（否则审批无法恢复）");
@@ -726,25 +886,6 @@ public class TLAgentWorkflow extends TLBaseModule
         return null;
     }
 
-    /** 把 {@code <approvals>} 声明应用到图：按 id 覆盖为 APPROVAL，并把属性合并进节点 params。 */
-    private void applyApprovalConfig(Map<String, TLWorkflowNode> nodes) {
-        if (nodes == null || approvalConfig.isEmpty()) return;
-        for (Map.Entry<String, Map<String, String>> e : approvalConfig.entrySet()) {
-            String id = e.getKey();
-            TLWorkflowNode node = nodes.get(id);
-            if (node == null) {
-                putLog("Workflow [" + name + "] <approvals> 配置未匹配到节点: " + id, LogLevel.WARN);
-                continue;
-            }
-            node.setType(TLWorkflowNodeType.APPROVAL);
-            if (e.getValue() != null) {
-                for (Map.Entry<String, String> p : e.getValue().entrySet()) {
-                    if (p.getValue() != null) node.getParams().put(p.getKey(), p.getValue());
-                }
-            }
-        }
-    }
-
     /** 图中是否存在审批节点（APPROVAL 必须启用 checkpoint 才能恢复）。 */
     private boolean hasApprovalNode(Map<String, TLWorkflowNode> nodes) {
         for (TLWorkflowNode n : nodes.values()) {
@@ -778,6 +919,10 @@ public class TLAgentWorkflow extends TLBaseModule
                 .setParam("rootSessionId", root.isEmpty() ? sid : root)
                 .setParam("userId", stringSystemParam(input, "userId"))
                 .setParam("roundId", stringSystemParam(input, AI_P_ROUNDID));
+        Object approvalContext = result.getParam("approvalContext");
+        if (approvalContext instanceof List && !((List<?>) approvalContext).isEmpty()) {
+            evt.setParam("approvalContext", approvalContext);
+        }
         try {
             // 任一订阅者 ack 即认为"有人能审批"（TLMsgBus：非 null 即 ack）
             return putMsg((IObject) bus, evt) != null;
@@ -995,11 +1140,20 @@ public class TLAgentWorkflow extends TLBaseModule
             // 审批节点暂停：把暂停点与节点上配置的提示文案带给宿主/UI
             ret.setParam("pausedNode", result.getParam("pausedNode"));
             ret.setParam("pauseReason", result.getParam("pauseReason"));
-            TLWorkflowNode paused = workflowNodes != null
-                    ? workflowNodes.get(String.valueOf(result.getParam("pausedNode"))) : null;
-            if (paused != null && paused.getParams() != null) {
-                String message = paused.getParams().get("message");
-                if (message != null && !message.isEmpty()) ret.setParam("approvalMessage", message);
+            String approvalMessage = result.getStringParam("approvalMessage", null);
+            if (approvalMessage == null) {
+                TLWorkflowNode paused = workflowNodes != null
+                        ? workflowNodes.get(String.valueOf(result.getParam("pausedNode"))) : null;
+                if (paused != null && paused.getParams() != null) {
+                    approvalMessage = paused.getParams().get("message");
+                }
+            }
+            if (approvalMessage != null && !approvalMessage.isEmpty()) {
+                ret.setParam("approvalMessage", approvalMessage);
+            }
+            Object approvalContext = result.getParam("approvalContext");
+            if (approvalContext != null) {
+                ret.setParam("approvalContext", approvalContext);
             }
         }
 
@@ -1684,6 +1838,34 @@ public class TLAgentWorkflow extends TLBaseModule
 
     // ======================== NodeRunner 实现 ========================
 
+    /** 控制节点执行：JOIN 交给 mergeNode 模块合并；APPROVAL 交给 approvalNode 模块判定。 */
+    @Override
+    public TLMsg runControlNode(TLWorkflowNode node, TLMsg nodeInput) {
+        String id = node.getId();
+        boolean approval = moduleApprovalParams.containsKey(id);
+        boolean merge = moduleMergeReducers.containsKey(id);
+        if (!approval && !merge) return null;   // 动态 type=JOIN/APPROVAL（无模块）→ 引擎内置
+        try {
+            Object module = getMyModule(id);
+            if (!(module instanceof IObject)) return null;
+            TLMsg req = createMsg();
+            if (approval) {
+                req.setAction("evaluate");
+                if (nodeInput != null) req.addArgs(nodeInput.getArgs());  // upstream/upstreamInput/mergeFieldNames
+                req.setParam("approvalApproved",
+                        nodeInput != null && nodeInput.parseBoolean("approvalApproved", false));
+            } else {
+                req.setAction("merge");
+                if (nodeInput != null) req.addArgs(nodeInput.getArgs());
+            }
+            return putMsg((IObject) module, req);
+        } catch (Throwable t) {
+            putLog("Workflow [" + name + "] control node " + id
+                    + " 模块执行失败，回退引擎内置: " + t, LogLevel.WARN);
+            return null;
+        }
+    }
+
     @Override
     public TLWorkflowEngine.NodeTask runAgentNode(TLWorkflowNode node, TLMsg nodeInput) {
         String nid = node.getId();
@@ -1714,7 +1896,7 @@ public class TLAgentWorkflow extends TLBaseModule
         }
 
         // 节点参数透传（temperature、systemMessage 等），运行时覆盖模块默认值。
-        // merge.* 是图级配置（字段合并策略），timeout/onTimeout/onFailure/maxRetries/
+        // merge.*（旧版遗留键，动态节点兼容过滤）、timeout/onTimeout/onFailure/maxRetries/
         // fallbackNodeId 是工作流控制参数——都不是业务消息参数，透传会把配置漏给下游 agent
         if (node.getParams() != null) {
             for (Map.Entry<String, String> e : node.getParams().entrySet()) {
@@ -1838,8 +2020,11 @@ public class TLAgentWorkflow extends TLBaseModule
     protected class myConfig extends TLModuleConfig {
         private LinkedHashMap<String, TLWorkflowNode> nodes = new LinkedHashMap<>();
         private List<TLWorkflowEdge> edges = new ArrayList<>();
-        /** 审批节点声明：<approvals><approval id="gate" message="..."/></approvals> */
-        private LinkedHashMap<String, Map<String, String>> approvals = new LinkedHashMap<>();
+        /** <workflow><expression value="..."/> */
+        private String expression;
+        /** 检测到已废弃的顶层段/旧写法（启动 WARN、执行期 fail-fast） */
+        private boolean legacyConfig;
+        private boolean workflowSeen;
 
         public myConfig() {}
         public myConfig(String configFile, String configDir) {
@@ -1848,21 +2033,29 @@ public class TLAgentWorkflow extends TLBaseModule
 
         public LinkedHashMap<String, TLWorkflowNode> getNodes() { return nodes; }
         public List<TLWorkflowEdge> getEdges() { return edges; }
-        public LinkedHashMap<String, Map<String, String>> getApprovals() { return approvals; }
+        public String getExpression() { return expression; }
+        public boolean hasLegacyConfig() { return legacyConfig; }
+        public boolean sawWorkflow() { return workflowSeen; }
 
         @Override
         protected void myConfig(XmlPullParser xpp) {
             super.myConfig(xpp);
             try {
                 switch (xpp.getName()) {
+                    case "workflow":
+                        parseWorkflow(xpp);
+                        break;
+                    // 旧写法彻底废弃：必须 WARN + 深度跳过，不能把嵌套的标准段交给框架解析
                     case "nodes":
-                        parseNodes(xpp);
-                        break;
                     case "edges":
-                        parseEdges(xpp);
-                        break;
                     case "approvals":
-                        parseApprovals(xpp);
+                    case "expression":
+                    case "merges":
+                        legacyConfig = true;
+                        putLog("Workflow [" + name + "] 顶层 <" + xpp.getName()
+                                + "> 已废弃，请移入 <workflow>（审批/合并节点改在 <modules>"
+                                + " 用 approvalNode/mergeNode 声明）；已忽略", LogLevel.WARN);
+                        skipElement(xpp);
                         break;
                 }
             } catch (Throwable t) {
@@ -1870,10 +2063,77 @@ public class TLAgentWorkflow extends TLBaseModule
             }
         }
 
-        private void parseNodes(XmlPullParser xpp) throws Throwable {
+        /**
+         * 解析 &lt;workflow&gt;：只接受 expression/nodes/edges。
+         * 必须完整消费到同 depth 的 END_TAG，否则内部的 params/modules 会被框架误解析。
+         */
+        private void parseWorkflow(XmlPullParser xpp) throws Throwable {
+            if (workflowSeen) {
+                putLog("Workflow [" + name + "] 重复 <workflow> 块，内容合并", LogLevel.WARN);
+            }
+            workflowSeen = true;
+            int rootDepth = xpp.getDepth();
             while (true) {
                 xpp.next();
-                if (isEndTag(xpp, "nodes") || xpp.getEventType() == XmlPullParser.END_DOCUMENT)
+                int ev = xpp.getEventType();
+                if (ev == XmlPullParser.END_DOCUMENT) return;
+                if (ev == XmlPullParser.END_TAG && xpp.getDepth() == rootDepth
+                        && "workflow".equals(xpp.getName())) {
+                    return;
+                }
+                if (ev != XmlPullParser.START_TAG || xpp.getDepth() != rootDepth + 1) continue;
+                switch (xpp.getName()) {
+                    case "expression":
+                        parseExpression(xpp);
+                        break;
+                    case "nodes":
+                        parseNodes(xpp);
+                        break;
+                    case "edges":
+                        parseEdges(xpp);
+                        break;
+                    default:
+                        putLog("Workflow [" + name + "] <workflow> 未知子段 <" + xpp.getName()
+                                + ">，已忽略（<params>/<modules> 必须与 <workflow> 平级）",
+                                LogLevel.WARN);
+                        skipElement(xpp);
+                }
+            }
+        }
+
+        private void parseExpression(XmlPullParser xpp) {
+            String v = xpp.getAttributeValue(null, "value");
+            if (v == null || v.trim().isEmpty()) {
+                putLog("Workflow [" + name + "] <expression> 缺少 value，已忽略", LogLevel.WARN);
+                return;
+            }
+            if (expression != null) {
+                putLog("Workflow [" + name + "] 重复 <expression>，后者覆盖", LogLevel.WARN);
+            }
+            expression = v.trim();
+        }
+
+        /** 按 START_TAG depth 消费一个元素（含自闭合），供未知段/旧段安全跳过。 */
+        private void skipElement(XmlPullParser xpp) throws Throwable {
+            int depth = xpp.getDepth();
+            String tag = xpp.getName();
+            while (true) {
+                xpp.next();
+                if (xpp.getEventType() == XmlPullParser.END_DOCUMENT) return;
+                if (xpp.getEventType() == XmlPullParser.END_TAG
+                        && xpp.getDepth() == depth && tag.equals(xpp.getName())) {
+                    return;
+                }
+            }
+        }
+
+        private void parseNodes(XmlPullParser xpp) throws Throwable {
+            int depth = xpp.getDepth();
+            while (true) {
+                xpp.next();
+                if ((xpp.getEventType() == XmlPullParser.END_TAG
+                        && xpp.getDepth() == depth && "nodes".equals(xpp.getName()))
+                        || xpp.getEventType() == XmlPullParser.END_DOCUMENT)
                     break;
                 if (xpp.getEventType() == XmlPullParser.START_TAG && xpp.getName().equals("node")) {
                     TLWorkflowNode node = new TLWorkflowNode();
@@ -1930,9 +2190,12 @@ public class TLAgentWorkflow extends TLBaseModule
         }
 
         private void parseEdges(XmlPullParser xpp) throws Throwable {
+            int depth = xpp.getDepth();
             while (true) {
                 xpp.next();
-                if (isEndTag(xpp, "edges") || xpp.getEventType() == XmlPullParser.END_DOCUMENT)
+                if ((xpp.getEventType() == XmlPullParser.END_TAG
+                        && xpp.getDepth() == depth && "edges".equals(xpp.getName()))
+                        || xpp.getEventType() == XmlPullParser.END_DOCUMENT)
                     break;
                 if (xpp.getEventType() == XmlPullParser.START_TAG && xpp.getName().equals("edge")) {
                     TLWorkflowEdge edge = new TLWorkflowEdge();
@@ -1940,35 +2203,6 @@ public class TLAgentWorkflow extends TLBaseModule
                     edge.setTo(xpp.getAttributeValue(null, "to"));
                     edge.setCondition(xpp.getAttributeValue(null, "condition"));
                     edges.add(edge);
-                }
-            }
-        }
-
-        /**
-         * 解析审批节点声明：{@code <approvals><approval id="gate" message="..."/></approvals>}。
-         * 必须与 {@code <params>/<nodes>/<edges>} 平级；除 id 外的属性都会合并进节点 params。
-         */
-        private void parseApprovals(XmlPullParser xpp) throws Throwable {
-            while (true) {
-                xpp.next();
-                if (isEndTag(xpp, "approvals") || xpp.getEventType() == XmlPullParser.END_DOCUMENT)
-                    break;
-                if (xpp.getEventType() != XmlPullParser.START_TAG
-                        || !xpp.getName().equals("approval")) continue;
-                String id = xpp.getAttributeValue(null, "id");
-                if (id == null || id.trim().isEmpty()) {
-                    putLog("Workflow [" + name + "] <approvals> 条目缺少 id，已忽略", LogLevel.WARN);
-                    continue;
-                }
-                Map<String, String> attrs = new LinkedHashMap<>();
-                for (int i = 0; i < xpp.getAttributeCount(); i++) {
-                    String attrName = xpp.getAttributeName(i);
-                    if ("id".equals(attrName)) continue;
-                    attrs.put(attrName, xpp.getAttributeValue(i));
-                }
-                if (approvals.put(id.trim(), attrs) != null) {
-                    putLog("Workflow [" + name + "] <approvals> id=" + id
-                            + " 重复声明，后者覆盖", LogLevel.WARN);
                 }
             }
         }

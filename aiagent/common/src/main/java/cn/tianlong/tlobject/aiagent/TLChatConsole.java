@@ -275,11 +275,34 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
         String tid = msg.getStringParam("threadId", "");
         String family = msg.getStringParam("workflowFamilyName", "");
         String module = family.isEmpty() ? wf : family;
-        String text = "⚖ 工作流「" + wf + "」在审批节点「" + node + "」等待批准\n"
+        StringBuilder text = new StringBuilder("⚖ 工作流「" + wf + "」在审批节点「" + node
+                + "」等待批准\n"
                 + "   批准: /wf approve " + tid + " " + module + "\n"
-                + "   拒绝: /wf reject " + tid + " " + module;
+                + "   拒绝: /wf reject " + tid + " " + module);
+        Object approvalContext = msg.getParam("approvalContext");
+        StringBuilder preview = new StringBuilder();
+        if (approvalContext instanceof java.util.List) {
+            for (Object o : (java.util.List<?>) approvalContext) {
+                if (o == null) continue;
+                if (preview.length() > 0) preview.append("\n\n");
+                preview.append(o);
+            }
+        } else if (approvalContext != null) {
+            preview.append(approvalContext);
+        }
+        if (preview.length() > 0) {
+            String content = preview.toString();
+            if (content.length() > 600) {
+                content = content.substring(0, 450) + "\n……（已截断，完整内容见工作流面板/快照）\n"
+                        + content.substring(content.length() - 130);
+            }
+            text.append("\n   审批依据:");
+            for (String line : content.split("\n", -1)) {
+                text.append("\n      ").append(line);
+            }
+        }
         offer(new ConsoleEvent(EventType.RESULT, null, createMsg()
-                .setParam(AI_P_RESPONSE, text)
+                .setParam(AI_P_RESPONSE, text.toString())
                 .setParam("success", true)
                 .setParam("notifyOnly", true)));
         return running && chatActive ? createMsg().setParam(RESULT, true) : null;

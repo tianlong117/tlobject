@@ -2909,6 +2909,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         evt.put("nodeId", msg.getStringParam("nodeId", ""));
         evt.put("pauseReason", msg.getStringParam("pauseReason", ""));
         evt.put("approvalMessage", msg.getStringParam("approvalMessage", ""));
+        Object approvalContext = msg.getParam("approvalContext");
+        if (approvalContext != null) evt.put("approvalContext", approvalContext);
         evt.put("waiting", msg.parseBoolean("waiting", false));
         evt.put("sessionId", msg.getStringParam("sessionId", ""));
         evt.put("rootSessionId", msg.getStringParam("rootSessionId", ""));

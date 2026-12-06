@@ -285,6 +285,8 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
 
     static final class TestWorkflow extends TLAgentWorkflow {
         final WorkflowCheckpointStore store;
+        final List<String> requestedModules = new ArrayList<>();
+        final Map<String, Object> fakeModules = new LinkedHashMap<>();
 
         TestWorkflow(String name, WorkflowCheckpointStore store) {
             super(name);
@@ -295,6 +297,18 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
         @Override
         protected WorkflowCheckpointStore createCheckpointStore() {
             return store;
+        }
+
+        @Override
+        protected Object getMyModule(String moduleName) {
+            requestedModules.add(moduleName);
+            Object fake = fakeModules.get(moduleName);
+            return fake != null ? fake : super.getMyModule(moduleName);
+        }
+
+        void initNodesForTest() {
+            initNodeModulesForTest();
+            initExprNodeModulesForTest();
         }
 
         /** 自测：写模块参数并重新解析（模拟 <params> 配置）。 */

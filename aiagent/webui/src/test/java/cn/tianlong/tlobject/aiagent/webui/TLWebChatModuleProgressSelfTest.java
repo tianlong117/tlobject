@@ -152,6 +152,7 @@ public class TLWebChatModuleProgressSelfTest implements TLAiAgentParamString {
                 .setParam("threadId", "wf_poem_1")
                 .setParam("nodeId", "poetc")
                 .setParam("pauseReason", "INTERRUPT_BEFORE")
+                .setParam("approvalContext", List.of("【poetA】\n诗A"))
                 .setParam("sessionId", "webchat_u5_1")
                 .setParam("rootSessionId", "webchat_u5_1")
                 .setParam("userId", "u5")
@@ -174,6 +175,8 @@ public class TLWebChatModuleProgressSelfTest implements TLAiAgentParamString {
                 && ch.json.contains("\"threadId\":\"wf_poem_1\"")
                 && ch.json.contains("\"nodeId\":\"poetc\"")
                 && ch.json.contains("\"pauseReason\":\"INTERRUPT_BEFORE\"")
+                && ch.json.contains("\"approvalContext\"")
+                && ch.json.contains("诗A")
                 && ch.json.contains("\"workflowFamilyName\":\"aiagent_master:poemWorkflow\""));
     }
 

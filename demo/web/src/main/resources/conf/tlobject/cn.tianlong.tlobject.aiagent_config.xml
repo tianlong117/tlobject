@@ -52,6 +52,11 @@
         <module name="agentGroup" classfile="cn.tianlong.tlobject.aiagent.TLAgentGroup" singleton="false"/>
         <module name="agentWorkflow" classfile="cn.tianlong.tlobject.aiagent.workflow.TLAgentWorkflow"
                 singleton="false"/>
+        <!-- 工作流控制节点模块：仅作配置声明，宿主标成 JOIN/APPROVAL，永不执行 Agent -->
+        <module name="mergeNode" classfile="cn.tianlong.tlobject.aiagent.workflow.TLWorkflowMergeNode"
+                singleton="false"/>
+        <module name="approvalNode" classfile="cn.tianlong.tlobject.aiagent.workflow.TLWorkflowApprovalNode"
+                singleton="false"/>
         <module name="planTask" classfile="cn.tianlong.tlobject.aiagent.agent.builtin.TLPlanTaskAgent"
                 singleton="false"/>
         <!-- 每 agent 私有函数表管理模块（TLAiAgent 经 getMyModule 自建实例，家族名=agent:toolManager） -->

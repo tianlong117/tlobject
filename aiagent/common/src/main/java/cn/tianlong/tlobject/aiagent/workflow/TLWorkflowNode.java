@@ -12,9 +12,9 @@ import java.util.Map;
 public class TLWorkflowNode {
 
     /**
-     * 字段级合并策略的配置前缀：{@code <merge.<字段> value="<策略>"/>}（标签名即参数名，
-     * 不是 &lt;param name="..."&gt; 写法——后者会被 TLModuleConfig 解析成同一个 key="param"）。
-     * 这是图级配置不是消息参数——runAgentNode 会按此前缀过滤，不往下游透传。
+     * 旧版字段级合并配置前缀（已废弃，仅用于 legacy 检测与节点参数过滤）。
+     * 现配置入口是 {@code <modules>} 中 {@code sameClassAs="mergeNode"} 的
+     * {@code mergeFields} 属性。
      */
     public static final String MERGE_KEY_PREFIX = "merge.";
 
@@ -41,7 +41,7 @@ public class TLWorkflowNode {
 
     /**
      * 字段级合并策略：key = 上游产出的字段名。
-     * 来源是节点配置里的 merge.&lt;字段&gt; = &lt;策略名&gt;（见 TLAgentWorkflow.parseFieldReducers）。
+     * 来源是 mergeNode 模块的 {@code mergeFields="字段:策略"}（见 TLAgentWorkflow.parseMergeFields）。
      * 未声明的字段由引擎按类型自适应合并。
      */
     private Map<String, TLStateReducer> fieldReducers = new HashMap<>();

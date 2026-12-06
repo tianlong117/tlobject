@@ -321,9 +321,13 @@
   <div class="modal-box">
     <h3>⚖ 工作流等待批准</h3>
     <div id="wfApprovalDesc" class="muted" style="white-space:pre-wrap;line-height:1.7;"></div>
+    <details id="wfApprovalContextBox" class="mini hidden">
+      <summary>审批内容</summary>
+      <pre class="out" style="max-height:40vh;overflow:auto;white-space:pre-wrap;word-break:break-word;margin:0;"></pre>
+    </details>
     <div class="btn-row">
-      <button class="primary" id="wfApproveBtn">批准执行</button>
-      <button class="del" id="wfApproveRejectBtn">放 弃</button>
+      <button class="primary" id="wfApproveBtn">同意</button>
+      <button class="del" id="wfApproveRejectBtn">拒绝</button>
       <button id="wfApproveLaterBtn">稍 后</button>
     </div>
   </div>

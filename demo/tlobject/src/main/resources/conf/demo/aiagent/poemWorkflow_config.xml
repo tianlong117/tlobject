@@ -4,8 +4,8 @@
   DAG 工作流 Demo 配置说明
   ============================================================
 
-  标准框架配置格式：<moduleConfig> 为根，<params>/<modules> 为标准段，
-  <nodes>/<edges> 为工作流自定义段（由 TLAgentWorkflow.myConfig 解析）。
+  标准框架配置格式：<moduleConfig> 为根，<params>/<modules> 为标准段；
+  <workflow> 为工作流图定义段（expression 或 nodes/edges，由 TLAgentWorkflow.myConfig 解析）。
 
   一、DAG 工作流核心思想：
     大任务拆成多个小任务（节点），用有向边声明依赖关系。
@@ -26,21 +26,26 @@
   三、模块定义（标准 <modules> 段）：
     工作流节点的模块自包含，不依赖工厂级单例。
     初始化时 getMyModule 创建私有实例（与 TLAgentGroup 创建成员同模式）。
+    · 普通节点：sameClassAs="aiagent" 的 Agent 模块；
+    · 控制节点：sameClassAs="mergeNode"（合并）/ "approvalNode"（审批）——具体类，
+      但属于工作流控制节点，不调 LLM；宿主在初始化前按类型标成 JOIN/APPROVAL。
 
   四、执行流程（本配置）：
-    input(fanout) ─┬─→ poetA ─┬─→ merge(join) → 返回结果
-                   └─→ poetB ─┘
+    poetA、poetB 并行 → mergedPoems(mergeNode/JOIN) → confirmSummary(approvalNode/APPROVAL)
+    → poetc → 返回结果
 
   五、作为子Agent使用（在主Agent配置中声明，非本文件）：
     <agent name="poemWorkflow" sameClassAs="agentWorkflow"
-           configfile="demoWorkflow_config.xml"
+           configfile="poemWorkflow_config.xml"
            description="诗歌创作工作流，两个不同风格诗人并行创作后汇总"/>
 
-  六、表达式模式（可选替代 <nodes>/<edges>）：
-    在 <params> 里配置 <expression value="..."/>（框架 <params> 段格式：元素名作 key，
-    不是 <param name="..." value="..."/> 写法），
-    逻辑表达式会被编译成 DAG（节点/边自动生成），效果等同手写 nodes/edges。
-    表达式是"前端语法"，nodes/edges 是"中间表示"，引擎执行的始终是后者。
+  六、表达式模式（与静态 <nodes>/<edges> 二选一，都写在 <workflow> 内）：
+    <workflow>
+        <expression value="(poetA &amp;&amp; poetB) as mergedPoems -> confirmSummary -> poetc"/>
+    </workflow>
+    表达式里的 &amp;&amp; 要写成 &amp;amp;&amp;amp;；逻辑表达式会被编译成 DAG（节点/边自动生成），
+    效果等同手写 nodes/edges。表达式是"前端语法"，nodes/edges 是"中间表示"，
+    引擎执行的始终是后者。
 
     语法（优先级 -> 最松 > || > &&，括号可任意嵌套）：
       A && B   并行：A、B 都跑，全部完成后继续（&& 自动生成汇聚节点）
@@ -55,38 +60,25 @@
       if (A.aiResponse == "xx") B else C   值分支：按上游产出判断走哪条
       组合示例：(A || B) -> C、A -> if (A.aiResponse == "ok") B else C
     注意：
-      · 表达式里每个 IDENT 都是 AGENT 节点，必须对应 <modules> 里声明的模块名
-        （本配置即 poetA/poetB/poetc）
-      · JOIN/FANOUT/CONDITION 由编译器自动生成（__e1、__e2...），不能作为 IDENT 写
+      · 表达式里每个 IDENT 都必须在 <modules> 有模块声明：
+        普通节点 = Agent 模块（poetA/poetB/poetc）；
+        合并点 = mergeNode 控制模块（mergedPoems）；
+        审批点 = approvalNode 控制模块（confirmSummary）。
       · 工具类模块（如 MCP 的 filesystemMcpWrite）不能作为工作流节点（节点一律发 chat，
         MCP 无 chat 动作会 FAILED）——应声明为节点 Agent 的 <agents> 工具
         （见 poetc_config.xml：factoryShared 共享主工厂实例）
-      · 本配置的表达式等价写法：poetA && poetB
-        （原 DAG 的 merge join 由 && 自动汇聚替代，结果自动汇总所有节点产出）
-      · (A && B) as m1   给括号表达式的汇聚点命名，用途是让"七"的字段级合并能指到它。
-        as 是可选语法——不需要定制合并策略就别命名（不写照样走默认）。命名了却没配
-        merge.m1 会在启动时 WARN（白命名）。as 后面必须解析到一个汇聚点，
-        命名单个节点或条件节点会编译报错。
+      · (A &amp;&amp; B) as mergedPoems 给汇聚点命名；该名字在 <modules> 声明为
+        <module name="mergedPoems" sameClassAs="mergeNode" .../>。
+        as 可选；不命名则用默认合并。命名但没有 mergeNode 模块会在启动 WARN 走默认。
+      · 静态模式把 <nodes>/<edges> 也写在 <workflow> 里；join 节点同样可用
+        mergeNode 模块声明策略。
 
-    七、字段级合并（merge）：多个上游产出同名参数时怎么合并。
+    七、字段级合并（mergeFields）：多个上游产出同名参数时怎么合并。
     默认按值类型走：列表类追加（不丢数据）、标量覆盖（与改造前一致）。
-    要改默认，在 <params> 里按合并点声明。合并点怎么指认，两种模式不同：
-      · 表达式模式：as 起的名字
-          <expression value="(poetA &amp;&amp; poetB) as m1 -> poetcGate -> poetc"/>
-          <merge.m1 value="issues:append"/>
-      · 静态节点模式：join 节点的 id 本身就是合并点名字（不需要 as）
-          <nodes>
-              <node id="poetA" type="agent" action="chat"/>
-              <node id="poetB" type="agent" action="chat"/>
-              <node id="merge" type="join"/>        【合并点 = merge】
-          </nodes>
-          <edges>
-              <edge from="poetA" to="merge"/>
-              <edge from="poetB" to="merge"/>
-          </edges>
-          <merge.merge value="issues:append"/>
-      两种模式的策略写法完全一样，只是"怎么指到那个合并点"不同；
-      静态模式不写 merge.* 也不会告警（那里没有"起了名却没配"这回事）。
+    要改默认，合并点必须在 <modules> 声明为 mergeNode 模块，策略用 mergeFields 属性：
+      <module name="mergedPoems" sameClassAs="mergeNode"
+              mergeFields="issues:append, score:min"/>
+    格式：字段:策略，逗号分隔；同一合并点可写多个字段。
     · 字段名 = 上游节点产出里的参数名（agent 返回消息的 args 键）。普通 agent 只回正文，
       所以要按字段合并，上游得是「除 aiResponse 外还带业务参数」的节点——比如 skill 节点
       （结果进 AI_P_SKILLOUTPUT），或你自己写的节点（TLMsg.setParam 写什么就有什么）。
@@ -98,7 +90,7 @@
       or / and                     — 布尔归并            mapMerge — Map 浅合并
       setUnion                     — 去重并集            adaptive — 类型自适应（默认）
     也支持自定义策略：写实现 TLStateReducer 的类全限定名（public + 无参构造 + 无状态），
-    如 <merge.m1 value="issues:cn.your.pkg.LongestReducer"/>。含 '.' 才当类名，
+    如 mergeFields="issues:cn.your.pkg.LongestReducer"。含 '.' 才当类名，
     所以内置名拼错仍会提示可用内置名，不会被误当类名。
     未声明的合并点走默认策略；策略名写错或字段被保留，在加载时 WARN 并回落默认。
 
@@ -128,11 +120,13 @@
       与会话断点联动：崩溃后登录/输入 /resume 恢复会话轮时，会先按本轮（roundId）找回被中断
       的工作流、用同一 threadId 续跑（已完成节点不重跑），把产出作为工具结果补回本轮再继续
       对话；断点弹框会提示"该轮包含被中断的工作流"。丢弃断点会把本轮可恢复的 run 一并放弃。
-    · 审批节点（APPROVAL）：把审批当作流程里的一个标准节点（不执行 Agent，只等人工决定）：
-        <approvals>
-            <approval id="poetcGate" message="确认生成总结？"/>
-        </approvals>
-        expression: (poetA && poetB) as m1 -> poetcGate -> poetc
+    · 审批节点（APPROVAL）：在 <modules> 声明为 approvalNode 控制模块（不执行 Agent，
+      message 显示在审批弹框）：
+        <module name="confirmSummary" sameClassAs="approvalNode"
+                message="确认生成总结？"/>
+      也可继承 TLWorkflowApprovalNode 覆盖 buildApprovalContext 定制审批内容视图，
+      classfile 指向子类（本配置 confirmSummary 即 PoemApprovalNode，展示每份诗稿行数/字数+正文）。
+        expression: (poetA && poetB) as mergedPoems -> confirmSummary -> poetc
       审批节点就绪时工作流暂停（INTERRUPTED / APPROVAL_REQUIRED），节点保持 READY；
       工具调用路径会当场等待：approve 后继续跑完、结果回到原会话；reject 不推进、
       停在前一节点完成态，可稍后再次批准（/wf approve|reject）。静态/动态节点也可直接
@@ -180,17 +174,7 @@
              ai_workflow_runs/ai_workflow_checkpoints；崩溃后可 workflowResume 续跑，
              已完成节点不重跑。表结构见 database_config.xml。 -->
         <checkpointEnabled value="true"/>
-        <!-- 审批节点在文件末尾的 <approvals> 段声明（与 <params> 平级） -->
-        <!-- 表达式模式（可选替代 <nodes>/<edges>）：语法与规则详见文件头"六、表达式模式" -->
-        <expression value="(poetA &amp;&amp; poetB) as m1 -> poetcGate -> poetc"/>
-        <!-- m1 的字段级合并。注意：本 demo 的两个诗人只返回 aiResponse，没有业务字段，
-             所以这条对本次运行不产生实际效果（留着示范写法；换成带业务参数的节点即生效） -->
-        <merge.m1 value="issues:append"/>
-        <!-- 字段级合并（可选）：as 命名合并点 → merge.<名字> 声明策略。本 demo 的诗人
-             只返回 aiResponse（正文走【节点名】分段，不受此配置影响），没有需要合并的
-             业务字段，所以不命名也不配置。真要定制时的写法：
-             <expression value="(poetA &amp;&amp; poetB) as m1 -> poetcGate -> poetc"/>
-             <merge.m1 value="issues:append, score:min"/> -->
+        <!-- 图定义在文件末尾的 <workflow> 块；合并/审批控制节点在 <modules> 声明 -->
     </params>
 
     <!-- 工作流自有的私有模块——每个节点一个独立实例。
@@ -205,13 +189,15 @@
                 defaultLlmProvider="aiagent_master:openAiProvider"
                 noHistory="true"
                 reasoningMode="disabled"
-                systemMessage="你是一个浪漫主义诗人，请用简洁优美的语言回应用户。"
+                systemMessage="你是一个浪漫主义诗人，请用简洁优美的语言回应用户。只输出诗作正文，不要写点评、分析或说明。"
+                task="只输出诗作正文，不要写点评、分析或说明。"
                 temperature="0.9"/>
         <module name="poetB" sameClassAs="aiagent"
                 defaultLlmProvider="aiagent_master:openAiProvider"
                 noHistory="true"
                 reasoningMode="disabled"
-                systemMessage="你是一个现实主义诗人，请用朴实深刻的语言回应用户。"
+                systemMessage="你是一个现实主义诗人，请用朴实深刻的语言回应用户。只输出诗作正文，不要写点评、分析或说明。"
+                task="只输出诗作正文，不要写点评、分析或说明。"
                 temperature="0.7"/>
         <!-- poetc 的工具（filesystemMcpWrite MCP）声明在其自己的配置文件 poetc_config.xml 的
              <agents> 段（factoryShared 共享主工厂实例）——工具模块不能作为工作流节点。
@@ -224,27 +210,43 @@
                 systemMessage="你是诗歌评判专家，只输出分析和评判，禁止创作新诗。"
                 task="请对以上两首诗进行对比分析和评判"
                 />
+
+        <!-- 合并点：控制节点模块（不调 LLM）；mergeFields = 字段:策略，逗号分隔 -->
+        <module name="mergedPoems" sameClassAs="mergeNode"
+                mergeFields="issues:append"/>
+
+        <!-- 审批点：自定义审批模块（继承 approvalNode，定制审批内容视图）；message 显示在审批弹框 -->
+        <module name="confirmSummary"
+                classfile="cn.tianlong.java.demo.aiagent.PoemApprovalNode"
+                message="确认生成总结？"/>
     </modules>
 
-    <!-- 审批节点声明（与 <nodes>/<edges> 平级）：引用这些 id 的表达式节点会被当成
-         APPROVAL 类型（不执行 Agent，只等人工批准）。不需要审批时删掉整段即可。 -->
-    <approvals>
-        <approval id="poetcGate" message="确认生成总结？"/>
-    </approvals>
+    <!-- 工作流图定义：表达式模式；静态模式则用 <nodes>/<edges>。
+         每个 id 都在 <modules> 有对应模块（Agent 或 mergeNode/approvalNode 控制节点）。 -->
+    <workflow>
+        <expression value="(poetA &amp;&amp; poetB) as mergedPoems -> confirmSummary -> poetc"/>
+    </workflow>
 
-    <!-- 节点定义：id = <modules> 中的模块名 -->
-    <!--nodes>
-        <node id="input" type="fanout" />
-        <node id="poetA" type="agent" action="chat"/>
-        <node id="poetB" type="agent" action="chat"/>
-        <node id="merge" type="join" />
-    </nodes-->
-
-    <!-- 边定义 -->
-    <!--edges>
-        <edge from="input" to="poetA" />
-        <edge from="input" to="poetB" />
-        <edge from="poetA" to="merge" />
-        <edge from="poetB" to="merge" />
-    </edges-->
+    <!-- 静态图模式示例（与上面的 expression 二选一：注释掉 expression 所在的 <workflow>，
+         再把本段取消注释即可）。mergedPoems/confirmSummary 的模块声明见上方 <modules>：
+         mergedPoems=mergeNode（合并策略 mergeFields），confirmSummary=approvalNode（message）。
+    <workflow>
+        <nodes>
+            <node id="input" type="fanout" />
+            <node id="poetA" type="agent" action="chat"/>
+            <node id="poetB" type="agent" action="chat"/>
+            <node id="mergedPoems" type="join" />
+            <node id="confirmSummary" type="approval" />
+            <node id="poetc" type="agent" action="chat"/>
+        </nodes>
+        <edges>
+            <edge from="input" to="poetA" />
+            <edge from="input" to="poetB" />
+            <edge from="poetA" to="mergedPoems" />
+            <edge from="poetB" to="mergedPoems" />
+            <edge from="mergedPoems" to="confirmSummary" />
+            <edge from="confirmSummary" to="poetc" />
+        </edges>
+    </workflow>
+    -->
 </moduleConfig>

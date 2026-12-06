@@ -33,6 +33,15 @@ public class TLWorkflowEngine implements TLParamString {
         /** @param node 节点定义
          *  @param nodeInput 引擎收集的节点输入（上游产出 + 工作流初始输入） */
         NodeTask runAgentNode(TLWorkflowNode node, TLMsg nodeInput);
+
+        /**
+         * 控制节点（mergeNode/approvalNode）委托给模块执行。
+         * JOIN 传 {@code upstream} 列表；APPROVAL 传 {@code approvalApproved}
+         * （false=请求暂停/文本，true=已批准放行）。返回 null 时引擎走内置回退。
+         */
+        default TLMsg runControlNode(TLWorkflowNode node, TLMsg nodeInput) {
+            return null;
+        }
     }
 
     /**
@@ -122,6 +131,10 @@ public class TLWorkflowEngine implements TLParamString {
     /** 命中的暂停点（非空 = 本次执行在 drain 完成后以 INTERRUPTED 收尾） */
     private String pausedAt;
     private String pauseReason;
+    /** approvalNode 模块返回的提示文案（暂停结果透传给宿主/UI） */
+    private String pausedMessage;
+    /** approvalNode 模块生成的审批依据（List<String>，由模块决定内容） */
+    private Object pausedContext;
 
     public TLWorkflowEngine(Map<String, TLWorkflowNode> nodes,
                             List<TLWorkflowEdge> edges,
@@ -305,8 +318,23 @@ public class TLWorkflowEngine implements TLParamString {
                     // 拒绝路径不执行引擎，run 保持 INTERRUPTED，之后可再次 approve。
                     if (node.getType() == TLWorkflowNodeType.APPROVAL
                             && !approvedNodes.contains(nid)) {
+                        // 审批模块执行"请求批准"：把上游数据交给模块，由模块决定提示与审批依据
+                        TLMsg probe = new TLMsg()
+                                .setParam("approvalApproved", false)
+                                .setParam("nodeId", nid);
+                        TLMsg raw = collectRawUpstream(nid);
+                        if (raw != null) probe.setParam("upstream", raw.getParam("upstream"));
+                        TLMsg upInput = collectUpstreamInput(nid);
+                        if (upInput != null) probe.setParam("upstreamInput", upInput);
+                        probe.setParam("mergeFieldNames", mergeFieldNamesOf(nid));
+                        TLMsg ar = runner != null ? runner.runControlNode(node, probe) : null;
+                        pauseReason = ar != null
+                                ? ar.getStringParam("pauseReason", "APPROVAL_REQUIRED")
+                                : "APPROVAL_REQUIRED";
+                        pausedMessage = ar != null
+                                ? ar.getStringParam("approvalMessage", null) : null;
+                        pausedContext = ar != null ? ar.getParam("approvalContext") : null;
                         pausedAt = nid;
-                        pauseReason = "APPROVAL_REQUIRED";
                         setStatus(nid, "READY", 0L, "type=APPROVAL");
                         break;
                     }
@@ -353,6 +381,12 @@ public class TLWorkflowEngine implements TLParamString {
             result.setParam("elapsed", pausedElapsed);
             result.setParam("pausedNode", pausedAt);
             result.setParam("pauseReason", pauseReason);
+            if (pausedMessage != null && !pausedMessage.isEmpty()) {
+                result.setParam("approvalMessage", pausedMessage);
+            }
+            if (pausedContext instanceof List && !((List<?>) pausedContext).isEmpty()) {
+                result.setParam("approvalContext", pausedContext);
+            }
             if (restored) {
                 result.setParam("resumed", true);
                 result.setParam("uncertainNodes", new ArrayList<>(uncertainAtRestore));
@@ -451,18 +485,33 @@ public class TLWorkflowEngine implements TLParamString {
                 }
                 break;
 
-            case JOIN:
+            case JOIN: {
+                // mergeNode 模块执行合并（字段策略由模块自己的 mergeFields 解析）；
+                // 无模块/模块无响应时回退引擎内置合并
+                TLMsg control = runner != null
+                        ? runner.runControlNode(node, collectRawUpstream(nid)) : null;
+                context.putOutput(nid, control != null ? control
+                        : (upstream != null ? upstream : new TLMsg()));
+                setStatus(nid, "DONE", 0L, "type=JOIN");
+                completed.add(nid);
+                onNodeDone(nid);
+                break;
+            }
+
             case FANOUT:
                 context.putOutput(nid, upstream != null ? upstream : new TLMsg());
-                setStatus(nid, "DONE", 0L, "type=" + node.getType());
+                setStatus(nid, "DONE", 0L, "type=FANOUT");
                 completed.add(nid);
                 onNodeDone(nid);
                 break;
 
-            case APPROVAL:
+            case APPROVAL: {
                 // 只有 workflowApprove（passApproval）之后才会走到这里。
-                // 审批节点是"放行闸门"：把上游输入原样传给下游（插在两个阶段之间不能丢数据），
-                // 再附带 approvalDecision。
+                // 先让 approvalNode 模块执行"已批准放行"（模块可记日志/扩展），
+                // 引擎仍负责把上游输入透传给下游（图语义不能丢数据），再附带 approvalDecision。
+                if (runner != null) {
+                    runner.runControlNode(node, new TLMsg().setParam("approvalApproved", true));
+                }
                 TLMsg passed = upstream != null ? upstream : new TLMsg();
                 passed.setParam(RESULT, true).setParam("approvalDecision", "approved");
                 context.putOutput(nid, passed);
@@ -470,6 +519,7 @@ public class TLWorkflowEngine implements TLParamString {
                 completed.add(nid);
                 onNodeDone(nid);
                 break;
+            }
 
             default:
                 completed.add(nid);
@@ -537,6 +587,22 @@ public class TLWorkflowEngine implements TLParamString {
         }
     }
 
+    /** 原始上游产出（nodeId + TLMsg），供 mergeNode 模块自己执行合并；不做引擎合并。 */
+    private TLMsg collectRawUpstream(String nodeId) {
+        List<TLWorkflowEdge> incoming = inEdges.get(nodeId);
+        if (incoming == null || incoming.isEmpty()) return null;
+        List<Map<String, Object>> list = new ArrayList<>();
+        for (TLWorkflowEdge edge : incoming) {
+            TLMsg up = context.getOutput(edge.getFrom());
+            if (up == null) continue;
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("nodeId", edge.getFrom());
+            item.put("output", up);
+            list.add(item);
+        }
+        return new TLMsg().setParam("upstream", list);
+    }
+
     private TLMsg collectUpstreamInput(String nodeId) {
         List<TLWorkflowEdge> incoming = inEdges.get(nodeId);
         if (incoming == null || incoming.isEmpty()) return null;
@@ -599,6 +665,18 @@ public class TLWorkflowEngine implements TLParamString {
      */
     public static final Set<String> RESERVED_MERGE_FIELDS =
             Collections.singleton("upstreamResponses");
+
+    /** 审批节点直接上游中，merge 节点声明过的业务字段名（供审批模块生成依据）。 */
+    private List<String> mergeFieldNamesOf(String nodeId) {
+        List<TLWorkflowEdge> incoming = inEdges.get(nodeId);
+        if (incoming == null || incoming.isEmpty()) return Collections.emptyList();
+        java.util.LinkedHashSet<String> names = new java.util.LinkedHashSet<>();
+        for (TLWorkflowEdge edge : incoming) {
+            Map<String, TLStateReducer> reducers = fieldReducersOf(edge.getFrom());
+            if (reducers != null) names.addAll(reducers.keySet());
+        }
+        return new ArrayList<>(names);
+    }
 
     /** 取节点的字段级合并策略（无声明返回 null，调用方走默认） */
     private Map<String, TLStateReducer> fieldReducersOf(String nodeId) {

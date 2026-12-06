@@ -55,7 +55,7 @@ public class WorkflowHitlSelfTest implements TLParamString, TLAiAgentParamString
         Map<String, Integer> counts = new LinkedHashMap<>();
         RecordingSink sink = new RecordingSink();
 
-        TLWorkflowEngine engine = engine(nodes, edges, allOkRunner(counts));
+        TLWorkflowEngine engine = engine(nodes, edges, approvalContextRunner(counts));
         engine.setCheckpointSink(sink);
         TLMsg r = engine.execute();
 
@@ -63,6 +63,10 @@ public class WorkflowHitlSelfTest implements TLParamString, TLAiAgentParamString
                 !r.parseBoolean(RESULT, true) && "partial".equals(r.getStringParam("message", ""))
                         && "gate".equals(r.getStringParam("pausedNode", ""))
                         && "APPROVAL_REQUIRED".equals(r.getStringParam("pauseReason", "")));
+        Object approvalContext = r.getParam("approvalContext");
+        check("审批暂停结果带审批模块生成的 approvalContext",
+                approvalContext instanceof List
+                        && String.valueOf(approvalContext).contains("out-a"));
         check("前序执行、审批及后续未执行",
                 counts.get("a") == 1 && counts.getOrDefault("b", 0) == 0);
         check("审批节点保持 READY",
@@ -141,7 +145,7 @@ public class WorkflowHitlSelfTest implements TLParamString, TLAiAgentParamString
                 && store.completedOf(tid).contains("gate"));
     }
 
-    // ======================== 3. <approvals> 覆盖表达式节点 ========================
+    // ======================== 3. workflow 块 + modules 审批模块 ========================
 
     private static void hostXmlApprovalsOverridesExpressionNode() {
         WorkflowCheckpointHostSelfTest.TestWorkflow wf =
@@ -150,50 +154,52 @@ public class WorkflowHitlSelfTest implements TLParamString, TLAiAgentParamString
                         new WorkflowCheckpointHostSelfTest.InMemoryStore());
         try {
             java.nio.file.Path tmp = java.nio.file.Files.createTempFile("wf-approvals-", ".xml");
-            String xml = "<moduleConfig><approvals>"
-                    + "<approval id=\"gate\" message=\"确认生成总结？\"/>"
-                    + "</approvals></moduleConfig>";
+            String xml = "<moduleConfig><modules>"
+                    + "<module name=\"gate\" sameClassAs=\"approvalNode\""
+                    + " message=\"确认生成总结？\"/>"
+                    + "</modules><workflow><expression value=\"gate\"/></workflow>"
+                    + "</moduleConfig>";
             java.nio.file.Files.write(tmp, xml.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             TLAgentWorkflow.myConfig cfg = wf.new myConfig(tmp.toString(), "");
             cfg.parse(tmp.toString());
-            check("<approvals> 解析 id/message",
-                    cfg.getApprovals().containsKey("gate")
-                            && "确认生成总结？".equals(
-                                    cfg.getApprovals().get("gate").get("message")));
+            check("workflow 块解析 expression + modules 审批模块",
+                    "gate".equals(cfg.getExpression())
+                            && "approvalNode".equals(moduleAttr(cfg, "gate", "sameClassAs"))
+                            && "确认生成总结？".equals(moduleAttr(cfg, "gate", "message")));
             wf.installConfig(cfg);
             wf.applyModuleParams();
 
-            TLMsg msg = wf.createMsg().setParam("userMessage", "hi")
-                    .setParam("expression", "gate")
-                    .setSystemParam("userId", "u1");
-            TLMsg r = wf.doWorkflow(msg);
+            TLMsg r = wf.doWorkflow(wf.createMsg().setParam("userMessage", "hi")
+                    .setSystemParam("userId", "u1"));
             String tid = r.getStringParam("threadId", "");
-            check("表达式节点被 <approvals> 覆盖为 APPROVAL",
+            check("approvalNode 模块把 expression 节点标为 APPROVAL",
                     "gate".equals(r.getStringParam("pausedNode", ""))
-                            && "APPROVAL_REQUIRED".equals(r.getStringParam("pauseReason", "")));
+                            && "APPROVAL_REQUIRED".equals(r.getStringParam("pauseReason", ""))
+                            && "确认生成总结？".equals(
+                                    r.getStringParam("approvalMessage", "")));
             TLMsg approve = wf.doWorkflowApprove(wf.createMsg()
                     .setSystemParam("userId", "u1").setSystemParam("workflowThreadId", tid));
             check("表达式审批节点 approve 后完成", approve != null
                     && approve.parseBoolean(RESULT, false));
 
-            // 启动路径：XML expression 由 setModuleParams 编译后立即应用 <approvals>（早于 initExprNodeModules）
+            // 启动路径：workflow expression 在 setModuleParams 编译后立即应用控制模块
             WorkflowCheckpointHostSelfTest.TestWorkflow wf2 =
                     new WorkflowCheckpointHostSelfTest.TestWorkflow(
                             "wf-approval-expr-startup",
                             new WorkflowCheckpointHostSelfTest.InMemoryStore());
             java.nio.file.Path tmp2 = java.nio.file.Files.createTempFile("wf-approvals2-", ".xml");
-            String xml2 = "<moduleConfig><approvals>"
-                    + "<approval id=\"gate\" message=\"确认？\"/>"
-                    + "</approvals></moduleConfig>";
+            String xml2 = "<moduleConfig><modules>"
+                    + "<module name=\"gate\" sameClassAs=\"approvalNode\" message=\"确认？\"/>"
+                    + "</modules><workflow><expression value=\"gate\"/></workflow>"
+                    + "</moduleConfig>";
             java.nio.file.Files.write(tmp2, xml2.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             TLAgentWorkflow.myConfig cfg2 = wf2.new myConfig(tmp2.toString(), "");
             cfg2.parse(tmp2.toString());
-            wf2.putModuleParam("expression", "gate");
             wf2.installConfig(cfg2);
             wf2.applyModuleParams();
             TLMsg r2 = wf2.doWorkflow(wf2.createMsg().setParam("userMessage", "hi")
                     .setSystemParam("userId", "u1"));
-            check("XML expression 在启动路径被 <approvals> 打标为 APPROVAL",
+            check("workflow expression 在启动路径被 approvalNode 打标",
                     "gate".equals(r2.getStringParam("pausedNode", ""))
                             && "APPROVAL_REQUIRED".equals(r2.getStringParam("pauseReason", "")));
             java.nio.file.Files.deleteIfExists(tmp2);
@@ -414,6 +420,24 @@ public class WorkflowHitlSelfTest implements TLParamString, TLAiAgentParamString
         };
     }
 
+    /** 审批控制节点返回一段 approvalContext，模拟 approvalNode 模块生成审批依据。 */
+    private static TLWorkflowEngine.NodeRunner approvalContextRunner(Map<String, Integer> counts) {
+        TLWorkflowEngine.NodeRunner base = allOkRunner(counts);
+        return new TLWorkflowEngine.NodeRunner() {
+            @Override
+            public TLWorkflowEngine.NodeTask runAgentNode(TLWorkflowNode node, TLMsg nodeInput) {
+                return base.runAgentNode(node, nodeInput);
+            }
+            @Override
+            public TLMsg runControlNode(TLWorkflowNode node, TLMsg nodeInput) {
+                if (node.getType() == TLWorkflowNodeType.APPROVAL) {
+                    return new TLMsg().setParam("approvalContext", List.of("【a】\nout-a"));
+                }
+                return null;
+            }
+        };
+    }
+
     static final class ImmediateTask implements TLWorkflowEngine.NodeTask {
         private final TLMsg result;
 
@@ -503,6 +527,12 @@ public class WorkflowHitlSelfTest implements TLParamString, TLAiAgentParamString
         String lastThreadId() { return lastThreadId; }
         int runCount() { return store.runs.size(); }
         String statusOf(String tid) { return store.statusOf(tid); }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static String moduleAttr(TLAgentWorkflow.myConfig cfg, String id, String key) {
+        Object v = cfg.getModulesClass().get(id);
+        return v instanceof Map ? ((Map<String, String>) v).get(key) : null;
     }
 
     private static void check(String name, boolean ok) {

@@ -1875,20 +1875,32 @@ user is notified — they never linger as "running".)
 
 ### Workflow Orchestration and Field-level Merge (TLAgentWorkflow)
 
-A **workflow** describes a multi-agent pipeline as a DAG: each node is an AGENT (corresponding to a private instance in `<modules>`),
-edges declare dependencies, and the engine derives the execution order automatically. Nodes/edges have three sources (highest to lowest priority):
+A **workflow** describes a multi-agent pipeline as a DAG: every node has a concrete module declaration in `<modules>`
+(Agent / merge `mergeNode` / approval `approvalNode`), edges declare dependencies, and the engine derives the execution order automatically. Nodes/edges have three sources (highest to lowest priority):
 
 ```
-msg.expression > msg.nodes/edges > XML <expression> > XML <nodes>/<edges>
+msg.expression > msg.nodes/edges > workflow <expression> > workflow <nodes>/<edges>
 ```
 
-The expression form is the most common entry point and is more concise than hand-writing nodes/edges:
+The expression form is the most common entry point and is more concise than hand-writing nodes/edges; the graph lives in a top-level `<workflow>` block:
 
 ```xml
-<params>
-    <expression value="(poetA &amp;&amp; poetB) -> poetc"/>
-</params>
+<modules>
+    <module name="poetA" sameClassAs="aiagent" .../>
+    <module name="poetB" sameClassAs="aiagent" .../>
+    <module name="poetc" sameClassAs="aiagent" .../>
+    <module name="mergedPoems" sameClassAs="mergeNode"/>   <!-- merge point -->
+</modules>
+
+<workflow>
+    <expression value="(poetA &amp;&amp; poetB) as mergedPoems -> poetc"/>
+</workflow>
 ```
+
+> `mergeNode` / `approvalNode` are concrete built-in control-node module classes (aliases registered), but they do not run as Agents or call the LLM:
+> the host marks the same-named node as JOIN/APPROVAL before initialization, and the engine calls the module's `merge`/`evaluate` action
+> when it reaches the control node (merging and approval decisions are implemented in the module); suspension/snapshot semantics remain in the engine.
+> Every id in an expression should have a `<modules>` declaration, just like ordinary nodes.
 
 | Syntax | Meaning |
 |------|------|
@@ -1896,7 +1908,7 @@ The expression form is the most common entry point and is more concise than hand
 | `A \|\| B` | Fallback: B runs only if A fails |
 | `A -> B` | Sequential: B waits for A to finish, and A's output body is merged into B's prompt |
 | `if (A.score > 0.5) B else C` | Value branch |
-| `(A && B) as m1` | Names the merge point so that field-level merge can target it (see below) |
+| `(A && B) as mergedPoems` | Names the merge point; declare its strategy with `sameClassAs="mergeNode"` in `<modules>` (see below) |
 
 > **There are no loops**: the engine is a pure acyclic DAG (topological sort and in-degree
 > counting both rest on acyclicity; back edges would invalidate the "each node runs once"
@@ -1916,33 +1928,34 @@ This is essential to understanding what merge can and cannot change:
 | ② `upstreamResponses` | list of `【nodeName】\nbody` | Framework fixed logic | On every node entry |
 | ③ Final summary `AI_P_RESPONSE` | Re-scans all node outputs and concatenates them | Framework fixed logic | Once, at workflow wrap-up |
 
-**A merge point such as m1 always runs ② on every entry** — the bodies of both upstreams are collected into `upstreamResponses`, each carrying the `【nodeName】`
+**A merge point such as mergedPoems always runs ② on every entry** — the bodies of both upstreams are collected into `upstreamResponses`, each carrying the `【nodeName】`
 prefix to distinguish their sources, and downstream nodes concatenate them into the `userMessage`. This is hard-coded by the framework and is independent of whether a Reducer is configured.
 **Ordinary agents such as poetA/poetB produce only `aiResponse`**, so their results actually travel over channel ②.
 
-#### Field-level Merge: It Changes Channel ①
+#### Field-level Merge (mergeFields): It Changes Channel ①
 
 When multiple upstreams produce **parameters with the same name** (for example, two check nodes each returning `issues`), channel ① defaults to overwrite —
-the later one wins over the earlier one. Declaring a merge strategy lets them accumulate:
+the later one wins over the earlier one. Declare the merge point as a mergeNode control module with `mergeFields` to accumulate them:
 
 ```xml
-<params>
-    <expression value="(poetA &amp;&amp; poetB) as m1 -> poetc"/>
-    <merge.m1 value="issues:append, score:min"/>
-</params>
+<modules>
+    <module name="mergedPoems" sameClassAs="mergeNode"
+            mergeFields="issues:append, score:min"/>
+</modules>
+<workflow>
+    <expression value="(poetA &amp;&amp; poetB) as mergedPoems -> poetc"/>
+</workflow>
 ```
 
-Format: `merge.<mergePointName> = <field>:<strategy>(, <field>:<strategy>)*`, where the merge point name is the name in `as`.
-
-How you address the merge point differs between the two modes (the strategy syntax is identical):
+Format: `mergeFields="<field>:<strategy>(, <field>:<strategy>)*"`; the merge point is the name in `as`, or a static join node id.
+Both modes require a matching `<module sameClassAs="mergeNode" .../>` declaration:
 
 | Mode | Where the merge point comes from | How to address it |
 |------|-------------|---------|
-| Expression | auto-generated by `&&` / `\|\|` / `if` | name it with `(A && B) as m1` → `merge.m1` |
-| Static nodes | a hand-written `<node id="merge" type="join"/>` | **the id *is* the name** → `merge.merge` |
+| Expression | auto-generated by `&&` / `\|\|` / `if` | `(A && B) as mergedPoems` → declare the `mergedPoems` mergeNode module |
+| Static nodes | a hand-written `<node id="merge" type="join"/>` | declare the `merge` mergeNode module (the id is the name) |
 
-Static mode needs no `as` (that is expression-mode syntax — a compiler-generated `__e1` cannot be addressed);
-and omitting `merge.*` there raises no warning, since there is no such thing as a "named but unconfigured" point.
+Static mode needs no `as`; without a mergeNode module it uses the default merge, and there is no "named but unconfigured" warning.
 
 | Strategy | Behavior |
 |------|------|
@@ -1972,7 +1985,8 @@ public class LongestReducer implements TLStateReducer {
 ```
 
 ```xml
-<merge.m1 value="issues:cn.your.pkg.LongestReducer"/>
+<module name="mergedPoems" sameClassAs="mergeNode"
+        mergeFields="issues:cn.your.pkg.LongestReducer"/>
 ```
 
 Rule: a value containing `.` is loaded as a class name; one without is resolved as a built-in
@@ -1980,6 +1994,26 @@ strategy name — so a typo like `appendd` still reports the available built-ins
 mistaken for a class name.
 
 **Fields that are not declared fall back to the default (adaptive)**: list-like values are appended without losing data, while scalars are still overwritten (unchanged from before the rework).
+
+#### Approval Node (approvalNode)
+
+An approval point is also a concrete control module in `<modules>`; `message` is shown in the approval dialog:
+
+```xml
+<modules>
+    <module name="confirmSummary" sameClassAs="approvalNode"
+            message="Confirm generating the summary?"/>
+</modules>
+<workflow>
+    <expression value="(poetA &amp;&amp; poetB) as mergedPoems -> confirmSummary -> poetc"/>
+</workflow>
+```
+
+The engine suspends before submitting the node (`INTERRUPTED` / `APPROVAL_REQUIRED`, node stays READY). The tool-call path waits for a human decision:
+approve continues to completion and returns the result to the original conversation; reject stops at the previous node's completed state and can be approved again later.
+Workflows with approval nodes require `checkpointEnabled=true`. The approval dialog's **Approval content** is generated by the approvalNode's
+`buildApprovalContext` (default: upstream/merged body plus merge fields); subclass `TLWorkflowApprovalNode` to customize it
+(the demo `PoemApprovalNode` shows per-poem line/character counts plus the body). Content is not stored in snapshots.
 
 #### Upstream Type Contract
 
@@ -2009,12 +2043,13 @@ Reserved fields (configuring them produces a WARN and is ignored):
 
 #### Three Easy Pitfalls
 
-1. **`as` names a merge point but no `merge.<name>` is configured** — naming is itself the declaration "I want to configure it"; naming without configuring
-   is a wasted name, and a WARN is emitted at startup. If you don't need customization, don't write `as`.
+1. **`as` names a merge point but no mergeNode module exists** — naming signals "I want to configure it"; without
+   `<module name="<name>" sameClassAs="mergeNode" mergeFields="..."/>` a WARN is emitted at startup and the default merge is used.
+   If you don't need customization, don't write `as`.
 2. **`as` can only name a merge point** — what follows must resolve to a `JOIN` (generated by `&&`/`||`/`if`),
    and naming a single node or a condition node causes a compile error.
 3. **It works the same in expression mode and static node mode** — `as` names a generated node; in static mode you simply use
-   the id of `<node id="...">` as the merge point name.
+   the id of `<node id="...">` as the merge point name. Both modes need a matching mergeNode module for strategies.
 
 Configuration errors are all reported or warned about at **load time** (unknown strategy name / reserved field / no merge point with that name / wasted naming);
 they never wait until runtime to surface as "a field was silently overwritten".

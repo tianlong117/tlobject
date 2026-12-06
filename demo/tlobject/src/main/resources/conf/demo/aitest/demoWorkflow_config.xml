@@ -4,8 +4,8 @@
   DAG 工作流 Demo 配置说明
   ============================================================
 
-  标准框架配置格式：<moduleConfig> 为根，<params>/<modules> 为标准段，
-  <nodes>/<edges> 为工作流自定义段（由 TLAgentWorkflow.myConfig 解析）。
+  标准框架配置格式：<moduleConfig> 为根，<params>/<modules> 为标准段；
+  <workflow> 为工作流图定义段（expression 或 nodes/edges，由 TLAgentWorkflow.myConfig 解析）。
 
   一、DAG 工作流核心思想：
     大任务拆成多个小任务（节点），用有向边声明依赖关系。
@@ -36,70 +36,50 @@
            configfile="demoWorkflow_config.xml"
            description="诗歌创作工作流，两个不同风格诗人并行创作后汇总"/>
 
-  六、表达式模式（可选替代 <nodes>/<edges>）：
-    在 <params> 里配置 <expression value="..."/>（框架 <params> 段格式：元素名作 key，
-    不是 <param name="..." value="..."/> 写法），
-    逻辑表达式会被编译成 DAG（节点/边自动生成），效果等同手写 nodes/edges。
-    表达式是"前端语法"，nodes/edges 是"中间表示"，引擎执行的始终是后者。
+  六、工作流图定义（<workflow>，expression 或 nodes/edges 二选一）：
+    <workflow>
+        <nodes>...</nodes>
+        <edges>...</edges>
+        （或表达式模式：）
+        <expression value="(poetA &amp;&amp; poetB) as mergedPoems -> poetc"/>
+    </workflow>
 
     语法（优先级 -> 最松 > || > &&，括号可任意嵌套）：
       A && B   并行：A、B 都跑，全部完成后继续（&& 自动生成汇聚节点）
       A || B   回退：A 失败才跑 B（A 成功则 B 被跳过）
       A -> B   顺序：B 等 A 完成，且 A 的产出正文（aiResponse）自动并入 B 的提示词
-               （多个上游时带【节点名】分段；原始任务不前置——它是上游节点的职责，
-                下游节点职责由其 systemMessage 定义）
      agent 通用参数（工作流 <modules> 条目同样适用，作用于所有 agent）：
-       systemMessage — 人设/规矩（注入 context 的 defaultSystemMessage，显式配置优先于 md 正文）
-       task          — 固定任务前缀（每次收到的消息前置，user 层权重最高）
-       temperature   — 采样温度（defaultTemperature 的别名）
-      if (A.aiResponse == "xx") B else C   值分支：按上游产出判断走哪条
+       systemMessage — 人设/规矩；task — 固定任务前缀；temperature — 采样温度
+      if (A.aiResponse == "xx") B else C   值分支
       组合示例：(A || B) -> C、A -> if (A.aiResponse == "ok") B else C
 
     注意：
-      · 表达式里每个 IDENT 都是 AGENT 节点，必须对应 <modules> 里声明的模块名
-        （本配置即 poetA/poetB）
-      · JOIN/FANOUT/CONDITION 由编译器自动生成（__e1、__e2...），不能作为 IDENT 写
-      · 工具类模块（如 MCP 的 filesystemMcp）不能作为工作流节点（节点一律发 chat，
-        MCP 无 chat 动作会 FAILED）——应声明为节点 Agent 的 <agents> 工具
-      · 本配置的表达式等价写法：poetA && poetB
-        （原 DAG 的 merge join 由 && 自动汇聚替代，结果自动汇总所有节点产出）
-      · (A && B) as m1   给括号表达式的汇聚点命名（as 后面必须解析到一个汇聚点，
-        命名单个节点或条件节点会编译报错）。命名的用途见"七"。
+      · 表达式里每个 IDENT 都必须在 <modules> 有模块声明：
+        普通节点 = Agent 模块（poetA/poetB）；合并点 = mergeNode 控制模块；
+        审批点 = approvalNode 控制模块。
+      · 工具类模块（如 MCP 的 filesystemMcp）不能作为工作流节点（节点一律发 chat），
+        应声明为节点 Agent 的 <agents> 工具。
+      · (A && B) as mergedPoems 给汇聚点命名，并在 <modules> 用 mergeNode 声明策略。
 
-    七、字段级合并（merge）：多个上游产出同名参数时怎么合并。
-    默认按值类型走：列表类追加（不丢数据）、标量覆盖（与改造前一致）；
+    七、字段级合并（mergeFields）：多个上游产出同名参数时怎么合并。
+    默认按值类型走：列表类追加（不丢数据）、标量覆盖（与改造前一致）。
+    合并点必须在 <modules> 声明为 mergeNode 模块：
+      <module name="mergedPoems" sameClassAs="mergeNode"
+              mergeFields="issues:append, score:min"/>
+    格式：字段:策略，逗号分隔；静态 join 节点同样适用。
     aiResponse 正文由框架单独收集成【节点名】分段，不进本配置；
-      upstreamResponses 由框架独占写入，配了会被忽略（加载时 WARN）。
-    aiResponse 正文由框架单独收集成【节点名】分段，不受本配置影响。
-    要改默认，在 <params> 里按合并点声明。合并点怎么指认，两种模式不同：
-      · 表达式模式：as 起的名字
-          <expression value="(poetA &amp;&amp; poetB) as m1 -> poetc"/>
-          <merge.m1 value="issues:append"/>
-      · 静态节点模式：join 节点的 id 本身就是合并点名字（不需要 as）
-          <nodes>
-              <node id="poetA" type="agent" action="chat"/>
-              <node id="poetB" type="agent" action="chat"/>
-              <node id="merge" type="join"/>        【合并点 = merge】
-          </nodes>
-          <edges>
-              <edge from="poetA" to="merge"/>
-              <edge from="poetB" to="merge"/>
-          </edges>
-          <merge.merge value="issues:append"/>
-      两种模式的策略写法完全一样，只是"怎么指到那个合并点"不同；
-      静态模式不写 merge.* 也不会告警（那里没有"起了名却没配"这回事）。
+    upstreamResponses 由框架独占写入，配了会被忽略（加载时 WARN）。
     可用策略（大小写不敏感）：
       lastWriteWins/last/overwrite — 后写赢（默认）      append — 列表追加（一定产出 List）
       min / max / sum              — 数值归并（兼容字符串数字）
       or / and                     — 布尔归并            mapMerge — Map 浅合并
       setUnion                     — 去重并集            adaptive — 类型自适应（默认）
     也支持自定义策略：写实现 TLStateReducer 的类全限定名（public + 无参构造 + 无状态），
-    如 <merge.m1 value="issues:cn.your.pkg.LongestReducer"/>。含 '.' 才当类名，
-    所以内置名拼错仍会提示可用内置名，不会被误当类名。
-    未声明的合并点走默认策略；策略名写错在加载时 WARN 并回落默认，不中断工作流。
+    如 mergeFields="issues:cn.your.pkg.LongestReducer"。含 '.' 才当类名；
+    未声明的合并点走默认策略；策略名写错在加载时 WARN 并回落默认。
 
-    运行时优先级：msg 的 expression > msg 的 nodes/edges > XML expression > XML nodes/edges
-    （XML expression 在启动期编译一次并缓存，失败回退 <nodes>/<edges>；
+    运行时优先级：msg.expression > msg.nodes/edges > workflow expression > workflow nodes/edges
+    （workflow expression 在启动期编译一次并缓存，失败回退 <workflow><nodes>/<edges>；
      表达式节点与静态节点一样在启动期初始化，失败当场报错；
      msg 级动态表达式在执行期惰性创建节点）
 
@@ -113,10 +93,7 @@
     <params>
         <maxParallel value="5"/>
         <description value="诗歌创作工作流：两个不同风格诗人并行创作后汇总"/>
-        <!-- 表达式模式（可选替代 <nodes>/<edges>）：语法与规则详见文件头"六、表达式模式"，如
-        <expression value="poetA &amp;&amp; poetB"/>
-        （取消注释即可用；& 在属性值里必须转义为 &amp;，解析后自动还原为 &&）
-        -->
+        <!-- 图定义写在 <workflow> 段（expression 或 nodes/edges），不要写在 <params> 里 -->
     </params>
 
     <!-- 工作流自有的私有模块——每个节点一个独立实例 -->
@@ -131,19 +108,19 @@
                 temperature="0.7"/>
     </modules>
 
-    <!-- 节点定义：id = <modules> 中的模块名 -->
-    <nodes>
-        <node id="input" type="fanout" />
-        <node id="poetA" type="agent" action="chat"/>
-        <node id="poetB" type="agent" action="chat"/>
-        <node id="merge" type="join" />
-    </nodes>
-
-    <!-- 边定义 -->
-    <edges>
-        <edge from="input" to="poetA" />
-        <edge from="input" to="poetB" />
-        <edge from="poetA" to="merge" />
-        <edge from="poetB" to="merge" />
-    </edges>
+    <!-- 工作流图定义：静态模式（节点 id = <modules> 中的模块名；控制节点也可用 mergeNode/approvalNode） -->
+    <workflow>
+        <nodes>
+            <node id="input" type="fanout" />
+            <node id="poetA" type="agent" action="chat"/>
+            <node id="poetB" type="agent" action="chat"/>
+            <node id="merge" type="join" />
+        </nodes>
+        <edges>
+            <edge from="input" to="poetA" />
+            <edge from="input" to="poetB" />
+            <edge from="poetA" to="merge" />
+            <edge from="poetB" to="merge" />
+        </edges>
+    </workflow>
 </moduleConfig>
