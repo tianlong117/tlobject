@@ -38,10 +38,10 @@
                sameClassAs="codeExecutionSkill"
                statup="true"
                displayName="代码执行"
-               summary="执行 Python/JS 代码片段并返回结果"
+               summary="执行 Python 代码片段并返回结果"
                skillName="code_execution"
                workspaceMode="true"
-               skillDescription="Execute inline code snippets in Python or JavaScript. Python stdout is UTF-8; when reading files, pass the correct encoding to open() (e.g. encoding='gbk' for GBK files)."/>
+               skillDescription="Execute inline Python code snippets in a local subprocess with the host user's permissions (not an OS-level sandbox). Python stdout is UTF-8; when reading files, pass the correct encoding to open() (e.g. encoding='gbk' for GBK files)."/>
 
         <!-- allowedScriptDir 必须显式配成 workspace 的绝对路径：默认 "." 在 scriptExecutionSkill 里
              按**配置目录**（target/classes/conf/…）解析，workspace 脚本会在 CWD 切换逻辑之前

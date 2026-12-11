@@ -18,9 +18,10 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 代码执行Skill。允许LLM在沙箱环境中执行代码片段。
+ * 代码执行Skill。允许LLM在本地子进程中执行代码片段（宿主用户权限，<b>不是 OS 级沙箱</b>）。
  * 函数名: code_execution
- * 支持Python (需安装) 和 JavaScript (内建Nashorn/GraalVM)。
+ * 支持Python (需安装)；JavaScript 默认禁用（enableJavaScript=true 时用内建引擎执行，
+ * 但 engine.eval 跑在 agent 自己的 JVM 里，没有进程隔离）。
  *
  * 创建日期：2026/7/4
  * 作者:tianlong
@@ -38,6 +39,30 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
      */
     private boolean workspaceMode = false;
 
+    /**
+     * 是否允许 JavaScript（默认 false）。
+     * <p>JDK 17 已移除 Nashorn；即使部署自行补上 GraalJS，{@code engine.eval()} 也在
+     * agent 自己的 JVM 进程内执行，没有进程隔离（可触达宿主内存、线程与 classpath）。
+     * 需要执行 .js 文件时用 run_script（外部 node 子进程），不要走这里。</p>
+     */
+    private boolean enableJavaScript = false;
+
+    /**
+     * 子进程额外保留的环境变量名（分号分隔，大小写不敏感）。
+     * <p>默认只保留 OS 运行必需项与 locale（见 {@link #BASE_KEEP_ENV}），其余全部清空——
+     * 父进程环境里的 API Key / token 不应该被模型生成的代码用 {@code os.environ} 读走。
+     * 某些脚本依赖自定义变量时用 {@code envWhitelist="MY_VAR;OTHER_VAR"} 显式放行；
+     * 注意 {@code -I} 模式下 PYTHONPATH 等 PYTHON* 变量即使放行也不生效（隔离特性）。</p>
+     */
+    private String envWhitelist = "";
+
+    /** 子进程保留的最小环境变量集合；不在其中的一律清空。 */
+    private static final String[] BASE_KEEP_ENV = {
+            "PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE",
+            "HOMEDRIVE", "HOMEPATH", "HOME", "COMSPEC", "PATHEXT", "OS",
+            "LANG", "LC_ALL", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "TZ"
+    };
+
     public TLCodeExecutionSkill() {
         super();
     }
@@ -53,13 +78,17 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
     @Override
     protected void setModuleParams() {
         super.setModuleParams();
-        if (skillName == null || skillName.isEmpty())
-            skillName = "code_execution";
-        if (skillDescription == null || skillDescription.isEmpty())
-            skillDescription = "Execute code snippets in a sandboxed environment. Supports Python (via python3 command) "
-                    + "and JavaScript (via built-in ScriptEngine). Python stdout/stderr is UTF-8; when reading files, "
-                    + "pass the correct encoding to open() (e.g. encoding='gbk' for GBK files).";
 
+        // 每次解析都从默认值开始，避免重复调用 setModuleParams 时旧值残留。
+        // 注意：框架 reloadConfig 只 putAll 合并 params、不清理已删除的 key，
+        // 从 XML 删掉 enableJavaScript 后热重载仍会保留旧值（与普通模块一致，重启生效）。
+        maxExecutionTime = 30;
+        maxOutputSize = 1024 * 100;
+        workspaceMode = false;
+        enableJavaScript = false;
+        envWhitelist = "";
+
+        // 先解析 params，再设默认描述/schema：enableJavaScript 影响描述与 language 枚举。
         if (params != null) {
             if (params.get("maxExecutionTime") != null) {
                 try { maxExecutionTime = Integer.parseInt(params.get("maxExecutionTime")); }
@@ -71,15 +100,30 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
             }
             if (params.get("workspaceMode") != null)
                 workspaceMode = Boolean.parseBoolean(params.get("workspaceMode"));
+            if (params.get("enableJavaScript") != null)
+                enableJavaScript = Boolean.parseBoolean(params.get("enableJavaScript"));
+            if (params.get("envWhitelist") != null)
+                envWhitelist = params.get("envWhitelist");
         }
+
+        if (skillName == null || skillName.isEmpty())
+            skillName = "code_execution";
+        if (skillDescription == null || skillDescription.isEmpty())
+            skillDescription = "Execute code snippets in a local subprocess with the host user's permissions "
+                    + "(not an OS-level sandbox). Supports Python (via python3 command)"
+                    + (enableJavaScript ? " and JavaScript (built-in ScriptEngine, in-process)" : "")
+                    + ". Python stdout/stderr is UTF-8; when reading files, pass the correct encoding "
+                    + "to open() (e.g. encoding='gbk' for GBK files).";
 
         if (parameterSchema == null || parameterSchema.isEmpty()) {
             parameterSchema = new LinkedHashMap<>();
             Map<String, Object> langProp = new LinkedHashMap<>();
             langProp.put("type", "string");
-            langProp.put("description", "Programming language: python or javascript. "
-                    + "Do NOT put the script body here.");
-            langProp.put("enum", new String[]{"python", "javascript"});
+            langProp.put("description", "Programming language: python"
+                    + (enableJavaScript ? " or javascript" : " (JavaScript is disabled in this deployment)")
+                    + ". Do NOT put the script body here.");
+            langProp.put("enum", enableJavaScript
+                    ? new String[]{"python", "javascript"} : new String[]{"python"});
             langProp.put("required", true);
             parameterSchema.put("language", langProp);
 
@@ -90,6 +134,30 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
             codeProp.put("required", true);
             parameterSchema.put("code", codeProp);
         }
+    }
+
+    /**
+     * 清空继承的父进程环境，只保留白名单变量。
+     * <p>Windows 上变量名大小写不敏感，统一按小写比较；POSIX 上多匹配几个大小写变体
+     * 也无害（不存在的 key 不会被保留）。</p>
+     */
+    private void applyEnvWhitelist(ProcessBuilder pb) {
+        Map<String, String> env = pb.environment();
+        java.util.Set<String> keep = new java.util.HashSet<>();
+        for (String k : BASE_KEEP_ENV) keep.add(k.toLowerCase(java.util.Locale.ROOT));
+        if (envWhitelist != null && !envWhitelist.isEmpty()) {
+            for (String k : envWhitelist.split(";")) {
+                k = k.trim();
+                if (!k.isEmpty()) keep.add(k.toLowerCase(java.util.Locale.ROOT));
+            }
+        }
+        Map<String, String> kept = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : env.entrySet()) {
+            if (e.getKey() != null && keep.contains(e.getKey().toLowerCase(java.util.Locale.ROOT)))
+                kept.put(e.getKey(), e.getValue());
+        }
+        env.clear();
+        env.putAll(kept);
     }
 
     @Override
@@ -118,6 +186,12 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
                     return executePython(code, msg);
                 case "javascript":
                 case "js":
+                    if (!enableJavaScript)
+                        return createMsg().setParam(RESULT, false)
+                                .setParam(AI_P_SKILLOUTPUT, "JavaScript execution is disabled "
+                                        + "(enableJavaScript=false, the default): the built-in engine runs "
+                                        + "inside the agent JVM without process isolation. Use Python, or "
+                                        + "the run_script skill for an existing .js file.");
                     return executeJavaScript(code);
                 default:
                     return createMsg().setParam(RESULT, false)
@@ -172,13 +246,20 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
 
             // 兼容Windows (python) 和 Linux/Mac (python3)
             String pythonCmd = findPythonCommand();
-            ProcessBuilder pb = new ProcessBuilder(pythonCmd, tempFile.getAbsolutePath());
+            // 隔离与编码：
+            // - -I：隔离模式，忽略 PYTHON* 环境变量与用户 site（PYTHONPATH 注入不生效）；
+            // - -X utf8：强制 UTF-8 模式。注意 -I 同时忽略 PYTHONIOENCODING（实测 stdout
+            //   会退回 gbk），所以必须用命令行开关保证 stdio 编码；
+            // - 不要加 -S：site 不加载会让 site-packages 从 sys.path 消失，
+            //   requests/pandas 等第三方库全部 import 失败。
+            ProcessBuilder pb = new ProcessBuilder(pythonCmd, "-I", "-X", "utf8",
+                    tempFile.getAbsolutePath());
             pb.redirectErrorStream(true);
-            // 强制子进程 stdout/stderr 用 UTF-8：Windows 下 Python 管道输出默认是 GBK(cp936)，
-            // 而本类按 UTF-8 解码，中文会变成 U+FFFD——模型看到的工具结果成了乱码，会误判
-            // 执行失败并反复重跑（2026-10-31 真机会话 codeAgent 烧满 10 轮的疑似主因）。
-            // 注意：PYTHONIOENCODING 只影响 stdio，不改变 open() 的文件编码；
-            // GBK 文章仍由脚本用 encoding='gbk' 读取，不会被转坏。
+            // 环境变量白名单：清空父进程环境（可能含 API Key/token），只留 OS 必需项与 locale。
+            // 需要额外变量时用 envWhitelist 参数显式放行。
+            applyEnvWhitelist(pb);
+            // -I 下 PYTHONIOENCODING 对主进程无效；保留是给脚本派生出的普通 python 子进程继承。
+            // 它只影响 stdio，不改变 open() 的文件编码；GBK 文章仍由脚本用 encoding='gbk' 读取。
             pb.environment().put("PYTHONIOENCODING", "utf-8");
             if (workspaceMode) {
                 // 用户工作区作为子进程 CWD：脚本的相对路径读写不落到应用启动目录。
@@ -229,7 +310,9 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
             try {
                 boolean finished = process.waitFor(maxExecutionTime, TimeUnit.SECONDS);
                 if (!finished) {
-                    process.destroyForcibly();   // 先杀再收尾：drainer 读到 EOF 才能退出
+                    // 先杀整棵树再收尾：只杀直接子进程会留下脚本 fork 出去的孤儿；
+                    // descendants 必须在父进程死之前枚举。drainer 读到 EOF 才能退出。
+                    TLProcessRegistry.destroyTree(process);
                     drainer.join(1000);
                     return createMsg().setParam(RESULT, false)
                             .setParam(AI_P_SKILLOUTPUT, "Execution timeout (" + maxExecutionTime + "s)");
@@ -249,8 +332,8 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
                         .setParam(AI_P_SKILLOUTPUT, "Exit code: " + exitCode + "\n" + result)
                         .setParam("exitCode", exitCode);
             } finally {
-                // 超时 / 被 /stop interrupt / 任何异常：进程仍存活则强杀，避免泄漏；再注销
-                if (process.isAlive()) process.destroyForcibly();
+                // 超时 / 被 /stop interrupt / 任何异常：进程仍存活则强杀整棵树，避免泄漏；再注销
+                if (process.isAlive()) TLProcessRegistry.destroyTree(process);
                 TLProcessRegistry.unregister(owner, process);
             }
         } catch (IOException e) {

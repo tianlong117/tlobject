@@ -1,6 +1,7 @@
 package cn.tianlong.tlobject.aiagent.skill.builtin;
 
 import cn.tianlong.tlobject.aiagent.TLBaseSkill;
+import cn.tianlong.tlobject.aiagent.TLProcessRegistry;
 import cn.tianlong.tlobject.aiagent.TLUserWorkspace;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
@@ -354,7 +355,9 @@ public class TLScriptExecutionSkill extends TLBaseSkill {
 
                 boolean finished = process.waitFor(maxExecutionTime, TimeUnit.SECONDS);
                 if (!finished) {
-                    process.destroyForcibly();
+                    // 先杀整棵树再收尾：只杀直接子进程会留下脚本 fork 出去的孤儿；
+                    // descendants 必须在父进程死之前枚举。
+                    TLProcessRegistry.destroyTree(process);
                     drainer.join(2000); // 给排空线程收尾时间，避免管道残留
                     return createMsg().setParam(RESULT, false)
                             .setParam(AI_P_SKILLOUTPUT, "Script execution timeout (" + maxExecutionTime + "s)");
@@ -380,8 +383,9 @@ public class TLScriptExecutionSkill extends TLBaseSkill {
                 return resultMsg;
             } finally {
                 // 超时 / 被 /stop interrupt（ThreadTask interrupt 打断 waitFor）/ 任意异常：
-                // 进程仍存活则强杀，避免脚本变孤儿继续跑（与 TLCodeExecutionSkill 同款兜底）。
-                if (process.isAlive()) process.destroyForcibly();
+                // 进程仍存活则强杀整棵树，避免脚本及其子进程变孤儿继续跑
+                // （与 TLCodeExecutionSkill 同款兜底）。
+                if (process.isAlive()) TLProcessRegistry.destroyTree(process);
             }
 
         } catch (IOException e) {

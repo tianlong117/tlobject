@@ -1,5 +1,9 @@
 package cn.tianlong.tlobject.aiagent;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+
 /**
  * 进程注册表自测（runnable main，无 JUnit）。
  *
@@ -33,8 +37,56 @@ public class TLProcessRegistrySelfTest {
         TLProcessRegistry.register(null, null);
         TLProcessRegistry.unregister(null, null);
 
+        // destroyTree：超时/停止时只杀直接子进程会留下脚本 fork 出去的孤儿。
+        // 父进程打印子进程 PID 后长睡，destroyTree 必须把父子一起杀掉。
+        String python = findPython();
+        if (python == null) {
+            System.out.println("[SKIP] 未找到 python，跳过 destroyTree 进程树测试");
+        } else {
+            Process parent = new ProcessBuilder(python, "-c",
+                    "import subprocess,sys,time;"
+                            + "c=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']);"
+                            + "print(c.pid,flush=True);time.sleep(60)")
+                    .redirectErrorStream(true).start();
+            long childPid = -1;
+            try (BufferedReader r = new BufferedReader(
+                    new InputStreamReader(parent.getInputStream(), StandardCharsets.UTF_8))) {
+                String line = r.readLine();
+                if (line != null) {
+                    try { childPid = Long.parseLong(line.trim()); }
+                    catch (NumberFormatException ignored) { }
+                }
+            }
+            check("父进程派生出子进程（childPid=" + childPid + "）", childPid > 0);
+            TLProcessRegistry.destroyTree(parent);
+            check("destroyTree 杀死父进程", waitDead(parent, 5000));
+            if (childPid > 0)
+                check("destroyTree 连带杀死子进程（不留孤儿）", waitHandleDead(childPid, 5000));
+        }
+
         System.out.println("[TLProcessRegistrySelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
+    }
+
+    static boolean waitHandleDead(long pid, long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (!ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false)) return true;
+            Thread.sleep(50);
+        }
+        return !ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+    }
+
+    static String findPython() {
+        for (String cmd : new String[]{"python", "python3"}) {
+            try {
+                Process p = new ProcessBuilder(cmd, "--version").redirectErrorStream(true).start();
+                if (p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0)
+                    return cmd;
+                p.destroyForcibly();
+            } catch (Exception ignored) { }
+        }
+        return null;
     }
 
     static boolean waitDead(Process p, long timeoutMs) throws InterruptedException {

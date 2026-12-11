@@ -45,7 +45,7 @@ public final class TLProcessRegistry {
     }
 
     /**
-     * 强杀指定线程登记的所有仍存活进程。
+     * 强杀指定线程登记的所有仍存活进程（连同它们的派生进程树）。
      * @return 实际强杀的进程数
      */
     public static int killByThread(Thread owner) {
@@ -54,11 +54,33 @@ public final class TLProcessRegistry {
         if (set == null) return 0;
         int killed = 0;
         for (Process p : set) {
-            if (p != null && p.isAlive()) {
-                p.destroyForcibly();
-                killed++;
+            if (p != null) {
+                boolean alive = p.isAlive();
+                destroyTree(p);
+                if (alive) killed++;
             }
         }
         return killed;
+    }
+
+    /**
+     * 强杀进程及其派生进程树（尽力而为）。
+     *
+     * <p>顺序必须是<b>先杀 descendants 再杀自身</b>：父进程先死，子进程会失去父子关系
+     * （Windows 上按 ParentProcessId 枚举不到），之后再也没法批量清理。
+     * 旧实现只对直接子进程 {@code destroyForcibly()}，python 脚本 fork 出去的进程
+     * 会在超时/停止后变成孤儿继续跑。</p>
+     *
+     * <p>注意：枚举与 fork 存在竞态；需要 100% 可靠时用 Windows Job Object
+     * 或 Linux cgroup，这里覆盖绝大多数场景。</p>
+     */
+    public static void destroyTree(Process process) {
+        if (process == null) return;
+        try {
+            process.descendants().forEach(h -> {
+                try { h.destroyForcibly(); } catch (Exception ignored) { }
+            });
+        } catch (Exception ignored) { }
+        try { process.destroyForcibly(); } catch (Exception ignored) { }
     }
 }
