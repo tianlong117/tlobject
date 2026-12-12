@@ -23,6 +23,9 @@ public class TLGroupStopContinueSelfTest implements TLAiAgentParamString {
 
     public static void main(String[] args) {
         stopCancelsSequential();
+        stopBeforeRunStartsMarksInterrupted();
+        parentStopBeforeGroupStartMarksInterrupted();
+        supervisorCancelledMarksInterrupted();
         runResumeSkipsDoneMember();
         resumeStoppedRoundFindsRun();
         parallelResumeReusesDone();
@@ -51,6 +54,48 @@ public class TLGroupStopContinueSelfTest implements TLAiAgentParamString {
         TLGroupSnapshot last = g.store.loadLatestSnapshot(run.threadId);
         check("stop：快照含 CANCELLED 成员", last != null
                 && TLGroupSnapshot.CANCELLED.equals(last.memberStates.get("a").status));
+    }
+
+    private static void stopBeforeRunStartsMarksInterrupted() {
+        TestGroup g = group("g", "parallel");
+        g.stop("sid");   // 用户"发出后立刻停止"：stopChat 先于组 chat 建立 RunContext
+
+        TLMsg r = g.runChat("task");
+
+        check("stop 早于组启动 → 返回 cancelled", r.parseBoolean(AI_P_CANCELLED, false));
+        check("stop 早于组启动 → 一个成员都不派发", g.parallelDispatched.isEmpty());
+        GroupCheckpointStore.RunRecord run = g.store.runs.values().iterator().next();
+        check("stop 早于组启动 → run INTERRUPTED", "INTERRUPTED".equals(run.status));
+    }
+
+    private static void parentStopBeforeGroupStartMarksInterrupted() {
+        TestGroup g = group("g", "parallel");
+        g.parentCancelled = true;   // 父 Agent 本轮已 stop，但组还没收到自己的 stopChat
+
+        TLMsg r = g.runChat("task");
+
+        check("父 Agent 已 stop → 组返回 cancelled", r.parseBoolean(AI_P_CANCELLED, false));
+        check("父 Agent 已 stop → 一个成员都不派发", g.parallelDispatched.isEmpty());
+        GroupCheckpointStore.RunRecord run = g.store.runs.values().iterator().next();
+        check("父 Agent 已 stop → run INTERRUPTED", "INTERRUPTED".equals(run.status));
+    }
+
+    private static void supervisorCancelledMarksInterrupted() {
+        TestGroup g = group("g", "parallel");
+        MemberStub sup = new MemberStub("sup",
+                new TLMsg().setParam(RESULT, true).setParam(AI_P_CANCELLED, true)
+                        .setParam(AI_P_RESPONSE, "⏹ 已中断"));
+        g.setSupervisor("sup", sup);
+
+        TLMsg r = g.runChat("task");
+
+        check("监理取消 → 组返回 cancelled", r.parseBoolean(AI_P_CANCELLED, false));
+        GroupCheckpointStore.RunRecord run = g.store.runs.values().iterator().next();
+        check("监理取消 → run INTERRUPTED", "INTERRUPTED".equals(run.status));
+        TLGroupSnapshot last = g.store.loadLatestSnapshot(run.threadId);
+        check("不保存 aborted 监理输出", last != null
+                && last.supervisorTerminalOutput.isEmpty()
+                && !"TERMINAL".equals(last.reason));
     }
 
     private static void runResumeSkipsDoneMember() {
@@ -150,6 +195,11 @@ public class TLGroupStopContinueSelfTest implements TLAiAgentParamString {
         final Map<String, MemberStub> stubs = new LinkedHashMap<>();
         final Map<String, TLMsg> parallelResults = new LinkedHashMap<>();
         final List<String> parallelDispatched = new ArrayList<>();
+        boolean parentCancelled;
+
+        @Override protected boolean callerCancelled(String callerAgent, String baseSession) {
+            return parentCancelled;
+        }
 
         TestGroup(String n) { super(n); }
 
@@ -166,6 +216,11 @@ public class TLGroupStopContinueSelfTest implements TLAiAgentParamString {
 
         void setTtl(long ttl) {
             this.checkpointTtlMs = ttl;
+        }
+
+        void stop(String sid) {
+            stopChat(this, createMsg().setAction(AGENT_STOPCHAT)
+                    .setParam(AI_P_SESSIONID, sid));
         }
 
         @Override public void putLog(String content, LogLevel logLevel) { }
@@ -198,6 +253,7 @@ public class TLGroupStopContinueSelfTest implements TLAiAgentParamString {
                     .setSystemParam("_groupCheckpoint", "true")
                     .setSystemParam("_groupToolId", "tc")
                     .setSystemParam("_groupToolName", "g")
+                    .setSystemParam("_groupCallerAgent", "master")
                     .setSystemParam("_groupInputJson", "{\"task\":\"task\"}"));
         }
 

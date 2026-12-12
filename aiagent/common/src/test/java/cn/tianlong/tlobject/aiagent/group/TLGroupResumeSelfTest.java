@@ -16,6 +16,7 @@ public class TLGroupResumeSelfTest implements TLAiAgentParamString {
     public static void main(String[] args) {
         supervisorRetryResumes();
         supervisorTerminalOutputResumes();
+        legacyAbortedSupervisorOutputReruns();
         voteWinnerResumes();
         expiredRunRejected();
         snapshotUnavailableRejected();
@@ -72,6 +73,29 @@ public class TLGroupResumeSelfTest implements TLAiAgentParamString {
         check("supervisor 未被调用", sup.calls == 0);
         check("成员未被重跑", g.parallelDispatched.isEmpty());
         check("run COMPLETED", "COMPLETED".equals(g.store.runs.get("th-s2").status));
+    }
+
+    private static void legacyAbortedSupervisorOutputReruns() {
+        TLGroupStopContinueSelfTest.TestGroup g =
+                TLGroupStopContinueSelfTest.group("g", "parallel");
+        TLGroupStopContinueSelfTest.MemberStub sup =
+                new TLGroupStopContinueSelfTest.MemberStub("sup",
+                        TLGroupStopContinueSelfTest.ok("FINAL"));
+        g.setSupervisor("sup", sup);
+        TLGroupStopContinueSelfTest.seedRun(g.store, "th-ab", "rab", "INTERRUPTED", "parallel");
+        TLGroupSnapshot s = TLGroupStopContinueSelfTest.seedSnapshot(g.store, "th-ab",
+                "task", "parallel",
+                TLGroupStopContinueSelfTest.spec("a", TLGroupSnapshot.DONE, "A1", 1),
+                TLGroupStopContinueSelfTest.spec("b", TLGroupSnapshot.DONE, "B1", 1));
+        s.supervisorTerminalOutput = "⏹ 已中断";
+        s.supervisorRound = 0;
+
+        TLMsg r = g.resume("th-ab", "u1", "sid");
+
+        check("旧 aborted 终审 → 重跑监理并完成", r.parseBoolean(RESULT, false)
+                && "FINAL".equals(r.getStringParam(AI_P_RESPONSE, "")));
+        check("监理被调用一次", sup.calls == 1);
+        check("run COMPLETED", "COMPLETED".equals(g.store.runs.get("th-ab").status));
     }
 
     private static void voteWinnerResumes() {

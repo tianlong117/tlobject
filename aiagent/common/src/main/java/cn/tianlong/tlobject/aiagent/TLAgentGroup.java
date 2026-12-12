@@ -79,6 +79,16 @@ public class TLAgentGroup extends TLBaseModule
     /** 本进程活跃 run：baseSession → 运行上下文（stopChat / resume 判活） */
     private final Map<String, RunContext> activeRuns = new ConcurrentHashMap<>();
 
+    /**
+     * 停止早于组 chat 建立 RunContext 的窗口：sessionId → 停止时间戳（5s 内有效）。
+     * 用户"发出后立刻停止"时，stopChat 可能先于 activeRuns.put 到达；没有这个标记，
+     * 组会继续跑完并落 COMPLETED，之后「继续」就找不到可续 run。
+     */
+    private final Map<String, Long> pendingStops = new ConcurrentHashMap<>();
+
+    /** pendingStops 的生效窗口（毫秒）：覆盖工具派发/组启动间隙，避免误杀下一轮 */
+    private static final long PENDING_STOP_WINDOW_MS = 5_000L;
+
     /** 调度模式：sequential | parallel */
     protected String mode = "sequential";
     /** 直出选项：作为工具被调用时，结果不需上游 LLM 再加工，原样直达最终用户（配置 directOutput，默认 false） */
@@ -354,6 +364,11 @@ public class TLAgentGroup extends TLBaseModule
      */
     protected TLMsg stopChat(Object fromWho, TLMsg msg) {
         String sid = msg.getStringParam(AI_P_SESSIONID, "default");
+        // 停止早于组 chat 建立 RunContext：先记 pending，chat 启动时消费；
+        // 有窗口限制，避免用户停止空闲会话后误杀紧接的下一轮。
+        long now = System.currentTimeMillis();
+        pendingStops.entrySet().removeIf(e -> now - e.getValue() > 30_000L);
+        pendingStops.put(sid, now);
         // 本进程活跃 run 先置停止标志：组编排线程（工具任务线程）可能没被中断，
         // 成员还没进入 doChat 时也不会漏掉停止请求。
         RunContext active = activeRuns.get(sid);
@@ -375,6 +390,28 @@ public class TLAgentGroup extends TLBaseModule
         }
         putLog("Group stopChat forwarded to members: sessionId=" + sid, LogLevel.INFO);
         return createMsg().setParam(RESULT, true).setParam(AI_P_SESSIONID, sid);
+    }
+
+    /**
+     * 查询调用方 Agent 在父会话上是否已置取消标志（只读，失败按未停止处理）。
+     * 覆盖"用户 stop 早于本组工具派发"的窗口：此时 stopByRoot 的组快照还没有本组，
+     * 本组自己的 stopChat 也收不到，只能靠父 Agent 的运行态标志识别。
+     */
+    protected boolean callerCancelled(String callerAgent, String baseSession) {
+        if (callerAgent == null || callerAgent.isEmpty()
+                || baseSession == null || baseSession.isEmpty()) return false;
+        try {
+            TLMsg q = createMsg().setAction("getSessionRunState")
+                    .setParam(AI_P_SESSIONID, baseSession);
+            q.setSystemParam(IGNOREMODULEISNULL, true);
+            TLMsg r = putMsg(callerAgent, q);
+            // 必须看取消标志的"值"：doChat 每轮复位为 false 但保留 map 条目，
+            // hasCancelFlag（containsKey）会把正常新一轮误判成仍在停止。
+            return r != null && r.parseBoolean("cancelled", false);
+        } catch (Throwable t) {
+            putLog("Group parent cancel probe failed: " + t, LogLevel.DEBUG);
+            return false;
+        }
     }
 
     /**
@@ -749,6 +786,10 @@ public class TLAgentGroup extends TLBaseModule
         String callerAgent = stringSystemParam(msg, "_groupCallerAgent", "");
         boolean wantCheckpoint = checkpointEnabled
                 && "true".equals(stringSystemParam(msg, "_groupCheckpoint", ""));
+        // 父 Agent 在本轮已被停止（stop 早于本组工具派发）：先问调用方的取消标志，
+        // 避免组在 stop 之后才启动、跑完落 COMPLETED，导致「继续」找不到可续 run。
+        boolean parentStopped = wantCheckpoint && !toolId.isEmpty()
+                && callerCancelled(callerAgent, baseSession);
         GroupCheckpointStore store = wantCheckpoint && !toolId.isEmpty()
                 ? getCheckpointStore() : null;
         boolean checkpoint = store != null;
@@ -800,9 +841,19 @@ public class TLAgentGroup extends TLBaseModule
         monitorReg.setSystemParam(IGNOREMODULEISNULL, true);
         putMsg(M_AGENTMONITOR, monitorReg);
         activeRuns.put(baseSession, ctx);
+        // 消费"stop 早于 RunContext"标记（窗口有限，避免误杀下一轮）
+        Long stopTs = pendingStops.remove(baseSession);
+        if (stopTs != null && System.currentTimeMillis() - stopTs <= PENDING_STOP_WINDOW_MS)
+            ctx.stopRequested = true;
+        if (parentStopped) ctx.stopRequested = true;
         try {
+            if (ctx.stopRequested()) {
+                ctx.cancelled = true;
+                return cancelledResult(ctx);
+            }
             return executeRun(ctx, task);
         } finally {
+            pendingStops.remove(baseSession);
             if (ctx.checkpoint && !ctx.terminal) markInterrupted(ctx, "aborted");
             activeRuns.remove(baseSession, ctx);
             if (progress != null)
@@ -1212,6 +1263,9 @@ public class TLAgentGroup extends TLBaseModule
                     state, store);
             ctx.resumed = true;
             activeRuns.put(baseSession, ctx);
+            Long stopTs = pendingStops.remove(baseSession);
+            if (stopTs != null && System.currentTimeMillis() - stopTs <= PENDING_STOP_WINDOW_MS)
+                ctx.stopRequested = true;
             TLMsg monitorReg = createMsg().setAction("register")
                     .setParam(AI_P_SESSIONID, baseSession)
                     .setParam("rootSessionId", rootSid)
@@ -1221,6 +1275,10 @@ public class TLAgentGroup extends TLBaseModule
             putMsg(M_AGENTMONITOR, monitorReg);
             // 恢复期间 run 行置 RUNNING（本进程活跃判据仍是 activeRuns）
             try { store.finishRun(threadId, "RUNNING", run.finalOutput); } catch (Throwable ignored) {}
+            if (ctx.stopRequested()) {
+                ctx.cancelled = true;
+                return cancelledResult(ctx);
+            }
 
             TLMsg result = executeRun(ctx, state.task);
             if (result != null) {
@@ -1494,6 +1552,13 @@ public class TLAgentGroup extends TLBaseModule
         LinkedHashMap<String, String> results = new LinkedHashMap<>();
         List<MemberHandle> handles = new ArrayList<>();
 
+        // 停止早于派发：一个成员都不启动，直接按取消收口
+        if (ctx.stopRequested()) {
+            ctx.cancelled = true;
+            checkpoint(ctx, "CANCELLED");
+            return results;
+        }
+
         for (String mName : order) {
             // 恢复：已完成复用；已失败/超时保留错误文本，不自动重试
             if (ctx.resumed && ctx.state != null) {
@@ -1691,18 +1756,31 @@ public class TLAgentGroup extends TLBaseModule
      * - 轮次用尽仍不达标 / 监理不可用 → 返回当前拼接结果（不把 JSON 指令返给 master），WARN
      */
     protected TLMsg supervise(String task, LinkedHashMap<String, String> results, RunContext ctx) {
-        // 恢复：终审输出已落盘 → 不重调 LLM，直接收尾（崩溃窗口）
+        // 恢复：终审输出已落盘 → 不重调 LLM，直接收尾（崩溃窗口）。
+        // 旧版本曾把"停止时监理的 Aborted 结果"误存为终审输出；"⏹ 已中断"绝不能当终审，
+        // 清掉后按正常流程重跑监理。
         if (ctx.checkpoint && ctx.state != null
                 && !ctx.state.supervisorTerminalOutput.isEmpty()) {
             String out = ctx.state.supervisorTerminalOutput;
-            if (ctx.progress != null) {
-                ctx.supervisorTerminal = true;
-                ctx.progress.member(supervisorName, TLAgentGroupProgressPublisher.TYPE_SUPERVISOR,
-                        "DONE", ctx.state.supervisorRound + 1, 0, "resumed");
-                boolean partial = !ctx.failedMembers.isEmpty();
-                ctx.progress.overall(partial ? "PARTIAL" : "DONE", "resumed", ctx.elapsed());
+            if (!TurnOutcome.ABORTED_TEXT.equals(out.trim())) {
+                if (ctx.progress != null) {
+                    ctx.supervisorTerminal = true;
+                    ctx.progress.member(supervisorName, TLAgentGroupProgressPublisher.TYPE_SUPERVISOR,
+                            "DONE", ctx.state.supervisorRound + 1, 0, "resumed");
+                    boolean partial = !ctx.failedMembers.isEmpty();
+                    ctx.progress.overall(partial ? "PARTIAL" : "DONE", "resumed", ctx.elapsed());
+                }
+                return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, out);
             }
-            return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, out);
+            ctx.state.supervisorTerminalOutput = "";
+            checkpoint(ctx, "SUPERVISOR_RERUN_AFTER_ABORT");
+        }
+
+        // 停止早于监理调用：不再启动监理，直接按取消收口
+        if (ctx.stopRequested()) {
+            ctx.cancelled = true;
+            checkpoint(ctx, "CANCELLED");
+            return createMsg().setParam(RESULT, false).setParam(AI_P_CANCELLED, true);
         }
 
         TLBaseModule supervisor = (TLBaseModule) getModule(supervisorName);
@@ -1810,6 +1888,20 @@ public class TLAgentGroup extends TLBaseModule
                     checkpoint(ctx, "SUPERVISOR_FALLBACK");
                 }
                 return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, out);
+            }
+            // 监理被用户停止：Aborted 结果是 RESULT=true + cancelled=true，不能当终审输出
+            if (r.parseBoolean(AI_P_CANCELLED, false)) {
+                ctx.cancelled = true;
+                if (ctx.state != null) ctx.state.supervisorTerminalOutput = "";
+                if (ctx.progress != null) {
+                    ctx.supervisorTerminal = true;
+                    ctx.progress.member(supervisorName,
+                            TLAgentGroupProgressPublisher.TYPE_SUPERVISOR,
+                            "FAILED:cancelled", attempt, duration, "");
+                }
+                return createMsg().setParam(RESULT, false)
+                        .setParam(AI_P_RESPONSE, "⏹ 组已被停止")
+                        .setParam(AI_P_CANCELLED, true);
             }
             String resp = r.getStringParam(AI_P_RESPONSE, "");
             Map<String, String> retry = parseRetryDirective(resp);
@@ -1986,6 +2078,8 @@ public class TLAgentGroup extends TLBaseModule
         }
         if (winner == null) {
             winner = supervisorName != null ? judgeBest(task, candidates, ctx) : null;
+            if (ctx.cancelled || ctx.stopRequested())
+                return createMsg().setParam(RESULT, false).setParam(AI_P_CANCELLED, true);
             if (winner == null) winner = pickMajority(candidates);
         }
         if (winner == null || !candidates.containsKey(winner)) {
@@ -2054,6 +2148,13 @@ public class TLAgentGroup extends TLBaseModule
             putLog("Group vote judge exception: " + t, LogLevel.WARN);
         }
         long duration = System.currentTimeMillis() - t0;
+        if (r != null && r.parseBoolean(AI_P_CANCELLED, false)) {
+            ctx.cancelled = true;
+            if (ctx.progress != null)
+                ctx.progress.member(supervisorName, TLAgentGroupProgressPublisher.TYPE_SUPERVISOR,
+                        "FAILED:cancelled", 1, duration, "judge cancelled");
+            return null;
+        }
         if (r == null || !r.parseBoolean(RESULT, false)) {
             putLog("Group vote judge failed, fallback to majority", LogLevel.WARN);
             if (ctx.progress != null)

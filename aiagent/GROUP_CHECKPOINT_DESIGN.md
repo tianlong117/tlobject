@@ -88,6 +88,13 @@
 - `TLAgentGroup.stopChat` 给当前 `RunContext` 置 `stopRequested`（按 baseSession 找活跃 run），orchestration 在成员边界检查它和线程中断；
 - 该修正在 checkpoint 关闭时也生效（现有停止语义本身有缺陷），但需要回归测试固定。
 
+**停止窗口补充（2026-12-12 真机）**：
+
+- **监理/评审取消**：`supervise` 收到 `RESULT=true + cancelled=true` 的监理结果时不能当终审输出（此前会把 `⏹ 已中断` 存成 `supervisorTerminalOutput`，下次「继续」直接 COMPLETED）；`judgeBest` 同样识别。
+- **旧快照兜底**：恢复时若 `supervisorTerminalOutput` 恰为 `⏹ 已中断`，清空并重跑监理。
+- **stop 早于组启动**：`stopChat` 先写 `pendingStops`（5s 窗口），`chat` 建立 RunContext 后消费。
+- **stop 早于工具派发**：组启动时向父 Agent 查 `getSessionRunState` 的 **`cancelled` 值**（不是 `hasCancelFlag` 的 containsKey——doChat 每轮把值复位为 false 但保留 map 条目），命中则创建 run 后立即 `INTERRUPTED`，保证「继续」能找到同一 run。
+
 ### 决策 6：父级接入走组专用路径
 
 镜像 `TLWorkflowRunSupport` + `TLWorkflowResumeInjector`，新增 `TLGroupRunSupport` + `TLGroupResumeInjector`，在 `TLAiAgent.prepareHistory` 的 checkpoint 分支与工作流注入并列调用。不改动现有已稳定的工作流恢复路径。
@@ -270,7 +277,9 @@
 | `GroupRunStateCodecSelfTest` | 快照编解码：Unicode、大文本、各成员状态、supervisor 字段 |
 | `TLGroupCheckpointerSelfTest` | begin/append/finish/sweep/listRunsForRound/TTL/degraded（内存表实现） |
 | `TLGroupResumeSelfTest` | sequential 部分完成、parallel 部分完成、vote 评审在途、supervisor retry 在途、COMPLETED outcome、FAILED 不重试、UNCERTAIN 提示 |
-| `TLGroupStopContinueSelfTest` | 取消成员 → INTERRUPTED；`resumeStoppedRound` 命中同一 run；已完成成员不重跑；未找到/未启用/过期报错 |
+| `TLGroupStopContinueSelfTest` | 取消成员 → INTERRUPTED；stop 早于组启动 / 父 Agent 已 stop → INTERRUPTED；监理 cancelled 不落终审；`resumeStoppedRound` 命中同一 run；已完成成员不重跑；未找到/未启用/过期报错 |
+| `TLGroupResumeSelfTest` | supervisor pendingRetry/终审输出/旧 aborted 终审重跑、vote 胜出者、TTL、缺快照 |
+| `TLAiAgentCancelStateProbeSelfTest` | `getSessionRunState` 的 `cancelled` 值 vs `hasCancelFlag`（key 存在但值为 false 不能误判） |
 | `TLAgentGroupCheckpointHostSelfTest` | 父级注入 assistant(tool_calls)+tool、toolId 配对、owner/session fail-closed、活跃 RUNNING blocking、注入幂等 |
 | 回归 | `TLAgentGroupVoteSelfTest`、组进度/停止测试、workflow checkpoint 全套、会话断点恢复、`TLAgentGroupSessionIdSelfTest` |
 

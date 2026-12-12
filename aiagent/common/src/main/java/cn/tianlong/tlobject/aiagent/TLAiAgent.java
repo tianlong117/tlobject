@@ -2727,9 +2727,13 @@ public class TLAiAgent extends TLBaseModule
      */
     protected TLMsg getSessionRunState(Object fromWho, TLMsg msg) {
         String runSid = resolveSessionId(msg, "default");
+        java.util.concurrent.atomic.AtomicBoolean flag = cancelFlags.get(runSid);
         return createMsg().setParam(RESULT, true)
                 .setParam("running", getSessionRunCount(runSid))
-                .setParam("hasCancelFlag", cancelFlags.containsKey(runSid))
+                .setParam("hasCancelFlag", flag != null)
+                // 取消标志的"值"：每轮 doChat 会把值复位为 false 但保留 map 条目，
+                // 只看 hasCancelFlag（containsKey）会把正常新一轮误判成"仍在停止"。
+                .setParam("cancelled", flag != null && flag.get())
                 .setParam("hasTokenUsage", sessionTokenUsage.containsKey(runSid))
                 .setParam("hasRoundLock", sessionRoundLocks.containsKey(runSid))
                 .setParam("hasPendingInjection", pendingTaskInjections.containsKey(runSid))
