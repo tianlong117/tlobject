@@ -31,8 +31,10 @@
       但属于工作流控制节点，不调 LLM；宿主在初始化前按类型标成 JOIN/APPROVAL。
 
   四、执行流程（本配置）：
-    poetA、poetB 并行 → mergedPoems(mergeNode/JOIN) → confirmSummary(approvalNode/APPROVAL)
-    → poetc → 返回结果
+    poetA、poetB 并行成诗 → judgeA 只评 poetA 的诗、judgeB 只评 poetB 的诗
+    （评委输出固定含【原诗】+【评审】两部分，原诗随评审记录进入下游）
+    → mergedReviews(mergeNode/JOIN) → confirmSummary(approvalNode/APPROVAL)
+    → poetc（终审：结合原诗与两位评委的意见给出最终评审）→ 返回结果
 
   五、作为子Agent使用（在主Agent配置中声明，非本文件）：
     <agent name="poemWorkflow" sameClassAs="agentWorkflow"
@@ -41,11 +43,12 @@
 
   六、表达式模式（与静态 <nodes>/<edges> 二选一，都写在 <workflow> 内）：
     <workflow>
-        <expression value="(poetA &amp;&amp; poetB) as mergedPoems -> confirmSummary -> poetc"/>
+        <expression value="((poetA -> judgeA) &amp;&amp; (poetB -> judgeB)) as mergedReviews -> confirmSummary -> poetc"/>
     </workflow>
-    表达式里的 &amp;&amp; 要写成 &amp;amp;&amp;amp;；逻辑表达式会被编译成 DAG（节点/边自动生成），
-    效果等同手写 nodes/edges。表达式是"前端语法"，nodes/edges 是"中间表示"，
-    引擎执行的始终是后者。
+    括号里的 -> 子链把每位诗人的诗只送给自己的评委（上游正文只并入该子链下游），
+    外层 &amp;&amp; 等两位评委都完成后汇聚。表达式里的 &amp;&amp; 要写成 &amp;amp;&amp;amp;；
+    逻辑表达式会被编译成 DAG（节点/边自动生成），效果等同手写 nodes/edges。
+    表达式是"前端语法"，nodes/edges 是"中间表示"，引擎执行的始终是后者。
 
     语法（优先级 -> 最松 > || > &&，括号可任意嵌套）：
       A && B   并行：A、B 都跑，全部完成后继续（&& 自动生成汇聚节点）
@@ -61,14 +64,14 @@
       组合示例：(A || B) -> C、A -> if (A.aiResponse == "ok") B else C
     注意：
       · 表达式里每个 IDENT 都必须在 <modules> 有模块声明：
-        普通节点 = Agent 模块（poetA/poetB/poetc）；
-        合并点 = mergeNode 控制模块（mergedPoems）；
+        普通节点 = Agent 模块（poetA/poetB/judgeA/judgeB/poetc）；
+        合并点 = mergeNode 控制模块（mergedReviews）；
         审批点 = approvalNode 控制模块（confirmSummary）。
       · 工具类模块（如 MCP 的 filesystemMcpWrite）不能作为工作流节点（节点一律发 chat，
         MCP 无 chat 动作会 FAILED）——应声明为节点 Agent 的 <agents> 工具
         （见 poetc_config.xml：factoryShared 共享主工厂实例）
-      · (A &amp;&amp; B) as mergedPoems 给汇聚点命名；该名字在 <modules> 声明为
-        <module name="mergedPoems" sameClassAs="mergeNode" .../>。
+      · (A &amp;&amp; B) as mergedReviews 给汇聚点命名；该名字在 <modules> 声明为
+        <module name="mergedReviews" sameClassAs="mergeNode" .../>。
         as 可选；不命名则用默认合并。命名但没有 mergeNode 模块会在启动 WARN 走默认。
       · 静态模式把 <nodes>/<edges> 也写在 <workflow> 里；join 节点同样可用
         mergeNode 模块声明策略。
@@ -76,7 +79,7 @@
     七、字段级合并（mergeFields）：多个上游产出同名参数时怎么合并。
     默认按值类型走：列表类追加（不丢数据）、标量覆盖（与改造前一致）。
     要改默认，合并点必须在 <modules> 声明为 mergeNode 模块，策略用 mergeFields 属性：
-      <module name="mergedPoems" sameClassAs="mergeNode"
+      <module name="mergedReviews" sameClassAs="mergeNode"
               mergeFields="issues:append, score:min"/>
     格式：字段:策略，逗号分隔；同一合并点可写多个字段。
     · 字段名 = 上游节点产出里的参数名（agent 返回消息的 args 键）。普通 agent 只回正文，
@@ -125,8 +128,8 @@
         <module name="confirmSummary" sameClassAs="approvalNode"
                 message="确认生成总结？"/>
       也可继承 TLWorkflowApprovalNode 覆盖 buildApprovalContext 定制审批内容视图，
-      classfile 指向子类（本配置 confirmSummary 即 PoemApprovalNode，展示每份诗稿行数/字数+正文）。
-        expression: (poetA && poetB) as mergedPoems -> confirmSummary -> poetc
+      classfile 指向子类（本配置 confirmSummary 即 PoemApprovalNode，展示每份评审意见行数/字数+正文）。
+        expression: ((poetA -> judgeA) && (poetB -> judgeB)) as mergedReviews -> confirmSummary -> poetc
       审批节点就绪时工作流暂停（INTERRUPTED / APPROVAL_REQUIRED），节点保持 READY；
       工具调用路径会当场等待：approve 后继续跑完、结果回到原会话；reject 不推进、
       停在前一节点完成态，可稍后再次批准（/wf approve|reject）。静态/动态节点也可直接
@@ -203,54 +206,85 @@
                 systemMessage="你是一个现实主义诗人，请用朴实深刻的语言回应用户。只输出诗作正文，不要写点评、分析或说明。"
                 task="只输出诗作正文，不要写点评、分析或说明。"
                 temperature="0.7"/>
+        <!-- 评委：各自只收到"自己上游那位诗人"的诗（表达式 (poetA -> judgeA) 的 -> 数据流
+             只并入该子链下游，judgeB 看不到 poetA 的诗）。输出固定两部分：先【原诗】完整
+             引用收到的诗稿，再【评审】给意见——这样原诗随评审记录汇入下游，审批和终审
+             都能看到原诗（表达式图无法把 poetA 同时送给终审，用这个格式解决）。 -->
+        <module name="judgeA" sameClassAs="aiagent"
+                displayName="评委A"
+                summary="评审浪漫诗人的诗作（输出含原诗与评审）"
+                defaultLlmProvider="aiagent_master:openAiProvider"
+                noHistory="true"
+                reasoningMode="disabled"
+                systemMessage="你是诗歌评委，只评审收到的这一首诗：从主题、意象、语言、情感表达等方面给出具体评价，指出优点与不足。输出固定两部分：先以「【原诗】」开头完整引用收到的诗稿原文（一字不改、不要省略），再以「【评审】」开头给出你的评审意见。不要创作新诗。"
+                task="请先以【原诗】完整引用这首诗，再以【评审】给出你的评审意见。"
+                temperature="0.4"/>
+        <module name="judgeB" sameClassAs="aiagent"
+                displayName="评委B"
+                summary="评审现实诗人的诗作（输出含原诗与评审）"
+                defaultLlmProvider="aiagent_master:openAiProvider"
+                noHistory="true"
+                reasoningMode="disabled"
+                systemMessage="你是诗歌评委，只评审收到的这一首诗：从主题、意象、语言、情感表达等方面给出具体评价，指出优点与不足。输出固定两部分：先以「【原诗】」开头完整引用收到的诗稿原文（一字不改、不要省略），再以「【评审】」开头给出你的评审意见。不要创作新诗。"
+                task="请先以【原诗】完整引用这首诗，再以【评审】给出你的评审意见。"
+                temperature="0.4"/>
         <!-- poetc 的工具（filesystemMcpWrite MCP）声明在其自己的配置文件 poetc_config.xml 的
              <agents> 段（factoryShared 共享主工厂实例）——工具模块不能作为工作流节点。
+             角色：终审评委——输入是 judgeA/judgeB 的两份评审记录（每份含【原诗】与【评审】），
+             综合双方观点并结合原诗给出最终评审。
              task 参数：通用 agent 参数，固定任务前缀（systemMessage 管人设，task 管工作） -->
         <module name="poetc" sameClassAs="aiagent"
-                displayName="诗歌评判"
-                summary="对比两首诗并写出分析评论"
+                displayName="终审评委"
+                summary="综合两位评委的意见（含原诗）给出最终评审"
                 configfile="poetc_config.xml"
                 defaultLlmProvider="aiagent_master:openAiProvider"
                 noHistory="true"
                 reasoningMode="disabled"
-                systemMessage="你是诗歌评判专家，只输出分析和评判，禁止创作新诗。"
-                task="请对以上两首诗进行对比分析和评判"
+                systemMessage="你是评审委员会主席（终审评委），输入是两位评委对各自诗作的评审记录（每份含「【原诗】」与「【评审】」两部分）。请综合归纳双方观点，结合原诗给出最终评审结论。只输出最终评审意见，禁止创作新诗。"
+                task="请综合以上两位评委的评审记录（含原诗），给出最终评审结论"
                 />
 
-        <!-- 合并点：控制节点模块（不调 LLM）；mergeFields = 字段:策略，逗号分隔 -->
-        <module name="mergedPoems" sameClassAs="mergeNode"
+        <!-- 合并点：控制节点模块（不调 LLM）；mergeFields = 字段:策略，逗号分隔。
+             这里的 issues:append 是字段级合并示例（普通 agent 只回正文，实际只有正文分段合并） -->
+        <module name="mergedReviews" sameClassAs="mergeNode"
                 mergeFields="issues:append"/>
 
         <!-- 审批点：自定义审批模块（继承 approvalNode，定制审批内容视图）；message 显示在审批弹框 -->
         <module name="confirmSummary"
                 classfile="cn.tianlong.java.demo.aiagent.PoemApprovalNode"
-                message="确认生成总结？"/>
+                message="确认两位评委的评审意见，进入最终评审？"/>
     </modules>
 
     <!-- 工作流图定义：表达式模式；静态模式则用 <nodes>/<edges>。
-         每个 id 都在 <modules> 有对应模块（Agent 或 mergeNode/approvalNode 控制节点）。 -->
+         每个 id 都在 <modules> 有对应模块（Agent 或 mergeNode/approvalNode 控制节点）。
+         结构：((poetA -> judgeA) && (poetB -> judgeB)) —— 两条"成诗→评审"子链并行，
+         汇聚为 mergedReviews 后交 confirmSummary 审批，再进 poetc 终审。 -->
     <workflow>
-        <expression value="(poetA &amp;&amp; poetB) as mergedPoems -> confirmSummary -> poetc"/>
+        <expression value="((poetA -> judgeA) &amp;&amp; (poetB -> judgeB)) as mergedReviews -> confirmSummary -> poetc"/>
     </workflow>
 
     <!-- 静态图模式示例（与上面的 expression 二选一：注释掉 expression 所在的 <workflow>，
-         再把本段取消注释即可）。mergedPoems/confirmSummary 的模块声明见上方 <modules>：
-         mergedPoems=mergeNode（合并策略 mergeFields），confirmSummary=approvalNode（message）。
+         再把本段取消注释即可）。mergedReviews/confirmSummary 的模块声明见上方 <modules>：
+         mergedReviews=mergeNode（合并策略 mergeFields），confirmSummary=approvalNode（message）。
     <workflow>
         <nodes>
             <node id="input" type="fanout" />
             <node id="poetA" type="agent" action="chat"/>
+            <node id="judgeA" type="agent" action="chat"/>
             <node id="poetB" type="agent" action="chat"/>
-            <node id="mergedPoems" type="join" />
+            <node id="judgeB" type="agent" action="chat"/>
+            <node id="mergedReviews" type="join" />
             <node id="confirmSummary" type="approval" />
             <node id="poetc" type="agent" action="chat"/>
         </nodes>
         <edges>
             <edge from="input" to="poetA" />
             <edge from="input" to="poetB" />
-            <edge from="poetA" to="mergedPoems" />
-            <edge from="poetB" to="mergedPoems" />
-            <edge from="mergedPoems" to="confirmSummary" />
+            <edge from="poetA" to="judgeA" />
+            <edge from="poetB" to="judgeB" />
+            <edge from="judgeA" to="mergedReviews" />
+            <edge from="judgeB" to="mergedReviews" />
+            <edge from="mergedReviews" to="confirmSummary" />
             <edge from="confirmSummary" to="poetc" />
         </edges>
     </workflow>

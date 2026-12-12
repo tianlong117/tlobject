@@ -6,6 +6,7 @@ import cn.tianlong.tlobject.base.TLParamString;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,6 +26,7 @@ public class WorkflowConfigSelfTest implements TLParamString {
         missingExpressionFallsBackToStaticGraph();
         controlModulesAreNotInstantiated();
         controlModulesImplementBehavior();
+        approvalContextHookReceivesExtractedInput();
         controlNodeClassesRejectAgentCalls();
 
         System.out.println("\n结果: 通过=" + passed + ", 失败=" + failed);
@@ -248,6 +250,57 @@ public class WorkflowConfigSelfTest implements TLParamString {
         Files.deleteIfExists(tmp);
     }
 
+    /**
+     * 2026-12-12：审批依据改为模板方法——基类标准提取（upstreamResponses/合并字段/原始上游），
+     * 子类只覆盖 renderApprovalContext 做展示；总量裁剪统一由基类兜底（旧子类覆盖
+     * buildApprovalContext 仍兼容，见 CustomApprovalNode 用例）。
+     */
+    private static void approvalContextHookReceivesExtractedInput() {
+        HookApprovalNode hook = new HookApprovalNode("hookGate");
+        hook.configure("确认");
+        TLMsg input = new TLMsg()
+                .setParam("approvalApproved", false)
+                .setParam("upstreamInput", new TLMsg()
+                        .setParam("upstreamResponses",
+                                List.of("【poetA】\n诗A", "【poetB】\n诗B"))
+                        .setParam("score", 5))
+                .setParam("mergeFieldNames", List.of("score"));
+        TLMsg pending = hook.evaluate(input);
+        check("钩子收到标准提取的上游正文", hook.lastCtx != null
+                && hook.lastCtx.upstreamResponses().size() == 2
+                && hook.lastCtx.upstreamResponses().get(0).contains("诗A")
+                && hook.lastCtx.upstreamResponses().get(1).contains("诗B"));
+        check("钩子收到白名单合并字段", hook.lastCtx != null
+                && hook.lastCtx.mergeFields().get("score") instanceof Number
+                && ((Number) hook.lastCtx.mergeFields().get("score")).intValue() == 5);
+        check("自定义渲染结果进入审批依据（调用方不用自己提取）",
+                String.valueOf(pending.getParam("approvalContext")).contains("HOOK"));
+
+        // 无 upstreamInput 时回退直接上游 aiResponse，并补【节点名】前缀
+        HookApprovalNode fallback = new HookApprovalNode("hookGate2");
+        fallback.configure("确认");
+        fallback.evaluate(new TLMsg()
+                .setParam("approvalApproved", false)
+                .setParam("upstream", List.of(upstream("left", "out-a", List.of(), 1))));
+        check("无合并产物时回退直接上游 aiResponse 并补【节点名】",
+                fallback.lastCtx != null
+                        && fallback.lastCtx.upstreamResponses().size() == 1
+                        && fallback.lastCtx.upstreamResponses().get(0).startsWith("【left】")
+                        && fallback.lastCtx.upstreamResponses().get(0).contains("out-a"));
+
+        // 自定义渲染返回超长/超多段落：基类统一裁剪（单条 2000 / 最多 10 节 / 总预算 8000）
+        HookApprovalNode cap = new HookApprovalNode("hookGate3");
+        cap.configure("确认");
+        cap.huge = true;
+        TLMsg capped = cap.evaluate(input);
+        Object ctx = capped.getParam("approvalContext");
+        List<?> sections = ctx instanceof List ? (List<?>) ctx : List.of();
+        int total = 0;
+        for (Object o : sections) total += String.valueOf(o).length();
+        check("自定义渲染也受总量裁剪（最多 10 节、总预算 8000 字）",
+                sections.size() <= 10 && total <= 8100);
+    }
+
     private static Map<String, Object> upstream(String nodeId, String response,
                                                 List<String> issues, int score) {
         TLMsg output = new TLMsg().setParam("aiResponse", response)
@@ -269,6 +322,38 @@ public class WorkflowConfigSelfTest implements TLParamString {
 
         TLMsg merge(TLMsg input) {
             return checkMsgAction(null, input.setAction("merge"));
+        }
+    }
+
+    /** 新扩展点：只覆盖 renderApprovalContext，验证基类提取结果直接可用。 */
+    static final class HookApprovalNode extends TLWorkflowApprovalNode {
+        ApprovalContext lastCtx;
+        boolean huge;
+
+        HookApprovalNode(String name) { super(name); }
+
+        void configure(String message) {
+            params = new LinkedHashMap<>();
+            params.put("message", message);
+            setModuleParams();
+        }
+
+        TLMsg evaluate(TLMsg input) {
+            return checkMsgAction(null, input.setAction("evaluate"));
+        }
+
+        @Override
+        protected List<String> renderApprovalContext(ApprovalContext ctx) {
+            lastCtx = ctx;
+            if (huge) {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < 3000; i++) sb.append('x');
+                List<String> out = new ArrayList<>();
+                for (int i = 0; i < 20; i++) out.add("HOOK-" + i + "-" + sb);
+                return out;
+            }
+            return List.of("HOOK: " + ctx.upstreamResponses().size()
+                    + " 段, fields=" + ctx.mergeFields());
         }
     }
 
