@@ -100,7 +100,7 @@
     八、图级断点（checkpoint）：
     崩溃后从最近一份**全量状态快照**续跑，已完成节点不重跑（不重复烧 token）。
     两个开关（本文件 <params> 段，元素名作 key）：
-      <checkpointEnabled value="true"/>   — 启用（默认 false=与改造前行为完全一致，零回归）
+      <checkpointEnabled value="true"/>   — 启用（默认 true；显式 false 关闭=与改造前行为完全一致，零回归）
       <checkpointTtlMs value="86400000"/> — 暂停态恢复有效期（毫秒，默认 24h；<=0 不限期限）。
         超期只在 resume/approve 时判 EXPIRED（惰性判定、不删行；行清理只在"彻底删用户"）；
         用户 /stop 停止的工作流同为 INTERRUPTED，也受该期限约束；

@@ -114,10 +114,11 @@ public class TLAgentWorkflow extends TLBaseModule
     public static final String P_WORKFLOW_THREADID = "workflowThreadId";
 
     /**
-     * checkpoint 开关（配置 checkpointEnabled，默认 false）。
-     * 不启用时引擎无 sink、行为与改造前**完全一致**（零回归）。
+     * checkpoint 开关（配置 checkpointEnabled，默认 true；显式 false 可关闭）。
+     * 显式关闭时引擎无 sink、行为与改造前**完全一致**（零回归）；
+     * 默认开启但数据库表不可用时自动降级为不启用（WARN，不阻断业务）。
      */
-    protected boolean checkpointEnabled = false;
+    protected boolean checkpointEnabled = true;
 
     /** 暂停态（INTERRUPTED）的恢复 TTL，毫秒（配置 checkpointTtlMs，默认 24h）。 */
     protected long checkpointTtlMs = 86_400_000L;
@@ -738,7 +739,7 @@ public class TLAgentWorkflow extends TLBaseModule
         if (store == null) {
             return createMsg().setParam(RESULT, false)
                     .setParam("errorCode", "workflow_resume_unavailable")
-                    .setParam(AI_P_RESPONSE, "工作流断点未启用（checkpointEnabled=false），"
+                    .setParam(AI_P_RESPONSE, "工作流断点不可用（checkpointEnabled=false 或数据库表缺失），"
                             + "无法继续上次中断的运行；如需重做，请不要带 resumeStoppedRound 重新调用。");
         }
         String owner = stringSystemParam(msg, "userId");
@@ -1348,7 +1349,7 @@ public class TLAgentWorkflow extends TLBaseModule
         WorkflowCheckpointStore store = getCheckpointStore();
         if (store == null) {
             return createMsg().setParam(RESULT, false)
-                    .setParam("error", "checkpoint 未启用（配置 checkpointEnabled=true）");
+                    .setParam("error", "checkpoint 不可用（检查 checkpointEnabled 与 ai_workflow_runs/ai_workflow_checkpoints 表）");
         }
         String threadId = resolveThreadId(msg);
         if (threadId == null) {
@@ -1524,7 +1525,7 @@ public class TLAgentWorkflow extends TLBaseModule
         WorkflowCheckpointStore store = getCheckpointStore();
         if (store == null) {
             return createMsg().setParam(RESULT, false)
-                    .setParam("error", "checkpoint 未启用（配置 checkpointEnabled=true）");
+                    .setParam("error", "checkpoint 不可用（检查 checkpointEnabled 与 ai_workflow_runs/ai_workflow_checkpoints 表）");
         }
         String threadId = resolveThreadId(msg);
         if (threadId == null) {
@@ -1570,7 +1571,7 @@ public class TLAgentWorkflow extends TLBaseModule
         WorkflowCheckpointStore store = getCheckpointStore();
         if (store == null) {
             return createMsg().setParam(RESULT, false)
-                    .setParam("error", "checkpoint 未启用（配置 checkpointEnabled=true）");
+                    .setParam("error", "checkpoint 不可用（检查 checkpointEnabled 与 ai_workflow_runs/ai_workflow_checkpoints 表）");
         }
         String threadId = resolveThreadId(msg);
         if (threadId == null) {
@@ -1602,7 +1603,7 @@ public class TLAgentWorkflow extends TLBaseModule
         WorkflowCheckpointStore store = getCheckpointStore();
         if (store == null) {
             return createMsg().setParam(RESULT, false)
-                    .setParam("error", "checkpoint 未启用（配置 checkpointEnabled=true）");
+                    .setParam("error", "checkpoint 不可用（检查 checkpointEnabled 与 ai_workflow_runs/ai_workflow_checkpoints 表）");
         }
         String owner = String.valueOf(msg.getSystemParam("userId", ""));
         String status = msg.getStringParam("status", "");
@@ -1618,7 +1619,7 @@ public class TLAgentWorkflow extends TLBaseModule
         WorkflowCheckpointStore store = getCheckpointStore();
         if (store == null) {
             return createMsg().setParam(RESULT, false)
-                    .setParam("error", "checkpoint 未启用（配置 checkpointEnabled=true）");
+                    .setParam("error", "checkpoint 不可用（检查 checkpointEnabled 与 ai_workflow_runs/ai_workflow_checkpoints 表）");
         }
         String owner = String.valueOf(msg.getSystemParam("userId", ""));
         String roundId = msg.getStringParam("roundId", "");
@@ -1664,7 +1665,7 @@ public class TLAgentWorkflow extends TLBaseModule
         WorkflowCheckpointStore store = getCheckpointStore();
         if (store == null) {
             return createMsg().setParam(RESULT, false)
-                    .setParam("error", "checkpoint 未启用（配置 checkpointEnabled=true）");
+                    .setParam("error", "checkpoint 不可用（检查 checkpointEnabled 与 ai_workflow_runs/ai_workflow_checkpoints 表）");
         }
         String threadId = resolveThreadId(msg);
         if (threadId == null) {
@@ -1714,7 +1715,7 @@ public class TLAgentWorkflow extends TLBaseModule
         WorkflowCheckpointStore store = getCheckpointStore();
         if (store == null) {
             return createMsg().setParam(RESULT, false)
-                    .setParam("error", "checkpoint 未启用（配置 checkpointEnabled=true）");
+                    .setParam("error", "checkpoint 不可用（检查 checkpointEnabled 与 ai_workflow_runs/ai_workflow_checkpoints 表）");
         }
         String threadId = resolveThreadId(msg);
         if (threadId == null) {
@@ -1787,7 +1788,7 @@ public class TLAgentWorkflow extends TLBaseModule
         WorkflowCheckpointStore store = getCheckpointStore();
         if (store == null) {
             return createMsg().setParam(RESULT, false)
-                    .setParam("error", "checkpoint 未启用（配置 checkpointEnabled=true）");
+                    .setParam("error", "checkpoint 不可用（检查 checkpointEnabled 与 ai_workflow_runs/ai_workflow_checkpoints 表）");
         }
         String threadId = resolveThreadId(msg);
         if (threadId == null) {

@@ -417,7 +417,7 @@ workflowListRuns 入参: status(可选), limit
 workflowAbort    入参: threadId
 ```
 
-现有 `doWorkflow` / `doWorkflowAsTool` 行为不变；`checkpointEnabled=false`（默认）时上述 action 返回明确错误（未启用）。
+现有 `doWorkflow` / `doWorkflowAsTool` 行为不变；`checkpointEnabled=false`（显式关闭）时上述 action 返回明确错误（未启用）。**2026-12-12 起默认值为 true**（显式 false 可关闭；数据库表不可用时 WARN 降级为不启用，不阻断业务）。
 
 入口：控制台 `/wf list|resume|trace|abort`；WebUI 顶栏「🧩 工作流」面板（agentService
 `workflow` action 再包一层，含 `sub=modules` 供下拉）。WebUI 恢复流程的额外约束见 §6.5。

@@ -64,8 +64,8 @@ public class TLAgentGroup extends TLBaseModule
 
     // ======================== Checkpoint（组级断点） ========================
 
-    /** checkpoint 开关（配置 checkpointEnabled，默认 false=零行为变化） */
-    protected boolean checkpointEnabled = false;
+    /** checkpoint 开关（配置 checkpointEnabled，默认 true；显式 false 可关闭） */
+    protected boolean checkpointEnabled = true;
 
     /** 暂停态（INTERRUPTED）的恢复 TTL，毫秒（配置 checkpointTtlMs，默认 24h） */
     protected long checkpointTtlMs = 86_400_000L;

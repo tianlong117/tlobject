@@ -1,11 +1,13 @@
 # Agent 组级 Checkpoint 设计方案
 
-> 版本：v1.0
+> 版本：v1.1
 > 日期：2026-12-12
 > 目标模块：`aiagent/common/src/main/java/cn/tianlong/tlobject/aiagent/`（`TLAgentGroup` + 新增 `group/` 子包）
 > 前置阅读：`WORKFLOW_CHECKPOINT_DESIGN.md`（工作流图级 checkpoint，本方案对齐其语义）
 >
-> **实现状态：待实现。** 本文档是实施前的设计基线。
+> **实现状态：已实现（2026-12-12）。** 自测与真机验证见 §9；v1.1 按用户要求把
+> `checkpointEnabled` 默认值由 false 改为 **true**（显式 false 可关闭；数据库表不可用时
+> WARN 降级为不启用，不阻断业务）。
 
 ---
 
@@ -18,7 +20,7 @@
 | G1 | **崩溃可恢复** | 进程在组成员执行中崩溃，重启后父会话断点恢复可找回该组 run，从最后一份成员边界快照续跑，已完成成员不重跑 |
 | G2 | **stop 后可继续** | 用户停止后下一轮说「继续」，模型带 `resumeStoppedRound=<roundId>` 重新调用组，从同一 run 续跑 |
 | G3 | **不重复烧 Token** | 已 `DONE` 的成员在 resume 时不再调用 LLM |
-| G4 | **向后兼容** | `checkpointEnabled=false`（默认）时组行为与现状完全一致（零回归） |
+| G4 | **向后兼容** | 显式 `checkpointEnabled=false` 时组行为与现状完全一致（零回归）；默认值为 true（v1.1），表不可用时自动降级 |
 | G5 | **数据生命周期** | 归属校验 fail-closed、TTL 过期、启动清扫、彻底删用户清理 |
 
 ### 1.2 非目标（本期不做）
@@ -250,14 +252,14 @@
 
 ```xml
 <params>
-    <checkpointEnabled value="true"/>    <!-- 默认 false -->
+    <checkpointEnabled value="true"/>    <!-- 默认 true；显式 false 关闭 -->
     <checkpointTtlMs value="86400000"/>  <!-- 默认 24h，<=0 不限 -->
 </params>
 ```
 
-- `checkpointEnabled=false`：不建 store、不写快照、不暴露 `resumeStoppedRound`，行为与现状一致。
+- `checkpointEnabled=true`（默认）：组经工具调用（有 toolId）时记录运行态；显式 `false` 则不建 store、不写快照、不暴露 `resumeStoppedRound`，行为与现状一致。
 - 表不可用/写入失败：WARN + `degraded`，组照常执行；resume 报“checkpoint 不可用”。
-- demo：`database_config.xml` 增加 `aiGroupRuns`/`aiGroupCheckpoints`（SQLite + MySQL 变体）；`priceTeam_config.xml` 开启 `checkpointEnabled` 便于真机验证（可移除）。
+- demo：`database_config.xml` 增加 `aiGroupRuns`/`aiGroupCheckpoints`（SQLite + MySQL 变体）；`priceTeam_config.xml` 显式开启（默认已开，保留作示例）。
 
 ---
 
