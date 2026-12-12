@@ -130,6 +130,34 @@ public class TLAgentWorkflow extends TLBaseModule
     /** 工具调用内的审批等待者：threadId → waiter（approve/reject 唤醒并把续跑结果交回工具线程） */
     private final Map<String, ApprovalWaiter> approvalWaiters = new ConcurrentHashMap<>();
 
+    /** 节点线程异常回调动作（ThreadTask 的 exceptionMsg 发给本模块） */
+    static final String NODE_ERROR_ACTION = "_workflowNodeError";
+
+    /**
+     * 节点异常原因（nodeId → 异常文本）：节点线程抛异常时 ThreadTask 只会把异常交给
+     * exceptionMsg，任务结果是 null；由 NodeTaskAdapter.getResult 在无结果时补成失败结果，
+     * 否则引擎只看到空结果——FAILED:fail 无原因、下游也收不到"失败占位"。
+     */
+    private final Map<String, String> nodeErrors = new ConcurrentHashMap<>();
+
+    /** 节点线程异常回调（ThreadTask.exceptionMsg）：记录原因，供 getResult 补全失败结果。 */
+    TLMsg handleNodeException(TLMsg msg) {
+        String nid = msg != null ? msg.getStringParam("nodeId", "") : "";
+        Object ex = msg != null ? msg.getParam("exception") : null;
+        if (!nid.isEmpty()) nodeErrors.put(nid, ex == null ? "unknown" : String.valueOf(ex));
+        return createMsg().setParam(RESULT, true);
+    }
+
+    /** 任务无结果但有异常记录 → 返回带原因与占位正文的失败结果；否则原样返回（包级可见供自测）。 */
+    TLMsg nodeResultOrError(TLMsg taskResult, String nodeId) {
+        if (taskResult != null || nodeId == null) return taskResult;
+        String error = nodeErrors.remove(nodeId);
+        if (error == null) return null;
+        return createMsg().setParam(RESULT, false)
+                .setParam(AI_P_RESPONSE, "（节点异常：" + error + "）")
+                .setParam("aiResponse", "（节点异常：" + error + "）");
+    }
+
     private static final class ApprovalWaiter {
         final String nodeId;
         final java.util.concurrent.CountDownLatch latch =
@@ -608,6 +636,8 @@ public class TLAgentWorkflow extends TLBaseModule
                 return doWorkflowOutcome(msg);
             case WORKFLOW_FORK:
                 return doWorkflowFork(msg);
+            case NODE_ERROR_ACTION:
+                return handleNodeException(msg);
             default:
                 return null;
         }
@@ -1328,6 +1358,8 @@ public class TLAgentWorkflow extends TLBaseModule
             return createMsg().setParam(RESULT, false)
                     .setParam("error", "resume already in progress: " + threadId);
         }
+        // 续跑异常时交回工具等待者的失败结果（finally 兜底唤醒，防 approvalWaitMs=0 永久等待）
+        TLMsg waiterFailure = null;
         try {
             // 进行中状态对外可见（列表/其他标签页）；并发恢复也会被上面的 RUNNING 检查挡住
             store.finishRun(threadId, "RUNNING", "resume started");
@@ -1355,6 +1387,12 @@ public class TLAgentWorkflow extends TLBaseModule
                 for (String w : engine.drainWarnings()) {
                     putLog("Workflow [" + name + "] resume " + w, LogLevel.WARN);
                 }
+                // 交回工具等待者：续跑异常时不能让 approvalWaitMs=0 的工具线程永久等下去
+                waiterFailure = createMsg().setParam(RESULT, false)
+                        .setParam(AI_P_RESPONSE, "工作流审批续跑失败: " + e)
+                        .setParam(AI_P_SESSIONID, run.sessionId == null ? "" : run.sessionId)
+                        .setParam("workflowName", name)
+                        .setParam("threadId", threadId);
                 throw e;
             }
             long elapsed = System.currentTimeMillis() - t0;
@@ -1387,6 +1425,17 @@ public class TLAgentWorkflow extends TLBaseModule
             }
             return ret;
         } finally {
+            // 异常路径兜底：工具线程注册的等待者必须被唤醒（否则 approvalWaitMs=0 永久挂起）。
+            // 正常交付路径 waiter.result/rejected 已置位，这里不会重复交付。
+            ApprovalWaiter waiter = explicitApproval ? approvalWaiters.get(threadId) : null;
+            if (waiter != null && waiter.result == null && !waiter.rejected) {
+                if (waiterFailure != null) {
+                    waiter.result = waiterFailure;
+                } else {
+                    waiter.rejected = true;   // 防御：其他未交付路径也按拒绝唤醒（与 destroy 同口径）
+                }
+                waiter.latch.countDown();
+            }
             resumingThreadIds.remove(threadId);
         }
     }
@@ -1742,11 +1791,19 @@ public class TLAgentWorkflow extends TLBaseModule
         return s.isEmpty() ? null : s;
     }
 
-    /** 归属校验（fail-closed）：run 的 owner 与调用者 systemArgs.userId 必须一致。 */
+    /**
+     * 归属校验（fail-closed）：run 的 owner 与调用者 systemArgs.userId 必须一致。
+     * 无用户标识创建的 run（编程式调用）不能"空对空全放行"——退化为会话绑定：
+     * 双方 sessionId 必须非空且一致；owner 为空而调用方带用户标识同样拒绝。
+     */
     private static boolean ownerMatches(WorkflowCheckpointStore.RunRecord run, TLMsg msg) {
         String caller = String.valueOf(msg.getSystemParam("userId", ""));
         String owner = run.ownerUserId == null ? "" : run.ownerUserId;
-        return owner.equals(caller);
+        if (!owner.isEmpty()) return owner.equals(caller);
+        if (!caller.isEmpty()) return false;
+        String ownerSid = run.sessionId == null ? "" : run.sessionId;
+        String callerSid = String.valueOf(msg.getSystemParam(AI_P_SESSIONID, ""));
+        return !ownerSid.isEmpty() && ownerSid.equals(callerSid);
     }
 
     private static String userIdOf(TLMsg input) {
@@ -1875,6 +1932,10 @@ public class TLAgentWorkflow extends TLBaseModule
         TLMsg msg = createMsg()
                 .setAction(node.getAction() != null ? node.getAction() : "chat")
                 .setWaitFlag(false);
+        // 节点线程异常兜底：ThreadTask 捕获后把异常交给 exceptionMsg（发给 fromWho=本模块），
+        // 不配的话异常被静默吞掉、任务结果恒为 null（FAILED:fail 无原因、下游无失败占位）。
+        msg.setSystemParam(EXCEPTIONMSG, createMsg().setAction(NODE_ERROR_ACTION)
+                .setParam("nodeId", nid));
 
         // 从 nodeInput 中取 userMessage
         Object upstreamListObj = nodeInput != null ? nodeInput.getParam("upstreamResponses") : null;
@@ -1947,17 +2008,18 @@ public class TLAgentWorkflow extends TLBaseModule
 
         if (ret != null && !ret.isNull(THREADPOOL_TASK)) {
             ThreadTask threadTask = (ThreadTask) ret.getParam(THREADPOOL_TASK);
-            return new NodeTaskAdapter(threadTask);
+            return new NodeTaskAdapter(threadTask, nid);
         }
         return null;
     }
 
-    /** ThreadTask → NodeTask 适配器 */
-    private static class NodeTaskAdapter implements TLWorkflowEngine.NodeTask {
+    /** ThreadTask → NodeTask 适配器（任务无结果时补记录到的节点异常原因） */
+    private final class NodeTaskAdapter implements TLWorkflowEngine.NodeTask {
         private final ThreadTask task;
-        NodeTaskAdapter(ThreadTask task) { this.task = task; }
+        private final String nodeId;
+        NodeTaskAdapter(ThreadTask task, String nodeId) { this.task = task; this.nodeId = nodeId; }
         @Override public boolean isOver() { return task.isThreadOver(); }
-        @Override public TLMsg getResult() { return task.getResult(); }
+        @Override public TLMsg getResult() { return nodeResultOrError(task.getResult(), nodeId); }
         /** 与 TLToolExecutor 的取消同法：先标记结束（阻止排队中的任务再执行），再打断执行线程 */
         @Override public void cancel() { task.cancelTask(); task.interrupt(); }
     }

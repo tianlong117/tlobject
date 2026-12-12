@@ -67,6 +67,11 @@ public class TLWorkflowEngine implements TLParamString {
         void onSnapshot(TLWorkflowSnapshot snapshot);
     }
 
+    /** 条件表达式：路径 运算符 字面量（字面量保留原文——引号内连续空格不再被压缩） */
+    private static final java.util.regex.Pattern CONDITION_PATTERN =
+            java.util.regex.Pattern.compile("^(\\S+)\\s+(\\S+)\\s+(.*)$",
+                    java.util.regex.Pattern.DOTALL);
+
     private final Map<String, TLWorkflowNode> nodes;
     private final Map<String, List<TLWorkflowEdge>> outEdges;
     private final Map<String, List<TLWorkflowEdge>> inEdges;
@@ -116,6 +121,12 @@ public class TLWorkflowEngine implements TLParamString {
      */
     private final Set<String> fallbackActivated = ConcurrentHashMap.newKeySet();
 
+    /**
+     * 降级目标节点集合（被其他节点的 fallbackNodeId 引用的节点）：未激活前不参与就绪，
+     * 否则无入边的降级节点会在开局和主节点一起执行，起不到降级作用。
+     */
+    private final Set<String> fallbackTargets = ConcurrentHashMap.newKeySet();
+
     /** checkpoint 回调（可空；未启用时引擎行为与改造前完全一致） */
     private volatile CheckpointSink checkpointSink;
 
@@ -133,6 +144,11 @@ public class TLWorkflowEngine implements TLParamString {
     private String pauseReason;
     /** approvalNode 模块返回的提示文案（暂停结果透传给宿主/UI） */
     private String pausedMessage;
+    /**
+     * 模块自定义的暂停原因细节。快照/结果里的 pauseReason 固定为 APPROVAL_REQUIRED
+     * （恢复/批准/工具等待只认这个语义标记）；自定义原因只作展示用。
+     */
+    private String pauseDetail;
     /** approvalNode 模块生成的审批依据（List<String>，由模块决定内容） */
     private Object pausedContext;
 
@@ -158,6 +174,13 @@ public class TLWorkflowEngine implements TLParamString {
         this.inDegree = new ConcurrentHashMap<>();
         for (String nid : nodes.keySet()) {
             inDegree.put(nid, inEdges.get(nid).size());
+        }
+        // 降级目标：被任意节点 fallbackNodeId 引用且图里存在的节点
+        for (TLWorkflowNode n : nodes.values()) {
+            String fb = n.getFallbackNodeId();
+            if (fb != null && !fb.isEmpty() && nodes.containsKey(fb)) {
+                fallbackTargets.add(fb);
+            }
         }
     }
 
@@ -252,8 +275,18 @@ public class TLWorkflowEngine implements TLParamString {
         try {
             sink.onSnapshot(captureState(reason, nodeId));
         } catch (Throwable t) {
-            warnings.add("checkpoint 失败 [" + reason + "/" + nodeId + "]: " + t);
+            addWarning("checkpoint 失败 [" + reason + "/" + nodeId + "]: " + t);
         }
+    }
+
+    /**
+     * 告警去重 + 上限：restore 会装回旧告警、checkpoint 持续失败会在每次状态变化时
+     * 追加同一条文案，重复告警不应无限增长（还会随每份快照落盘、恢复时反复打印）。
+     * 同一文案只留一条，最多 200 条。
+     */
+    private void addWarning(String warning) {
+        if (warning == null || warnings.contains(warning) || warnings.size() >= 200) return;
+        warnings.add(warning);
     }
 
     /**
@@ -271,7 +304,7 @@ public class TLWorkflowEngine implements TLParamString {
         setStatus("_workflow", "RUNNING", 0L, "nodes=" + nodes.size());
         if (restored) {
             for (String nid : uncertainAtRestore) {
-                warnings.add("节点 '" + nid + "' 崩溃时正在执行，状态不确定，将重跑——其副作用可能重复");
+                addWarning("节点 '" + nid + "' 崩溃时正在执行，状态不确定，将重跑——其副作用可能重复");
             }
         }
         checkpoint("WORKFLOW_STARTED", "_workflow");
@@ -328,9 +361,16 @@ public class TLWorkflowEngine implements TLParamString {
                         if (upInput != null) probe.setParam("upstreamInput", upInput);
                         probe.setParam("mergeFieldNames", mergeFieldNamesOf(nid));
                         TLMsg ar = runner != null ? runner.runControlNode(node, probe) : null;
-                        pauseReason = ar != null
-                                ? ar.getStringParam("pauseReason", "APPROVAL_REQUIRED")
-                                : "APPROVAL_REQUIRED";
+                        String moduleReason = ar != null
+                                ? ar.getStringParam("pauseReason", TLAgentWorkflow.PAUSE_APPROVAL_REQUIRED)
+                                : TLAgentWorkflow.PAUSE_APPROVAL_REQUIRED;
+                        // 快照/结果的 pauseReason 固定为语义标记：恢复/批准/拒绝/工具等待
+                        // 全部只认 APPROVAL_REQUIRED。模块自定义的暂停原因放 pauseDetail，
+                        // 仅作展示——否则自定义原因的审批节点永远无法批准（快照 reason 对不上）。
+                        pauseReason = TLAgentWorkflow.PAUSE_APPROVAL_REQUIRED;
+                        pauseDetail = moduleReason == null || moduleReason.isEmpty()
+                                || TLAgentWorkflow.PAUSE_APPROVAL_REQUIRED.equals(moduleReason)
+                                ? null : moduleReason;
                         pausedMessage = ar != null
                                 ? ar.getStringParam("approvalMessage", null) : null;
                         pausedContext = ar != null ? ar.getParam("approvalContext") : null;
@@ -367,7 +407,7 @@ public class TLWorkflowEngine implements TLParamString {
             setStatus("_workflow", "ERROR", 0L, String.valueOf(e));
             checkpoint("WORKFLOW_ERROR", "_workflow");
             cancelRunning("ERROR");
-            warnings.add("工作流异常中止: " + e);
+            addWarning("工作流异常中止: " + e);
             throw e;
         }
 
@@ -383,6 +423,9 @@ public class TLWorkflowEngine implements TLParamString {
             result.setParam("pauseReason", pauseReason);
             if (pausedMessage != null && !pausedMessage.isEmpty()) {
                 result.setParam("approvalMessage", pausedMessage);
+            }
+            if (pauseDetail != null && !pauseDetail.isEmpty()) {
+                result.setParam("pauseDetail", pauseDetail);
             }
             if (pausedContext instanceof List && !((List<?>) pausedContext).isEmpty()) {
                 result.setParam("approvalContext", pausedContext);
@@ -421,7 +464,9 @@ public class TLWorkflowEngine implements TLParamString {
             String nid = e.getKey();
             if (e.getValue() == 0
                     && !completed.contains(nid) && !skipped.contains(nid)
-                    && !failed.contains(nid) && !running.containsKey(nid)) {
+                    && !failed.contains(nid) && !running.containsKey(nid)
+                    // 降级目标未激活前不参与就绪：无入边的降级节点不能开局就和主节点一起跑
+                    && (!fallbackTargets.contains(nid) || fallbackActivated.contains(nid))) {
                 ready.add(nid);
             }
         }
@@ -490,8 +535,12 @@ public class TLWorkflowEngine implements TLParamString {
                 // 无模块/模块无响应时回退引擎内置合并
                 TLMsg control = runner != null
                         ? runner.runControlNode(node, collectRawUpstream(nid)) : null;
-                context.putOutput(nid, control != null ? control
-                        : (upstream != null ? upstream : new TLMsg()));
+                TLMsg out = control != null ? control : (upstream != null ? upstream : new TLMsg());
+                // 合流 RESULT = 各上游 RESULT 的"与"（模块合并结果也强制覆盖）：
+                // || 回退的路由节点读的就是合流 RESULT——上游有失败时必须为 false，
+                // 否则 (A && B) || C 的 C 永远不会执行（模块合并此前恒写 true）。
+                out.setParam(RESULT, allUpstreamSucceeded(nid));
+                context.putOutput(nid, out);
                 setStatus(nid, "DONE", 0L, "type=JOIN");
                 completed.add(nid);
                 onNodeDone(nid);
@@ -587,6 +636,17 @@ public class TLWorkflowEngine implements TLParamString {
         }
     }
 
+    /** 合流节点全部上游是否成功（RESULT 缺省按成功，与 onAgentNodeDone 语义一致）。 */
+    private boolean allUpstreamSucceeded(String joinNid) {
+        List<TLWorkflowEdge> incoming = inEdges.get(joinNid);
+        if (incoming == null || incoming.isEmpty()) return true;
+        for (TLWorkflowEdge edge : incoming) {
+            TLMsg up = context.getOutput(edge.getFrom());
+            if (up != null && !up.parseBoolean(RESULT, true)) return false;
+        }
+        return true;
+    }
+
     /** 原始上游产出（nodeId + TLMsg），供 mergeNode 模块自己执行合并；不做引擎合并。 */
     private TLMsg collectRawUpstream(String nodeId) {
         List<TLWorkflowEdge> incoming = inEdges.get(nodeId);
@@ -654,7 +714,7 @@ public class TLWorkflowEngine implements TLParamString {
                 else merged.setParam(field, value);
             } catch (Throwable t) {
                 merged.removeParam(field);
-                warnings.add("字段 '" + field + "' finalize 失败: " + t);
+                addWarning("字段 '" + field + "' finalize 失败: " + t);
             }
         }
     }
@@ -722,7 +782,7 @@ public class TLWorkflowEngine implements TLParamString {
     private void warnTypeMismatch(String field, Object existing, Object incoming) {
         if (existing == null || incoming == null) return;
         if (typeBucket(existing).equals(typeBucket(incoming))) return;   // 同类型：正常，不打扰
-        warnings.add("字段 '" + field + "' 类型不一致：已有 " + existing.getClass().getSimpleName()
+        addWarning("字段 '" + field + "' 类型不一致：已有 " + existing.getClass().getSimpleName()
                 + "，新来 " + incoming.getClass().getSimpleName()
                 + "。同名字段应由上游节点保证同类型，请检查节点产出");
     }
@@ -784,7 +844,7 @@ public class TLWorkflowEngine implements TLParamString {
                 e.getValue().cancel();
             } catch (Throwable t) {
                 // 取消是尽力而为：异常留给宿主日志（引擎是纯算法类，不打日志）
-                warnings.add("取消节点 '" + e.getKey() + "' 失败: " + t);
+                addWarning("取消节点 '" + e.getKey() + "' 失败: " + t);
             }
         }
         running.clear();
@@ -850,7 +910,7 @@ public class TLWorkflowEngine implements TLParamString {
             try {
                 task.cancel();
             } catch (Throwable t) {
-                warnings.add("取消超时节点 '" + nid + "' 失败: " + t);
+                addWarning("取消超时节点 '" + nid + "' 失败: " + t);
             }
             // 失败事件带 detail=timeout；节点状态统一走 FAILED:timeout / RETRY:n/m
             handleNodeFailure(nid, node, "timeout");
@@ -882,7 +942,7 @@ public class TLWorkflowEngine implements TLParamString {
                 if ("fail".equals(timeoutStrategy) || "skip".equals(timeoutStrategy)) {
                     strategy = timeoutStrategy;
                 } else {
-                    warnings.add("节点 '" + nid + "' onTimeout 不支持策略 '" + timeoutStrategy
+                    addWarning("节点 '" + nid + "' onTimeout 不支持策略 '" + timeoutStrategy
                             + "'（可用 fail|skip），按 fail 处理");
                     strategy = "fail";
                 }
@@ -905,20 +965,29 @@ public class TLWorkflowEngine implements TLParamString {
         failed.add(nid);
         setStatus(nid, "FAILED:" + strategy, 0L, isTimeout ? "timeout" : "");
         boolean fallbackFired = false;
-        if ("skip".equals(strategy) || "timeout(skip)".equals(strategy)) {
-            onNodeDone(nid);
-        } else if (node.getFallbackNodeId() != null) {
-            // 失败节点的出边按"死入边"传播给下游；cascadeSkip(nid) 自身是 no-op
-            // （第一行 failed.contains(nodeId) 直接 return），会让下游入度永不归零、悬挂到工作流结束。
-            for (TLWorkflowEdge edge : outEdges.getOrDefault(nid, Collections.emptyList())) {
-                cascadeSkip(nid, edge);
-            }
-            String fb = node.getFallbackNodeId();
+        String fb = node.getFallbackNodeId();
+        boolean wantFallback = !"skip".equals(strategy) && !"timeout(skip)".equals(strategy)
+                && fb != null && !fb.isEmpty() && !fb.equals(nid);
+        // 降级激活必须在死边传播**之前**：cascadeSkip 的 fallbackActivated 粘性守卫会拦住
+        // 对 fb 及其下游的跳过。反过来的话 fb 先被进 skipped、下游也被级联跳过，激活只把
+        // fb 自己移出 skipped —— fb 执行完下游仍永远不被选中。
+        // 同时若 fb 已终态（多个失败节点指向同一 fb / fallbackNodeId 写错），不再改写状态。
+        if (wantFallback && !completed.contains(fb) && !failed.contains(fb)) {
             skipped.remove(fb);
             fallbackActivated.add(fb);
             inDegree.put(fb, 0);
             setStatus(fb, "FALLBACK_READY", 0L, "");
             fallbackFired = true;
+        }
+        if ("skip".equals(strategy) || "timeout(skip)".equals(strategy)) {
+            onNodeDone(nid);
+        } else {
+            // 失败节点的出边按"死入边"传播给下游（fallback 场景同样要传播，激活已提前）。
+            // join-aware：下游 join 若还有其他活上游 → 会带着失败占位继续执行；
+            // 否则标 SKIPPED —— 不能让它悬空（既不执行、也无终态）。
+            for (TLWorkflowEdge edge : outEdges.getOrDefault(nid, Collections.emptyList())) {
+                cascadeSkip(nid, edge);
+            }
         }
         // 原子转移：失败终态 + 出边死传播 + fallback 激活全部完成后才落快照
         checkpoint(fallbackFired ? "FALLBACK_ACTIVATED" : "NODE_FAILED", nid);
@@ -940,14 +1009,20 @@ public class TLWorkflowEngine implements TLParamString {
             return upstream != null && upstream.parseBoolean(RESULT, false);
         }
         try {
-            String[] parts = expr.split("\\s+");
-            if (parts.length < 3) return false;
-            String path = parts[0], op = parts[1];
-            // 引号字面量含空格时把剩余部分拼回
-            String valStr = parts.length > 3
-                    ? String.join(" ", Arrays.copyOfRange(parts, 2, parts.length)) : parts[2];
+            // path op literal：只切前两段，其余**原样**作为字面量——按 \s+ 全切再拼回会
+            // 把引号内的连续空格压缩成一个（'a  b' 变 'a b'，比较永远不成立）。
+            java.util.regex.Matcher m = CONDITION_PATTERN.matcher(expr.trim());
+            if (!m.matches()) {
+                addWarning("条件表达式格式不支持（应为 '路径 运算符 值'）[" + expr + "]，按 false 处理");
+                return false;
+            }
+            String path = m.group(1), op = m.group(2), valStr = m.group(3).trim();
             Object actual = context.getValueByPath(path);
-            if (actual == null) return false;
+            if (actual == null) {
+                addWarning("条件求值：路径 '" + path + "' 无值（节点未产出该字段？）["
+                        + expr + "]，按 false 处理");
+                return false;
+            }
 
             // 字符串模式：引号字面量仅对 == / != 有意义
             boolean strMode = valStr.length() >= 2
@@ -958,7 +1033,10 @@ public class TLWorkflowEngine implements TLParamString {
                 switch (op) {
                     case "==": return String.valueOf(actual).equals(b);
                     case "!=": return !String.valueOf(actual).equals(b);
-                    default:   return false;
+                    default:
+                        addWarning("条件表达式运算符 '" + op + "' 不支持字符串比较（可用 == / !=）["
+                                + expr + "]，按 false 处理");
+                        return false;
                 }
             }
 
@@ -971,12 +1049,14 @@ public class TLWorkflowEngine implements TLParamString {
                 // 浮点精确比较 0.1+0.2 == 0.3 恒 false；数值比较用容差
                 case "==": return Math.abs(a - b) < 1e-9;
                 case "!=": return Math.abs(a - b) >= 1e-9;
-                default:   return false;
+                default:
+                    addWarning("条件表达式运算符 '" + op + "' 不支持 [" + expr + "]，按 false 处理");
+                    return false;
             }
         } catch (Exception e) {
             // 表达式写错/值不能转数字时不能静默当"假"——下游会拿到错误分支且无人知晓。
             // 收集到 warnings，由宿主 drainWarnings 统一 WARN 输出。
-            warnings.add("条件求值失败 [" + expr + "]: " + e.getMessage());
+            addWarning("条件求值失败 [" + expr + "]: " + e.getMessage());
             return false;
         }
     }

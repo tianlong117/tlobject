@@ -56,8 +56,9 @@ public class TLWorkflowNodeTimeoutSelfTest implements TLParamString, TLAiAgentPa
         check("超时取消底层任务", n1Task.cancelCount.get() == 1);
         check("默认超时状态 FAILED:timeout",
                 "FAILED:timeout".equals(statusOf(result, "n1")));
-        check("默认失败不放行下游（n2 未执行）",
-                statusOf(result, "n2") == null);
+        // 2026-12-12：普通 fail 也传播死边——下游不执行，但要有 SKIPPED 终态（不再无状态悬空）
+        check("默认失败不放行下游（n2 未执行、标 SKIPPED 收口）",
+                "SKIPPED".equals(statusOf(result, "n2")));
         check("超时结果 partial", !result.parseBoolean(RESULT, true)
                 && "partial".equals(result.getStringParam("message", "")));
     }

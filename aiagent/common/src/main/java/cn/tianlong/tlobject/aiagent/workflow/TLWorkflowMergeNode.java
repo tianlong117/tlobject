@@ -100,6 +100,7 @@ public class TLWorkflowMergeNode extends TLBaseModule {
     private TLMsg doMerge(TLMsg msg) {
         TLMsg merged = new TLMsg();
         List<String> responses = new ArrayList<>();
+        boolean allOk = true;
         Object upsObj = msg.getParam("upstream");
         if (upsObj instanceof List) {
             for (Object o : (List<?>) upsObj) {
@@ -109,6 +110,9 @@ public class TLWorkflowMergeNode extends TLBaseModule {
                 Object outObj = item.get("output");
                 if (!(outObj instanceof TLMsg)) continue;
                 TLMsg output = (TLMsg) outObj;
+                // 合并节点的 RESULT = 各上游 RESULT 的"与"：|| 回退的路由读合流 RESULT，
+                // 上游有失败时必须为 false（此前无条件写 true，导致回退分支永不执行）。
+                if (!output.parseBoolean(RESULT, true)) allOk = false;
                 mergeArgs(merged, output.getArgs());
                 Object collected = output.getParam("upstreamResponses");
                 if (collected instanceof List) {
@@ -123,7 +127,7 @@ public class TLWorkflowMergeNode extends TLBaseModule {
         }
         finalizeFields(merged);
         if (!responses.isEmpty()) merged.setParam("upstreamResponses", responses);
-        return merged.setParam(RESULT, true);
+        return merged.setParam(RESULT, allOk);
     }
 
     private void mergeArgs(TLMsg merged, Map<String, ?> incoming) {

@@ -48,7 +48,7 @@ public final class TLReducers {
         Double b = toNumber(incoming);
         if (a == null) return b != null ? incoming : existing;
         if (b == null) return existing;
-        return Math.min(a, b);
+        return numberResult(Math.min(a, b), a, b);
     };
 
     /** 数值取大，容错同 {@link #MIN} */
@@ -57,7 +57,7 @@ public final class TLReducers {
         Double b = toNumber(incoming);
         if (a == null) return b != null ? incoming : existing;
         if (b == null) return existing;
-        return Math.max(a, b);
+        return numberResult(Math.max(a, b), a, b);
     };
 
     /** 数值累加，容错同 {@link #MIN} */
@@ -66,7 +66,7 @@ public final class TLReducers {
         Double b = toNumber(incoming);
         if (a == null) return b != null ? incoming : existing;
         if (b == null) return existing;
-        return a + b;
+        return numberResult(a + b, a, b);
     };
 
     /** 布尔或：任一为 true 即 true（"任何一方要求人工复审"这类门） */
@@ -208,6 +208,19 @@ public final class TLReducers {
         if (value == null) return;
         if (value instanceof java.util.Collection) target.addAll((java.util.Collection<Object>) value);
         else target.add(value);
+    }
+
+    /**
+     * 数值归并结果：两个输入都是整数且结果无小数 → 返回 Long（避免整数 60 传到
+     * 下游提示词里变成 60.0）；否则 Double。
+     */
+    private static Object numberResult(double v, double a, double b) {
+        if (isWhole(a) && isWhole(b) && isWhole(v) && Math.abs(v) < 9.0e18) return (long) v;
+        return v;
+    }
+
+    private static boolean isWhole(double d) {
+        return !Double.isNaN(d) && !Double.isInfinite(d) && d == Math.floor(d);
     }
 
     /** 数字解析：Number 直取，字符串尝试解析，其余忽略 */

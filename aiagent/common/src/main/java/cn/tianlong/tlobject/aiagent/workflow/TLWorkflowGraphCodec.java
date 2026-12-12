@@ -124,9 +124,10 @@ public final class TLWorkflowGraphCodec {
         for (String name : REDUCER_NAMES) {
             if (TLReducers.byName(name) == reducer) return name;
         }
-        // 无状态契约下 reducer 应为注册单例；无法命名 = 配置错误，宁可拒绝
-        throw new IllegalArgumentException(
-                "无法识别的 reducer 实例（应为 TLReducers 注册单例）: " + reducer);
+        // 自定义 Reducer（配置里的类全限定名）：编码为类名，解码时反射实例化。
+        // 不能像旧实现那样直接抛异常——checkpointEnabled 时每次运行前都要编码整张图，
+        // 抛异常会让"自定义合并策略 + 断点"组合直接起不来。
+        return reducer.getClass().getName();
     }
 
     // ==================== decode ====================
@@ -189,9 +190,10 @@ public final class TLWorkflowGraphCodec {
             for (Map.Entry<String, JsonElement> e : o.getAsJsonObject("fieldReducers").entrySet()) {
                 String name = e.getValue().isJsonNull() ? null : e.getValue().getAsString();
                 TLStateReducer reducer = TLReducers.byName(name);
+                if (reducer == null) reducer = loadCustomReducer(name);
                 if (reducer == null) {
                     throw new IllegalArgumentException(
-                            "未知 reducer 名称 '" + name + "'（节点 " + node.getId() + " 字段 " + e.getKey() + "）");
+                            "未知 reducer '" + name + "'（节点 " + node.getId() + " 字段 " + e.getKey() + "）");
                 }
                 node.getFieldReducers().put(e.getKey(), reducer);
             }
@@ -213,6 +215,21 @@ public final class TLWorkflowGraphCodec {
             node.setFallbackNodeId(o.get("fallbackNodeId").getAsString());
         }
         return node;
+    }
+
+    /**
+     * 按类全限定名还原自定义 Reducer（与 TLAgentWorkflow.loadCustomReducer 同口径：
+     * 须实现 TLStateReducer、public 且有无参构造、无状态）。加载失败返回 null（decode 报错）。
+     */
+    private static TLStateReducer loadCustomReducer(String className) {
+        if (className == null || className.indexOf('.') <= 0) return null;
+        try {
+            Class<?> cls = Class.forName(className, true, TLWorkflowGraphCodec.class.getClassLoader());
+            if (!TLStateReducer.class.isAssignableFrom(cls)) return null;
+            return (TLStateReducer) cls.getDeclaredConstructor().newInstance();
+        } catch (ReflectiveOperationException | LinkageError e) {
+            return null;
+        }
     }
 
     private static String str(JsonObject o, String key) {
