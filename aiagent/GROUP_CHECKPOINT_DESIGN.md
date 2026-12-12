@@ -94,6 +94,7 @@
 - **旧快照兜底**：恢复时若 `supervisorTerminalOutput` 恰为 `⏹ 已中断`，清空并重跑监理。
 - **stop 早于组启动**：`stopChat` 先写 `pendingStops`（5s 窗口），`chat` 建立 RunContext 后消费。
 - **stop 早于工具派发**：组启动时向父 Agent 查 `getSessionRunState` 的 **`cancelled` 值**（不是 `hasCancelFlag` 的 containsKey——doChat 每轮把值复位为 false 但保留 map 条目），命中则创建 run 后立即 `INTERRUPTED`，保证「继续」能找到同一 run。
+- **父级自动续跑（2026-12-12 真机）**：用户下一轮明确说「继续/接着/断点/上一轮/刚才/未完成」（`isContinueIntent`，排除重新/重做/新任务/换成）时，`TLAiAgent.appendStoppedResumeContext` **不再依赖模型传 `resumeStoppedRound`**，而是自动找回该停止轮（`roundId`）的组/工作流 run：先 `removeToolExchange` 删掉停止时的旧 tool 交换（其结果是「已中断」，不删会被 plan 当"结果已记录"跳过），再 `groupResume`/`workflowResume`，把 assistant(tool_calls)+tool 注入本轮发送视图并附「已自动从断点继续」note；不新建 run。含糊表述或新任务仍走原模型判断的停止块。
 
 ### 决策 6：父级接入走组专用路径
 

@@ -1508,6 +1508,36 @@ public class TLAiAgent extends TLBaseModule
             if (r == null || !r.parseBoolean(RESULT, false)) return;
             String stoppedRoundId = r.getStringParam("roundId", "");
             if (stoppedRoundId.isEmpty()) return;
+
+            // "继续"是明确续跑意图：直接自动恢复该停止轮里被中断的组/工作流 run，
+            // 不再依赖模型是否记得传 resumeStoppedRound（2026-12-12 用户反馈：
+            // "重新发起"被模型当新任务，导致新 run 重跑已完成成员）。
+            if (isContinueIntent(ctx.userMessage)) {
+                TLConversationHistory userEntry = ctx.msgStartIdx < ctx.history.size()
+                        ? ctx.history.get(ctx.msgStartIdx) : null;
+                long baseSeq = maxSeqOf(ctx.history);
+                List<TLConversationHistory> injected = autoResumeStoppedRound(ctx, stoppedRoundId);
+                if (ctx.terminalResult != null) return;
+                if (!injected.isEmpty()) {
+                    int insertAt = userEntry != null
+                            ? indexOfIdentity(ctx.history, userEntry, 1) : ctx.history.size();
+                    long seq = baseSeq;
+                    for (TLConversationHistory h : injected) h.setSeq(++seq);
+                    ctx.history.addAll(insertAt, injected);
+                    ctx.msgStartIdx = insertAt;
+                    String note = "【上一轮被用户停止，已自动从断点继续】\n"
+                            + "已完成的节点/成员没有重跑；续跑结果已作为工具结果注入上下文。"
+                            + "请基于该结果继续回答用户，不要重复调用或重跑。\n";
+                    ctx.memoryContext = ctx.memoryContext == null || ctx.memoryContext.isEmpty()
+                            ? note : note + "\n\n" + ctx.memoryContext;
+                    consumeStoppedRound(ctx, stoppedRoundId);
+                    putLog("Stopped round auto-resumed: sessionId=" + ctx.sessionId
+                            + " stoppedRound=" + stoppedRoundId
+                            + " injected=" + injected.size(), LogLevel.INFO);
+                    return;
+                }
+            }
+
             // 未完成任务清单（扫描全量历史的最新 todo 结果，含上一轮）
             String unfinished = TLTodoReminder.latestUnfinishedItems(ctx.history, -1);
             String block = buildStoppedResumeBlock(stoppedRoundId, unfinished);
@@ -1516,15 +1546,85 @@ public class TLAiAgent extends TLBaseModule
             putLog("Stopped-resume context injected: sessionId=" + ctx.sessionId
                     + " stoppedRound=" + stoppedRoundId, LogLevel.DEBUG);
             // 消费：本轮无论被判定为继续还是新任务，stopped 断点只服务紧接的下一轮
-            TLMsg consume = createMsg().setAction("consumeStoppedRound")
-                    .setParam("sessionId", ctx.sessionId)
-                    .setParam("userId", ctx.userId)
-                    .setParam("roundId", stoppedRoundId);
-            consume.setSystemParam(IGNOREMODULEISNULL, true);
-            putMsg(sessionManagerName, consume);
+            consumeStoppedRound(ctx, stoppedRoundId);
         } catch (Exception e) {
             putLog("Stopped-resume context build failed: " + e, LogLevel.WARN);
         }
+    }
+
+    /** 消费停止轮（只服务紧接的下一轮）。 */
+    private void consumeStoppedRound(ChatRunContext ctx, String stoppedRoundId) {
+        TLMsg consume = createMsg().setAction("consumeStoppedRound")
+                .setParam("sessionId", ctx.sessionId)
+                .setParam("userId", ctx.userId)
+                .setParam("roundId", stoppedRoundId);
+        consume.setSystemParam(IGNOREMODULEISNULL, true);
+        putMsg(sessionManagerName, consume);
+    }
+
+    /** 自动恢复停止轮里的组/工作流 run；返回待注入的 assistant(tool_calls)+tool 消息。 */
+    private List<TLConversationHistory> autoResumeStoppedRound(ChatRunContext ctx,
+                                                              String stoppedRoundId) {
+        List<TLConversationHistory> out = new ArrayList<>();
+        if (controlCenterName == null || controlCenterName.isEmpty()) return out;
+        out.addAll(recoverInterruptedWorkflows(ctx, ctx.history, stoppedRoundId, true));
+        if (ctx.terminalResult != null) return new ArrayList<>();
+        out.addAll(recoverInterruptedGroups(ctx, ctx.history, out, stoppedRoundId, true));
+        if (ctx.terminalResult != null) return new ArrayList<>();
+        return out;
+    }
+
+    /**
+     * "继续"意图识别（保守）：明确的新任务/重做词直接否决；短句含继续/接着/断点/
+     * 上一轮/刚才/未完成才认定。长句或含糊表述交回模型判断（保留原停止提示）。
+     */
+    static boolean isContinueIntent(String message) {
+        if (message == null) return false;
+        String m = message.trim().toLowerCase();
+        if (m.isEmpty()) return false;
+        if (m.contains("不要继续") || m.contains("别继续") || m.contains("不用继续")
+                || m.contains("重新") || m.contains("重做") || m.contains("重来")
+                || m.contains("新任务") || m.contains("换成")) return false;
+        String[] exact = {"继续", "继续吧", "接着", "接着吧", "接着来",
+                "continue", "resume", "go on", "keep going"};
+        for (String e : exact) if (m.equals(e)) return true;
+        return m.length() <= 30 && (m.contains("继续") || m.contains("接着")
+                || m.contains("断点") || m.contains("上一轮") || m.contains("刚才")
+                || m.contains("未完成") || m.contains("where we left")
+                || m.contains("from where"));
+    }
+
+    /** 删除历史里指定 toolCallId 的 assistant(tool_calls) 调用与 tool 结果（停止轮的旧交换）。 */
+    static void removeToolExchange(List<TLConversationHistory> history, String toolCallId) {
+        if (history == null || toolCallId == null || toolCallId.isEmpty()) return;
+        for (int i = history.size() - 1; i >= 0; i--) {
+            TLConversationHistory h = history.get(i);
+            if (h != null && h.getRole() == TLConversationHistory.Role.tool
+                    && toolCallId.equals(h.getToolCallId())) history.remove(i);
+        }
+        for (int i = history.size() - 1; i >= 0; i--) {
+            TLConversationHistory h = history.get(i);
+            if (h == null || h.getRole() != TLConversationHistory.Role.assistant
+                    || h.getToolCalls() == null) continue;
+            List<TLToolCall> remaining = new ArrayList<>();
+            boolean removed = false;
+            for (TLToolCall tc : h.getToolCalls()) {
+                if (tc != null && toolCallId.equals(tc.getId())) removed = true;
+                else remaining.add(tc);
+            }
+            if (!removed) continue;
+            if (remaining.isEmpty()) history.remove(i);
+            else h.setToolCalls(remaining);
+        }
+    }
+
+    private static long maxSeqOf(List<TLConversationHistory> history) {
+        long seq = 0;
+        if (history == null) return seq;
+        for (TLConversationHistory h : history) {
+            if (h != null && h.getSeq() > seq) seq = h.getSeq();
+        }
+        return seq;
     }
 
     /**
@@ -1712,10 +1812,11 @@ public class TLAiAgent extends TLBaseModule
                 // 先用同一 threadId 续跑（已完成节点不重跑），把产出补成
                 // assistant(tool_calls)+tool 消息对；它们进入本轮 delta，随 checkpoint 自然落盘。
                 List<TLConversationHistory> injected = new ArrayList<>(
-                        recoverInterruptedWorkflows(ctx, loadedHistory));
+                        recoverInterruptedWorkflows(ctx, loadedHistory, ctx.roundId, false));
                 if (ctx.terminalResult != null) return;   // 恢复被阻断（如该轮工作流仍在运行）
                 // 组级 checkpoint 与工作流并列：两份注入合并后统一计算 msgStartIdx
-                injected.addAll(recoverInterruptedGroups(ctx, loadedHistory, injected));
+                injected.addAll(recoverInterruptedGroups(
+                        ctx, loadedHistory, injected, ctx.roundId, false));
                 if (ctx.terminalResult != null) return;
                 history = withContextSystem(loadedHistory);
                 // 追加到副本（withContextSystem 返回的新列表），不改调用方传入的 history
@@ -1767,18 +1868,27 @@ public class TLAiAgent extends TLBaseModule
      * 返回消息由调用方追加进 loadedHistory 并置于 msgStartIdx 之后，随本轮 checkpoint 落盘。</p>
      */
     private List<TLConversationHistory> recoverInterruptedWorkflows(
-            ChatRunContext ctx, List<TLConversationHistory> loadedHistory) {
+            ChatRunContext ctx, List<TLConversationHistory> loadedHistory,
+            String roundId, boolean removeStoppedExchange) {
         List<TLConversationHistory> out = new ArrayList<>();
-        if (ctx.roundId == null || ctx.roundId.isEmpty()) return out;
+        if (roundId == null || roundId.isEmpty()) return out;
         if (controlCenterName == null || controlCenterName.isEmpty()) {
             putLog("Workflow resume skipped: controlCenterName not configured", LogLevel.DEBUG);
             return out;
         }
         TLWorkflowRunSupport.FindResult found =
-                TLWorkflowRunSupport.findRuns(this, controlCenterName, ctx.userId, ctx.roundId);
+                TLWorkflowRunSupport.findRuns(this, controlCenterName, ctx.userId, roundId);
         if (!found.ok || found.runs.isEmpty()) {
             if (!found.ok) putLog("Workflow run query failed: " + found.error, LogLevel.DEBUG);
             return out;
+        }
+        // 停止轮自动续跑：先删掉停止时的旧 tool 交换（其结果是"已中断"），
+        // 否则 plan 会按"结果已记录"跳过，无法注入续跑产出。
+        if (removeStoppedExchange) {
+            for (Map<String, Object> m : found.runs) {
+                Object id = m == null ? null : m.get("toolCallId");
+                if (id != null) removeToolExchange(loadedHistory, String.valueOf(id));
+            }
         }
         TLWorkflowResumeInjector.PlanResult pr =
                 TLWorkflowResumeInjector.plan(found.runs, loadedHistory, name);
@@ -1860,7 +1970,7 @@ public class TLAiAgent extends TLBaseModule
                 if (h != null && h.getSeq() > seq) seq = h.getSeq();
             }
             for (TLConversationHistory h : out) h.setSeq(++seq);
-            putLog("Workflow resume injected " + out.size() + " message(s) for round " + ctx.roundId,
+            putLog("Workflow resume injected " + out.size() + " message(s) for round " + roundId,
                     LogLevel.INFO);
         }
         return out;
@@ -1873,15 +1983,24 @@ public class TLAiAgent extends TLBaseModule
      */
     private List<TLConversationHistory> recoverInterruptedGroups(
             ChatRunContext ctx, List<TLConversationHistory> loadedHistory,
-            List<TLConversationHistory> alreadyInjected) {
+            List<TLConversationHistory> alreadyInjected,
+            String roundId, boolean removeStoppedExchange) {
         List<TLConversationHistory> out = new ArrayList<>();
-        if (ctx.roundId == null || ctx.roundId.isEmpty()) return out;
+        if (roundId == null || roundId.isEmpty()) return out;
         if (controlCenterName == null || controlCenterName.isEmpty()) return out;
         TLGroupRunSupport.FindResult found = TLGroupRunSupport.findRuns(
-                this, controlCenterName, ctx.userId, ctx.roundId);
+                this, controlCenterName, ctx.userId, roundId);
         if (!found.ok || found.runs.isEmpty()) {
             if (!found.ok) putLog("Group run query failed: " + found.error, LogLevel.DEBUG);
             return out;
+        }
+        // 停止轮自动续跑：先删掉停止时的旧 tool 交换（其结果是"已中断"），
+        // 否则 plan 会按"结果已记录"跳过，无法注入续跑产出。
+        if (removeStoppedExchange) {
+            for (Map<String, Object> m : found.runs) {
+                Object id = m == null ? null : m.get("toolCallId");
+                if (id != null) removeToolExchange(loadedHistory, String.valueOf(id));
+            }
         }
         TLGroupResumeInjector.PlanResult pr =
                 TLGroupResumeInjector.plan(found.runs, loadedHistory, name);
@@ -1943,7 +2062,7 @@ public class TLAiAgent extends TLBaseModule
                 if (h != null && h.getSeq() > seq) seq = h.getSeq();
             }
             for (TLConversationHistory h : out) h.setSeq(++seq);
-            putLog("Group resume injected " + out.size() + " message(s) for round " + ctx.roundId,
+            putLog("Group resume injected " + out.size() + " message(s) for round " + roundId,
                     LogLevel.INFO);
         }
         return out;

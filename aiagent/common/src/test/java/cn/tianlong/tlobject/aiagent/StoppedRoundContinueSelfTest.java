@@ -81,8 +81,52 @@ public class StoppedRoundContinueSelfTest implements TLAiAgentParamString {
                 && block.contains("已完成成员不重跑"));
         check("断点状态允许新任务忽略提示", block.contains("若用户开始的是新任务"));
 
+        checkContinueIntent();
+        checkRemoveToolExchange();
+
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
+    }
+
+    private static void checkContinueIntent() {
+        check("继续 → 续跑意图", TLAiAgent.isContinueIntent("继续"));
+        check("继续吧 → 续跑意图", TLAiAgent.isContinueIntent("继续吧"));
+        check("请继续刚才... → 续跑意图",
+                TLAiAgent.isContinueIntent("请继续刚才 priceTeam 的询价任务"));
+        check("接着来 → 续跑意图", TLAiAgent.isContinueIntent("接着来"));
+        check("continue → 续跑意图", TLAiAgent.isContinueIntent("continue"));
+        check("重新发起 → 非续跑", !TLAiAgent.isContinueIntent("重新发起询价组核对价格"));
+        check("新任务 → 非续跑", !TLAiAgent.isContinueIntent("开始新任务：写一首诗"));
+        check("不要继续 → 非续跑", !TLAiAgent.isContinueIntent("不要继续了"));
+        check("换成别的 → 非续跑", !TLAiAgent.isContinueIntent("换成另一个任务继续"));
+    }
+
+    private static void checkRemoveToolExchange() {
+        List<TLConversationHistory> h = new ArrayList<>();
+        TLToolCall tc = new TLToolCall("tc-1", "priceTeam", new LinkedHashMap<>());
+        List<TLToolCall> calls = new ArrayList<>();
+        calls.add(tc);
+        h.add(new TLConversationHistory(TLConversationHistory.Role.assistant, calls));
+        h.add(new TLConversationHistory("tc-1", "priceTeam", "⏹ 组已被停止"));
+        h.add(new TLConversationHistory(TLConversationHistory.Role.assistant, "⏹ 已中断"));
+        TLAiAgent.removeToolExchange(h, "tc-1");
+        check("旧 tool 调用/结果被移除、aborted 文本保留", h.size() == 1
+                && "⏹ 已中断".equals(h.get(0).getContent()));
+
+        List<TLConversationHistory> multi = new ArrayList<>();
+        TLToolCall a = new TLToolCall("tc-a", "g", new LinkedHashMap<>());
+        TLToolCall b = new TLToolCall("tc-b", "g", new LinkedHashMap<>());
+        List<TLToolCall> two = new ArrayList<>();
+        two.add(a);
+        two.add(b);
+        multi.add(new TLConversationHistory(TLConversationHistory.Role.assistant, two));
+        multi.add(new TLConversationHistory("tc-a", "g", "a-result"));
+        multi.add(new TLConversationHistory("tc-b", "g", "b-result"));
+        TLAiAgent.removeToolExchange(multi, "tc-a");
+        check("多调用批量只删目标调用/结果", multi.size() == 2
+                && multi.get(0).getToolCalls().size() == 1
+                && "tc-b".equals(multi.get(0).getToolCalls().get(0).getId())
+                && "tc-b".equals(multi.get(1).getToolCallId()));
     }
 
     static String state(FakeSessionManager sm, String sid, String rid) {
