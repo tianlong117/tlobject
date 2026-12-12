@@ -44,6 +44,8 @@ public class TLAiAgentClearSessionRuntimeSelfTest implements TLAiAgentParamStrin
         check("cleared=true", r1.parseBoolean("cleared", false));
         check("cancelFlags 已清", !cancelFlags.containsKey("s1"));
         check("sessionTokenUsage 已清", !tokenUsage.containsKey("s1"));
+        // 2026-12-12：判空闲+清 map 在会话锁内一次完成（与 sessionRoundBegin 同锁），
+        // 锁对象随空闲清理——不再有"两步之间起新轮→两把锁"的竞态。
         check("sessionRoundLocks 已清", !locks.containsKey("s1"));
         TLMsg post = agent.getSessionRunState(agent, sidMsg("s1"));
         check("诊断：清理后无残留",

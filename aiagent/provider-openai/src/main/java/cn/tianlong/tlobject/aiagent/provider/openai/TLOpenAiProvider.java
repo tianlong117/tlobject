@@ -827,7 +827,24 @@ public class TLOpenAiProvider extends TLLlmProvider {
                 if (dataBuf.length() > 0) handleSseEvent(dataBuf.toString());
                 // 正常 EOF 但服务端没发 [DONE]：必须收尾发 done（doneSent 保证 [DONE] 后不重复）
                 finishStream(true);
+            } catch (IOException | RuntimeException e) {
+                // 进入 onResponse 后 OkHttp 不再回调 onFailure（4.x：completedNormally 在
+                // 调用 onResponse 前已置 true，异常只进 Platform.log）——读流中途断连/解析
+                // 异常若在这里吞掉，Agent 侧 StreamHandle.await 只能等满 600s。
+                // 主动补一帧 streamError 让等待线程立即收尾；用户取消走的是同一路径，
+                // 但 ChatTurn 先判 isCancelled → 仍按「已中断」收口，不会多出错误气泡。
+                finishStreamError(e);
             }
+        }
+
+        /** 读流中途异常收尾：done 未发过时补一帧 streamError（e.getMessage() 可为 null）。 */
+        private void finishStreamError(Throwable e) {
+            if (doneSent) return;
+            doneSent = true;
+            String msg = e == null ? null : e.getMessage();
+            if (msg == null || msg.isEmpty())
+                msg = e == null ? "stream read failed" : e.getClass().getSimpleName();
+            putMsg(resultFor, streamEvent(resultAction).setParam(AI_P_STREAMERROR, msg));
         }
     }
 }

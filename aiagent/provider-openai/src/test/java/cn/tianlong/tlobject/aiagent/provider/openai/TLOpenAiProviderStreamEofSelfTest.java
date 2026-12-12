@@ -35,6 +35,7 @@ public class TLOpenAiProviderStreamEofSelfTest implements TLAiAgentParamString {
         testSseDataWithoutSpaceAndMultiline();
         testStreamUsage();
         testToolCallIndexJumpPlaceholder();
+        testMidStreamReaderFailureSendsStreamError();
         System.out.println("[TLOpenAiProviderStreamEofSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }
@@ -130,6 +131,24 @@ public class TLOpenAiProviderStreamEofSelfTest implements TLAiAgentParamString {
                         && "todo".equals(((TLToolCall) calls.get(0)).getFunctionName()));
     }
 
+    /**
+     * 2026-12-12：进入 onResponse 后 OkHttp 不再回调 onFailure（4.x completedNormally 语义），
+     * 读流中途断连若被吞掉，Agent 侧 StreamHandle 只能等满 600s。现在读循环 catch 后主动
+     * 补一帧 streamError。用"声明比实际发送更多字节后关闭"制造 unexpected end of stream。
+     */
+    static void testMidStreamReaderFailureSendsStreamError() throws Exception {
+        String sse = "data: {\"choices\":[{\"delta\":{\"content\":\"par\"},\"finish_reason\":null}]}\n\n";
+        TestProvider p = provider(serveTruncated(sse));
+        p.completionStream("tester", msg());
+        boolean got = p.errorLatch.await(5, TimeUnit.SECONDS);
+        check("读流中途断连时发 streamError（不再等 600s）", got);
+        TLMsg err = p.errorEvent();
+        check("streamError 带非空错误信息", err != null
+                && err.getStringParam(AI_P_STREAMERROR, null) != null
+                && !err.getStringParam(AI_P_STREAMERROR, "").isEmpty());
+        check("streamError 后不再补发 done", !p.doneLatch.await(300, TimeUnit.MILLISECONDS));
+    }
+
     static TLMsg msg() {
         return new TLMsg()
                 .setParam(AI_P_SESSIONID, "sess-eof")
@@ -171,9 +190,35 @@ public class TLOpenAiProviderStreamEofSelfTest implements TLAiAgentParamString {
         return ss.getLocalPort();
     }
 
+    /** 声明比实际发送更多字节后关闭：客户端读到流尾抛 IOException（模拟网关中途断连）。 */
+    static int serveTruncated(String body) throws Exception {
+        ServerSocket ss = new ServerSocket(0);
+        Thread t = new Thread(() -> {
+            try (ServerSocket server = ss; Socket s = server.accept()) {
+                BufferedReader in = new BufferedReader(new InputStreamReader(
+                        s.getInputStream(), StandardCharsets.US_ASCII));
+                String line;
+                while ((line = in.readLine()) != null && !line.isEmpty()) { /* drain headers */ }
+                OutputStream out = s.getOutputStream();
+                byte[] payload = body.getBytes(StandardCharsets.UTF_8);
+                String head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                        + "Content-Length: " + (payload.length + 64) + "\r\nConnection: close\r\n\r\n";
+                out.write(head.getBytes(StandardCharsets.US_ASCII));
+                out.write(payload);
+                out.flush();
+                // 不发满 Content-Length 就关闭 → 客户端 read 抛 unexpected end of stream
+            } catch (Exception ignored) {
+            }
+        }, "sse-test-truncated");
+        t.setDaemon(true);
+        t.start();
+        return ss.getLocalPort();
+    }
+
     static class TestProvider extends TLOpenAiProvider {
         final List<TLMsg> events = new CopyOnWriteArrayList<>();
         final CountDownLatch doneLatch = new CountDownLatch(1);
+        final CountDownLatch errorLatch = new CountDownLatch(1);
 
         TestProvider() { super("streamEofTest"); }
 
@@ -182,7 +227,14 @@ public class TLOpenAiProviderStreamEofSelfTest implements TLAiAgentParamString {
         @Override public TLMsg putMsg(String moduleName, TLMsg msg) {
             events.add(msg);
             if (msg != null && msg.parseBoolean(AI_P_STREAMDONE, false)) doneLatch.countDown();
+            if (msg != null && msg.containsParam(AI_P_STREAMERROR)) errorLatch.countDown();
             return createMsg().setParam(RESULT, true);
+        }
+
+        TLMsg errorEvent() {
+            for (TLMsg m : events)
+                if (m != null && m.containsParam(AI_P_STREAMERROR)) return m;
+            return null;
         }
 
         @Override public void putLog(String content, LogLevel logLevel) { }

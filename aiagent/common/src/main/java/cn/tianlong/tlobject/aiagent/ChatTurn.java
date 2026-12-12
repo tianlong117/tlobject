@@ -79,6 +79,8 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
     private final Set<String> schemaWarnedTools = new HashSet<>();
     /** 本轮瞬态 system 提醒（todo 收尾门禁）；只进发送视图，不落 history/会话存储 */
     private final List<TLConversationHistory> transientSystems = new ArrayList<>();
+    /** history 有新增但尚未落 checkpoint（如文件门禁草稿入史后 continue）：顶部安全点补写 */
+    private boolean historyDirty;
 
     /** 生产构造器：带 factory（putLog 走日志模块）。 */
     ChatTurn(String name, TLObjectFactory factory, TurnSeed seed, TurnDeps deps) {
@@ -150,8 +152,14 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             }
             iteration++;
 
-            drainSteeringIntoHistory();   // 安全点 1：上一次工具批次已完整落史，下一次 LLM 请求前
-            deps.committer.checkpoint(record());
+            // 安全点 1：上一次工具批次已完整落史，下一次 LLM 请求前。checkpoint 只为持久化
+            // 本安全点新到的插话/上一步新增但未落盘的消息；无条件写会让 iter2+ 顶部把工具
+            // 批次后刚写的整轮原样再写一遍（同 roundId last-wins，纯浪费）。
+            int drainedTop = drainSteeringIntoHistory();
+            if (drainedTop > 0 || historyDirty) {
+                deps.committer.checkpoint(record());
+                historyDirty = false;
+            }
             List<TLConversationHistory> sendList =
                     deps.viewBuilder.build(history, memoryContext, msgStartIdx, transientSystems);
             TLMsg llmMsg = buildLlmMsg(sendList);
@@ -256,6 +264,7 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                     // 草稿必须进 history：续跑后模型要在它的基础上生成文件，不能丢内容
                     history.add(new TLConversationHistory(
                             TLConversationHistory.Role.assistant, finalResponse));
+                    historyDirty = true;   // 顶部安全点补写（没有 checkpoint 跟进就从这里 continue）
                     transientSystems.clear();
                     transientSystems.add(new TLConversationHistory(
                             TLConversationHistory.Role.system, fileReminder));
@@ -394,8 +403,15 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             boolean execTimeout = execResult.parseBoolean("hasTimeout", false);
             boolean execFinal = execResult.parseBoolean(AI_P_FINALANSWER, false);
             String execAbortReason = execResult.getStringParam("abortReason", null);
+            // 批次级超时（executionTimeoutMs）在执行器里表现为 aborted + abortReason=executionTimeout(Ns)，
+            // 语义是超时而非用户中断：路由到下方超时分支（保留已执行结果 + 超时占位 + Timeout 终态），
+            // 否则整轮被记成「⏹ 已中断」并通知 chatAborted，部分成功的结果也随 assistant(tool_calls)
+            // 一起被 sanitizeToolPairs 净化。与审批/拒绝/澄清同批出现时维持旧的 Aborted 归口。
+            boolean batchTimeout = execAborted && !execRejected && !execPending && !execClarified
+                    && execAbortReason != null && execAbortReason.startsWith("executionTimeout");
+            if (batchTimeout) execTimeout = true;
 
-            if (execAborted || isCancelled()) {
+            if ((execAborted && !batchTimeout) || isCancelled()) {
                 boolean byUser = isCancelled();
                 String reason = byUser ? "user"
                         : (execAbortReason != null && !execAbortReason.isEmpty()
@@ -406,7 +422,14 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             // 删掉会让模型下一轮重做并产生重复副作用；结果配平后落史（见下方 timeout 分支）
             if (execRejected || execPending || execClarified
                     || (execTimeout && (tasks == null || tasks.isEmpty()))) {
+                // 混合批次：审批待批/被拒/澄清时同批其他工具往往已执行并产生副作用（执行器
+                // 逐任务独立过审批门，不因一个 pending 停下）。删除整条 assistant(tool_calls)
+                // 会把这些结果一起丢掉，恢复/下一轮模型看不到已做的调用，可能重新执行（重复
+                // 副作用）。先把已执行工具的**结果配平成独立的 assistant(tool_calls 子集)+tool
+                // 对**保留，再走原控制分支。
+                List<TLToolExecutor.ToolResult> executed = resultsOf(execResult);
                 history.remove(aMsgIdx);
+                keepExecutedSubset(aMsg, toolCalls, tasks, executed);
             }
             if (execRejected) {
                 String rejectedReason = execResult.getStringParam("rejectReason", "");
@@ -450,6 +473,8 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             }
             if (execTimeout) {
                 String finalResponse = execResult.getStringParam("finalResponse", "");
+                if (finalResponse.isEmpty() && batchTimeout && execAbortReason != null)
+                    finalResponse = "整批工具超过执行上限（" + execAbortReason + "）";
                 if (tasks != null && !tasks.isEmpty()) {
                     // 部分结果可能已成功（文件已写/请求已发）：配平到每个 toolCallId 后落史，
                     // 缺失的用超时占位，否则下一轮模型不知道调用发生过、会重做。
@@ -661,6 +686,36 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
         if (hasTodoTask(tasks)) transientSystems.clear();
         deps.appender.appendAll(history, tasks, results, seed.sessionId, seed.userId,
                 seed.sink == null ? null : seed.sink::onToolEvent);
+    }
+
+    /**
+     * 混合批次收口：部分工具 pending/rejected/clarified、同批其他工具已执行时，把已执行
+     * 工具的结果以独立的 assistant(tool_calls 子集) + tool 消息对保留进 history（原批次
+     * assistant 已被移除）。保留原 assistant 的正文/推理/思考块，保证 DeepSeek thinking
+     * 的 reasoning_content 回传约束不受影响。无法与 toolCalls 配对时宁可不写（不留孤儿
+     * tool 消息——那会被 sanitizeToolPairs 整簇删除）。
+     */
+    private void keepExecutedSubset(TLConversationHistory original, List<TLToolCall> toolCalls,
+                                    List<TLToolExecutor.ToolTask> tasks,
+                                    List<TLToolExecutor.ToolResult> executed) {
+        if (executed == null || executed.isEmpty() || toolCalls == null) return;
+        Set<String> doneIds = new HashSet<>();
+        for (TLToolExecutor.ToolResult r : executed)
+            if (r != null && r.toolCallId != null) doneIds.add(r.toolCallId);
+        List<TLToolCall> subset = new ArrayList<>();
+        for (TLToolCall tc : toolCalls)
+            if (tc != null && tc.getId() != null && doneIds.contains(tc.getId())) subset.add(tc);
+        if (subset.isEmpty()) return;
+        TLConversationHistory kept = new TLConversationHistory(
+                TLConversationHistory.Role.assistant, subset);
+        if (original.getContent() != null) kept.setContent(original.getContent());
+        if (original.getReasoningContent() != null)
+            kept.setReasoningContent(original.getReasoningContent());
+        if (original.getMetadata() != null
+                && original.getMetadata().containsKey(AI_P_THINKINGBLOCKS))
+            kept.setMetadata(new HashMap<>(original.getMetadata()));
+        history.add(kept);
+        appendToolResults(tasks, executed);
     }
 
     private static boolean hasTodoTask(List<TLToolExecutor.ToolTask> tasks) {

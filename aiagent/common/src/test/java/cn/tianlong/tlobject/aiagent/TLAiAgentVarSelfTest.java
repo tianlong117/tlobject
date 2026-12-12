@@ -71,6 +71,23 @@ public class TLAiAgentVarSelfTest implements TLAiAgentParamString {
                     .setParam("userWorkspace", "/explicit/ws");
             check("消息参数优先于内置 userWorkspace",
                     "/explicit/ws".equals(resolveVar.invoke(agent, "userWorkspace", override, "s1", "now")));
+
+            // 2026-12-12 M8：替换范围只含 system + 本轮增量（idx >= fromIdx），
+            // 历史轮次的用户/工具消息不能被二次改写并回存上下文。
+            java.util.List<TLConversationHistory> hist = new java.util.ArrayList<>();
+            hist.add(new TLConversationHistory(TLConversationHistory.Role.system,
+                    "sys {{v}}"));
+            hist.add(new TLConversationHistory(TLConversationHistory.Role.user,
+                    "old {{v}}"));
+            hist.add(new TLConversationHistory(TLConversationHistory.Role.tool,
+                    "tool {{v}}"));   // 历史工具输出
+            hist.add(new TLConversationHistory(TLConversationHistory.Role.user,
+                    "now {{v}}"));
+            TLAiAgent.applyTemplateVars(hist, 3, key -> "X");
+            check("system 消息始终替换", "sys X".equals(hist.get(0).getContent()));
+            check("历史用户消息不替换", "old {{v}}".equals(hist.get(1).getContent()));
+            check("历史工具输出不替换", "tool {{v}}".equals(hist.get(2).getContent()));
+            check("本轮增量（idx>=fromIdx）替换", "now X".equals(hist.get(3).getContent()));
         } finally {
             if (old == null) System.clearProperty(TLUserWorkspace.P_WORKSPACE_ROOT);
             else System.setProperty(TLUserWorkspace.P_WORKSPACE_ROOT, old);

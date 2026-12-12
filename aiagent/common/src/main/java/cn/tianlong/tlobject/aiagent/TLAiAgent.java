@@ -1266,8 +1266,9 @@ public class TLAiAgent extends TLBaseModule
         if (killed > 0) {
             putLog("stopChat killed " + killed + " process(es): sessionId=" + sid, LogLevel.INFO);
         }
-        // 3) B：中断 worker 线程
-        if (worker != null) {
+        // 3) B：中断 worker 线程。复核登记仍是同一个线程再打断：cleanup 摘除登记后
+        //    迟到的 interrupt 会落到线程池的下一个任务上（线程复用，中断标志不自动清）。
+        if (worker != null && chatThreads.get(sid) == worker) {
             worker.interrupt();
         }
         // 4) 取消并行工具线程（委托给 ToolExecutor）
@@ -1374,9 +1375,6 @@ public class TLAiAgent extends TLBaseModule
 
         putLog("Chat start: sessionId=" + sessionId
                 + " reasoningMode=" + ctx.reasoningMode, LogLevel.DEBUG);
-        // 取消标志：复位在入口（doChat / chatStream），这里只取引用
-        ctx.cancelled = cancelFlags.computeIfAbsent(sessionId,
-                k -> new java.util.concurrent.atomic.AtomicBoolean());
 
         // 同会话锁：先拿锁，再写任何会话状态（防止锁失败的并发方覆盖活跃方）。
         // 原实现 putIfAbsent + 发现死线程后 put 覆盖不是原子的：两个并发方都看到同一个
@@ -1387,8 +1385,23 @@ public class TLAiAgent extends TLBaseModule
         // compute 会返回 me。此时本层是"继承"外层锁而非真正获取，收尾时不得释放——否则内层
         // chatThreads.remove 会把外层还在使用的锁删掉，其他线程即可并发进入同一会话。
         boolean alreadyOwned = chatThreads.get(sessionId) == me;
-        Thread winner = chatThreads.compute(sessionId, (k, cur) ->
-                (cur == null || !cur.isAlive()) ? me : cur);
+        Thread winner;
+        // 线程登记与取消标志取引用必须和 sessionRoundBegin 同用一把会话锁：
+        // clearSessionRuntime 的"判空闲 + 清 map"只有与这些状态变更互斥，才不会在两步
+        // 之间把新轮的运行态删掉（count/锁对象被删 → 同会话两把锁，轮次互斥失效）。
+        synchronized (sessionLock(sessionId)) {
+            winner = chatThreads.compute(sessionId, (k, cur) ->
+                    (cur == null || !cur.isAlive()) ? me : cur);
+            if (winner == me) {
+                // 取消标志：异步入口（preBegan）已由 chatStream 在提交 worker 前复位，
+                // 这里再复位会抹掉该窗口内到达的 /stop（worker 启动晚于入口返回，interrupt
+                // 因 chatThreads 尚未登记而落空）。同步入口在拿到锁之后才复位——忙拒绝的
+                // 并发请求不能清掉正在运行轮次的停止信号。
+                ctx.cancelled = cancelFlags.computeIfAbsent(sessionId,
+                        k -> new java.util.concurrent.atomic.AtomicBoolean());
+                if (!ctx.preBegan) ctx.cancelled.set(false);
+            }
+        }
         if (winner != me) {
             ctx.terminalResult = createMsg().setParam(RESULT, false)
                     .setParam(AI_P_RESPONSE, "会话使用中：该会话已有对话正在进行，请等待其完成")
@@ -1447,19 +1460,13 @@ public class TLAiAgent extends TLBaseModule
                 .setParam("maxTokens", ctx.maxTokens)
                 .setParam("userMessage", ctx.userMessage));
 
-        // 模板变量替换（LLMINPUT 分支也覆盖）；日期/正则静态复用（均线程安全）
+        // 模板变量替换（LLMINPUT 分支也覆盖）；日期/正则静态复用（均线程安全）。
+        // 只替换 system 与本轮增量：历史轮次里的用户文本/工具输出不做二次替换——否则历史
+        // 会被改写并随 saveContextHistory 回存（{{task}}/{{model}} 之类还会把 agent 参数
+        // 值带进上下文）。system prompt 的 {{userWorkspace}} 等模板不受影响。
         String nowStr = java.time.LocalDateTime.now().format(VAR_DATE_FMT);
-        for (TLConversationHistory h : ctx.history) {
-            if (h.getContent() == null || h.getContent().isEmpty()) continue;
-            java.util.regex.Matcher m = VAR_PATTERN.matcher(h.getContent());
-            StringBuffer sb = new StringBuffer();
-            while (m.find()) {
-                String value = resolveVar(m.group(1), msg, sessionId, nowStr);
-                m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(value));
-            }
-            m.appendTail(sb);
-            h.setContent(sb.toString());
-        }
+        applyTemplateVars(ctx.history, ctx.msgStartIdx,
+                key -> resolveVar(key, msg, sessionId, nowStr));
 
         // 黑盒消息接口之一：向工具模块索取 LLM 函数定义列表。
         // putMsg 在异常/模块不可用时可能返回 null——空工具集也比 NPE 收尾好。
@@ -1639,8 +1646,9 @@ public class TLAiAgent extends TLBaseModule
                 // assistant(tool_calls)+tool 消息对；它们进入本轮 delta，随 checkpoint 自然落盘。
                 List<TLConversationHistory> injected = recoverInterruptedWorkflows(ctx, loadedHistory);
                 if (ctx.terminalResult != null) return;   // 恢复被阻断（如该轮工作流仍在运行）
-                if (!injected.isEmpty()) loadedHistory.addAll(injected);
                 history = withContextSystem(loadedHistory);
+                // 追加到副本（withContextSystem 返回的新列表），不改调用方传入的 history
+                if (!injected.isEmpty()) history.addAll(injected);
                 msgStartIdx = injected.isEmpty() ? history.size()
                         : indexOfIdentity(history, injected.get(0), injected.size());
                 model = nonEmpty(msg.getStringParam("resumeModel", ""), model);
@@ -1868,12 +1876,14 @@ public class TLAiAgent extends TLBaseModule
      * 记忆召回、上下文、长期记忆保存等生命周期处理在 chatStream 中复用（见 runChat）。
      */
     protected TLMsg doChat(Object fromWho, TLMsg msg) {
-        // 取消标志只在同步入口复位；异步入口在 chatStream 提交 worker 前复位。
-        // runChat 里绝不能再复位：worker 启动会晚于 chatStream 返回，
-        // 二次复位会抹掉这期间到达的 /stop（interrupt 因 chatThreads 尚未登记而落空）。
-        String sid = resolveSessionId(msg, "default");
-        cancelFlags.computeIfAbsent(sid,
-                k -> new java.util.concurrent.atomic.AtomicBoolean()).set(false);
+        // 中断标志可能是上一个轮次 stopChat 的迟到信号（线程池复用，标志不会被自动清）：
+        // 不清会让本轮的流式等待立刻抛 InterruptedException、误报「已中断」。
+        Thread.interrupted();
+        // 取消标志在拿到会话锁之后才复位（见 prepareChat）：入口复位会把"锁被占用、
+        // 随即被忙拒绝"的并发请求当成新一轮开始，抹掉正在运行轮次的 /stop——interrupt
+        // 打不断阻塞中的 LLM 读，标志才是主要停止信号。异步入口（chatStream）仍必须在
+        // 提交 worker 前复位（worker 启动晚于入口返回，该窗口内到达的 /stop 只能靠标志），
+        // 由 ctx.preBegan 区分两条路径。
         return runChat(fromWho, msg, StreamSink.NullStreamSink.INSTANCE, false);
     }
 
@@ -1970,9 +1980,10 @@ public class TLAiAgent extends TLBaseModule
                 cleanupChatRun(ctx);
             } else if (preBegan) {
                 // newContext 抛异常（ctx 未建立）时 chatStream 已登记轮次，本 finally 必须归还，
-                // 否则会话计数永久 >0，后台任务结果永远不进 context
-                sessionRoundEnd(msg == null ? "default"
-                        : String.valueOf(msg.getSystemParam(AI_P_SESSIONID, "default")));
+                // 否则会话计数永久 >0，后台任务结果永远不进 context。
+                // 与入口同口径解析（systemArgs 优先、args 回落）：只读 systemParam 时，
+                // 以普通参数传入的 sessionId 会归还到 "default"，原会话计数永久泄漏（永久"忙"）。
+                sessionRoundEnd(resolveSessionId(msg, "default"));
             }
         }
     }
@@ -2409,6 +2420,9 @@ public class TLAiAgent extends TLBaseModule
      * 这里只兜底 runChat 之外的意外 Throwable。
      */
     protected TLMsg runChatEngineAsync(Object fromWho, TLMsg msg) {
+        // 线程池复用：上一轮 stopChat 的迟到 interrupt 可能落在本任务上（cleanup 先摘
+        // chatThreads 登记、后 drain 标志），不清会让本轮的流式等待立刻返回「已中断」。
+        Thread.interrupted();
         TLMsg chatMsg = (TLMsg) msg.getParam("_chatRequest");
         StreamSink sink = (StreamSink) msg.getParam("_streamSink");
         Object chatFromWho = msg.getParam("_chatFromWho");
@@ -2569,25 +2583,31 @@ public class TLAiAgent extends TLBaseModule
     /**
      * 删除会话后的运行态清理（agentService.deleteSession 广播给所有已注册 agent）。
      * 只清空闲会话：在跑（runCount>0 或仍持有 chat 线程）返回 busy，避免误删活跃状态。
-     * 与彻底删用户的 purgeSessionRuntime 同口径：先判空闲，再清 map/缓存统计。
-     * <p>sessionRoundLocks 也清——只在确认空闲后执行；若将来改成有界淘汰（LRU）则不行：
-     * 锁对象被并发方持有时淘汰会让同一会话出现两把锁，互斥失效。</p>
+     * 与彻底删用户的 purgeSessionRuntime 同口径：判空闲+清 map 必须在会话锁内一次完成
+     * （prepareChat 的线程登记/取消标志取引用/sessionRoundBegin 也用同一把锁）。拆成
+     * "先判空闲再删锁对象"两步的旧实现与并发的 sessionRoundBegin 竞态：两步之间起的新轮
+     * 会被清掉运行态，同会话出现两把锁，轮次与结果注入的互斥失效。
      */
     protected TLMsg clearSessionRuntime(Object fromWho, TLMsg msg) {
         String sessionId = resolveSessionId(msg, "");
         if (sessionId.isEmpty())
             return createMsg().setParam(RESULT, false).setParam("error", "missing sessionId");
-        if (getSessionRunCount(sessionId) > 0 || chatThreads.containsKey(sessionId))
-            return createMsg().setParam(RESULT, false)
-                    .setParam("error", "busy").setParam(AI_P_SESSIONID, sessionId);
         boolean cleared = false;
-        if (cancelFlags.remove(sessionId) != null) cleared = true;
-        if (sessionTokenUsage.remove(sessionId) != null) cleared = true;
-        if (pendingTaskInjections.remove(sessionId) != null) cleared = true;
-        if (pendingSteering.remove(sessionId) != null) cleared = true;
-        if (streamHandles.remove(sessionId) != null) cleared = true;
-        if (sessionRunCounts.remove(sessionId) != null) cleared = true;
-        if (sessionRoundLocks.remove(sessionId) != null) cleared = true;
+        synchronized (sessionLock(sessionId)) {
+            if (getSessionRunCount(sessionId) > 0 || chatThreads.containsKey(sessionId))
+                return createMsg().setParam(RESULT, false)
+                        .setParam("error", "busy").setParam(AI_P_SESSIONID, sessionId);
+            if (cancelFlags.remove(sessionId) != null) cleared = true;
+            if (sessionTokenUsage.remove(sessionId) != null) cleared = true;
+            if (pendingTaskInjections.remove(sessionId) != null) cleared = true;
+            if (pendingSteering.remove(sessionId) != null) cleared = true;
+            if (streamHandles.remove(sessionId) != null) cleared = true;
+            if (sessionRunCounts.remove(sessionId) != null) cleared = true;
+            // 锁对象在持锁且确认空闲后清理：并发方若已先取到旧对象，其后续操作会重新
+            // sessionLock() 取新对象，begin/end 仍在同一对象上互斥；空闲判定本身已在锁内。
+            // 不计入 cleared：它是内部同步对象，不是用户可见的"有残留状态"。
+            sessionRoundLocks.remove(sessionId);
+        }
         if (llmProvider != null) {
             try { llmProvider.clearSessionCacheStats(sessionId); } catch (Exception ignored) { }
         }
@@ -2653,18 +2673,24 @@ public class TLAiAgent extends TLBaseModule
         int cleared = 0;
         for (String sid : targets) {
             boolean any = false;
-            if (cancelFlags.remove(sid) != null) any = true;
-            if (sessionTokenUsage.remove(sid) != null) any = true;
-            if (pendingTaskInjections.remove(sid) != null) any = true;
-            if (pendingSteering.remove(sid) != null) any = true;
-            if (streamHandles.remove(sid) != null) any = true;
-            Thread th = chatThreads.get(sid);
-            if (th != null && !th.isAlive()) {
-                chatThreads.remove(sid);
-                any = true;
+            // 与 sessionRoundBegin/End、clearSessionRuntime 同锁：计数与状态删除原子完成
+            // （摘登记/清 map 与并发 begin 不再交错，锁对象可随空闲清理，见方法尾部）。
+            synchronized (sessionLock(sid)) {
+                if (cancelFlags.remove(sid) != null) any = true;
+                if (sessionTokenUsage.remove(sid) != null) any = true;
+                if (pendingTaskInjections.remove(sid) != null) any = true;
+                if (pendingSteering.remove(sid) != null) any = true;
+                if (streamHandles.remove(sid) != null) any = true;
+                Thread th = chatThreads.get(sid);
+                if (th != null && !th.isAlive()) {
+                    chatThreads.remove(sid);
+                    any = true;
+                }
+                if (sessionRunCounts.remove(sid) != null) any = true;
+                // 判空闲+清理在同一把锁内（见 clearSessionRuntime）：锁对象在持锁确认
+                // 空闲后清理，不会与并发 sessionRoundBegin 形成两把锁（不计入 any）。
+                sessionRoundLocks.remove(sid);
             }
-            if (sessionRunCounts.remove(sid) != null) any = true;
-            if (sessionRoundLocks.remove(sid) != null) any = true;
             if (llmProvider != null) {
                 try { llmProvider.clearSessionCacheStats(sid); } catch (Exception ignored) { }
             }
@@ -2821,6 +2847,9 @@ public class TLAiAgent extends TLBaseModule
         int topK = msg.getIntParam(AI_P_TOPK, defaultMemoryTopK);
         String tag = msg.getStringParam(AI_P_MEMORYTAG, null);
         Set<String> seenKeys = new java.util.HashSet<>();
+        // 关键词命中单独标记：合并截断时给它们优先权（见下方排序），否则较旧的关键词
+        // 匹配会被大量最近的记忆按时间挤掉。
+        Set<String> keywordKeys = new java.util.HashSet<>();
         List<TLMemoryEntry> allEntries = new ArrayList<>();
 
         for (String storeName : memoryStores.keySet()) {
@@ -2829,11 +2858,12 @@ public class TLAiAgent extends TLBaseModule
 
             // 路1: contains() 关键词精准匹配，搜索范围放大，关键词本身已做过滤
             if (!userMessage.isEmpty()) {
-                collectSearch(memory, sessionId, userId, userMessage, tag, 100, allEntries, seenKeys);
+                collectSearch(memory, sessionId, userId, userMessage, tag, 100,
+                        allEntries, seenKeys, keywordKeys);
             }
 
             // 路2: 最近记忆（无关键词过滤），补上 contains() 漏掉的语义相关记忆
-            collectSearch(memory, sessionId, userId, "", tag, topK, allEntries, seenKeys);
+            collectSearch(memory, sessionId, userId, "", tag, topK, allEntries, seenKeys, null);
         }
 
         // 关键：当前会话的 chat_history 不能当"过往记忆"注入——它已经在对话上下文里，
@@ -2843,10 +2873,24 @@ public class TLAiAgent extends TLBaseModule
         final String currentSessionId = sessionId;
         allEntries.removeIf(e -> isCurrentSessionChatHistory(e, currentSessionId));
 
-        // 按时间倒序，截取 topK 条注入 LLM
+        // 按时间倒序；超 topK 时关键词命中优先保留（组内仍按时间倒序），其余按时间补足。
+        // 纯时间排序会让较旧的关键词命中被最近记忆挤掉。
         allEntries.sort((a, b) -> Long.compare(b.getCreatedAt(), a.getCreatedAt()));
         if (allEntries.size() > topK) {
-            allEntries = new ArrayList<>(allEntries.subList(0, topK));
+            List<TLMemoryEntry> hits = new ArrayList<>();
+            List<TLMemoryEntry> rest = new ArrayList<>();
+            for (TLMemoryEntry e : allEntries)
+                (keywordKeys.contains(e.getKey()) ? hits : rest).add(e);
+            List<TLMemoryEntry> merged = new ArrayList<>(topK);
+            for (TLMemoryEntry e : hits) {
+                if (merged.size() >= topK) break;
+                merged.add(e);
+            }
+            for (TLMemoryEntry e : rest) {
+                if (merged.size() >= topK) break;
+                merged.add(e);
+            }
+            allEntries = merged;
         }
         putLog("Memory recall: session=" + sessionId + " entries=" + allEntries.size()
                 + " stores=" + memoryStores.size(), LogLevel.DEBUG);
@@ -2870,7 +2914,8 @@ public class TLAiAgent extends TLBaseModule
     @SuppressWarnings("unchecked")
     private void collectSearch(TLBaseMemory memory, String sessionId, String userId,
                                 String query, String tag, int topK,
-                                List<TLMemoryEntry> allEntries, Set<String> seenKeys) {
+                                List<TLMemoryEntry> allEntries, Set<String> seenKeys,
+                                Set<String> keywordKeys) {
         TLMsg memMsg = createMsg()
                 .setAction(MEMORY_SEARCH)
                 .setParam(AI_P_SESSIONID, sessionId)
@@ -2879,12 +2924,15 @@ public class TLAiAgent extends TLBaseModule
                 .setParam(AI_P_MEMORYTAG, tag)
                 .setParam(AI_P_TOPK, topK);
         TLMsg result = putMsg(memory, memMsg);
+        if (result == null) return;   // 记忆模块无响应：跳过该路召回，不能 NPE 掉整轮聊天
         List<TLMemoryEntry> entries = (List<TLMemoryEntry>)
                 result.getListParam(AI_P_MEMORYRESULT, null);
         if (entries != null) {
             for (TLMemoryEntry e : entries) {
+                if (e == null) continue;
                 if (seenKeys.add(e.getKey())) {
                     allEntries.add(e);
+                    if (keywordKeys != null) keywordKeys.add(e.getKey());
                 }
             }
         }
@@ -3743,6 +3791,30 @@ public class TLAiAgent extends TLBaseModule
         }
         history.add(new TLConversationHistory(TLConversationHistory.Role.assistant, text));
         return history.size() - 1;
+    }
+
+    /**
+     * 模板变量替换：只作用于 system 消息与 index &gt;= fromIdx 的本轮增量（历史轮次不重写；
+     * 历史改写会被 saveContextHistory 回存，还把 agent 参数值带进上下文）。
+     * 抽成包级静态方法供自测直接验证（TLAiAgentVarSelfTest）。
+     */
+    static void applyTemplateVars(List<TLConversationHistory> history, int fromIdx,
+                                  java.util.function.Function<String, String> resolver) {
+        if (history == null || resolver == null) return;
+        for (int i = 0; i < history.size(); i++) {
+            TLConversationHistory h = history.get(i);
+            if (h == null || h.getContent() == null || h.getContent().isEmpty()) continue;
+            if (h.getRole() != TLConversationHistory.Role.system && i < fromIdx) continue;
+            java.util.regex.Matcher m = VAR_PATTERN.matcher(h.getContent());
+            StringBuffer sb = new StringBuffer();
+            while (m.find()) {
+                String value = resolver.apply(m.group(1));
+                if (value == null) value = "";
+                m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(value));
+            }
+            m.appendTail(sb);
+            h.setContent(sb.toString());
+        }
     }
 
     /** 解析模板变量 {{key}}：msg 参数 → agent params → 内置值 → 原样保留 */
