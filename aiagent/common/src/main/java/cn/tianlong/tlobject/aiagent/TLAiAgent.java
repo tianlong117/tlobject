@@ -1447,6 +1447,10 @@ public class TLAiAgent extends TLBaseModule
         prepareHistory(ctx);
         if (ctx.terminalResult != null) return;
 
+        // 上一轮被用户主动停止：把 stopped 断点状态注入本轮发送视图，让模型自行判断
+        // 用户是否在"继续"（对话语义，不靠命令）；注入后消费该断点（只服务紧接的下一轮）。
+        appendStoppedResumeContext(ctx);
+
         // 对话开始即保存 checkpoint 轮（含用户消息）
         notifySessionManager(createMsg()
                 .setAction("sessionUpdated")
@@ -1481,6 +1485,63 @@ public class TLAiAgent extends TLBaseModule
         // head 插入时同步后移本轮增量起点（否则本轮落盘多取一条上一轮消息/首轮含 system）
         ctx.msgStartIdx = injectReasoningPrompt(
                 ctx.history, ctx.reasoningMode, ctx.toolDefs, ctx.msgStartIdx);
+    }
+
+    /**
+     * 用户主动停止后：把 stopped 断点状态注入本轮发送视图（瞬态，不落 history/会话存储），
+     * 由模型自行判断用户是否在"继续"上一轮未完成的工作（对话语义，不靠命令/按钮）。
+     * 注入后立即消费该 stopped 轮（只服务紧接的下一轮；新任务也视为已放弃）。
+     * 仅对参与会话记录的 agent（enableCheckpoint）且非断点恢复的普通新轮生效——
+     * 工作流节点等 noHistory 子 agent 不读、不消费父会话的 stopped 断点。
+     */
+    private void appendStoppedResumeContext(ChatRunContext ctx) {
+        if (!enableCheckpoint || sessionManagerName == null || sessionManagerName.isEmpty()) return;
+        if (ctx.resumedFromCheckpoint) return;
+        try {
+            TLMsg req = createMsg().setAction("findStoppedRound")
+                    .setParam("sessionId", ctx.sessionId)
+                    .setParam("userId", ctx.userId);
+            req.setSystemParam(IGNOREMODULEISNULL, true);
+            TLMsg r = putMsg(sessionManagerName, req);
+            if (r == null || !r.parseBoolean(RESULT, false)) return;
+            String stoppedRoundId = r.getStringParam("roundId", "");
+            if (stoppedRoundId.isEmpty()) return;
+            // 未完成任务清单（扫描全量历史的最新 todo 结果，含上一轮）
+            String unfinished = TLTodoReminder.latestUnfinishedItems(ctx.history, -1);
+            String block = buildStoppedResumeBlock(stoppedRoundId, unfinished);
+            ctx.memoryContext = ctx.memoryContext == null || ctx.memoryContext.isEmpty()
+                    ? block : block + "\n\n" + ctx.memoryContext;
+            putLog("Stopped-resume context injected: sessionId=" + ctx.sessionId
+                    + " stoppedRound=" + stoppedRoundId, LogLevel.DEBUG);
+            // 消费：本轮无论被判定为继续还是新任务，stopped 断点只服务紧接的下一轮
+            TLMsg consume = createMsg().setAction("consumeStoppedRound")
+                    .setParam("sessionId", ctx.sessionId)
+                    .setParam("userId", ctx.userId)
+                    .setParam("roundId", stoppedRoundId);
+            consume.setSystemParam(IGNOREMODULEISNULL, true);
+            putMsg(sessionManagerName, consume);
+        } catch (Exception e) {
+            putLog("Stopped-resume context build failed: " + e, LogLevel.WARN);
+        }
+    }
+
+    /**
+     * "上一轮被用户停止"断点状态 system 段（包级可见供自测直接验证）。
+     * 只描述事实与继续方式，是否继续由模型结合用户消息自行判断。
+     */
+    static String buildStoppedResumeBlock(String stoppedRoundId, String unfinishedTodo) {
+        StringBuilder sb = new StringBuilder("【上一轮被用户停止（可继续）】\n");
+        sb.append("上一轮已执行的内容都在上下文中。若用户是在要求继续上一轮未完成的工作：")
+                .append("请从断点继续，不要重做已完成的部分。\n");
+        sb.append("· 需要继续工作流时：重新调用相应的工作流工具，并在参数里带上 resumeStoppedRound=\"")
+                .append(stoppedRoundId)
+                .append("\"——宿主会用同一 run 从快照续跑（已完成节点不重跑），不会新建 run；")
+                .append("若该工作流停在审批节点，请提示用户先在「🧩 工作流」面板批准。\n");
+        if (unfinishedTodo != null && !unfinishedTodo.isEmpty()) {
+            sb.append("· 任务清单未完成项：\n").append(unfinishedTodo).append('\n');
+        }
+        sb.append("若用户开始的是新任务，请忽略本提示，按新任务处理。");
+        return sb.toString();
     }
 
     /**
@@ -2126,7 +2187,10 @@ public class TLAiAgent extends TLBaseModule
                 ctxMsgs.addAll(ctxRound);
                 saveContextHistory(sid, ctxMsgs);
             }
-            notifySessionManager(createMsg().setAction("chatAborted")
+            // 用户主动停止 → stopped 状态（不是未完成断点，不弹崩溃框；下一轮"继续"时
+            // 由 appendStoppedResumeContext 读取注入并消费）。非人为中断仍按 chatAborted 关闭。
+            notifySessionManager(createMsg()
+                    .setAction(a.byUser() ? "chatStopped" : "chatAborted")
                     .setParam("sessionId", sid)
                     .setParam("userId", r.id.userId())
                     .setParam("agentName", name)

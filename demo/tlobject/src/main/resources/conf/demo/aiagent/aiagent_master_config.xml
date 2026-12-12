@@ -52,7 +52,9 @@
         <defaultMemoryPackageName value="cn.tianlong.tlobject.aiagent.memory"/>
         <!-- outputGuard: 输出监管模块名，校验LLM最终回复（不配=关闭） -->
         <outputGuard value="outputGuard"/>
-        <!-- enableCheckpoint: 会话断点通知开关。true=Agent向SessionManager发送sessionUpdated/chatFinished/chatAborted。
+        <!-- enableCheckpoint: 会话断点通知开关。true=Agent向SessionManager发送
+             sessionUpdated/chatFinished/chatAborted/chatStopped（用户主动停止的一轮记 stopped，
+             供下一轮"继续"从断点接着做；崩溃断点仍是 checkpoint，二者区分）。
              主Agent设true，子Agent默认false（不配即不通知）。SessionManager另有enableCheckpoint控制是否落盘。 -->
         <enableCheckpoint value="true"/>
         <!-- sessionManagerName: 会话管理模块名 -->

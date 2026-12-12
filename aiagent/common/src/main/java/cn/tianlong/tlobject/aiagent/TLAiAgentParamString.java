@@ -472,6 +472,12 @@ public interface TLAiAgentParamString extends TLParamString {
     String SESSION_STATE_COMPLETED = "completed";
     /** 会话状态：等待人工审批 */
     String SESSION_STATE_PENDING_APPROVAL = "pending_approval";
+    /**
+     * 会话状态：用户主动停止的一轮（区别于意外中断的 checkpoint）。
+     * stopped 不是"未完成断点"——findIncomplete 不返回、登录不弹崩溃恢复框；
+     * 只作为"继续"的上下文来源：下一轮开始时 Agent 读取并注入断点状态，随后消费关闭。
+     */
+    String SESSION_STATE_STOPPED = "stopped";
     /** 查找未完成的检查点会话（state=checkpoint） */
     String FIND_INCOMPLETE_CHECKPOINTS = "findIncompleteCheckpoints";
     /** 列出所有历史会话 */

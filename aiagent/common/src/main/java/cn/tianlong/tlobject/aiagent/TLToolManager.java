@@ -1,5 +1,6 @@
 package cn.tianlong.tlobject.aiagent;
 
+import cn.tianlong.tlobject.aiagent.workflow.TLAgentWorkflow;
 import cn.tianlong.tlobject.base.*;
 import cn.tianlong.tlobject.modules.LogLevel;
 import cn.tianlong.tlobject.utils.TLDataUtils;
@@ -263,7 +264,7 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
                         }
                     } catch (Exception ignored) {}
                     FunctionEntry fe = new FunctionEntry(name, SKILL_EXECUTE, "agent", module,
-                            desc, buildDelegateParamSchema());
+                            desc, buildAgentParamSchema(module));
                     try { fe.timeoutMs = Long.parseLong(cfg.getOrDefault("timeout", "0")) * 1000; }
                     catch (NumberFormatException ignored) {}
                     functions.put(name, fe);
@@ -832,7 +833,7 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
                     desc = module.getName();
                 }
                 functions.put(name, new FunctionEntry(name, SKILL_EXECUTE, type, module,
-                        desc, "agent".equals(type) ? buildDelegateParamSchema() : null));
+                        desc, "agent".equals(type) ? buildAgentParamSchema(module) : null));
                 invalidateToolDefs();
                 return createMsg().setParam(RESULT, true).setParam("name", name);
             }
@@ -850,7 +851,7 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
             if (module == null) return createMsg().setParam(RESULT, false).setParam("error", "create failed: " + name);
             registerToRegistry(name, module, type);
             functions.put(name, new FunctionEntry(name, SKILL_EXECUTE, type, module,
-                    cfg.getOrDefault("description", name), "agent".equals(type) ? buildDelegateParamSchema() : null));
+                    cfg.getOrDefault("description", name), "agent".equals(type) ? buildAgentParamSchema(module) : null));
             invalidateToolDefs();
             boolean persist = msg.parseBoolean(HOTLOAD_P_PERSIST, true);
             if (persist && configFile != null) {
@@ -1146,6 +1147,21 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
     protected Map<String, Object> buildDelegateParamSchema() {
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("task", Map.of("type", "string", "description", "要交给专业Agent处理的任务描述"));
+        return schema;
+    }
+
+    /**
+     * agent 委托 schema：工作流 Agent 额外暴露 resumeStoppedRound（"继续"被用户停止的同一工作流）。
+     * 其他 agent 不加——该参数只有工作流宿主认识，暴露给普通 agent 会让模型误用。
+     */
+    private Map<String, Object> buildAgentParamSchema(TLBaseModule module) {
+        Map<String, Object> schema = buildDelegateParamSchema();
+        if (module instanceof TLAgentWorkflow) {
+            schema.put("resumeStoppedRound", Map.of("type", "string", "description",
+                    "仅用于继续上一轮被用户停止的同一工作流：传系统提示「【上一轮被用户停止（可继续）】」"
+                            + "里给出的 roundId。宿主会用同一 run 从快照续跑（已完成节点不重跑），"
+                            + "不会新建 run；不需要继续时不要传。"));
+        }
         return schema;
     }
 

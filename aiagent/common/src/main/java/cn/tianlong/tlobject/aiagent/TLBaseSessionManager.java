@@ -10,7 +10,7 @@ import java.util.*;
 /**
  * 会话管理抽象基类——消息分发、参数提取、roundId 去重、history 组装。
  *
- * <p><b>轮次状态（state）生命周期</b>——三个状态共用一列，但查找语义不同，改动前先读这段：</p>
+ * <p><b>轮次状态（state）生命周期</b>——四个状态共用一列，但查找语义不同，改动前先读这段：</p>
  * <ul>
  *   <li>{@code checkpoint}：轮次进行中的最新快照（聊天入口、每次 LLM 迭代前、每批工具执行后各写一次）。
  *       进程被杀时最后一行仍是 checkpoint → findIncomplete 视为"意外中断"，从该轮继续；
@@ -19,7 +19,12 @@ import java.util.*;
  *       （否则断点会被覆盖成 completed，findIncomplete 再也找不到）；直到 resume 收尾或
  *       discardOpenRound（旧名 discardPendingRound 保留别名）丢弃才关闭。黏住语义：其后
  *       任何新轮次写入都不得把它藏起来（assembleSession/findIncompleteMeta 有独立的"开态待批轮"查找分支）。</li>
- *   <li>{@code completed}：轮次已关闭（正常完成 / 用户中断 / 断点被丢弃）。findIncomplete 不再返回。</li>
+ *   <li>{@code stopped}：用户主动停止的一轮（chatStopped 写入）。**不是未完成断点**——
+ *       findIncomplete 不返回、登录不弹崩溃恢复框、openRoundCount 计 0；只作为"继续"的
+ *       上下文来源：下一轮开始时 Agent 经 findStoppedRound 读取并注入断点状态，随后
+ *       consumeStoppedRound 关闭。每会话只保留最近一个（新 stop 覆盖旧的；chatFinished 兜底清理）。</li>
+ *   <li>{@code completed}：轮次已关闭（正常完成 / 非用户中断 / stopped 被消费或覆盖 / 断点被丢弃）。
+ *       findIncomplete 不再返回。</li>
  * </ul>
  *
  * <p>落盘粒度是"轮"，不是"迭代"：同一 roundId 的多次写入按 last-wins 收敛（文件版追加、
@@ -93,6 +98,9 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
             case "sessionUpdated":  return doSessionUpdated(fromWho, msg);
             case "chatFinished":    return doChatFinished(fromWho, msg);
             case "chatAborted":     return doChatAborted(fromWho, msg);
+            case "chatStopped":     return doChatStopped(fromWho, msg);
+            case "findStoppedRound": return doFindStoppedRound(fromWho, msg);
+            case "consumeStoppedRound": return doConsumeStoppedRound(fromWho, msg);
             case "findIncomplete":  return doFindIncomplete(fromWho, msg);
             case "listSessions":    return doListSessions(fromWho, msg);
             case "sessionOwner":    return doSessionOwner(msg);
@@ -143,16 +151,108 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
     private TLMsg doChatFinished(Object fromWho, TLMsg msg) {
         if (!enableCheckpoint) return createMsg().setParam(RESULT, true);
         storeRound(buildRoundData(msg, SESSION_STATE_COMPLETED));
+        // 新一轮正常收尾：上一轮遗留的 stopped 断点已被消费/失效，顺手关闭（安全网）
+        closeStoppedRounds(loadRoundData(msg.getStringParam("sessionId", ""),
+                msg.getStringParam("userId", null)), null);
         return createMsg().setParam(RESULT, true);
     }
 
     @SuppressWarnings("unchecked")
     private TLMsg doChatAborted(Object fromWho, TLMsg msg) {
         if (!enableCheckpoint) return createMsg().setParam(RESULT, true);
-        // 人为停止（ESC/停止）存为 completed：本轮视为结束，不留断点。
-        // 断点恢复只针对意外死机（进程被杀，agent 来不及收尾时 checkpoint 轮残留）。
+        // 非人为中断（级联停止/异常收口）：存为 completed，不留断点。
+        // 用户主动停止走 chatStopped（stopped 状态，供下一轮"继续"使用）。
         storeRound(buildRoundData(msg, SESSION_STATE_COMPLETED));
         return createMsg().setParam(RESULT, true);
+    }
+
+    /**
+     * 用户主动停止的一轮：状态 stopped（区别于意外中断的 checkpoint）。
+     * 不是"未完成断点"（findIncomplete 不返回，登录不弹崩溃恢复框），只作为"继续"的
+     * 上下文来源：下一轮开始时 Agent 读取并注入断点状态，随后消费（consumeStoppedRound）。
+     * 每会话只保留最近一个 stopped 轮——写入新的时把旧的关成 completed。
+     */
+    @SuppressWarnings("unchecked")
+    private TLMsg doChatStopped(Object fromWho, TLMsg msg) {
+        if (!enableCheckpoint) return createMsg().setParam(RESULT, true);
+        String sessionId = msg.getStringParam("sessionId", "");
+        String userId = msg.getStringParam("userId", null);
+        closeStoppedRounds(loadRoundData(sessionId, userId),
+                msg.getStringParam("roundId", ""));
+        storeRound(buildRoundData(msg, SESSION_STATE_STOPPED));
+        return createMsg().setParam(RESULT, true);
+    }
+
+    /** 把除 exceptRoundId 外的 stopped 轮关成 completed（每会话只留最近一个 stopped）。 */
+    private void closeStoppedRounds(java.util.List<java.util.Map<String, Object>> rounds,
+                                    String exceptRoundId) {
+        if (rounds == null || rounds.isEmpty()) return;
+        for (java.util.Map<String, Object> r : latestRoundsByRoundId(rounds).values()) {
+            if (!SESSION_STATE_STOPPED.equals(String.valueOf(r.get("state")))) continue;
+            String rid = String.valueOf(r.getOrDefault("roundId", ""));
+            if (exceptRoundId != null && !exceptRoundId.isEmpty() && exceptRoundId.equals(rid)) continue;
+            r.put("state", SESSION_STATE_COMPLETED);
+            storeRound(r);
+        }
+    }
+
+    /**
+     * 查最近一个 stopped 轮（用户主动停止、尚未被"继续"消费的那一轮）。
+     * 返回 roundId/userMessage/agentName/savedAt；无则 RESULT=false。
+     */
+    private TLMsg doFindStoppedRound(Object fromWho, TLMsg msg) {
+        if (!enableCheckpoint) return createMsg().setParam(RESULT, false);
+        String sessionId = msg.getStringParam("sessionId", "");
+        String userId = msg.getStringParam("userId", null);
+        if (sessionId.isEmpty())
+            return createMsg().setParam(RESULT, false).setParam("error", "missing sessionId");
+        TLMsg deny = denyIfNotOwner(sessionId, userId);
+        if (deny != null) return deny;
+        java.util.Map<String, Object> target =
+                latestStoppedRound(loadRoundData(sessionId, userId));
+        if (target == null) return createMsg().setParam(RESULT, false);
+        return createMsg().setParam(RESULT, true)
+                .setParam("sessionId", sessionId)
+                .setParam("roundId", String.valueOf(target.getOrDefault("roundId", "")))
+                .setParam("userMessage", target.getOrDefault("userMessage", ""))
+                .setParam("agentName", target.getOrDefault("agentName", ""))
+                .setParam("savedAt", target.getOrDefault("savedAt", 0L))
+                .setParam("state", SESSION_STATE_STOPPED);
+    }
+
+    /** 消费 stopped 断点：把该轮改为 completed（Agent 注入断点状态后调用）。 */
+    private TLMsg doConsumeStoppedRound(Object fromWho, TLMsg msg) {
+        if (!enableCheckpoint) return createMsg().setParam(RESULT, true);
+        String sessionId = msg.getStringParam("sessionId", "");
+        String userId = msg.getStringParam("userId", null);
+        if (sessionId.isEmpty())
+            return createMsg().setParam(RESULT, false).setParam("error", "missing sessionId");
+        TLMsg deny = denyIfNotOwner(sessionId, userId);
+        if (deny != null) return deny;
+        String expect = msg.getStringParam("roundId", "");
+        boolean consumed = false;
+        for (java.util.Map<String, Object> r :
+                latestRoundsByRoundId(loadRoundData(sessionId, userId)).values()) {
+            if (!SESSION_STATE_STOPPED.equals(String.valueOf(r.get("state")))) continue;
+            if (!expect.isEmpty() && !expect.equals(String.valueOf(r.get("roundId")))) continue;
+            r.put("state", SESSION_STATE_COMPLETED);
+            storeRound(r);
+            consumed = true;
+        }
+        return createMsg().setParam(RESULT, true).setParam("consumed", consumed);
+    }
+
+    /** 最近一个 stopped 轮（按 roundId last-wins 后取 roundSeq 最大者） */
+    private java.util.Map<String, Object> latestStoppedRound(
+            java.util.List<java.util.Map<String, Object>> rounds) {
+        java.util.Map<String, Object> best = null;
+        int bestSeq = Integer.MIN_VALUE;
+        for (java.util.Map<String, Object> r : latestRoundsByRoundId(rounds).values()) {
+            if (!SESSION_STATE_STOPPED.equals(String.valueOf(r.get("state")))) continue;
+            int seq = roundSeqOf(r);
+            if (best == null || seq >= bestSeq) { best = r; bestSeq = seq; }
+        }
+        return best;
     }
 
     /** 从消息中提取参数，构建轮次数据 Map */

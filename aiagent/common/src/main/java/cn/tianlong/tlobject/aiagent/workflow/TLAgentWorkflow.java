@@ -723,6 +723,76 @@ public class TLAgentWorkflow extends TLBaseModule
     }
 
     /**
+     * 按"被用户停止的轮次 roundId"续跑本工作流在该轮被中断的 run（resumeStoppedRound 参数）。
+     * 校验：caller owner、会话（run.sessionId 非空时须与当前会话一致）、工作流名；fail-closed。
+     * <ul>
+     *   <li>普通可续状态（INTERRUPTED/TIMEOUT/PARTIAL/FAILED）→ {@code resumeInternal(false)}：
+     *       同一 run、快照恢复、已完成节点不重跑；</li>
+     *   <li>停在审批节点（快照 reason=APPROVAL_REQUIRED）→ 不自动 passApproval：合成 paused
+     *       结果，工具路径按既有等待循环发布审批事件（面板批准后同一 run 继续）；</li>
+     *   <li>找不到可续 run → 如实报错（不静默新建 run，避免"继续"被当成重跑）。</li>
+     * </ul>
+     */
+    private TLMsg resumeFromStoppedRound(TLMsg msg, String stoppedRoundId, boolean toolWait) {
+        WorkflowCheckpointStore store = getCheckpointStore();
+        if (store == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "workflow_resume_unavailable")
+                    .setParam(AI_P_RESPONSE, "工作流断点未启用（checkpointEnabled=false），"
+                            + "无法继续上次中断的运行；如需重做，请不要带 resumeStoppedRound 重新调用。");
+        }
+        String owner = stringSystemParam(msg, "userId");
+        String sessionId = stringSystemParam(msg, AI_P_SESSIONID);
+        String tid = null;
+        for (Map<String, Object> row : store.listRunsForRound(owner, stoppedRoundId, 200)) {
+            if (!name.equals(rowStr(row, "workflow_name"))) continue;
+            String runSid = rowStr(row, "session_id");
+            if (!sessionId.isEmpty() && !runSid.isEmpty() && !sessionId.equals(runSid)) continue;
+            String st = rowStr(row, "status");
+            if ("INTERRUPTED".equals(st) || "TIMEOUT".equals(st)
+                    || "PARTIAL".equals(st) || "FAILED".equals(st)) {
+                tid = rowStr(row, "thread_id");
+                break;
+            }
+        }
+        if (tid == null || tid.isEmpty()) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "workflow_resume_not_found")
+                    .setParam(AI_P_RESPONSE, "该轮没有本工作流的可续运行（可能已完成/已过期/已放弃）。"
+                            + "如需重做，请不要带 resumeStoppedRound 重新调用。");
+        }
+        TLWorkflowSnapshot snap = store.loadLatestSnapshot(tid);
+        if (snap != null && PAUSE_APPROVAL_REQUIRED.equals(snap.reason)) {
+            // 停在审批节点：不能自动批准；工具路径交给既有等待循环（发布审批事件，面板批准后续跑）
+            TLMsg paused = createMsg().setParam(RESULT, false)
+                    .setParam("threadId", tid)
+                    .setParam("pausedNode", snap.nodeId == null ? "" : snap.nodeId)
+                    .setParam("pauseReason", PAUSE_APPROVAL_REQUIRED)
+                    .setParam("partial", true)
+                    .setParam(AI_P_RESPONSE, "工作流已暂停在审批节点 " + snap.nodeId
+                            + "，等待人工批准；请在「🧩 工作流」面板批准执行。");
+            return toolWait ? awaitApprovalsForTool(paused, buildWorkflowInput(msg)) : paused;
+        }
+        TLMsg resumeMsg = createMsg().setParam(P_WORKFLOW_THREADID, tid);
+        copyResumeSystemArgs(msg, resumeMsg);
+        TLMsg ret = resumeInternal(resumeMsg, false);
+        if (ret != null && toolWait
+                && PAUSE_APPROVAL_REQUIRED.equals(ret.getStringParam("pauseReason", ""))) {
+            ret = awaitApprovalsForTool(ret, buildWorkflowInput(msg));
+        }
+        return ret;
+    }
+
+    /** 续跑消息沿用调用方的会话/身份 systemArgs（resumeInternal 的属主校验读 userId）。 */
+    private static void copyResumeSystemArgs(TLMsg from, TLMsg to) {
+        for (String key : new String[]{"userId", AI_P_SESSIONID, "rootSessionId",
+                AI_P_ROUNDID, AI_P_AGENTNAME}) {
+            Object v = from.getSystemParam(key, null);
+            if (v != null && !String.valueOf(v).isEmpty()) to.setSystemParam(key, v);
+        }
+    }
+
+    /**
      * 工具调用入口：把 SKILLINPUT.task 提为 userMessage。
      * task 缺失/为 null/空串时不落值——否则 {@code String.valueOf(null)} 的字符串 "null"
      * 或空串都会占住 userMessage，把 {@link #AI_P_USERMESSAGE} 兜底挡掉
@@ -750,6 +820,12 @@ public class TLAgentWorkflow extends TLBaseModule
      */
     @SuppressWarnings("unchecked")
     TLMsg doWorkflow(TLMsg msg, boolean toolWait) {
+        // 继续被用户停止的工作流：模型带 resumeStoppedRound=<停止轮 roundId> 重新调用本工具时，
+        // 找回该轮本工作流的可续 run，用同一 run 从快照续跑（已完成节点不重跑），绝不静默新建。
+        String resumeStoppedRound = msg.getStringParam("resumeStoppedRound", "");
+        if (!resumeStoppedRound.isEmpty()) {
+            return resumeFromStoppedRound(msg, resumeStoppedRound, toolWait);
+        }
         // 图来源优先级：msg.expression > msg.nodes/edges > workflow expression > workflow nodes/edges，
         // 按来源整体选取（不再把动态 nodes 与配置 edges 混搭）
         Map<String, TLWorkflowNode> workflowNodes = null;
