@@ -117,7 +117,7 @@ Memory injection goes through **AOP message hooks**: automatic recall before cha
 ### 5. Multi-Agent Orchestration
 
 - **Sub-agent delegation**: description-based routing dispatches automatically, with no type special-casing whatsoever in the master agent
-- **Agent group**: serial chain / parallel merge / vote-and-select (`mode=vote`: supervisor best-of-N or majority vote) / supervisor review-and-summarize
+- **Agent group**: serial chain / parallel merge / vote-and-select (`mode=vote`: supervisor best-of-N or majority vote) / supervisor review-and-summarize; optional group-level checkpoint (resume after crash or stop without rerunning completed members)
 - **Workflow DAG + expression DSL**: `&&` for parallel, `\|\|` for fallback, `->` for sequence, `if` for value branching — write orchestration as a one-line expression; per-node `timeout` + `onTimeout=fail|skip` are enforced by the engine
 - **Shared board**: `TLSharedBoard` + `board` skill with `session` / `user` scopes, for cross-agent and cross-task intermediate state (opt-in)
 - **Structured plan**: `plan` skill stores tasks/dependencies/status/replan history on the shared board, so a plan can be advanced and read back across rounds and sessions (opt-in)

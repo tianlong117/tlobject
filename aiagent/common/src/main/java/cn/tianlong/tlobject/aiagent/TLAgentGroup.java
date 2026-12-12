@@ -1,10 +1,14 @@
 package cn.tianlong.tlobject.aiagent;
 
+import cn.tianlong.tlobject.aiagent.group.GroupCheckpointStore;
+import cn.tianlong.tlobject.aiagent.group.TLGroupCheckpointer;
+import cn.tianlong.tlobject.aiagent.group.TLGroupSnapshot;
 import cn.tianlong.tlobject.base.IObject;
 import cn.tianlong.tlobject.base.TLBaseModule;
 import cn.tianlong.tlobject.base.TLModuleConfig;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
+import cn.tianlong.tlobject.db.TLDatabase;
 import cn.tianlong.tlobject.modules.LogLevel;
 import cn.tianlong.tlobject.utils.TLDataUtils;
 import cn.tianlong.tlobject.utils.TLMsgUtils;
@@ -52,10 +56,28 @@ import java.util.concurrent.ConcurrentHashMap;
  * 创建日期：2026/7/16
  * 作者:tianlong
  */
-public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, IAgentCapable {
+public class TLAgentGroup extends TLBaseModule
+        implements TLAiAgentParamString, IAgentCapable, IUserDataPurgeable {
 
     /** 成员名列表（自身配置 <agents> 名单顺序；运行时 registerAgent 追加），不含监理 */
     protected String[] memberNames;
+
+    // ======================== Checkpoint（组级断点） ========================
+
+    /** checkpoint 开关（配置 checkpointEnabled，默认 false=零行为变化） */
+    protected boolean checkpointEnabled = false;
+
+    /** 暂停态（INTERRUPTED）的恢复 TTL，毫秒（配置 checkpointTtlMs，默认 24h） */
+    protected long checkpointTtlMs = 86_400_000L;
+
+    protected volatile GroupCheckpointStore checkpointStore;
+    protected boolean checkpointStoreInitFailed;
+
+    /** 进程内 resume 防并发（同一 threadId 只允许一个恢复在跑） */
+    private final Set<String> resumingThreadIds = ConcurrentHashMap.newKeySet();
+
+    /** 本进程活跃 run：baseSession → 运行上下文（stopChat / resume 判活） */
+    private final Map<String, RunContext> activeRuns = new ConcurrentHashMap<>();
 
     /** 调度模式：sequential | parallel */
     protected String mode = "sequential";
@@ -117,6 +139,12 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
                 progressToBus = "true".equals(params.get("progressToBus"));
             agentDescription = getParamNonEmpty("description", agentDescription);
             agentMdPath = getParamNonEmpty("agentMd", agentMdPath);
+            if (params.get("checkpointEnabled") != null)
+                checkpointEnabled = "true".equals(params.get("checkpointEnabled"));
+            if (params.get("checkpointTtlMs") != null) {
+                try { checkpointTtlMs = Long.parseLong(params.get("checkpointTtlMs").trim()); }
+                catch (NumberFormatException ignored) {}
+            }
         }
         if (!"sequential".equals(mode) && !"parallel".equals(mode) && !"vote".equals(mode)) {
             putLog("Group " + name + " unknown mode '" + mode + "', fallback to sequential",
@@ -128,6 +156,45 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
         // 自动加载本组的 md 文件（组自己读，与 TLAiAgent 对称）
         loadAgentMd();
     }
+
+    /** 生产实现：DB 表；自测覆盖为内存实现。返回 null 表示存储不可用。 */
+    protected GroupCheckpointStore createCheckpointStore() {
+        IObject runs = TLDatabase.getTable("aiGroupRuns", this);
+        IObject checkpoints = TLDatabase.getTable("aiGroupCheckpoints", this);
+        if (runs == null || checkpoints == null) return null;
+        return new TLGroupCheckpointer(this, runs, checkpoints);
+    }
+
+    /** 惰性初始化（未启用返回 null）。初始化失败 = 告警 + 本次及以后按未启用运行。 */
+    protected GroupCheckpointStore getCheckpointStore() {
+        if (!checkpointEnabled) return null;
+        GroupCheckpointStore s = checkpointStore;
+        if (s != null) return s;
+        if (checkpointStoreInitFailed) return null;
+        synchronized (this) {
+            if (checkpointStore != null) return checkpointStore;
+            if (checkpointStoreInitFailed) return null;
+            try {
+                GroupCheckpointStore created = createCheckpointStore();
+                if (created == null) {
+                    checkpointStoreInitFailed = true;
+                    putLog("Group [" + name + "] checkpoint enabled but database tables unavailable"
+                            + " (aiGroupRuns/aiGroupCheckpoints); running WITHOUT checkpoint",
+                            LogLevel.WARN);
+                    return null;
+                }
+                created.sweepStaleRuns();
+                checkpointStore = created;
+                return created;
+            } catch (Throwable t) {
+                checkpointStoreInitFailed = true;
+                putLog("Group [" + name + "] checkpoint init failed: " + t, LogLevel.WARN);
+                return null;
+            }
+        }
+    }
+
+    public boolean isCheckpointEnabled() { return checkpointEnabled; }
 
     @Override
     protected TLBaseModule init() {
@@ -232,6 +299,12 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
         else modulesParams.remove(mName);
     }
 
+    // ======================== Checkpoint actions ========================
+
+    public static final String GROUP_RESUME = "groupResume";
+    public static final String GROUP_FINDRUNS = "groupFindRuns";
+    public static final String GROUP_OUTCOME = "groupOutcome";
+
     @Override
     protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
         TLMsg returnMsg = null;
@@ -259,6 +332,15 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
             case AGENT_STOPCHAT:
                 returnMsg = stopChat(fromWho, msg);
                 break;
+            case GROUP_RESUME:
+                returnMsg = doGroupResume(msg);
+                break;
+            case GROUP_FINDRUNS:
+                returnMsg = doGroupFindRuns(msg);
+                break;
+            case GROUP_OUTCOME:
+                returnMsg = doGroupOutcome(msg);
+                break;
             default:
                 returnMsg = null;
         }
@@ -272,6 +354,10 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
      */
     protected TLMsg stopChat(Object fromWho, TLMsg msg) {
         String sid = msg.getStringParam(AI_P_SESSIONID, "default");
+        // 本进程活跃 run 先置停止标志：组编排线程（工具任务线程）可能没被中断，
+        // 成员还没进入 doChat 时也不会漏掉停止请求。
+        RunContext active = activeRuns.get(sid);
+        if (active != null) active.stopRequested = true;
         List<String> targets = new ArrayList<>();
         if (memberNames != null) Collections.addAll(targets, memberNames);
         if (supervisorName != null) targets.add(supervisorName);
@@ -463,29 +549,62 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
      * 向 agentMonitor 自注册：stopByRoot 级联时能找到组本身，
      * 组的 stopChat 再转发给成员（补成员未进入 doChat 时的间隙）。
      */
-    /** Group 作为 function 被调用：内部 chat → AI_P_SKILLOUTPUT */
+    /** Group 作为 function 被调用：内部 chat → AI_P_SKILLOUTPUT；带 resumeStoppedRound 时续跑同一 run */
     @SuppressWarnings("unchecked")
     protected TLMsg executeAsTool(Object fromWho, TLMsg msg) {
         Map<String, Object> args = (Map<String, Object>) msg.getParam(AI_P_SKILLINPUT, Map.class);
         String task = (args != null && args.containsKey("task")) ? String.valueOf(args.get("task")) : "";
         if (task.isEmpty()) task = msg.getStringParam(AI_P_USERMESSAGE, "");
-        TLMsg chatMsg = createMsg().setAction(AGENT_CHAT).setParam(AI_P_USERMESSAGE, task);
-        // 框架系统参数区透传（与 TLAiAgent.executeAsTool 同款）。空值不透传：
-        // 否则 chat 的缺省 sessionId 生成被 "" 顶掉，成员 sid 会派生成 "group_member:"
-        TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, AI_P_SESSIONID);
-        TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, "rootSessionId");
-        TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, "userId");
-        // 全链追踪：上游 roundId 透传——组的一轮就是上游的一轮
-        TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, AI_P_ROUNDID);
-        TLMsg result = chat(fromWho, chatMsg);
+        // stop 后「继续」：模型重新调用本组工具并带 roundId；原始任务以 run 快照为准
+        String resumeStoppedRound = args != null && args.get("resumeStoppedRound") != null
+                ? String.valueOf(args.get("resumeStoppedRound")).trim() : "";
+        if (resumeStoppedRound.isEmpty())
+            resumeStoppedRound = String.valueOf(msg.getParam("resumeStoppedRound", "")).trim();
+        String toolId = msg.getStringParam(AI_P_TOOLID, "");
+        String toolName = msg.getStringParam(AI_P_TOOLNAME, "");
+        Object caller = msg.getSystemParam(AI_P_AGENTNAME, null);
+        String callerAgent = caller == null ? "" : String.valueOf(caller);
+
+        TLMsg result;
+        if (!resumeStoppedRound.isEmpty()) {
+            result = resumeFromStoppedRound(msg, resumeStoppedRound, toolId, toolName, callerAgent);
+        } else {
+            TLMsg chatMsg = createMsg().setAction(AGENT_CHAT).setParam(AI_P_USERMESSAGE, task);
+            // 框架系统参数区透传（与 TLAiAgent.executeAsTool 同款）。空值不透传：
+            // 否则 chat 的缺省 sessionId 生成被 "" 顶掉，成员 sid 会派生成 "group_member:"
+            TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, AI_P_SESSIONID);
+            TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, "rootSessionId");
+            TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, "userId");
+            // 全链追踪：上游 roundId 透传——组的一轮就是上游的一轮
+            TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, AI_P_ROUNDID);
+            // checkpoint 元数据：只有经工具执行器调用（有 toolId）的 run 才记录/可注入配对
+            chatMsg.setSystemParam("_groupCheckpoint", "true");
+            chatMsg.setSystemParam("_groupToolId", toolId);
+            chatMsg.setSystemParam("_groupToolName", toolName);
+            chatMsg.setSystemParam("_groupCallerAgent", callerAgent);
+            try {
+                chatMsg.setSystemParam("_groupInputJson",
+                        gson.toJson(args == null ? new LinkedHashMap<>() : args));
+            } catch (RuntimeException e) {
+                chatMsg.setSystemParam("_groupInputJson", "{}");
+            }
+            result = chat(fromWho, chatMsg);
+        }
+
         TLMsg ret = createMsg().setParam(AI_P_SKILLOUTPUT, result != null ? result.getStringParam(AI_P_RESPONSE, "") : "");
         // 结构化结果契约：组 chat 的 RESULT 如实上抛（串行中止/无成员等失败不再被吞成成功文本）
         TLResultContract.apply(result, ret, ERRORCODE_GROUP);
+        if (result != null) {
+            if (result.containsParam("threadId")) ret.setParam("threadId", result.getParam("threadId"));
+            if (result.parseBoolean("resumed", false)) ret.setParam("resumed", true);
+            if (result.containsParam("uncertainMembers"))
+                ret.setParam("uncertainMembers", result.getParam("uncertainMembers"));
+        }
         if (directOutput) ret.setParam(AI_P_FINALANSWER, true);
         return ret;
     }
 
-    /** 一次 chat 的运行上下文：会话/追踪参数 + 进度发布器 + 失败成员集合 */
+    /** 一次 chat 的运行上下文：会话/追踪参数 + 进度发布器 + 失败成员集合 + checkpoint 状态 */
     protected static final class RunContext {
         final String baseSession;
         final String rootSessionId;
@@ -498,16 +617,56 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
         /** 监理是否已产出终态行（DONE / FAILED:*），已终态则中止补跑时不再发 SKIPPED */
         boolean supervisorTerminal;
 
+        /** checkpoint 是否生效（store 可用且本次是工具调用） */
+        final boolean checkpoint;
+        final String runId;
+        final String toolId;
+        final String toolName;
+        final String callerAgent;
+        /** 全量状态（checkpoint=false 时为 null） */
+        final TLGroupSnapshot state;
+        final GroupCheckpointStore store;
+
+        /** stopChat 置位；orchestration 在成员边界检查 */
+        volatile boolean stopRequested;
+        /** 本次是恢复运行 */
+        boolean resumed;
+        /** 本次已被用户停止/取消（成员 cancelled 或 stopRequested） */
+        boolean cancelled;
+        /** run 已写终态（COMPLETED/FAILED/INTERRUPTED），避免 finally 重复收口 */
+        boolean terminal;
+        /** checkpoint 写失败只 WARN 一次（可能每个成员边界都失败） */
+        boolean checkpointWarned;
+
         RunContext(String baseSession, String rootSessionId, String roundId, String userId,
                    TLAgentGroupProgressPublisher progress) {
+            this(baseSession, rootSessionId, roundId, userId, progress,
+                    false, null, "", "", "", null, null);
+        }
+
+        RunContext(String baseSession, String rootSessionId, String roundId, String userId,
+                   TLAgentGroupProgressPublisher progress,
+                   boolean checkpoint, String runId, String toolId, String toolName,
+                   String callerAgent, TLGroupSnapshot state, GroupCheckpointStore store) {
             this.baseSession = baseSession;
             this.rootSessionId = rootSessionId;
             this.roundId = roundId;
             this.userId = userId;
             this.progress = progress;
+            this.checkpoint = checkpoint;
+            this.runId = runId;
+            this.toolId = toolId == null ? "" : toolId;
+            this.toolName = toolName == null ? "" : toolName;
+            this.callerAgent = callerAgent == null ? "" : callerAgent;
+            this.state = state;
+            this.store = store;
         }
 
         long elapsed() { return System.currentTimeMillis() - startTs; }
+
+        boolean stopRequested() {
+            return stopRequested || Thread.currentThread().isInterrupted();
+        }
     }
 
     /** 本次 chat 的进度发布器；关闭开关/无 msgBus 时返回 null（进度是旁路，异常一律降级为不发） */
@@ -582,9 +741,46 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
                 String.valueOf(System.currentTimeMillis()));
         String rootSessionId = TLMsgUtils.getSystemParamNonEmpty(msg, "rootSessionId", baseSession);
         String gUserId = TLMsgUtils.getSystemParamNonEmpty(msg, AI_P_USERID, "");
+        String roundId = String.valueOf(msg.getSystemParam(AI_P_ROUNDID, ""));
 
-        RunContext ctx = new RunContext(baseSession, rootSessionId,
-                String.valueOf(msg.getSystemParam(AI_P_ROUNDID, "")), gUserId, progress);
+        // checkpoint：只对经工具执行器调用（有 toolId）的记录；未启用/存储不可用 = 零行为变化
+        String toolId = stringSystemParam(msg, "_groupToolId", "");
+        String toolName = stringSystemParam(msg, "_groupToolName", "");
+        String callerAgent = stringSystemParam(msg, "_groupCallerAgent", "");
+        boolean wantCheckpoint = checkpointEnabled
+                && "true".equals(stringSystemParam(msg, "_groupCheckpoint", ""));
+        GroupCheckpointStore store = wantCheckpoint && !toolId.isEmpty()
+                ? getCheckpointStore() : null;
+        boolean checkpoint = store != null;
+        String runId = null;
+        TLGroupSnapshot state = null;
+        if (checkpoint) {
+            runId = "grp_" + name + "_" + gUserId + "_"
+                    + System.currentTimeMillis() + "_" + System.nanoTime();
+            state = new TLGroupSnapshot();
+            state.task = task;
+            state.mode = mode;
+            for (String m : memberNames) {
+                if (m == null || m.trim().isEmpty()) continue;
+                state.memberNames.add(m.trim());
+                state.member(m.trim());
+            }
+            GroupCheckpointStore.BeginResult br = store.beginRun(buildRunRecord(
+                    runId, gUserId, baseSession, rootSessionId, roundId,
+                    toolId, toolName, callerAgent, state,
+                    stringSystemParam(msg, "_groupInputJson", "{}")));
+            if (!br.ok) {
+                putLog("Group [" + name + "] checkpoint begin failed: " + br.error
+                        + " (running WITHOUT checkpoint)", LogLevel.WARN);
+                checkpoint = false;
+                store = null;
+                runId = null;
+                state = null;
+            }
+        }
+
+        RunContext ctx = new RunContext(baseSession, rootSessionId, roundId, gUserId, progress,
+                checkpoint, runId, toolId, toolName, callerAgent, state, store);
         if (progress != null)
             progress.overall("RUNNING",
                     "mode=" + mode + " members=" + memberNames.length, 0);
@@ -603,41 +799,12 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
                 .setParam("agentName", getName());
         monitorReg.setSystemParam(IGNOREMODULEISNULL, true);
         putMsg(M_AGENTMONITOR, monitorReg);
+        activeRuns.put(baseSession, ctx);
         try {
-            LinkedHashMap<String, String> results;
-            String plainAnswer;
-            if ("vote".equals(mode)) {
-                return vote(task, ctx);
-            }
-            if ("parallel".equals(mode)) {
-                LinkedHashMap<String, String> tasks = new LinkedHashMap<>();
-                for (String mName : memberNames) {
-                    if (mName == null || mName.trim().isEmpty()) continue;
-                    tasks.put(mName.trim(), task);
-                }
-                results = runParallel(tasks, ctx, 1);
-                plainAnswer = mergeResults(results);
-            } else {
-                results = new LinkedHashMap<>();
-                TLMsg err = runSequential(task, results, ctx, 1);
-                if (err != null) {
-                    if (progress != null)
-                        progress.overall("FAILED", "sequential aborted", ctx.elapsed());
-                    return err;
-                }
-                String last = "";
-                for (String v : results.values()) last = v;
-                plainAnswer = last;
-            }
-            if (supervisorName != null)
-                return supervise(task, results, ctx);
-            if (progress != null) {
-                boolean partial = !ctx.failedMembers.isEmpty();
-                progress.overall(partial ? "PARTIAL" : "DONE",
-                        partial ? "member failed" : "", ctx.elapsed());
-            }
-            return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, plainAnswer);
+            return executeRun(ctx, task);
         } finally {
+            if (ctx.checkpoint && !ctx.terminal) markInterrupted(ctx, "aborted");
+            activeRuns.remove(baseSession, ctx);
             if (progress != null)
                 progress.ensureTerminal("INTERRUPTED", "aborted", ctx.elapsed());
             putMsg(M_AGENTMONITOR, createMsg().setAction("unregister")
@@ -647,18 +814,550 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
     }
 
     /**
+     * 统一的调度入口（新 run 与 resume 共用）：按 mode 跑成员，再走监理；
+     * 收尾统一落 checkpoint 终态。取消/停止返回结构化 cancelled 结果。
+     */
+    protected TLMsg executeRun(RunContext ctx, String task) {
+        try {
+            LinkedHashMap<String, String> results;
+            String plainAnswer;
+            TLMsg result;
+            if ("vote".equals(mode)) {
+                result = vote(task, ctx);
+            } else {
+                if ("parallel".equals(mode)) {
+                    LinkedHashMap<String, String> tasks = new LinkedHashMap<>();
+                    for (String mName : runMembers(ctx)) {
+                        if (mName == null || mName.trim().isEmpty()) continue;
+                        tasks.put(mName.trim(), task);
+                    }
+                    results = runParallel(tasks, ctx, 1);
+                    plainAnswer = mergeResults(results);
+                } else {
+                    results = new LinkedHashMap<>();
+                    TLMsg err = runSequential(task, results, ctx, 1);
+                    if (err != null) {
+                        if (ctx.cancelled || ctx.stopRequested()) return cancelledResult(ctx);
+                        finishCheckpoint(ctx, "FAILED", err.getStringParam(AI_P_RESPONSE, ""));
+                        if (ctx.progress != null)
+                            ctx.progress.overall("FAILED", "sequential aborted", ctx.elapsed());
+                        return err;
+                    }
+                    String last = "";
+                    for (String v : results.values()) last = v;
+                    plainAnswer = last;
+                }
+                if (ctx.cancelled || ctx.stopRequested()) return cancelledResult(ctx);
+                if (supervisorName != null) {
+                    result = supervise(task, results, ctx);
+                } else {
+                    if (ctx.progress != null) {
+                        boolean partial = !ctx.failedMembers.isEmpty();
+                        ctx.progress.overall(partial ? "PARTIAL" : "DONE",
+                                partial ? "member failed" : "", ctx.elapsed());
+                    }
+                    result = createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, plainAnswer);
+                }
+            }
+            if (ctx.cancelled || ctx.stopRequested()) return cancelledResult(ctx);
+            finishCheckpoint(ctx,
+                    result != null && result.parseBoolean(RESULT, false) ? "COMPLETED" : "FAILED",
+                    result != null ? result.getStringParam(AI_P_RESPONSE, "") : "");
+            return result;
+        } catch (RuntimeException e) {
+            markInterrupted(ctx, "error: " + e);
+            throw e;
+        }
+    }
+
+    /** 本次运行的成员名单：checkpoint 有快照时以快照为准（运行期名册可能已变）。 */
+    private String[] runMembers(RunContext ctx) {
+        if (ctx != null && ctx.checkpoint && ctx.state != null
+                && !ctx.state.memberNames.isEmpty()) {
+            return ctx.state.memberNames.toArray(new String[0]);
+        }
+        return memberNames;
+    }
+
+    // ======================== Checkpoint 内部 ========================
+
+    private GroupCheckpointStore.RunRecord buildRunRecord(String runId, String userId,
+                                                          String baseSession, String rootSessionId,
+                                                          String roundId, String toolId,
+                                                          String toolName, String callerAgent,
+                                                          TLGroupSnapshot state, String inputJson) {
+        GroupCheckpointStore.RunRecord rec = new GroupCheckpointStore.RunRecord();
+        rec.threadId = runId;
+        // 家族名唯一（多 master 下可能有同名组）；无工厂时回退实例名
+        rec.groupName = getFamilyName() != null ? getFamilyName() : name;
+        rec.ownerUserId = userId == null ? "" : userId;
+        rec.sessionId = baseSession == null ? "" : baseSession;
+        rec.rootSessionId = rootSessionId == null ? "" : rootSessionId;
+        rec.roundId = roundId == null ? "" : roundId;
+        rec.toolId = toolId == null ? "" : toolId;
+        rec.toolName = toolName == null ? "" : toolName;
+        rec.callerAgent = callerAgent == null ? "" : callerAgent;
+        rec.mode = mode;
+        rec.memberNames = state == null ? "" : String.join(";", state.memberNames);
+        rec.inputJson = inputJson == null || inputJson.isEmpty() ? "{}" : inputJson;
+        return rec;
+    }
+
+    private static String stringSystemParam(TLMsg msg, String key, String def) {
+        if (msg == null) return def;
+        Object v = msg.getSystemParam(key, null);
+        if (v == null) v = msg.getParam(key);
+        return v == null ? def : String.valueOf(v);
+    }
+
+    /** 原子边界写一份全量快照；失败只告警，不拖垮组执行。 */
+    private void checkpoint(RunContext ctx, String reason) {
+        if (ctx == null || !ctx.checkpoint || ctx.terminal
+                || ctx.store == null || ctx.state == null) return;
+        ctx.state.reason = reason == null ? "" : reason;
+        if (!ctx.store.appendSnapshot(ctx.runId, ctx.state)) {
+            ctx.state.addWarning("checkpoint 写入失败: " + reason);
+            if (!ctx.checkpointWarned) {
+                ctx.checkpointWarned = true;
+                putLog("Group [" + name + "] checkpoint write failed, run continues: " + reason,
+                        LogLevel.WARN);
+            }
+        }
+    }
+
+    /** 正常收尾：终态快照 + run 行 status/final_output。 */
+    private void finishCheckpoint(RunContext ctx, String status, String output) {
+        if (ctx == null || !ctx.checkpoint || ctx.terminal) return;
+        if (ctx.state != null) {
+            ctx.state.status = status;
+            ctx.state.reason = "TERMINAL";
+            checkpoint(ctx, "TERMINAL");
+        }
+        try {
+            if (ctx.store != null) ctx.store.finishRun(ctx.runId, status, output);
+        } catch (Throwable t) {
+            putLog("Group [" + name + "] checkpoint finish failed: " + t, LogLevel.WARN);
+        }
+        ctx.terminal = true;
+    }
+
+    /** 中断收口：INTERRUPTED 快照（RUNNING 成员记 UNCERTAIN）+ run 行状态。 */
+    private void markInterrupted(RunContext ctx, String reason) {
+        if (ctx == null || !ctx.checkpoint || ctx.terminal) return;
+        if (ctx.state != null) {
+            ctx.state.status = "INTERRUPTED";
+            ctx.state.reason = reason == null ? "INTERRUPTED" : reason;
+            for (String m : runMembers(ctx)) {
+                if (m == null) continue;
+                TLGroupSnapshot.MemberState s = ctx.state.memberStates.get(m);
+                if (s != null && TLGroupSnapshot.RUNNING.equals(s.status)) {
+                    ctx.state.markUncertain(m);
+                }
+            }
+            checkpoint(ctx, "INTERRUPTED");
+        }
+        try {
+            if (ctx.store != null) ctx.store.finishRun(ctx.runId, "INTERRUPTED", "");
+        } catch (Throwable ignored) {
+            // checkpoint 是旁路，中断路径不能因存储异常改变返回
+        }
+        ctx.terminal = true;
+    }
+
+    private TLMsg cancelledResult(RunContext ctx) {
+        ctx.cancelled = true;
+        markInterrupted(ctx, "cancelled");
+        return createMsg().setParam(RESULT, false)
+                .setParam(AI_P_RESPONSE, "⏹ 组已被停止")
+                .setParam(AI_P_CANCELLED, true)
+                .setParam("threadId", ctx.runId == null ? "" : ctx.runId);
+    }
+
+    // ======================== Resume / outcome / findRuns ========================
+
+    /** 按 run 的终答构造 outcome（COMPLETED 崩溃窗口：不重跑）。 */
+    private TLMsg outcomeFromRun(GroupCheckpointStore.RunRecord run) {
+        return createMsg().setParam(RESULT, true)
+                .setParam(AI_P_RESPONSE, run.finalOutput == null ? "" : run.finalOutput)
+                .setParam("threadId", run.threadId)
+                .setParam("completed", true);
+    }
+
+    private TLMsg doGroupResume(TLMsg msg) {
+        String threadId = msg.getStringParam("threadId", "");
+        String owner = String.valueOf(msg.getSystemParam(AI_P_USERID, ""));
+        String sid = String.valueOf(msg.getSystemParam(AI_P_SESSIONID, ""));
+        return resumeRun(threadId, owner, sid);
+    }
+
+    private TLMsg doGroupOutcome(TLMsg msg) {
+        String threadId = msg.getStringParam("threadId", "");
+        String owner = String.valueOf(msg.getSystemParam(AI_P_USERID, ""));
+        String sid = String.valueOf(msg.getSystemParam(AI_P_SESSIONID, ""));
+        GroupCheckpointStore store = getCheckpointStore();
+        if (store == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "group_checkpoint_unavailable")
+                    .setParam(AI_P_RESPONSE, "组 checkpoint 未启用或存储不可用");
+        }
+        GroupCheckpointStore.RunRecord run = store.loadRun(threadId);
+        if (run == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "group_run_not_found")
+                    .setParam(AI_P_RESPONSE, "组运行不存在: " + threadId);
+        }
+        if (!groupMatches(run.groupName)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "group_mismatch")
+                    .setParam(AI_P_RESPONSE, "该 run 不属于本组");
+        }
+        if (!ownerMatches(run, owner, sid)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "forbidden")
+                    .setParam(AI_P_RESPONSE, "无权访问该组运行");
+        }
+        if (!"COMPLETED".equals(run.status)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "group_run_not_completed")
+                    .setParam(AI_P_RESPONSE, "该组运行尚未完成，无法取终答");
+        }
+        return outcomeFromRun(run);
+    }
+
+    private TLMsg doGroupFindRuns(TLMsg msg) {
+        String owner = String.valueOf(msg.getSystemParam(AI_P_USERID, ""));
+        String roundId = msg.getStringParam("roundId", "");
+        GroupCheckpointStore store = getCheckpointStore();
+        if (store == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "group_checkpoint_unavailable")
+                    .setParam(AI_P_RESPONSE, "组 checkpoint 未启用或存储不可用");
+        }
+        List<Map<String, Object>> rows = store.listRunsForRound(owner, roundId, 200);
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> row : rows) {
+            // 共享表：返回本 owner+round 的全部组 run，父级按 caller/toolId 自行配对
+            String gn = rowStr(row, "group_name");
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("threadId", rowStr(row, "thread_id"));
+            item.put("groupName", gn);
+            item.put("status", rowStr(row, "status"));
+            item.put("toolCallId", rowStr(row, "tool_id"));
+            item.put("toolName", rowStr(row, "tool_name"));
+            item.put("callerAgent", rowStr(row, "caller_agent"));
+            item.put("sessionId", rowStr(row, "session_id"));
+            item.put("roundId", rowStr(row, "round_id"));
+            item.put("degraded", rowNum(row, "degraded", 0));
+            item.put("createdAt", rowNum(row, "created_at", 0L));
+            item.put("toolArgs", decodeInputJson(rowStr(row, "input_json")));
+            out.add(item);
+        }
+        return createMsg().setParam(RESULT, true).setParam("runs", out);
+    }
+
+    /** stop 后「继续」：按 (owner, session, roundId, group) 找回同一 run 续跑。 */
+    private TLMsg resumeFromStoppedRound(TLMsg msg, String roundId, String toolId,
+                                         String toolName, String callerAgent) {
+        GroupCheckpointStore store = getCheckpointStore();
+        if (store == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "group_checkpoint_unavailable")
+                    .setParam(AI_P_RESPONSE, "本组未启用 checkpoint（或存储不可用），"
+                            + "无法继续上次中断的运行；如需重做，请不要带 resumeStoppedRound 重新调用。");
+        }
+        String owner = String.valueOf(msg.getSystemParam(AI_P_USERID, ""));
+        String sid = String.valueOf(msg.getSystemParam(AI_P_SESSIONID, ""));
+        List<Map<String, Object>> rows = store.listRunsForRound(owner, roundId, 200);
+        String tid = null;
+        for (Map<String, Object> row : rows) {   // created_at 升序：取最后一条匹配
+            if (!groupMatches(rowStr(row, "group_name"))) continue;
+            String runSid = rowStr(row, "session_id");
+            if (!sid.isEmpty() && runSid != null && !runSid.isEmpty() && !sid.equals(runSid)) continue;
+            String st = rowStr(row, "status");
+            if ("INTERRUPTED".equals(st) || "RUNNING".equals(st)) {
+                tid = rowStr(row, "thread_id");
+            }
+        }
+        if (tid == null || tid.isEmpty()) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "group_resume_not_found")
+                    .setParam(AI_P_RESPONSE, "该轮没有本组的可续运行（可能已完成/已过期/已放弃）。"
+                            + "如需重做，请不要带 resumeStoppedRound 重新调用本组。");
+        }
+        return resumeRun(tid, owner, sid);
+    }
+
+    /** 从最新全量快照重建并续跑同一 run。鉴权与状态校验全部 fail-closed。 */
+    private TLMsg resumeRun(String threadId, String ownerUserId, String sessionId) {
+        GroupCheckpointStore store = getCheckpointStore();
+        if (store == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "group_checkpoint_unavailable")
+                    .setParam(AI_P_RESPONSE, "组 checkpoint 未启用或存储不可用");
+        }
+        if (threadId == null || threadId.isEmpty()) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "group_run_not_found")
+                    .setParam(AI_P_RESPONSE, "threadId required");
+        }
+        GroupCheckpointStore.RunRecord run = store.loadRun(threadId);
+        if (run == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "group_run_not_found")
+                    .setParam(AI_P_RESPONSE, "组运行不存在: " + threadId);
+        }
+        if (!groupMatches(run.groupName)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "group_mismatch")
+                    .setParam(AI_P_RESPONSE, "该 run 不属于本组");
+        }
+        if (!ownerMatches(run, ownerUserId, sessionId)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "forbidden")
+                    .setParam(AI_P_RESPONSE, "无权访问该组运行");
+        }
+        String runSid = run.sessionId == null ? "" : run.sessionId;
+        String callSid = sessionId == null ? "" : sessionId;
+        if (!runSid.isEmpty() && !runSid.equals(callSid)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "session_mismatch")
+                    .setParam(AI_P_RESPONSE, "组运行与当前会话不匹配");
+        }
+        String status = run.status == null ? "" : run.status;
+        if ("COMPLETED".equals(status)) return outcomeFromRun(run);
+        if ("EXPIRED".equals(status) || "FAILED".equals(status)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "group_run_not_resumable")
+                    .setParam(AI_P_RESPONSE, "组运行状态为 " + status + "，不可续跑；如需重做请重新调用本组");
+        }
+        if ("RUNNING".equals(status)) {
+            RunContext active = activeRuns.get(runSid.isEmpty() ? callSid : runSid);
+            if (active != null && threadId.equals(active.runId)) {
+                return createMsg().setParam(RESULT, false)
+                        .setParam("errorCode", "group_run_running")
+                        .setParam(AI_P_RESPONSE, "该组运行仍在进行中，请等待其结束或稍后重试");
+            }
+        }
+        if (checkpointTtlMs > 0 && run.updatedAt > 0
+                && System.currentTimeMillis() - run.updatedAt > checkpointTtlMs) {
+            try { store.finishRun(threadId, "EXPIRED", run.finalOutput); } catch (Throwable ignored) {}
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "group_run_expired")
+                    .setParam(AI_P_RESPONSE, "组运行已过期（超过 checkpointTtlMs），无法恢复；如需重做请重新调用本组");
+        }
+        if (!resumingThreadIds.add(threadId)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "group_resuming")
+                    .setParam(AI_P_RESPONSE, "该组运行正在恢复中，请稍后重试");
+        }
+
+        String baseSession = runSid.isEmpty() ? callSid : runSid;
+        String rootSid = run.rootSessionId == null ? baseSession : run.rootSessionId;
+        String owner = run.ownerUserId == null ? "" : run.ownerUserId;
+        if (owner.isEmpty()) owner = ownerUserId == null ? "" : ownerUserId;
+        RunContext existing = activeRuns.get(baseSession);
+        if (existing != null && !existing.terminal && !threadId.equals(existing.runId)) {
+            resumingThreadIds.remove(threadId);
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "session_busy")
+                    .setParam(AI_P_RESPONSE, "该会话已有另一个组运行在进行中");
+        }
+
+        RunContext ctx = null;
+        TLAgentGroupProgressPublisher progress = null;
+        try {
+            TLGroupSnapshot state = store.loadLatestSnapshot(threadId);
+            if (state == null) {
+                return createMsg().setParam(RESULT, false)
+                        .setParam("errorCode", "group_snapshot_unavailable")
+                        .setParam(AI_P_RESPONSE, "组运行快照不可用（可能写入失败），无法恢复");
+            }
+            // 崩溃瞬间在跑的成员：记 UNCERTAIN 并重跑（at-least-once）
+            for (String m : state.memberNames) {
+                TLGroupSnapshot.MemberState s = state.memberStates.get(m);
+                if (s != null && TLGroupSnapshot.RUNNING.equals(s.status)) {
+                    state.markUncertain(m);
+                }
+            }
+            TLMsg progressInput = createMsg()
+                    .setSystemParam(AI_P_SESSIONID, baseSession)
+                    .setSystemParam("rootSessionId", rootSid)
+                    .setSystemParam(AI_P_USERID, owner);
+            progress = createProgressPublisher(progressInput);
+            if (progress != null) {
+                progress.overall("RUNNING", "resumed threadId=" + threadId, 0);
+                for (String m : state.memberNames) {
+                    TLGroupSnapshot.MemberState s = state.memberStates.get(m);
+                    if (s == null) continue;
+                    if (TLGroupSnapshot.DONE.equals(s.status)) {
+                        progress.member(m, TLAgentGroupProgressPublisher.TYPE_MEMBER,
+                                "DONE", s.attempt, s.durationMs, "");
+                    } else if (TLGroupSnapshot.FAILED.equals(s.status)) {
+                        progress.member(m, TLAgentGroupProgressPublisher.TYPE_MEMBER,
+                                "FAILED:resume", s.attempt, s.durationMs, "");
+                    } else if (TLGroupSnapshot.TIMEOUT.equals(s.status)) {
+                        progress.member(m, TLAgentGroupProgressPublisher.TYPE_MEMBER,
+                                "FAILED:timeout", s.attempt, s.durationMs, "");
+                    } else if (TLGroupSnapshot.CANCELLED.equals(s.status)) {
+                        progress.member(m, TLAgentGroupProgressPublisher.TYPE_MEMBER,
+                                "FAILED:cancelled", s.attempt, s.durationMs, "");
+                    }
+                }
+            }
+            ctx = new RunContext(baseSession, rootSid, run.roundId == null ? "" : run.roundId,
+                    owner, progress, true, threadId,
+                    run.toolId == null ? "" : run.toolId,
+                    run.toolName == null ? "" : run.toolName,
+                    run.callerAgent == null ? "" : run.callerAgent,
+                    state, store);
+            ctx.resumed = true;
+            activeRuns.put(baseSession, ctx);
+            TLMsg monitorReg = createMsg().setAction("register")
+                    .setParam(AI_P_SESSIONID, baseSession)
+                    .setParam("rootSessionId", rootSid)
+                    .setParam(AI_P_USERID, owner)
+                    .setParam("agentName", getName());
+            monitorReg.setSystemParam(IGNOREMODULEISNULL, true);
+            putMsg(M_AGENTMONITOR, monitorReg);
+            // 恢复期间 run 行置 RUNNING（本进程活跃判据仍是 activeRuns）
+            try { store.finishRun(threadId, "RUNNING", run.finalOutput); } catch (Throwable ignored) {}
+
+            TLMsg result = executeRun(ctx, state.task);
+            if (result != null) {
+                result.setParam("threadId", threadId);
+                result.setParam("resumed", true);
+                if (!state.uncertainMembers.isEmpty())
+                    result.setParam("uncertainMembers", new ArrayList<>(state.uncertainMembers));
+            }
+            return result;
+        } catch (RuntimeException e) {
+            putLog("Group resume failed: " + e, LogLevel.WARN);
+            if (ctx != null) markInterrupted(ctx, "error: " + e);
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "group_resume_failed")
+                    .setParam(AI_P_RESPONSE, "组恢复失败: " + e);
+        } finally {
+            if (ctx != null) {
+                if (ctx.checkpoint && !ctx.terminal) markInterrupted(ctx, "aborted");
+                activeRuns.remove(baseSession, ctx);
+                putMsg(M_AGENTMONITOR, createMsg().setAction("unregister")
+                        .setParam(AI_P_SESSIONID, baseSession)
+                        .setSystemParam(IGNOREMODULEISNULL, true));
+            }
+            if (progress != null)
+                progress.ensureTerminal("INTERRUPTED", "aborted", 0);
+            resumingThreadIds.remove(threadId);
+        }
+    }
+
+    private boolean groupMatches(String groupName) {
+        if (groupName == null) return false;
+        if (name.equals(groupName)) return true;
+        String family = getFamilyName();
+        return family != null && family.equals(groupName);
+    }
+
+    /** owner 校验：有 owner 必须相等；owner 空则退化为会话绑定（双方 sid 非空且一致）。 */
+    private static boolean ownerMatches(GroupCheckpointStore.RunRecord run,
+                                        String ownerUserId, String sessionId) {
+        String runOwner = run.ownerUserId == null ? "" : run.ownerUserId;
+        String callerOwner = ownerUserId == null ? "" : ownerUserId;
+        if (!runOwner.isEmpty()) return runOwner.equals(callerOwner);
+        String runSid = run.sessionId == null ? "" : run.sessionId;
+        String callSid = sessionId == null ? "" : sessionId;
+        return !runSid.isEmpty() && runSid.equals(callSid);
+    }
+
+    private static String rowStr(Map<String, Object> row, String key) {
+        Object v = row == null ? null : row.get(key);
+        return v == null ? "" : String.valueOf(v);
+    }
+
+    private static int rowNum(Map<String, Object> row, String key, int def) {
+        Object v = row == null ? null : row.get(key);
+        if (v instanceof Number) return ((Number) v).intValue();
+        try { return v == null ? def : Integer.parseInt(String.valueOf(v)); }
+        catch (NumberFormatException e) { return def; }
+    }
+
+    private static long rowNum(Map<String, Object> row, String key, long def) {
+        Object v = row == null ? null : row.get(key);
+        if (v instanceof Number) return ((Number) v).longValue();
+        try { return v == null ? def : Long.parseLong(String.valueOf(v)); }
+        catch (NumberFormatException e) { return def; }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> decodeInputJson(String json) {
+        if (json == null || json.isEmpty()) return new LinkedHashMap<>();
+        try {
+            Map<String, Object> m = gson.fromJson(json, Map.class);
+            return m == null ? new LinkedHashMap<>() : m;
+        } catch (RuntimeException e) {
+            return new LinkedHashMap<>();
+        }
+    }
+
+    /** 彻底删除用户数据（编排器经控制中心注册表发现本模块后按 phase 调用）。 */
+    @Override
+    public TLMsg purgeUserData(TLMsg request) {
+        if (!"runtime".equals(request.getStringParam("phase", ""))) {
+            return createMsg().setParam(RESULT, true).setParam("skipped", true);
+        }
+        String userId = request.getStringParam("userId", "");
+        // 启用 checkpoint 时必须初始化 store：本进程没用过组也可能有上个进程遗留的 run 行
+        GroupCheckpointStore store = checkpointEnabled ? getCheckpointStore() : checkpointStore;
+        if (store != null && !userId.isEmpty()) store.purgeUser(userId);
+        return createMsg().setParam(RESULT, true).setParam("purged", true);
+    }
+
+    /**
      * 串行执行全部成员：前一步输出 → 下一步输入，各步结果按序存入 results。
      * @return 成员失败时返回错误 TLMsg，全部成功返回 null
      */
     protected TLMsg runSequential(String task, LinkedHashMap<String, String> results,
                                   RunContext ctx, int attempt) {
         String currentInput = task;
-        for (int i = 0; i < memberNames.length; i++) {
-            String mName = memberNames[i] != null ? memberNames[i].trim() : "";
+        String[] members = runMembers(ctx);
+        for (int i = 0; i < members.length; i++) {
+            String mName = members[i] != null ? members[i].trim() : "";
             if (mName.isEmpty()) continue;
+            if (ctx.stopRequested()) {
+                ctx.cancelled = true;
+                checkpoint(ctx, "CANCELLED");
+                return createMsg().setParam(RESULT, false)
+                        .setParam(AI_P_RESPONSE, "⏹ 组已被停止")
+                        .setParam(AI_P_CANCELLED, true);
+            }
+            // 恢复：已完成的成员直接复用输出，不重跑；已失败保持失败语义
+            if (ctx.resumed && ctx.state != null) {
+                TLGroupSnapshot.MemberState st = ctx.state.memberStates.get(mName);
+                // attempt 区分"首轮完成"与"本轮 retry 完成"：retry 时首轮 DONE 必须重跑
+                if (st != null && TLGroupSnapshot.DONE.equals(st.status)
+                        && st.attempt >= attempt) {
+                    String prev = st.output;
+                    results.put(mName, prev);
+                    if (!prev.isEmpty()) currentInput = prev;
+                    putLog("  ⏭ [Group-seq] " + mName + " already done (resume)", LogLevel.DEBUG);
+                    continue;
+                }
+                if (st != null && (TLGroupSnapshot.FAILED.equals(st.status)
+                        || TLGroupSnapshot.TIMEOUT.equals(st.status))
+                        && st.attempt >= attempt) {
+                    String err = st.output == null || st.output.isEmpty() ? st.error : st.output;
+                    skipRemainingMembers(ctx, i + 1, attempt);
+                    return createMsg().setParam(RESULT, false)
+                            .setParam(AI_P_RESPONSE, "Group step [" + mName + "] failed: " + err);
+                }
+            }
             if (ctx.progress != null)
                 ctx.progress.member(mName, TLAgentGroupProgressPublisher.TYPE_MEMBER,
                         "RUNNING", attempt, 0, "");
+            if (ctx.state != null) {
+                ctx.state.setMember(mName, TLGroupSnapshot.RUNNING, "", 0, attempt, "");
+                ctx.state.sequentialIndex = i;
+                checkpoint(ctx, "MEMBER_RUNNING");
+            }
             long t0 = System.currentTimeMillis();
             TLBaseModule member;
             try {
@@ -667,12 +1366,21 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
                 // 已发过 RUNNING，必须补终态，否则面板成员行永久停在运行中
                 putLog("Group member [" + mName + "] getModule exception: " + t, LogLevel.WARN);
                 markMemberFailed(ctx, mName, attempt, System.currentTimeMillis() - t0, "exception");
+                if (ctx.state != null) {
+                    ctx.state.setMember(mName, TLGroupSnapshot.FAILED, "",
+                            System.currentTimeMillis() - t0, attempt, "exception");
+                    checkpoint(ctx, "MEMBER_FAILED");
+                }
                 skipRemainingMembers(ctx, i + 1, attempt);
                 return createMsg().setParam(RESULT, false)
                         .setParam(AI_P_RESPONSE, "Group step [" + mName + "] failed: exception");
             }
             if (member == null) {
                 markMemberFailed(ctx, mName, attempt, 0, "not found");
+                if (ctx.state != null) {
+                    ctx.state.setMember(mName, TLGroupSnapshot.FAILED, "", 0, attempt, "not found");
+                    checkpoint(ctx, "MEMBER_FAILED");
+                }
                 skipRemainingMembers(ctx, i + 1, attempt);
                 return createMsg().setParam(RESULT, false)
                         .setParam(AI_P_RESPONSE, "Group member not found: " + mName);
@@ -694,10 +1402,24 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
                 putLog("Group member [" + mName + "] exception: " + t, LogLevel.WARN);
             }
             long duration = System.currentTimeMillis() - t0;
+            // 用户停止：成员的 Aborted 结果是 RESULT=true + cancelled=true，不能当成功继续
+            if (result != null && result.parseBoolean(AI_P_CANCELLED, false)) {
+                markCancelledMember(ctx, mName, attempt, duration);
+                ctx.cancelled = true;
+                checkpoint(ctx, "MEMBER_CANCELLED");
+                return createMsg().setParam(RESULT, false)
+                        .setParam(AI_P_RESPONSE, "⏹ 组已被停止")
+                        .setParam(AI_P_CANCELLED, true);
+            }
             if (result == null || !result.parseBoolean(RESULT, false)) {
                 String err = result != null
                         ? result.getStringParam(AI_P_RESPONSE, "unknown") : "no response";
                 markMemberFailed(ctx, mName, attempt, duration, threw ? "exception" : "failed");
+                if (ctx.state != null) {
+                    ctx.state.setMember(mName, TLGroupSnapshot.FAILED, err, duration, attempt,
+                            threw ? "exception" : "failed");
+                    checkpoint(ctx, "MEMBER_FAILED");
+                }
                 skipRemainingMembers(ctx, i + 1, attempt);
                 return createMsg().setParam(RESULT, false)
                         .setParam(AI_P_RESPONSE, "Group step [" + mName + "] failed: " + err);
@@ -705,11 +1427,25 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
             String resp = result.getStringParam(AI_P_RESPONSE, "");
             results.put(mName, resp);
             markMemberDone(ctx, mName, attempt, duration);
+            if (ctx.state != null) {
+                ctx.state.setMember(mName, TLGroupSnapshot.DONE, resp, duration, attempt, "");
+                ctx.state.sequentialIndex = i + 1;
+                checkpoint(ctx, "MEMBER_DONE");
+            }
             if (!resp.isEmpty())
                 currentInput = resp;
             putLog("  ✓ [Group-seq] " + mName + " done", LogLevel.DEBUG);
         }
         return null;
+    }
+
+    /** 取消成员：进度终态 + 快照 CANCELLED（恢复时重跑）。 */
+    private void markCancelledMember(RunContext ctx, String mName, int attempt, long durationMs) {
+        if (ctx.progress != null)
+            ctx.progress.member(mName, TLAgentGroupProgressPublisher.TYPE_MEMBER,
+                    "FAILED:cancelled", attempt, durationMs, "");
+        if (ctx.state != null)
+            ctx.state.setMember(mName, TLGroupSnapshot.CANCELLED, "", durationMs, attempt, "cancelled");
     }
 
     /**
@@ -729,14 +1465,62 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
         return groupName + sep + memberName + ":" + baseSession;
     }
 
+    /** 并行成员句柄：逐成员异步派发 + 轮询完成（checkpoint 要按成员边界落盘）。 */
+    private final class MemberHandle {
+        final String name;
+        final String input;
+        final int attempt;
+        ThreadTask task;
+        TLMsg syncResult;
+        long startTs;
+        boolean terminal;
+        String dispatchError;
+
+        MemberHandle(String name, String input, int attempt) {
+            this.name = name;
+            this.input = input;
+            this.attempt = attempt;
+        }
+
+        long duration() {
+            return startTs > 0 ? System.currentTimeMillis() - startTs : 0L;
+        }
+    }
+
     @SuppressWarnings("unchecked")
     protected LinkedHashMap<String, String> runParallel(LinkedHashMap<String, String> memberTasks,
                                                         RunContext ctx, int attempt) {
         List<String> order = new ArrayList<>(memberTasks.keySet());
-        List<TLMsg> msgList = new ArrayList<>();
+        LinkedHashMap<String, String> results = new LinkedHashMap<>();
+        List<MemberHandle> handles = new ArrayList<>();
+
         for (String mName : order) {
+            // 恢复：已完成复用；已失败/超时保留错误文本，不自动重试
+            if (ctx.resumed && ctx.state != null) {
+                TLGroupSnapshot.MemberState st = ctx.state.memberStates.get(mName);
+                // attempt 区分"首轮完成"与"本轮 retry 完成"：retry 时首轮 DONE 必须重跑
+                if (st != null && TLGroupSnapshot.DONE.equals(st.status)
+                        && st.attempt >= attempt) {
+                    String out = st.output;
+                    results.put(mName, out);
+                    putLog("  ⏭ [Group-par] " + mName + " already done (resume)", LogLevel.DEBUG);
+                    continue;
+                }
+                if (st != null && (TLGroupSnapshot.FAILED.equals(st.status)
+                        || TLGroupSnapshot.TIMEOUT.equals(st.status))
+                        && st.attempt >= attempt) {
+                    String err = TLGroupSnapshot.TIMEOUT.equals(st.status) ? "timeout"
+                            : (st.output == null || st.output.isEmpty() ? st.error : st.output);
+                    results.put(mName, "[错误] " + err);
+                    ctx.failedMembers.add(mName);
+                    continue;
+                }
+            }
+
+            MemberHandle h = new MemberHandle(mName, memberTasks.get(mName), attempt);
+            handles.add(h);
             String sid = memberSessionId(name, mName, ctx.baseSession);
-            msgList.add(createMsg().setAction(AGENT_CHAT)
+            TLMsg msg = createMsg().setAction(AGENT_CHAT)
                     .setParam(AI_P_USERMESSAGE, memberTasks.get(mName))
                     .setSystemParam(AI_P_SESSIONID, sid)
                     .setSystemParam("rootSessionId", ctx.rootSessionId)
@@ -744,44 +1528,150 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
                     .setSystemParam(AI_P_USERID, ctx.userId)
                     // 成员表与实例表脱节时不关停应用
                     .setSystemParam(IGNOREMODULEISNULL, true)
-                    .setDestination(mName));
+                    .setDestination(mName);
             if (ctx.progress != null)
                 ctx.progress.member(mName, TLAgentGroupProgressPublisher.TYPE_MEMBER,
                         "RUNNING", attempt, 0, "");
-        }
-
-        TLMsg groupResult;
-        try {
-            groupResult = putMsgGroupByThread(msgList, waitTime);
-        } catch (Throwable t) {
-            // 派发异常时成员行已全部 RUNNING，必须逐个补终态
-            putLog("Group parallel dispatch exception: " + t, LogLevel.WARN);
-            LinkedHashMap<String, String> failed = new LinkedHashMap<>();
-            for (String mn : order) {
-                markMemberFailed(ctx, mn, attempt, 0, "exception");
-                failed.put(mn, "[错误] exception");
+            if (ctx.state != null) {
+                ctx.state.setMember(mName, TLGroupSnapshot.RUNNING, "", 0, attempt, "");
+                checkpoint(ctx, "MEMBER_RUNNING");
             }
-            return failed;
-        }
-        List<TLMsg> resultList = (List<TLMsg>) groupResult.getParam(RESULT, List.class);
-
-        LinkedHashMap<String, String> results = new LinkedHashMap<>();
-        for (int i = 0; i < order.size(); i++) {
-            String mn = order.get(i);
-            TLMsg r = (resultList != null && i < resultList.size()) ? resultList.get(i) : null;
-            if (r != null && Boolean.FALSE.equals(r.getParam(IGNOREMODULEISNULL))) {
-                results.put(mn, "[错误] group member not found: " + mn);
-                markMemberFailed(ctx, mn, attempt, 0, "not found");
-            } else if (r != null && r.parseBoolean(RESULT, false)) {
-                results.put(mn, r.getStringParam(AI_P_RESPONSE, ""));
-                markMemberDone(ctx, mn, attempt, 0);
-            } else {
-                String err = r != null ? r.getStringParam(AI_P_RESPONSE, "failed") : "timeout";
-                results.put(mn, "[错误] " + err);
-                markMemberFailed(ctx, mn, attempt, 0, r != null ? "failed" : "timeout");
+            h.startTs = System.currentTimeMillis();
+            try {
+                msg.setWaitFlag(false);
+                TLMsg r = putMsg(msg);
+                Object taskObj = r == null ? null : r.getParam(THREADPOOL_TASK);
+                if (taskObj instanceof ThreadTask) {
+                    h.task = (ThreadTask) taskObj;
+                } else {
+                    h.syncResult = r;   // IFTASKJOIN 等同步路径：结果已就绪
+                }
+            } catch (Throwable t) {
+                h.dispatchError = String.valueOf(t);
+                putLog("Group parallel dispatch exception [" + mName + "]: " + t, LogLevel.WARN);
             }
         }
-        return results;
+
+        if (!handles.isEmpty()) {
+            long deadline = System.currentTimeMillis() + Math.max(0, waitTime);
+            while (true) {
+                boolean allTerminal = true;
+                for (MemberHandle h : handles) {
+                    if (h.terminal) continue;
+                    allTerminal = false;
+                    TLMsg r = null;
+                    if (h.task == null) {
+                        r = h.syncResult;
+                    } else if (h.task.isThreadOver()) {
+                        r = h.task.getResult();
+                    }
+                    if (r != null || h.task == null || h.dispatchError != null) {
+                        processParallelResult(h, r, ctx, results);
+                        h.terminal = true;
+                    }
+                }
+                if (allTerminal) break;
+
+                if (ctx.cancelled || ctx.stopRequested()) {
+                    ctx.cancelled = true;
+                    for (MemberHandle h : handles) {
+                        if (h.terminal) continue;
+                        h.terminal = true;
+                        if (h.task != null) {
+                            try {
+                                h.task.cancelTask();
+                                h.task.interrupt();
+                            } catch (Throwable ignored) {
+                                // 取消是尽力而为
+                            }
+                        }
+                        markCancelledMember(ctx, h.name, attempt, h.duration());
+                    }
+                    checkpoint(ctx, "CANCELLED");
+                    break;
+                }
+
+                if (System.currentTimeMillis() >= deadline) {
+                    for (MemberHandle h : handles) {
+                        if (h.terminal) continue;
+                        h.terminal = true;
+                        long dur = h.duration();
+                        results.put(h.name, "[错误] timeout");
+                        markMemberFailed(ctx, h.name, attempt, dur, "timeout");
+                        if (ctx.state != null) {
+                            ctx.state.setMember(h.name, TLGroupSnapshot.TIMEOUT,
+                                    "timeout", dur, attempt, "timeout");
+                            checkpoint(ctx, "MEMBER_TIMEOUT");
+                        }
+                        // 不 cancel：waitTime 是等待上限，成员可能仍在跑（保持原语义）
+                    }
+                    break;
+                }
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+
+        // 结果按成员名单顺序返回（恢复复用的 DONE/FAILED 与本次完成的混合）
+        LinkedHashMap<String, String> ordered = new LinkedHashMap<>();
+        for (String mn : order) {
+            if (results.containsKey(mn)) ordered.put(mn, results.get(mn));
+        }
+        return ordered;
+    }
+
+    /** 单个并行成员完成后的分类：not found / cancelled / 成功 / 失败。 */
+    private void processParallelResult(MemberHandle h, TLMsg r, RunContext ctx,
+                                       LinkedHashMap<String, String> results) {
+        String mn = h.name;
+        long dur = h.duration();
+        if (h.dispatchError != null) {
+            results.put(mn, "[错误] exception");
+            markMemberFailed(ctx, mn, h.attempt, dur, "exception");
+            if (ctx.state != null) {
+                ctx.state.setMember(mn, TLGroupSnapshot.FAILED, "exception", dur,
+                        h.attempt, h.dispatchError);
+                checkpoint(ctx, "MEMBER_FAILED");
+            }
+            return;
+        }
+        if (r != null && Boolean.FALSE.equals(r.getParam(IGNOREMODULEISNULL))) {
+            results.put(mn, "[错误] group member not found: " + mn);
+            markMemberFailed(ctx, mn, h.attempt, 0, "not found");
+            if (ctx.state != null) {
+                ctx.state.setMember(mn, TLGroupSnapshot.FAILED, "not found", 0,
+                        h.attempt, "not found");
+                checkpoint(ctx, "MEMBER_FAILED");
+            }
+            return;
+        }
+        if (r != null && r.parseBoolean(AI_P_CANCELLED, false)) {
+            markCancelledMember(ctx, mn, h.attempt, dur);
+            ctx.cancelled = true;
+            checkpoint(ctx, "MEMBER_CANCELLED");
+            return;
+        }
+        if (r != null && r.parseBoolean(RESULT, false)) {
+            String resp = r.getStringParam(AI_P_RESPONSE, "");
+            results.put(mn, resp);
+            markMemberDone(ctx, mn, h.attempt, dur);
+            if (ctx.state != null) {
+                ctx.state.setMember(mn, TLGroupSnapshot.DONE, resp, dur, h.attempt, "");
+                checkpoint(ctx, "MEMBER_DONE");
+            }
+        } else {
+            String err = r != null ? r.getStringParam(AI_P_RESPONSE, "failed") : "timeout";
+            results.put(mn, "[错误] " + err);
+            markMemberFailed(ctx, mn, h.attempt, dur, r != null ? "failed" : "timeout");
+            if (ctx.state != null) {
+                ctx.state.setMember(mn, TLGroupSnapshot.FAILED, err, dur, h.attempt,
+                        r != null ? "failed" : "timeout");
+                checkpoint(ctx, "MEMBER_FAILED");
+            }
+        }
     }
 
     /** 拼接各成员结果为 【成员】内容 格式文本（无监理时的返回格式 / 监理审核的输入） */
@@ -801,6 +1691,20 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
      * - 轮次用尽仍不达标 / 监理不可用 → 返回当前拼接结果（不把 JSON 指令返给 master），WARN
      */
     protected TLMsg supervise(String task, LinkedHashMap<String, String> results, RunContext ctx) {
+        // 恢复：终审输出已落盘 → 不重调 LLM，直接收尾（崩溃窗口）
+        if (ctx.checkpoint && ctx.state != null
+                && !ctx.state.supervisorTerminalOutput.isEmpty()) {
+            String out = ctx.state.supervisorTerminalOutput;
+            if (ctx.progress != null) {
+                ctx.supervisorTerminal = true;
+                ctx.progress.member(supervisorName, TLAgentGroupProgressPublisher.TYPE_SUPERVISOR,
+                        "DONE", ctx.state.supervisorRound + 1, 0, "resumed");
+                boolean partial = !ctx.failedMembers.isEmpty();
+                ctx.progress.overall(partial ? "PARTIAL" : "DONE", "resumed", ctx.elapsed());
+            }
+            return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, out);
+        }
+
         TLBaseModule supervisor = (TLBaseModule) getModule(supervisorName);
         if (supervisor == null) {
             putLog("Group supervisor not found: " + supervisorName
@@ -811,12 +1715,61 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
                         "FAILED:missing", 1, 0, "supervisor not found");
                 ctx.progress.overall("PARTIAL", "supervisor missing", ctx.elapsed());
             }
-            return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, mergeResults(results));
+            String out = mergeResults(results);
+            if (ctx.state != null) {
+                ctx.state.supervisorTerminalOutput = out;
+                checkpoint(ctx, "SUPERVISOR_MISSING");
+            }
+            return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, out);
         }
         String sid = memberSessionId(name, supervisorName, ctx.baseSession);
 
-        for (int round = 0; round <= maxReviewRounds; round++) {
+        int startRound = 0;
+        // 恢复：上次审核已给出 retry 指令但还没执行完 → 先补跑 retry，再进审核循环
+        if (ctx.checkpoint && ctx.state != null) {
+            startRound = Math.max(0, ctx.state.supervisorRound);
+            if (!ctx.state.pendingRetry.isEmpty()) {
+                Map<String, String> retry = new LinkedHashMap<>(ctx.state.pendingRetry);
+                int retryAttempt = startRound + 2;
+                if (ctx.progress != null) {
+                    ctx.supervisorTerminal = true;
+                    ctx.progress.member(supervisorName,
+                            TLAgentGroupProgressPublisher.TYPE_SUPERVISOR,
+                            "RUNNING", retryAttempt, 0, "resume retry");
+                }
+                boolean ok = executeSupervisorRetry(task, results, ctx, retry, retryAttempt);
+                if (ctx.progress != null) {
+                    ctx.progress.member(supervisorName,
+                            TLAgentGroupProgressPublisher.TYPE_SUPERVISOR,
+                            ok ? "DONE" : "FAILED:retry", retryAttempt, 0,
+                            ok ? "resume retry" : "resume retry failed");
+                }
+                ctx.state.pendingRetry.clear();
+                ctx.state.supervisorRound = startRound + 1;
+                checkpoint(ctx, "RETRY_DONE");
+                if (!ok) {
+                    String out = mergeResults(results);
+                    ctx.state.supervisorTerminalOutput = out;
+                    checkpoint(ctx, "SUPERVISOR_RETRY_FAILED");
+                    if (ctx.progress != null)
+                        ctx.progress.overall("PARTIAL", "rerun failed", ctx.elapsed());
+                    return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, out);
+                }
+                startRound++;
+                if (ctx.cancelled) {
+                    String out = mergeResults(results);
+                    return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, out);
+                }
+            }
+        }
+
+        for (int round = startRound; round <= maxReviewRounds; round++) {
             int attempt = round + 1;
+            if (ctx.state != null) {
+                ctx.state.supervisorRound = round;
+                ctx.state.phase = "SUPERVISING";
+                checkpoint(ctx, "SUPERVISOR_REVIEW");
+            }
             if (ctx.progress != null)
                 ctx.progress.member(supervisorName, TLAgentGroupProgressPublisher.TYPE_SUPERVISOR,
                         "RUNNING", attempt, 0, "round=" + attempt);
@@ -851,8 +1804,12 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
                             "FAILED:fallback", attempt, duration, "");
                     ctx.progress.overall("PARTIAL", "supervisor fallback", ctx.elapsed());
                 }
-                return createMsg().setParam(RESULT, true)
-                        .setParam(AI_P_RESPONSE, mergeResults(results));
+                String out = mergeResults(results);
+                if (ctx.state != null) {
+                    ctx.state.supervisorTerminalOutput = out;
+                    checkpoint(ctx, "SUPERVISOR_FALLBACK");
+                }
+                return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, out);
             }
             String resp = r.getStringParam(AI_P_RESPONSE, "");
             Map<String, String> retry = parseRetryDirective(resp);
@@ -867,6 +1824,11 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
                     ctx.progress.overall(partial ? "PARTIAL" : "DONE",
                             partial ? "review approved" : "", ctx.elapsed());
                 }
+                if (ctx.state != null) {
+                    ctx.state.supervisorTerminalOutput = resp;
+                    ctx.state.phase = "FINALIZING";
+                    checkpoint(ctx, "SUPERVISOR_OUTPUT");
+                }
                 return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, resp);
             }
             if (round == maxReviewRounds) {
@@ -879,58 +1841,85 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
                             "DONE", attempt, duration, "exhausted");
                     ctx.progress.overall("PARTIAL", "review exhausted", ctx.elapsed());
                 }
-                break;
+                String out = mergeResults(results);
+                if (ctx.state != null) {
+                    ctx.state.supervisorTerminalOutput = out;
+                    checkpoint(ctx, "SUPERVISOR_EXHAUSTED");
+                }
+                return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, out);
             }
 
+            // 先落盘 retry 指令再执行：崩溃在 retry 中时恢复可从这里接着跑
+            if (ctx.state != null) {
+                ctx.state.pendingRetry.clear();
+                ctx.state.pendingRetry.putAll(retry);
+                checkpoint(ctx, "SUPERVISOR_DECISION");
+            }
             putLog("  ↻ [Group-supervisor] 要求重跑: " + retry.keySet()
                     + " 反馈: " + retry.values(), LogLevel.DEBUG);
             int retryAttempt = round + 2;
-            if ("parallel".equals(mode)) {
-                LinkedHashMap<String, String> retryTasks = new LinkedHashMap<>();
-                for (Map.Entry<String, String> e : retry.entrySet()) {
-                    if (results.containsKey(e.getKey()))
-                        retryTasks.put(e.getKey(), task + "\n\n[监理反馈] " + e.getValue());
-                }
-                if (retryTasks.isEmpty()) {
-                    putLog("Group supervisor named unknown members: "
-                            + retry.keySet(), LogLevel.WARN);
-                    if (ctx.progress != null) {
-                        ctx.supervisorTerminal = true;
-                        ctx.progress.member(supervisorName,
-                                TLAgentGroupProgressPublisher.TYPE_SUPERVISOR,
-                                "DONE", attempt, duration, "unknown members");
-                        ctx.progress.overall("PARTIAL", "unknown members", ctx.elapsed());
-                    }
-                    break;
-                }
-                if (ctx.progress != null) {
-                    ctx.supervisorTerminal = true;
-                    ctx.progress.member(supervisorName,
-                            TLAgentGroupProgressPublisher.TYPE_SUPERVISOR,
-                            "DONE", attempt, duration, "retry");
-                }
-                results.putAll(runParallel(retryTasks, ctx, retryAttempt));
-            } else {
-                String fbTask = task + "\n\n[监理反馈] " + String.join("；", retry.values());
-                LinkedHashMap<String, String> rerun = new LinkedHashMap<>();
-                if (ctx.progress != null) {
-                    ctx.supervisorTerminal = true;
-                    ctx.progress.member(supervisorName,
-                            TLAgentGroupProgressPublisher.TYPE_SUPERVISOR,
-                            "DONE", attempt, duration, "retry");
-                }
-                TLMsg err = runSequential(fbTask, rerun, ctx, retryAttempt);
-                if (err != null) {
-                    putLog("Group sequential rerun failed, keep previous results", LogLevel.WARN);
-                    if (ctx.progress != null)
-                        ctx.progress.overall("PARTIAL", "rerun failed", ctx.elapsed());
-                    break;
-                }
-                results.clear();
-                results.putAll(rerun);
+            if (ctx.progress != null) {
+                ctx.supervisorTerminal = true;
+                ctx.progress.member(supervisorName,
+                        TLAgentGroupProgressPublisher.TYPE_SUPERVISOR,
+                        "DONE", attempt, duration, "retry");
             }
+            boolean ok = executeSupervisorRetry(task, results, ctx, retry, retryAttempt);
+            if (ctx.state != null) {
+                ctx.state.pendingRetry.clear();
+                ctx.state.supervisorRound = round + 1;
+                checkpoint(ctx, "RETRY_DONE");
+            }
+            if (!ok) {
+                String out = mergeResults(results);
+                if (ctx.state != null) {
+                    ctx.state.supervisorTerminalOutput = out;
+                    checkpoint(ctx, "SUPERVISOR_RETRY_FAILED");
+                }
+                if (ctx.progress != null)
+                    ctx.progress.overall("PARTIAL", "rerun failed", ctx.elapsed());
+                return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, out);
+            }
+            if (ctx.cancelled) break;   // 用户停止：交给 executeRun 收 cancelled
         }
-        return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, mergeResults(results));
+        String out = mergeResults(results);
+        if (ctx.state != null) {
+            ctx.state.supervisorTerminalOutput = out;
+            checkpoint(ctx, "SUPERVISOR_END");
+        }
+        return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, out);
+    }
+
+    /**
+     * 执行一次监理 retry（parallel 只重发点名成员；sequential 整链重跑）。
+     * @return false = 无法执行/整链失败，调用方应返回当前拼接结果
+     */
+    private boolean executeSupervisorRetry(String task, LinkedHashMap<String, String> results,
+                                           RunContext ctx, Map<String, String> retry, int retryAttempt) {
+        if ("parallel".equals(mode)) {
+            LinkedHashMap<String, String> retryTasks = new LinkedHashMap<>();
+            for (Map.Entry<String, String> e : retry.entrySet()) {
+                if (results.containsKey(e.getKey()))
+                    retryTasks.put(e.getKey(), task + "\n\n[监理反馈] " + e.getValue());
+            }
+            if (retryTasks.isEmpty()) {
+                putLog("Group supervisor named unknown members: "
+                        + retry.keySet(), LogLevel.WARN);
+                return false;
+            }
+            results.putAll(runParallel(retryTasks, ctx, retryAttempt));
+            return true;
+        }
+        String fbTask = task + "\n\n[监理反馈] " + String.join("；", retry.values());
+        LinkedHashMap<String, String> rerun = new LinkedHashMap<>();
+        TLMsg err = runSequential(fbTask, rerun, ctx, retryAttempt);
+        if (err != null) {
+            putLog("Group sequential rerun failed, keep previous results", LogLevel.WARN);
+            return false;
+        }
+        results.clear();
+        results.putAll(rerun);
+        return true;
     }
 
     /**
@@ -966,11 +1955,13 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
      */
     protected TLMsg vote(String task, RunContext ctx) {
         LinkedHashMap<String, String> tasks = new LinkedHashMap<>();
-        for (String mName : memberNames) {
+        for (String mName : runMembers(ctx)) {
             if (mName == null || mName.trim().isEmpty()) continue;
             tasks.put(mName.trim(), task);
         }
         LinkedHashMap<String, String> results = runParallel(tasks, ctx, 1);
+        if (ctx.cancelled || ctx.stopRequested())
+            return createMsg().setParam(RESULT, false).setParam(AI_P_CANCELLED, true);
 
         LinkedHashMap<String, String> candidates = new LinkedHashMap<>();
         for (Map.Entry<String, String> e : results.entrySet()) {
@@ -987,8 +1978,16 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
                     .setParam(AI_P_RESPONSE, "组 " + name + " 的所有成员均未返回有效结果");
         }
 
-        String winner = supervisorName != null ? judgeBest(task, candidates, ctx) : null;
-        if (winner == null) winner = pickMajority(candidates);
+        // 恢复：评审已选出胜出者 → 直接复用（不重调 LLM）
+        String winner = null;
+        if (ctx.checkpoint && ctx.state != null && !ctx.state.voteWinner.isEmpty()
+                && candidates.containsKey(ctx.state.voteWinner)) {
+            winner = ctx.state.voteWinner;
+        }
+        if (winner == null) {
+            winner = supervisorName != null ? judgeBest(task, candidates, ctx) : null;
+            if (winner == null) winner = pickMajority(candidates);
+        }
         if (winner == null || !candidates.containsKey(winner)) {
             // 理论上 candidates 非空时 pickMajority 必返回成员名；防御异常数据
             if (ctx.progress != null)
@@ -997,6 +1996,10 @@ public class TLAgentGroup extends TLBaseModule implements TLAiAgentParamString, 
                     .setParam(AI_P_RESPONSE, "组 " + name + " 无法从候选结果中选出答案");
         }
 
+        if (ctx.state != null) {
+            ctx.state.voteWinner = winner;
+            checkpoint(ctx, "VOTE_WINNER");
+        }
         putLog("Group " + name + " vote winner: " + winner
                 + " (candidates=" + candidates.keySet() + ")", LogLevel.INFO);
         if (ctx.progress != null) {

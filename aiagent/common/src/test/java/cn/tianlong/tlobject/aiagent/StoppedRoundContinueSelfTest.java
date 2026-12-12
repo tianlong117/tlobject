@@ -77,6 +77,8 @@ public class StoppedRoundContinueSelfTest implements TLAiAgentParamString {
                 block.contains("resumeStoppedRound=\"r9\""));
         check("断点状态含清单未完成项", block.contains("写 Word 文档"));
         check("断点状态要求不重做已完成部分", block.contains("不要重做已完成的部分"));
+        check("断点状态含 Agent 组继续提示", block.contains("Agent 组")
+                && block.contains("已完成成员不重跑"));
         check("断点状态允许新任务忽略提示", block.contains("若用户开始的是新任务"));
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");

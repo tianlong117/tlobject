@@ -1151,15 +1151,19 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
     }
 
     /**
-     * agent 委托 schema：工作流 Agent 额外暴露 resumeStoppedRound（"继续"被用户停止的同一工作流）。
-     * 其他 agent 不加——该参数只有工作流宿主认识，暴露给普通 agent 会让模型误用。
+     * agent 委托 schema：工作流 Agent、启用 checkpoint 的 Agent 组额外暴露
+     * resumeStoppedRound（"继续"被用户停止的同一工作流/组）。
+     * 其他 agent 不加——该参数只有工作流/组宿主认识，暴露给普通 agent 会让模型误用。
      */
     private Map<String, Object> buildAgentParamSchema(TLBaseModule module) {
         Map<String, Object> schema = buildDelegateParamSchema();
-        if (module instanceof TLAgentWorkflow) {
+        boolean resumable = module instanceof TLAgentWorkflow
+                || (module instanceof TLAgentGroup
+                    && ((TLAgentGroup) module).isCheckpointEnabled());
+        if (resumable) {
             schema.put("resumeStoppedRound", Map.of("type", "string", "description",
-                    "仅用于继续上一轮被用户停止的同一工作流：传系统提示「【上一轮被用户停止（可继续）】」"
-                            + "里给出的 roundId。宿主会用同一 run 从快照续跑（已完成节点不重跑），"
+                    "仅用于继续上一轮被用户停止的同一工作流/Agent 组：传系统提示「【上一轮被用户停止（可继续）】」"
+                            + "里给出的 roundId。宿主会用同一 run / 快照续跑（已完成节点/成员不重跑），"
                             + "不会新建 run；不需要继续时不要传。"));
         }
         return schema;

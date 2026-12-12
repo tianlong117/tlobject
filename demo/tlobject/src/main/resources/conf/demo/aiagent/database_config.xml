@@ -406,6 +406,82 @@
   PRIMARY KEY (`thread_id`, `seq`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"/>
 
+        <!-- ===== Agent 组级 checkpoint（TLAgentGroup checkpointEnabled=true 时使用） =====
+             runs=运行主表（toolId 配对/状态/终答），checkpoints=全量状态快照序列（恢复只读最新一份） -->
+        <table name="aiGroupRuns" dbtable="ai_group_runs" dbserver="sqliteServer" statup="true"
+               ifCreate="create"
+               createSql="CREATE TABLE IF NOT EXISTS ai_group_runs (
+  thread_id TEXT PRIMARY KEY,
+  group_name TEXT NOT NULL,
+  owner_user_id TEXT DEFAULT '',
+  session_id TEXT DEFAULT '',
+  root_session_id TEXT DEFAULT '',
+  round_id TEXT DEFAULT '',
+  tool_id TEXT DEFAULT '',
+  tool_name TEXT DEFAULT '',
+  caller_agent TEXT DEFAULT '',
+  mode TEXT DEFAULT '',
+  member_names TEXT DEFAULT '',
+  input_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  last_seq INTEGER NOT NULL DEFAULT 0,
+  degraded INTEGER NOT NULL DEFAULT 0,
+  final_output TEXT DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);"/>
+
+        <table name="aiGroupCheckpoints" dbtable="ai_group_checkpoints" dbserver="sqliteServer" statup="true"
+               ifCreate="create"
+               createSql="CREATE TABLE IF NOT EXISTS ai_group_checkpoints (
+  thread_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  reason TEXT DEFAULT '',
+  member_id TEXT DEFAULT '',
+  payload TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (thread_id, seq)
+);"/>
+
+        <table name="aiGroupRuns_mysql" dbtable="ai_group_runs" dbserver="dbserver1" statup="false"
+               ifCreate="create"
+               createSql="CREATE TABLE `ai_group_runs` (
+  `thread_id` varchar(128) NOT NULL,
+  `group_name` varchar(128) NOT NULL,
+  `owner_user_id` varchar(64) DEFAULT '',
+  `session_id` varchar(128) DEFAULT '',
+  `root_session_id` varchar(128) DEFAULT '',
+  `round_id` varchar(64) DEFAULT '',
+  `tool_id` varchar(128) DEFAULT '',
+  `tool_name` varchar(128) DEFAULT '',
+  `caller_agent` varchar(128) DEFAULT '',
+  `mode` varchar(32) DEFAULT '',
+  `member_names` text,
+  `input_json` mediumtext NOT NULL,
+  `status` varchar(24) NOT NULL,
+  `last_seq` int NOT NULL DEFAULT 0,
+  `degraded` int NOT NULL DEFAULT 0,
+  `final_output` mediumtext,
+  `created_at` bigint NOT NULL,
+  `updated_at` bigint NOT NULL,
+  PRIMARY KEY (`thread_id`),
+  KEY `idx_group_runs_user` (`owner_user_id`, `updated_at`),
+  KEY `idx_group_runs_round` (`owner_user_id`, `round_id`),
+  KEY `idx_group_runs_status` (`status`, `updated_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"/>
+
+        <table name="aiGroupCheckpoints_mysql" dbtable="ai_group_checkpoints" dbserver="dbserver1" statup="false"
+               ifCreate="create"
+               createSql="CREATE TABLE `ai_group_checkpoints` (
+  `thread_id` varchar(128) NOT NULL,
+  `seq` int NOT NULL,
+  `reason` varchar(64) DEFAULT '',
+  `member_id` varchar(128) DEFAULT '',
+  `payload` mediumtext NOT NULL,
+  `created_at` bigint NOT NULL,
+  PRIMARY KEY (`thread_id`, `seq`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"/>
+
     </tables>
     <!--
         为简化某些查询操作，定义了视图表模块（不是数据库的视图）。使用时直接赋值参数即可。

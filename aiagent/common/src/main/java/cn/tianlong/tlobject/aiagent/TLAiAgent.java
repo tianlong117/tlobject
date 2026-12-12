@@ -1,5 +1,7 @@
 package cn.tianlong.tlobject.aiagent;
 
+import cn.tianlong.tlobject.aiagent.group.TLGroupResumeInjector;
+import cn.tianlong.tlobject.aiagent.group.TLGroupRunSupport;
 import cn.tianlong.tlobject.aiagent.workflow.TLWorkflowRunSupport;
 import cn.tianlong.tlobject.base.*;
 import cn.tianlong.tlobject.modules.LogLevel;
@@ -1537,6 +1539,10 @@ public class TLAiAgent extends TLBaseModule
                 .append(stoppedRoundId)
                 .append("\"——宿主会用同一 run 从快照续跑（已完成节点不重跑），不会新建 run；")
                 .append("若该工作流停在审批节点，请提示用户先在「🧩 工作流」面板批准。\n");
+        sb.append("· 需要继续 Agent 组时：重新调用对应的组工具，并在参数里带上 resumeStoppedRound=\"")
+                .append(stoppedRoundId)
+                .append("\"——宿主会用同一 run 从最后完成的成员继续（已完成成员不重跑）；")
+                .append("组未启用 checkpoint 时该参数无效。\n");
         if (unfinishedTodo != null && !unfinishedTodo.isEmpty()) {
             sb.append("· 任务清单未完成项：\n").append(unfinishedTodo).append('\n');
         }
@@ -1705,8 +1711,12 @@ public class TLAiAgent extends TLBaseModule
                 // 会话断点恢复并入工作流恢复：本轮若有一个被中断的工作流工具调用，
                 // 先用同一 threadId 续跑（已完成节点不重跑），把产出补成
                 // assistant(tool_calls)+tool 消息对；它们进入本轮 delta，随 checkpoint 自然落盘。
-                List<TLConversationHistory> injected = recoverInterruptedWorkflows(ctx, loadedHistory);
+                List<TLConversationHistory> injected = new ArrayList<>(
+                        recoverInterruptedWorkflows(ctx, loadedHistory));
                 if (ctx.terminalResult != null) return;   // 恢复被阻断（如该轮工作流仍在运行）
+                // 组级 checkpoint 与工作流并列：两份注入合并后统一计算 msgStartIdx
+                injected.addAll(recoverInterruptedGroups(ctx, loadedHistory, injected));
+                if (ctx.terminalResult != null) return;
                 history = withContextSystem(loadedHistory);
                 // 追加到副本（withContextSystem 返回的新列表），不改调用方传入的 history
                 if (!injected.isEmpty()) history.addAll(injected);
@@ -1718,7 +1728,7 @@ public class TLAiAgent extends TLBaseModule
                 resumedFromCheckpoint = true;
                 putLog("Resumed from checkpoint: sessionId=" + sessionId
                         + " iter=0 historySize=" + history.size()
-                        + (injected.isEmpty() ? "" : " injectedWorkflowMessages=" + injected.size()),
+                        + (injected.isEmpty() ? "" : " injectedResumeMessages=" + injected.size()),
                         LogLevel.INFO);
             }
         } else if (msg.containsParam(AI_P_LLMINPUT)) {
@@ -1851,6 +1861,89 @@ public class TLAiAgent extends TLBaseModule
             }
             for (TLConversationHistory h : out) h.setSeq(++seq);
             putLog("Workflow resume injected " + out.size() + " message(s) for round " + ctx.roundId,
+                    LogLevel.INFO);
+        }
+        return out;
+    }
+
+    /**
+     * 会话断点恢复联动：按 (userId, roundId) 找回本轮被中断的 Agent 组 run，
+     * 续跑/取终答并补成 assistant(tool_calls)+tool 消息对。
+     * 与工作流注入并列；历史已有该 toolId 结果时跳过（幂等）。
+     */
+    private List<TLConversationHistory> recoverInterruptedGroups(
+            ChatRunContext ctx, List<TLConversationHistory> loadedHistory,
+            List<TLConversationHistory> alreadyInjected) {
+        List<TLConversationHistory> out = new ArrayList<>();
+        if (ctx.roundId == null || ctx.roundId.isEmpty()) return out;
+        if (controlCenterName == null || controlCenterName.isEmpty()) return out;
+        TLGroupRunSupport.FindResult found = TLGroupRunSupport.findRuns(
+                this, controlCenterName, ctx.userId, ctx.roundId);
+        if (!found.ok || found.runs.isEmpty()) {
+            if (!found.ok) putLog("Group run query failed: " + found.error, LogLevel.DEBUG);
+            return out;
+        }
+        TLGroupResumeInjector.PlanResult pr =
+                TLGroupResumeInjector.plan(found.runs, loadedHistory, name);
+        for (TLGroupResumeInjector.Plan p : pr.plans) {
+            if (p.mode == TLGroupResumeInjector.Mode.SKIP) continue;
+            if (ctx.cancelled() || Thread.currentThread().isInterrupted()) {
+                ctx.terminalResult = createMsg().setParam(RESULT, false)
+                        .setParam(AI_P_RESPONSE, "已中断");
+                ctx.terminalAsFinal = true;
+                return out;
+            }
+            boolean ok = false;
+            String message = "";
+            String response = "";
+            Object uncertain = null;
+            String st = p.run.status == null ? "" : p.run.status;
+            if ("COMPLETED".equals(st)) {
+                TLMsg oc = TLGroupRunSupport.outcome(this, controlCenterName, ctx.userId,
+                        ctx.sessionId, p.run.groupName, p.run.threadId);
+                if (oc != null && oc.parseBoolean(RESULT, false)) {
+                    ok = true;
+                    response = oc.getStringParam(AI_P_RESPONSE, "");
+                } else {
+                    message = oc != null ? oc.getStringParam(AI_P_RESPONSE, "取终答失败")
+                            : "groupOutcome 无响应";
+                }
+            } else if (TLGroupResumeInjector.isResumable(st)) {
+                TLMsg rr = TLGroupRunSupport.resume(this, controlCenterName, ctx.userId,
+                        ctx.sessionId, p.run.groupName, p.run.threadId);
+                if (rr != null) {
+                    String code = rr.getStringParam("errorCode", "");
+                    if ("group_run_running".equals(code)) {
+                        ctx.terminalResult = createMsg().setParam(RESULT, false)
+                                .setParam(AI_P_RESPONSE, "该轮有一个 Agent 组正在运行/恢复中（"
+                                        + p.run.groupName + "），请等待其结束或稍后重试");
+                        ctx.terminalAsFinal = true;
+                        return out;
+                    }
+                    ok = rr.parseBoolean(RESULT, false);
+                    response = rr.getStringParam(AI_P_RESPONSE, "");
+                    uncertain = rr.getParam("uncertainMembers");
+                    if (!ok) message = response;
+                } else {
+                    message = "groupResume 无响应";
+                }
+            } else {
+                message = "组运行状态 " + st + " 不可恢复";
+            }
+            String content = TLGroupResumeInjector.buildContent(p.run, ok, message, response, uncertain);
+            out.addAll(TLGroupResumeInjector.buildMessages(p, content));
+        }
+        if (!out.isEmpty()) {
+            // seq 递增到历史与已注入消息之后（摘要 coverSeq 过滤不能把这些看成"更早"）
+            long seq = 0;
+            for (TLConversationHistory h : loadedHistory) {
+                if (h != null && h.getSeq() > seq) seq = h.getSeq();
+            }
+            for (TLConversationHistory h : alreadyInjected) {
+                if (h != null && h.getSeq() > seq) seq = h.getSeq();
+            }
+            for (TLConversationHistory h : out) h.setSeq(++seq);
+            putLog("Group resume injected " + out.size() + " message(s) for round " + ctx.roundId,
                     LogLevel.INFO);
         }
         return out;
