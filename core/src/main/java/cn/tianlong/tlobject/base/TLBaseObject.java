@@ -1,5 +1,6 @@
 package cn.tianlong.tlobject.base;
 
+import cn.tianlong.tlobject.modules.LogLevel;
 import cn.tianlong.tlobject.utils.TLDataUtils;
 
 import java.util.concurrent.CountDownLatch;
@@ -45,9 +46,13 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
                 return  putMsgNoWait( toWho, msg) ;
             int waitTime = TLDataUtils.getIntParam(msg.getSystemParam(TASKWAITTIME),0) ;
             TLMsg returnMsg =  putMsgNoWait( toWho, msg) ;
+            // 提交失败（线程池已关闭/目标模块不可用等）返回 null：不能把"没有结果"
+            // 当成功交给调用方，统一按未完成语义打标记（与超时/join 超时路径一致）。
+            if (returnMsg == null)
+                return createMsg().setParam(TASKRESULTTIMEOUT, true);
             // IFTASKJOIN（join 后直接返回结果）等同步路径没有 THREADPOOL_TASK，
             // 继续等待会白等到超时，waitTime=0 时更是约 24 天。
-            Object taskObj = returnMsg == null ? null : returnMsg.getParam(THREADPOOL_TASK);
+            Object taskObj = returnMsg.getParam(THREADPOOL_TASK);
             if (!(taskObj instanceof ThreadTask))
                 return returnMsg;
             ThreadTask threadTask = (ThreadTask) taskObj;
@@ -171,6 +176,12 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
                    } catch (java.util.concurrent.TimeoutException e) {
                        future.cancel(true);
                        returnMsg = new TLMsg().setParam(TASKTIMEOUT, true);
+                   } catch (InterruptedException e) {
+                       // 外部 interrupt() 打断的是 run() 所在的外包线程，真正执行任务的
+                       // 是 timeoutWorkerPool 的 worker——不取消 future 的话 worker 会
+                       // 继续跑完，带 TASKTIMEOUT 的工具/任务的"停止"形同虚设。
+                       future.cancel(true);
+                       throw e;
                    }
                } else {
                    returnMsg = doExecute(0);
@@ -202,6 +213,17 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
            } catch (Exception e) {
                if(exceptionMsg!=null )
                    fromWho.getMsg(this,exceptionMsg.setParam("exception",e));
+               else if (fromWho instanceof TLBaseModule) {
+                   // 未配置 EXCEPTIONMSG 时异常此前被完全吞掉（任务结果恒为 null，调用方
+                   // 只看到"无结果"）。至少落日志，保留可诊断性；日志自身失败也不能
+                   // 再抛出打断任务收尾。
+                   try {
+                       ((TLBaseModule) fromWho).putLog(e, LogLevel.ERROR, "threadTask");
+                   } catch (Throwable logFail) {
+                       e.printStackTrace();
+                   }
+               } else
+                   e.printStackTrace();
            } finally {
                // 异常路径也必须标记结束：否则等待方（latch / 旧 sleep 逻辑）永远等不到完成信号。
                isThreadOver = true;
@@ -303,11 +325,12 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
        }
        /** 查询是否已暂停 */
        public boolean isPaused() { return paused; }
-       /** 取消任务 — 标记结束并唤醒暂停 */
+       /** 取消任务 — 标记结束、唤醒暂停，并把中断转发到实际执行线程（含超时外包 worker） */
        public void cancelTask() {
            isThreadOver = true;
            resumeTask();
            if (doneSignal != null) doneSignal.countDown();
+           interrupt();
        }
        /** 获取当前线程正在执行的 ThreadTask（供模块内部检查暂停状态） */
        public static ThreadTask current() { return currentTask.get(); }

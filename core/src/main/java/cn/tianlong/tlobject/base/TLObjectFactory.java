@@ -40,6 +40,8 @@ public class TLObjectFactory extends TLBaseModule {
     protected  String  classPath ;
     protected ClassLoader classLoader;
     protected final ConcurrentHashMap<String, Object> moduleLocks = new ConcurrentHashMap<>();
+    /** toModule 重定向链（消息参数）：防 A↔B/自指无限递归 */
+    private static final String TO_MODULE_CHAIN = "_toModuleChain";
     public TLObjectFactory(String name, String factoryConfigFile) {
         super(name, factoryConfigFile);
     }
@@ -83,7 +85,14 @@ public class TLObjectFactory extends TLBaseModule {
             addConfigDir =configDir ;
         addConfigFile =addConfigDir+"/"+addConfigFile;
         myConfig config = new myConfig(addConfigFile, addConfigDir);
-        config.init();
+        config.parse(addConfigFile);
+        if (!config.isParseOk()) {
+            // 半截配置并入工厂会把错误扩散到后续所有模块创建，直接跳过并报错
+            putLog("附加配置解析失败，跳过合并: " + addConfigFile
+                    + (config.getParseError() != null ? " (" + config.getParseError() + ")" : ""),
+                    LogLevel.ERROR);
+            return;
+        }
         ConcurrentHashMap<String, HashMap<String, String>> addmodulesClass = config.getModulesClass();
         if(addmodulesClass !=null)
             modulesClass.putAll(addmodulesClass);
@@ -104,7 +113,16 @@ public class TLObjectFactory extends TLBaseModule {
             configFile = configDir + File.separator + name + "_config.xml";
         myConfig config = new myConfig(configFile, configDir);
         config.setFactory(this);
-        config.init();
+        config.parse(configFile);
+        if (!config.isParseOk()) {
+            // 工厂配置解析失败（文件不可读/XML 损坏）时带着半截配置启动，后续会以
+            // "模块找不到/空启动"等难定位的方式失败——按配置不可用处理，fail-fast。
+            putLog("工厂配置解析失败，无法启动: " + configFile
+                    + (config.getParseError() != null ? " (" + config.getParseError() + ")" : ""),
+                    LogLevel.ERROR);
+            shutdown(1);
+            return null;
+        }
         mconfig = config;
         return config;
     }
@@ -220,13 +238,16 @@ public class TLObjectFactory extends TLBaseModule {
             factoryName =MODULEFACTORY;
         if(configDir ==null)
             configDir="";
-        if (configFile != null && !configDir.isEmpty())
+        if (configFile != null && !configFile.isEmpty())
         {
-            String lastCharOfPath = configDir.substring(configDir.length() - 1);
-            if (lastCharOfPath.equals(File.separator) || lastCharOfPath.equals("\\") || lastCharOfPath.equals("/"))
-                configFile =configDir + configFile;
-            else
-                configFile = configDir + File.separator + configFile;
+            // 传了配置文件就必须用：此前 configDir 为空时会被静默替换成默认名
+            if (!configDir.isEmpty()) {
+                String lastCharOfPath = configDir.substring(configDir.length() - 1);
+                if (lastCharOfPath.equals(File.separator) || lastCharOfPath.equals("\\") || lastCharOfPath.equals("/"))
+                    configFile =configDir + configFile;
+                else
+                    configFile = configDir + File.separator + configFile;
+            }
         } else
             configFile = configDir +  File.separator + factoryName + "_config.xml";
 
@@ -460,8 +481,13 @@ public class TLObjectFactory extends TLBaseModule {
             fconfigdir =moduleConfig.get(MODULE_CONFIGDIR);
             fconfigfile =moduleConfig.get(MODULE_CONFIGFILE);
         }
-        String firstCha = (String)  fconfigdir.subSequence(0, 1);
-        if (!firstCha.equals("/"))
+        if (fconfigdir == null || fconfigdir.isEmpty()) {
+            // 未配置 configdir 时 subSequence(0,1) 直接抛 StringIndexOutOfBounds
+            putLog("addFactory: 模块 '" + moduleName + "' 未配置 configdir，无法创建子工厂", LogLevel.ERROR);
+            return null;
+        }
+        // 不能只看首字符是否为 "/"：Windows 盘符路径（D:\...）会被误拼到 configDir 后面
+        if (!isAbsolutePath(fconfigdir))
             fconfigdir =  configDir + fconfigdir;
         TLObjectFactory factory =getInstance(moduleName , fconfigdir,  fconfigfile,this);
         if(factory ==null)
@@ -515,10 +541,21 @@ public class TLObjectFactory extends TLBaseModule {
         }
         msg.setParam("singleton", "false");
         TLMsg returnMsg = getModule(fromWho, msg);
-        Object module = returnMsg.getParam(FACTORY_R_MODULEINSTANCE);
+        Object module = returnMsg == null ? null : returnMsg.getParam(FACTORY_R_MODULEINSTANCE);
         moduleName =getModuleName(moduleName);
         if (module != null) {
+            Object oldModule = modules.get(moduleName);
             modules.put(moduleName, module);
+            // 旧实例销毁放在新实例创建成功之后（创建失败则保留旧实例继续服务）。
+            // 不销毁会泄漏旧模块的后台线程/连接/线程池。
+            if (oldModule != null && oldModule != module && oldModule instanceof IObject
+                    && !(oldModule instanceof TLObjectFactory)) {
+                try {
+                    putMsg((IObject) oldModule, createMsg().setAction(MODULE_DESTROY).setWaitFlag(true));
+                } catch (Throwable t) {
+                    putLog("reload 旧模块销毁失败: " + moduleName + " " + t, LogLevel.WARN);
+                }
+            }
             TLMsg resetmsg = createMsg().setAction(RESETMODULE).setParam(MODULENAME, moduleName)
                     .setParam(INSTANCE, module);
             for (Map.Entry<String, Object> entry : modules.entrySet()) {
@@ -768,8 +805,26 @@ public class TLObjectFactory extends TLBaseModule {
             String toModule = moduleConfig.get(MODULE_TOMODULE);
             if (toModule != null && !toModule.isEmpty())
             {
+                // toModule 重定向必须有环检测：A→B、B→A 或自指此前会无限递归到
+                // StackOverflowError。链挂在消息参数上，随递归传递。
+                java.util.List<String> chain = msg.getParam(TO_MODULE_CHAIN) instanceof java.util.List
+                        ? (java.util.List<String>) msg.getParam(TO_MODULE_CHAIN) : null;
+                if (chain == null) {
+                    chain = new ArrayList<>();
+                    chain.add(moduleName);
+                    msg.setParam(TO_MODULE_CHAIN, chain);
+                }
+                if (chain.contains(toModule)) {
+                    putLog("toModule 重定向存在循环: " + chain + " -> " + toModule,
+                            LogLevel.ERROR, "getModule");
+                    return createMsg().setParam(FACTORY_R_MODULEINSTANCE, null)
+                            .setParam(FACTORY_P_MODULENAME, toModule);
+                }
+                chain.add(toModule);
                 msg.setParam(FACTORY_P_NEWMODULENAME,toModule).setParam(FACTORY_P_MODULENAME, toModule) ;
-                return getModule(moduleFactory, msg);
+                TLMsg redirected = getModule(moduleFactory, msg);
+                msg.removeParam(TO_MODULE_CHAIN);
+                return redirected;
             }
         }
         HashMap<String, String> cparams = getModuleParam(moduleName,moduleConfig);
@@ -819,6 +874,8 @@ public class TLObjectFactory extends TLBaseModule {
                         }
                     }
                 }
+                // 锁对象用完即弃：按模块名持有的锁表不再随动态模块名无限增长
+                moduleLocks.remove(newModuleName, lock);
             }
         }
         if(module ==null )
@@ -888,6 +945,9 @@ public class TLObjectFactory extends TLBaseModule {
             return name;
         String firstCha = (String) name.subSequence(0, 1);
         if (firstCha.equals(".")) {
+            // 未配置 package 时不能拼出 "null.Xxx"（类名无从查找，错误更难懂）
+            if (packageName == null || packageName.isEmpty())
+                return name;
             return packageName + name;
         } else
             return name;
@@ -981,16 +1041,20 @@ public class TLObjectFactory extends TLBaseModule {
             cls = Class.forName(className);
         } catch (ClassNotFoundException e)
         {
-            // 3. 系统 ClassLoader 兜底
+            // 3. 系统 ClassLoader 兜底（与第 2 步同一个 loader 时省掉重复尝试）
             ClassLoader systemClassLoader = ClassLoader.getSystemClassLoader();
             if (systemClassLoader != classLoader) {
                 try {
                     cls = Class.forName(className, true, systemClassLoader);
-                } catch (ClassNotFoundException e1) {
-                    String log= "classPath:"+classPath +"\n"+className + ": 没有找到类文件\n" ;
-                    putLog(log, LogLevel.ERROR, "myClassforName");
-                    putLog(e1,LogLevel.ERROR, "myClassforName");
+                } catch (ClassNotFoundException ignored) {
+                    // 落到末尾统一输出
                 }
+            }
+            // classLoader 恰为系统加载器时此前整个失败分支不打日志，类找不到毫无线索
+            if (cls == null) {
+                String log= "classPath:"+classPath +"\n"+className + ": 没有找到类文件\n" ;
+                putLog(log, LogLevel.ERROR, "myClassforName");
+                putLog(e,LogLevel.ERROR, "myClassforName");
             }
         }
         return  cls;

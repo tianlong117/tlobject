@@ -298,13 +298,15 @@ public class TLMsg implements Serializable , Cloneable{
     {
         if(args ==null)
             return defaultValue ;
-        if(args.containsKey(param1))
-           return args.get(param1) ;
-        if (args.containsKey(param2))
-             return args.get(param2) ;
-        else
-             return defaultValue ;
-
+        // "没有赋值"包括 key 存在但值为 null：此时应继续回退 param2/默认值，
+        // 不能把 null 当成有效值返回
+        Object value = args.get(param1) ;
+        if(value !=null)
+           return value ;
+        value = args.get(param2) ;
+        if(value !=null)
+             return value ;
+        return defaultValue ;
     }
     public Object getParam(String param  ,Class classType)
     {
@@ -508,6 +510,12 @@ public class TLMsg implements Serializable , Cloneable{
         nextMsg=null;
         destination=null;
         waitFlag=true;
+        // 路由/追踪字段一并复位：残留的 msgId 会让复用消息重触发 msgTable，
+        // 残留的 source/previous/nowObject 会污染后续处理链的日志与路由判断
+        source=null;
+        previous=null;
+        nowObject=null;
+        msgId=null;
         return this ;
     }
     /**
@@ -567,6 +575,11 @@ public class TLMsg implements Serializable , Cloneable{
         nmsg.addSystemArgs(systemArgs);
         return nmsg;
     }
+    /**
+     * 浅拷贝：args/systemArgs 的条目复制到新 Map，但 <b>nextMsg 链仍与原消息共享引用</b>。
+     * 框架执行时会改写链上的 args/destination/previous，所以同一模板需要多次执行
+     * 或并发执行时，请用 {@link #copyFromWithChain(TLMsg)}，不要用 clone()/copyFrom()。
+     */
     @Override
     public Object clone() {
         TLMsg copy = null;

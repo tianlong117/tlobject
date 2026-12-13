@@ -70,7 +70,9 @@ public abstract class TLBaseModule extends TLBaseObject {
     protected boolean ifExceptionHandle = true;   //发生异常时是否处理 ，默认处理，否则继续运行
     protected String exceptionHandler;     //异常处理模块，如果设置则由该模块处理异常，否则由工厂处理 。返回如果为空，则程序停止
     protected Boolean ifDoMsgTransfer =false;   //对于其他目的的msg是否执行msgTransfer ，默认不执行
-    protected Long startTime ;
+    /** 模块创建时间。声明处初始化：无参构造路径（工厂反射兜底）也必须非 null，
+     *  否则 start() 与 runAction 的计时行拆箱即 NPE */
+    protected Long startTime = System.currentTimeMillis();
     public TLBaseModule() {
         super();
     }
@@ -79,7 +81,7 @@ public abstract class TLBaseModule extends TLBaseObject {
         this.name = name;
         this.familyName = name;  // 默认等于短名，子模块由工厂通过 cparams 覆盖
         modules.put(name, this);
-        startTime =System.currentTimeMillis();
+        // startTime 由字段声明处初始化（对全部构造路径生效），此处不再重复赋值
     }
     public TLBaseModule(String name ,String configFile) {
         this( name);
@@ -192,6 +194,15 @@ public abstract class TLBaseModule extends TLBaseObject {
             mconfig = new TLModuleConfig(parseFile, moduleFactory != null ? moduleFactory.getConfigDir() : "");
         mconfig.setFactory(moduleFactory);
         mconfig= mconfig.parse(parseFile);
+        if (mconfig != null && !mconfig.isParseOk()) {
+            // XML 解析失败时 parse() 仍返回 this（半截配置）。继续拿它启动会把
+            // "配置错误"掩盖成后续难以定位的模块缺失/空启动，统一按"配置不可用"处理。
+            putLog("配置文件解析失败" + (mconfig.getParseError() != null ? "：" + mconfig.getParseError() : "")
+                    + "，按未配置处理: " + parseFile, LogLevel.ERROR);
+            mconfig = null;
+            configFile = null;
+            return null;
+        }
         if(mconfig ==null) {
            configFile=null ;
            if (explicitConfig)
@@ -338,7 +349,7 @@ public abstract class TLBaseModule extends TLBaseObject {
         return  mconfig ;
     }
 
-    private void splitModulesParams(ConcurrentHashMap<String,HashMap<String,String>> modulesParams) {
+    protected void splitModulesParams(ConcurrentHashMap<String,HashMap<String,String>> modulesParams) {
         HashMap<String,HashMap<String,String>>  tmpMap =new HashMap<>();
         Iterator<?> entries = modulesParams.entrySet().iterator();
         while (entries.hasNext()) {
@@ -359,7 +370,9 @@ public abstract class TLBaseModule extends TLBaseObject {
                         tmpParams.putAll(mParams);
                     }
                     else
-                        tmpMap.put(moduleUnit,mParams);
+                        // 不能把同一个 Map 实例挂到 a、b 两个模块名下：后续其他合并键
+                        // （如 a;c）的 putAll 会经共享表串到另一个模块的参数里
+                        tmpMap.put(moduleUnit,new HashMap<>(mParams));
                 }
                 entries.remove();
             }
@@ -758,7 +771,18 @@ public abstract class TLBaseModule extends TLBaseObject {
                 // 旧实现无条件 copyParams 一次、再按开关复制一次——开关形同虚设且重复拷贝。
                 if (msg != null && TLDataUtils.parseBoolean(template.getSystemParam(USEINPUTMSG), true) == true) {
                     step.copyParams(paramKeys, msg);
-                    step.addSystemArgs(msg.getSystemArgs());
+                    // 触发消息的等待/join 语义不能带进子消息：TASKWAITTIME 会让
+                    // putMsgGroupByThread 里每条 putMsg 各自阻塞等待（并行退化成串行，
+                    // waitTime=0 时逐条等到任务结束）；IFTASKJOIN 会让发送端当场 join。
+                    Map<String, Object> callerSys = msg.getSystemArgs();
+                    if (callerSys != null) {
+                        for (Map.Entry<String, Object> sysEntry : callerSys.entrySet()) {
+                            String sysKey = sysEntry.getKey();
+                            if (TASKWAITTIME.equals(sysKey) || IFTASKJOIN.equals(sysKey))
+                                continue;
+                            step.setSystemParam(sysKey, sysEntry.getValue());
+                        }
+                    }
                 }
             }
             step.setSource(name);
@@ -1230,6 +1254,11 @@ public abstract class TLBaseModule extends TLBaseObject {
     protected String resolveConfigFile() {
         if (configFile != null && !configFile.isEmpty())
             return configFile;
+        // autoConfig 由 setSystemParams() 从 params 解析，而 setConfig() 先于它执行——
+        // 首次 configure 时 autoConfig=false 还未生效，默认配置文件会被照常加载。
+        // 这里先按 params 现值同步一次（start 时 params 已就位）。
+        if (params != null && params.get("autoConfig") != null)
+            autoConfig = Boolean.parseBoolean(params.get("autoConfig"));
         if (!autoConfig || moduleFactory == null)
             return null;
         return moduleFactory.getConfigDir() + name + "_config.xml";
@@ -1598,8 +1627,15 @@ public abstract class TLBaseModule extends TLBaseObject {
         if ("parallel".equals(mode)) {
             int waitTime = 0; // 0 = 一直等待，配置了 waitTime 才设超时
             if (entry.containsKey("waitTime")) {
-                try { waitTime = Integer.parseInt((String) entry.get("waitTime")); }
-                catch (NumberFormatException ignored) {}
+                // XML 解析是 String，代码注入的整表条目可能是 Integer——只按 String
+                // 强转会在运行期抛 ClassCastException
+                Object waitObj = entry.get("waitTime");
+                if (waitObj instanceof Number)
+                    waitTime = ((Number) waitObj).intValue();
+                else if (waitObj != null) {
+                    try { waitTime = Integer.parseInt(waitObj.toString().trim()); }
+                    catch (NumberFormatException ignored) {}
+                }
             }
             return doMsgListParallel(msgList, msg, waitTime);
         }
@@ -1622,6 +1658,9 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
 
     protected void addInitMsg(TLMsg msg) {
+        // 配置里没有 <initMsg> 时 initMsgTable 为 null（与 ADDBEFOREMSG 分支同款判空）
+        if (initMsgTable == null)
+            initMsgTable = new ArrayList<>();
         initMsgTable.add((TLMsg) msg.getParam("msg"));
     }
 
@@ -1986,9 +2025,16 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
 
     public void putLog(Exception e, LogLevel logLevel, String tag) {
+        // 只拼堆栈行会丢掉异常类型/message（如"ClassNotFoundException: xxx"），
+        // 也让嵌套异常无从追起——首行输出 toString，并按 cause 链展开
         StringBuilder sb = new StringBuilder();
-        if (e != null) {
-            for (StackTraceElement element : e.getStackTrace()) {
+        int depth = 0;
+        for (Throwable t = e; t != null && depth < 10; t = t.getCause(), depth++) {
+            if (depth == 0)
+                sb.append(t);
+            else
+                sb.append("\r\nCaused by: ").append(t);
+            for (StackTraceElement element : t.getStackTrace()) {
                 sb.append("\r\n\t").append(element);
             }
         }

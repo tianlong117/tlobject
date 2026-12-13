@@ -36,6 +36,10 @@ public  class TLModuleConfig extends TLBaseModule {
     protected boolean parseOk = true;
     /** 最近一次解析失败原因；成功时为 null */
     protected String parseError;
+    /** include 父链（发起本次 include 的配置对象），用于循环 include 检测 */
+    protected TLModuleConfig parentConfig;
+    /** 本配置对象自身的真实路径（include 链比较用，懒计算） */
+    protected String includeRealPath;
     public TLModuleConfig(String configFile ,String configDir) {
         this.configFile = configFile;
         this.configDir = configDir ;
@@ -374,6 +378,32 @@ public  class TLModuleConfig extends TLBaseModule {
         putLog(message, LogLevel.ERROR);
     }
 
+    /** 沿 include 父链检查目标文件是否正在解析中（A→B→A）。 */
+    private boolean isInIncludeChain(String realPath) {
+        String target = normalizePath(realPath);
+        TLModuleConfig cur = this;
+        while (cur != null) {
+            String p = cur.includeRealPath;
+            if (p == null && cur.configFile != null && moduleFactory != null)
+                p = moduleFactory.getConfigRealPath(cur.configFile);
+            if (p != null && target.equals(normalizePath(p)))
+                return true;
+            cur = cur.parentConfig;
+        }
+        return false;
+    }
+
+    /** 路径规范化（分隔符/相对路径统一），用于 include 链比较。 */
+    private static String normalizePath(String path) {
+        if (path == null)
+            return null;
+        try {
+            return new File(path).getCanonicalPath();
+        } catch (IOException e) {
+            return new File(path).getAbsolutePath();
+        }
+    }
+
     protected  void   include(XmlPullParser xpp, String tag) throws IOException, XmlPullParserException {
         String[] sysunits ={"modules","params","initMsg","modulesParams","paramsModules","msgTable","beforeMsgTable","afterMsgTable"};
         TLModuleConfig includeConfig = null;
@@ -391,7 +421,15 @@ public  class TLModuleConfig extends TLBaseModule {
                     includeError("include 路径解析失败: " + rawFile);
                     return;
                 }
+                // 循环 include（A→B→A）此前会无限递归到栈溢出，最后报成一条
+                // 无法理解的解析错误。沿父链比对真实路径直接拒绝。
+                if (isInIncludeChain(fileName)) {
+                    includeError("循环 include: " + fileName);
+                    return;
+                }
                 includeConfig = new TLModuleConfig(fileName, configDir);
+                includeConfig.parentConfig = this;
+                includeConfig.includeRealPath = normalizePath(fileName);
                 includeConfig.setFactory(moduleFactory);
                 if (!includeConfig.isWellFormed()) {
                     includeError("include 文件不存在或 XML 不合法: " + fileName);
@@ -504,7 +542,15 @@ public  class TLModuleConfig extends TLBaseModule {
             map.putAll(source);
         else{
             for(String key : keys){
-                map.put(key,source.get(key));
+                Object value = source.get(key);
+                if (value == null) {
+                    // includeUnit 列出的模块/参数在源配置中不存在：直接 put(key,null)
+                    // 会让 ConcurrentHashMap 抛 NPE，最终被包成一条没头没脑的"解析错误"
+                    putLog("includeUnit 项 '" + key + "' 在源配置中不存在，已跳过",
+                            LogLevel.WARN, "include");
+                    continue;
+                }
+                map.put(key,value);
             }
         }
         return map ;
