@@ -62,33 +62,40 @@ public class TLC3P0connect extends TLBaseModule implements TLBaseConnectorInterf
             putLog("c3p0 初始化失败：缺少 params 或 dburl", LogLevel.ERROR, "init");
             return;
         }
-        dataSource = new ComboPooledDataSource();// 使用默认的配置
+        // 先建好新池再替换：重复 init 时旧池必须 close，否则后台线程与连接一直留着
+        ComboPooledDataSource newDataSource = new ComboPooledDataSource();// 使用默认的配置
         try {
-            dataSource.setDriverClass(params.get("driver"));//获取驱动
+            newDataSource.setDriverClass(params.get("driver"));//获取驱动
         } catch (PropertyVetoException e) {
             putLog("没有发现驱动："+params.get("driver"),LogLevel.ERROR);
             // 驱动失败继续配置只会把错误推迟到第一次 getConnection，启动期直接失败更可诊断
-            dataSource.close();
-            dataSource = null;
+            newDataSource.close();
             return;
         }
-        dataSource.setJdbcUrl(params.get("dburl"));//设置连接字符串
-        dataSource.setUser(params.get("dbuser"));//用户名
-        dataSource.setPassword(params.get("dbpass"));//密码
+        newDataSource.setJdbcUrl(params.get("dburl"));//设置连接字符串
+        newDataSource.setUser(params.get("dbuser"));//用户名
+        newDataSource.setPassword(params.get("dbpass"));//密码
         // 原来直接 Integer.parseInt(params.get(...))，配置里少写任一项就 NPE 崩在启动阶段
-        dataSource.setInitialPoolSize(intParam(params, "initPoolSize", 3));//初始化时获取三个连接
-        dataSource.setMaxPoolSize(intParam(params, "maxPoolSize", 15));//连接池中保留的最大连接数
-        dataSource.setMaxIdleTime(intParam(params, "maxIdleTime", 60)); //最大空闲时间,60秒内未使用则连接被丢弃。若为0则永不丢弃
+        newDataSource.setInitialPoolSize(intParam(params, "initPoolSize", 3));//初始化时获取三个连接
+        newDataSource.setMaxPoolSize(intParam(params, "maxPoolSize", 15));//连接池中保留的最大连接数
+        newDataSource.setMaxIdleTime(intParam(params, "maxIdleTime", 60)); //最大空闲时间,60秒内未使用则连接被丢弃。若为0则永不丢弃
         // 连接有效性检测：没有这些，MySQL wait_timeout 之后 c3p0 仍会把死连接分发出去
-        dataSource.setIdleConnectionTestPeriod(intParam(params, "idleConnectionTestPeriod", 60));
-        dataSource.setPreferredTestQuery(params.get("preferredTestQuery") != null
+        newDataSource.setIdleConnectionTestPeriod(intParam(params, "idleConnectionTestPeriod", 60));
+        newDataSource.setPreferredTestQuery(params.get("preferredTestQuery") != null
                 ? params.get("preferredTestQuery") : "SELECT 1");
         // checkout 有效性检测默认开启；显式配置 false 才关闭（MySQL wait_timeout 后死连接的第二道防线）
         String checkout = params.get("testConnectionOnCheckout");
-        dataSource.setTestConnectionOnCheckout(checkout == null || Boolean.parseBoolean(checkout));
+        newDataSource.setTestConnectionOnCheckout(checkout == null || Boolean.parseBoolean(checkout));
         if (params.get("maxConnectionAge") != null)
-            dataSource.setMaxConnectionAge(intParam(params, "maxConnectionAge", 1800));
+            newDataSource.setMaxConnectionAge(intParam(params, "maxConnectionAge", 1800));
 
+        ComboPooledDataSource old = dataSource;
+        dataSource = newDataSource;
+        if (old != null) {
+            try { old.close(); } catch (Exception e) {
+                putLog("关闭旧 c3p0 连接池失败: " + e, LogLevel.WARN, "init");
+            }
+        }
     }
 
     /** 取整数参数，缺失或非法时用默认值（原来直接 parseInt 会在配置缺项时崩） */

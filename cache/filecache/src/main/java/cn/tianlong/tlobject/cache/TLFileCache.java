@@ -152,6 +152,12 @@ public class TLFileCache extends TLBaseCache {
     public boolean writeCache(String cacheName, String cacheKey, Object cacheValue, int exptime, String valueType) {
         if (cacheName == null || cacheName.isEmpty() || cacheTables == null)
             return false;
+        // 与 get/delete 同口径：未配置的缓存名不能写。否则显式传 exptime>0 时会写成功，
+        // 但 getCache 按配置校验直接判未命中，读永远读不到（行为不一致）
+        if (!cacheTables.containsKey(cacheName)) {
+            putLog("缓存名未配置，拒绝写入: " + cacheName, LogLevel.WARN, "writeCache");
+            return false;
+        }
         cacheKey = checkCacheKey(cacheKey);
         Long cacheExptime = takeExptime(cacheName, exptime);
         if (cacheExptime < 0L)
@@ -169,13 +175,13 @@ public class TLFileCache extends TLBaseCache {
         ReentrantReadWriteLock lock = getLock(filePath);
         ReentrantReadWriteLock.WriteLock writeLock = lock.writeLock();
         writeLock.lock();
+        File tmpFile = new File(filePath + ".tmp");
         try {
             HashMap<String, Object> cachedatas = new HashMap<>();
             cachedatas.put(CACHE_P_EXPTTIME, cacheExptime);
             cachedatas.put(CACHE_P_VALUE, cacheValue);
             String jsonString = writeGson.toJson(cachedatas);
             // 原子写入：先写临时文件，成功后再 rename
-            File tmpFile = new File(filePath + ".tmp");
             try (FileOutputStream out = new FileOutputStream(tmpFile)) {
                 out.write(jsonString.getBytes(StandardCharsets.UTF_8));
                 out.flush();
@@ -191,6 +197,8 @@ public class TLFileCache extends TLBaseCache {
         } catch (IOException e) {
             putLog("缓存文件写错误:" + filePath, LogLevel.ERROR, "cache");
             e.printStackTrace();
+            // 中途失败（写临时文件/rename）时清理 .tmp，避免残留
+            try { tmpFile.delete(); } catch (Exception ignored) { }
             return false;
         } finally {
             writeLock.unlock();
@@ -226,20 +234,42 @@ public class TLFileCache extends TLBaseCache {
         }
     }
 
-    /** 将 key 中的非法文件名字符进行 URL 编码，防止不同 key 映射到同一文件 */
+    /** key 编码后超过该长度改用哈希：文件名受文件系统 255 字节限制（长 URL 会写失败） */
+    private static final int MAX_KEY_FILE_LEN = 120;
+
+    /** 将 key 中的非法文件名字符进行编码，防止不同 key 映射到同一文件 */
     protected String checkCacheKey(String cacheKey) {
         if (cacheKey == null || cacheKey.isEmpty())
             return "";
-        // 对文件名不安全的字符做 URL 编码
-        StringBuilder sb = new StringBuilder();
+        // 对文件名不安全的字符做编码。必须包含 '%' 本身：
+        // 否则 "a/b"（编码为 a%2Fb）与字面量 "a%2Fb" 会落到同一个缓存文件
+        StringBuilder sb = new StringBuilder(cacheKey.length());
         for (char c : cacheKey.toCharArray()) {
-            if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
-                sb.append('%').append(Integer.toHexString(c).toUpperCase());
+            if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' || c == '%') {
+                sb.append('%').append(String.format("%02X", (int) c));
             } else {
                 sb.append(c);
             }
         }
-        return sb.toString();
+        String encoded = sb.toString();
+        if (encoded.length() > MAX_KEY_FILE_LEN) {
+            // 超长 key（长 URL 等）用 SHA-256 摘要做文件名，避免超出文件系统限制导致写入失败
+            encoded = "h_" + sha256Hex(cacheKey);
+        }
+        return encoded;
+    }
+
+    private static String sha256Hex(String s) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(s.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest)
+                sb.append(String.format("%02x", b & 0xff));
+            return sb.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            return Integer.toHexString(s.hashCode());
+        }
     }
 
     protected String getCacheFileName(String cacheName, String cacheKey) {

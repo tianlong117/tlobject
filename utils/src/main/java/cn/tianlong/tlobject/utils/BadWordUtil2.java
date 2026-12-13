@@ -36,6 +36,8 @@ public class BadWordUtil2 {
         Set<String> keyWordSet = new HashSet<String>();
         File file=new File(path);
         if(!file.exists()){      //文件流是否存在
+            // 静默空词库会让"敏感词过滤"看起来正常但完全不生效，必须留痕
+            System.err.println("[BadWordUtil2] 敏感词库文件不存在: " + file.getAbsolutePath());
             return keyWordSet;
         }
         BufferedReader reader=null;
@@ -46,7 +48,10 @@ public class BadWordUtil2 {
             reader=new BufferedReader(new InputStreamReader(new FileInputStream(file),"UTF-8"));
             while((temp=reader.readLine())!=null){
                 //System.out.println("line"+line+":"+temp);
-                keyWordSet.add(temp);
+                // 行尾空格/空行不能进词库：带空格的词永远匹配不到正文，空行也无意义
+                String word = temp.trim();
+                if (!word.isEmpty())
+                    keyWordSet.add(word);
                 //line++;
             }
         } catch(Exception e){

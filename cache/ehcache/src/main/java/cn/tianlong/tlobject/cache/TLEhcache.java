@@ -67,14 +67,28 @@ public class TLEhcache extends TLBaseCache {
         return super.destroy(fromWho, msg);
     }
 
+    /**
+     * 按类型取 ehcache 缓存：valueType 与 XML 中声明的类型不一致时 getCache 抛
+     * IllegalArgumentException，捕获后按"缓存不可用"处理，不让单个调用点炸掉。
+     */
+    private Cache getConfiguredCache(String cacheName, String valueType, String action) {
+        Class<?> valueTypeClass = getValueType(valueType);
+        try {
+            return cacheManager.getCache(cacheName, String.class, valueTypeClass);
+        } catch (IllegalArgumentException e) {
+            putLog("缓存类型与配置不一致: cacheName=" + cacheName + " valueType=" + valueType
+                    + " action=" + action + " err=" + e.getMessage(), LogLevel.WARN, "getCache");
+            return null;
+        }
+    }
+
     @Override
     public Object getCache(String cacheName, String cacheKey,String valueType) {
         if (cacheManager == null) {
             putLog("Ehcache Manager 未初始化", LogLevel.WARN, "getCache");
             return this;
         }
-        Class<?>  valueTypeClass =getValueType(valueType);
-        Cache cache = cacheManager.getCache(cacheName,String.class,valueTypeClass);
+        Cache cache = getConfiguredCache(cacheName, valueType, "getCache");
         if(cache ==null)
             return this;
         if(cache.containsKey(cacheKey))
@@ -89,8 +103,7 @@ public class TLEhcache extends TLBaseCache {
             putLog("Ehcache Manager 未初始化", LogLevel.WARN, "deleteCache");
             return false;
         }
-        Class<?>  valueTypeClass =getValueType(valueType);
-        Cache cache = cacheManager.getCache(cacheName,String.class,valueTypeClass);
+        Cache cache = getConfiguredCache(cacheName, valueType, "deleteCache");
         if(cache ==null)
             return false;
         try {
@@ -109,8 +122,7 @@ public class TLEhcache extends TLBaseCache {
             putLog("Ehcache Manager 未初始化", LogLevel.WARN, "writeCache");
             return false;
         }
-        Class<?>  valueTypeClass =getValueType(valueType);
-        Cache cache = cacheManager.getCache(cacheName,String.class,valueTypeClass);
+        Cache cache = getConfiguredCache(cacheName, valueType, "writeCache");
         if(cache ==null)
             return false ;
         try {

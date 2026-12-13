@@ -16,16 +16,19 @@ import java.util.Map;
 public class RSAUtils {
 
     public static final String CHARSET = "UTF-8";
+    /** Cipher 用完整 transformation */
     public static final String RSA_ALGORITHM = "RSA/ECB/PKCS1Padding";
+    /** KeyPairGenerator/KeyFactory 只认算法名（传 transformation 会 NoSuchAlgorithmException） */
+    private static final String RSA_KEY_ALGORITHM = "RSA";
 
 
     public static Map<String, String> createKeys(int keySize){
         //为RSA算法创建一个KeyPairGenerator对象
         KeyPairGenerator kpg;
         try{
-            kpg = KeyPairGenerator.getInstance(RSA_ALGORITHM);
+            kpg = KeyPairGenerator.getInstance(RSA_KEY_ALGORITHM);
         }catch(NoSuchAlgorithmException e){
-            throw new IllegalArgumentException("No such algorithm-->[" + RSA_ALGORITHM + "]");
+            throw new IllegalArgumentException("No such algorithm-->[" + RSA_KEY_ALGORITHM + "]");
         }
 
         //初始化KeyPairGenerator对象,密钥长度
@@ -52,7 +55,7 @@ public class RSAUtils {
      */
     public static RSAPublicKey getPublicKey(String publicKey) throws NoSuchAlgorithmException, InvalidKeySpecException {
         //通过X509编码的Key指令获得公钥对象
-        KeyFactory keyFactory = KeyFactory.getInstance(RSA_ALGORITHM);
+        KeyFactory keyFactory = KeyFactory.getInstance(RSA_KEY_ALGORITHM);
         X509EncodedKeySpec x509KeySpec = new X509EncodedKeySpec(Base64.decodeBase64(publicKey));
         RSAPublicKey key = (RSAPublicKey) keyFactory.generatePublic(x509KeySpec);
         return key;
@@ -65,7 +68,7 @@ public class RSAUtils {
      */
     public static RSAPrivateKey getPrivateKey(String privateKey) throws NoSuchAlgorithmException, InvalidKeySpecException {
         //通过PKCS#8编码的Key指令获得私钥对象
-        KeyFactory keyFactory = KeyFactory.getInstance(RSA_ALGORITHM);
+        KeyFactory keyFactory = KeyFactory.getInstance(RSA_KEY_ALGORITHM);
         PKCS8EncodedKeySpec pkcs8KeySpec = new PKCS8EncodedKeySpec(Base64.decodeBase64(privateKey));
         RSAPrivateKey key = (RSAPrivateKey) keyFactory.generatePrivate(pkcs8KeySpec);
         return key;

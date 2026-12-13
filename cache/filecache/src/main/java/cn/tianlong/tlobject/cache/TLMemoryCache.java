@@ -125,17 +125,40 @@ public class TLMemoryCache extends TLBaseCache {
         Object timeObj = cacheData.get(CACHE_P_EXPTTIME);
         if (!(timeObj instanceof Number)) {
             cacheMap.remove(cacheKey);
+            removeOrderKey(cacheName, cacheKey);
             return this;
         }
         long time = ((Number) timeObj).longValue();
-        if (time == 0L)
+        if (time == 0L) {
+            touchOrderKey(cacheName, cacheKey);
             return cacheData.get(CACHE_P_VALUE);
-        if (System.currentTimeMillis() < time)
+        }
+        if (System.currentTimeMillis() < time) {
+            touchOrderKey(cacheName, cacheKey);
             return cacheData.get(CACHE_P_VALUE);
+        }
         else {
             cacheMap.remove(cacheKey);
+            // 读路径过期也必须从顺序队列移除：否则淘汰时 poll 到已失效 key，
+            // remove 空操作，该淘汰的存活条目没被淘汰
+            removeOrderKey(cacheName, cacheKey);
             return this;
         }
+    }
+
+    /** 读取命中时把 key 移到队尾（LRU）；否则淘汰顺序是先进先出 */
+    private void touchOrderKey(String cacheName, String cacheKey) {
+        ConcurrentLinkedDeque<String> keyDeque = cacheKeysOrder.get(cacheName);
+        if (keyDeque != null) {
+            keyDeque.remove(cacheKey);
+            keyDeque.addLast(cacheKey);
+        }
+    }
+
+    private void removeOrderKey(String cacheName, String cacheKey) {
+        ConcurrentLinkedDeque<String> keyDeque = cacheKeysOrder.get(cacheName);
+        if (keyDeque != null)
+            keyDeque.remove(cacheKey);
     }
 
     @Override

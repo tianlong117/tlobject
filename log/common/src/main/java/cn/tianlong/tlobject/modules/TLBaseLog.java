@@ -37,8 +37,15 @@ public abstract class TLBaseLog extends TLBaseModule {
                 ifStartLog = Boolean.parseBoolean(params.get("ifStartLog"));
             noLogModules= TLDataUtils.splitStrToList(params.get("noLogModules"),FENHAO) ;
             logModules= TLDataUtils.splitStrToList(params.get("logModules"),FENHAO) ;
-            if(params.get("level")!=null)
-                syslogLevel =LogLevel.valueOf(params.get("level").toUpperCase());
+            if(params.get("level")!=null) {
+                try {
+                    syslogLevel = LogLevel.valueOf(params.get("level").toUpperCase(java.util.Locale.ROOT));
+                } catch (IllegalArgumentException e) {
+                    // 配置拼写错误不能抛到启动流程：回落 INFO 并明确提示
+                    syslogLevel = LogLevel.INFO;
+                    System.err.println("[TLBaseLog] 非法日志级别: " + params.get("level") + "，回落 INFO");
+                }
+            }
             else
                 syslogLevel=LogLevel.INFO;
         }
@@ -155,6 +162,10 @@ public abstract class TLBaseLog extends TLBaseModule {
     protected abstract   void setLog0( String content,LogLevel logLevel) ;
 
     protected  Boolean checkIfLog(String module , LogLevel logLevel , String tag ){
+        // 外部直接调用可能传 null（setLog 的 message 解析路径也可能没有 level）：不能拆箱 NPE
+        if (logLevel == null)
+            logLevel = LogLevel.INFO;
+        // 全局级别是下限（现状语义，2026-12-13 用户确认不改）：模块级配置只能再收紧
         if(logLevel.compareTo(syslogLevel) <0)
             return false;
         if(logModules !=null && !logModules.isEmpty() && !logModules.contains(module))

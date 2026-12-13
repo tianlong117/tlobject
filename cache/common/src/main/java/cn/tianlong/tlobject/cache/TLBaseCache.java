@@ -173,7 +173,8 @@ public abstract class TLBaseCache extends TLBaseModule {
         if(exptime ==0)
             cacheExptime =0L ;
         else
-            cacheExptime=System.currentTimeMillis()+(exptime*60*1000);
+            // int * 60 * 1000 在 exptime > 约 35791 分钟（24.8 天）时溢出为负 → 写入即过期
+            cacheExptime=System.currentTimeMillis()+(exptime*60L*1000L);
         return cacheExptime ;
     }
 

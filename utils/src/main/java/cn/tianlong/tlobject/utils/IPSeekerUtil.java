@@ -8,8 +8,8 @@ import java.nio.ByteOrder;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * * 用来读取QQwry.dat文件，以根据ip获得好友位置，QQwry.dat的格式是
@@ -42,15 +42,18 @@ public class IPSeekerUtil {
 
     private MappedByteBuffer buffer; // 内存映射文件,提高IO 读取效率
 
-    private HashMap<String, IPLocation> cache = new HashMap<String, IPLocation>(); // 用来做为cache，查询一个ip时首先查看cache，以减少不必要的重复查找
+    // 并发查询：HashMap 并发 put 会损坏结构；同一 IP 重复查询的缓存命中也要线程安全
+    private ConcurrentHashMap<String, IPLocation> cache = new ConcurrentHashMap<String, IPLocation>();
 
     private int ipBegin;
     private int ipEnd;
 
-    @SuppressWarnings("resource")
     public IPSeekerUtil(File file) throws Exception {
-        buffer = new RandomAccessFile(file, "r").getChannel().map(
-                FileChannel.MapMode.READ_ONLY, 0, file.length());
+        // map 完成后即可关闭文件句柄（映射独立于 channel）；不能把 RAF 丢掉只靠 GC 收
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r");
+             FileChannel channel = raf.getChannel()) {
+            buffer = channel.map(FileChannel.MapMode.READ_ONLY, 0, file.length());
+        }
 
         if (buffer.order().toString().equals(ByteOrder.BIG_ENDIAN.toString())) {
             buffer.order(ByteOrder.LITTLE_ENDIAN);
@@ -70,7 +73,7 @@ public class IPSeekerUtil {
      * @param ip
      * @return
      */
-    public String getAddress(String ip) {
+    public synchronized String getAddress(String ip) {
         return getCountry(ip) + " " + getArea(ip);
     }
 
@@ -81,7 +84,7 @@ public class IPSeekerUtil {
      *            IP的字符串形式
      * @return 国家名字符串
      */
-    public String getCountry(String ip) {
+    public synchronized String getCountry(String ip) {
         IPLocation cache = getIpLocation(ip);
         return cache.getCountry();
     }
@@ -93,7 +96,7 @@ public class IPSeekerUtil {
      *            IP的字符串形式
      * @return 地区名字符串
      */
-    public String getArea(String ip) {
+    public synchronized String getArea(String ip) {
         IPLocation cache = getIpLocation(ip);
         return cache.getArea();
     }
@@ -104,7 +107,7 @@ public class IPSeekerUtil {
      * @param ip
      * @return
      */
-    public IPLocation getIpLocation(String ip) {
+    public synchronized IPLocation getIpLocation(String ip) {
         IPLocation ipLocation = null;
         try {
             if (cache.get(ip) != null) {
@@ -132,7 +135,7 @@ public class IPSeekerUtil {
      *            地点子串
      * @return 包含IPEntry类型的List
      */
-    public List<IPEntry> getIPEntries(String s) {
+    public synchronized List<IPEntry> getIPEntries(String s) {
         List<IPEntry> ret = new ArrayList<IPEntry>();
         byte[] b4 = new byte[4];
         int endOffset = ipEnd + 4;

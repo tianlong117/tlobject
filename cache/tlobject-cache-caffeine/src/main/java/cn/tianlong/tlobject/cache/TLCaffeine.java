@@ -8,6 +8,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 
 import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
@@ -15,6 +16,11 @@ public class TLCaffeine extends TLBaseCache {
 
     // writeCache 会并发动态创建条目，HashMap 非线程安全
     private final ConcurrentHashMap<String ,Cache<Object, Object>> caches = new ConcurrentHashMap<>();
+    /**
+     * 逐条过期时间（毫秒时间戳）。Caffeine 本身只有缓存级 TTL，
+     * 用这张表对齐其他缓存实现的"每次 writeCache 的 exptime 生效"语义。
+     */
+    protected final ConcurrentHashMap<String, ConcurrentHashMap<String, Long>> keyExpiries = new ConcurrentHashMap<>();
     public TLCaffeine(){
         super();
     }
@@ -62,9 +68,21 @@ public class TLCaffeine extends TLBaseCache {
         Cache<Object, Object>  caffeine =caches.get(cacheName) ;
         if ( caffeine ==null )
             return this ;
+        ConcurrentHashMap<String, Long> expiries = keyExpiries.get(cacheName);
+        if (expiries != null) {
+            Long expireAt = expiries.get(cacheKey);
+            if (expireAt != null && System.currentTimeMillis() >= expireAt) {
+                caffeine.invalidate(cacheKey);
+                expiries.remove(cacheKey, expireAt);
+                return this;
+            }
+        }
         Object value = caffeine.getIfPresent(cacheKey) ;
-        if (value ==null)
+        if (value ==null) {
+            if (expiries != null)
+                expiries.remove(cacheKey);      // Caffeine 已淘汰：同步清理过期表
             return this ;
+        }
         return value ;
     }
 
@@ -74,24 +92,51 @@ public class TLCaffeine extends TLBaseCache {
         if ( caffeine ==null )
             return false ;
          caffeine.invalidate(cacheKey);
+         ConcurrentHashMap<String, Long> expiries = keyExpiries.get(cacheName);
+         if (expiries != null)
+             expiries.remove(cacheKey);
          return true ;
     }
 
     @Override
     public boolean writeCache(String cacheName, String cacheKey, Object cacheValue, int exptime, String valueType) {
+        // 与 TLMemoryCache 对齐：null 用哨兵存，读取时按未命中处理（Caffeine 的 put 不接受 null）
+        if (cacheValue == null)
+            cacheValue = this;
         Cache<Object, Object>  caffeine =caches.get(cacheName) ;
         if ( caffeine ==null ) {
-            // 如果调用方指定了逐条目过期时间，但此 cacheName 尚未创建，则动态创建
-            if (exptime > 0) {
-                caffeine = Caffeine.newBuilder()
-                        .expireAfterWrite(exptime * 60L, TimeUnit.SECONDS)
-                        .build();
-                caches.put(cacheName, caffeine);
-            } else {
+            // 未配置的缓存名：给了过期时间（0=永久 / >0=逐条）就动态创建；
+            // 只有"未配置且未给过期时间"才失败（与其他缓存实现的 takeExptime 口径一致）
+            if (exptime < 0)
                 return false;
+            caffeine = Caffeine.newBuilder().build();
+            caches.put(cacheName, caffeine);
+        }
+        sweepExpired(cacheName, caffeine);
+        caffeine.put(cacheKey,cacheValue);
+        if (exptime > 0) {
+            keyExpiries.computeIfAbsent(cacheName, k -> new ConcurrentHashMap<>())
+                    .put(cacheKey, System.currentTimeMillis() + exptime * 60L * 1000L);
+        } else if (exptime == 0) {
+            ConcurrentHashMap<String, Long> expiries = keyExpiries.get(cacheName);
+            if (expiries != null)
+                expiries.remove(cacheKey);
+        }
+        return true ;
+    }
+
+    /** 清理该缓存名下已过期的逐条记录（无人读取的过期条目靠写入时顺带回收） */
+    private void sweepExpired(String cacheName, Cache<Object, Object> caffeine) {
+        ConcurrentHashMap<String, Long> expiries = keyExpiries.get(cacheName);
+        if (expiries == null || expiries.isEmpty())
+            return;
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, Long> e : expiries.entrySet()) {
+            Long expireAt = e.getValue();
+            if (expireAt != null && expireAt <= now) {
+                caffeine.invalidate(e.getKey());
+                expiries.remove(e.getKey(), expireAt);
             }
         }
-        caffeine.put(cacheKey,cacheValue);
-        return true ;
     }
 }

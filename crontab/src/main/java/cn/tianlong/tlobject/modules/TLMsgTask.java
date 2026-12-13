@@ -411,6 +411,11 @@ public class TLMsgTask extends TLBaseModule {
                     || config.getStringParam(TASK_P_BEGINTIME, null) != null;
             long cronInitialDelayMs = explicitFirst ? initialDelayMs : 0;
             future = scheduleCronTask(taskId, config, cronExp, cronInitialDelayMs, maxTimes);
+            if (future == null) {
+                // 解析失败/永不触发：scheduleCronTask 已把 config 置 ERROR。
+                // 不能继续登记 RUNNING（否则任务实际未调度、状态却显示运行中）
+                return;
+            }
             nextFire = nextCronFire(cronExp, config);
         } else {
             // 固定延迟模式：scheduleAtFixedRate 的 initialDelay 必须用 timeUnit
@@ -531,8 +536,10 @@ public class TLMsgTask extends TLBaseModule {
                 rt.nextExecuteTime = next;
                 config.setParam("nextDatetime", next);
 
-                // 同一任务自调度下一次；future 回写到 runtime，stop/reload 时能 cancel 掉
-                if (isTaskRunning(taskId)) {
+                // 同一任务自调度下一次；future 回写到 runtime，stop/reload 时能 cancel 掉。
+                // 必须校验运行时对象仍是本次执行时的那个：stop 后立即 start 会创建新的 TaskRuntime，
+                // 旧链若只查 isTaskRunning（看的是新 runtime）会再排一条链 → 同一任务两条并行调度
+                if (taskRuntimes.get(taskId) == rt && isTaskRunning(taskId)) {
                     long nextDelayMs = Math.max(cronCheckInterval, next.getTime() - System.currentTimeMillis());
                     ScheduledFuture<?> nextFuture =
                             scheduleCronRunnable(taskId, config, cron, nextDelayMs, maxTimes);
@@ -684,7 +691,7 @@ public class TLMsgTask extends TLBaseModule {
         if (rt != null) {
             rt.error(e.getMessage());
         }
-        // 不自动停止，让用户决定是否重启
+        // 现状设计：任务异常后状态置 ERROR 并取消后续调度（失败即停），需要用户手动重启
     }
 
     // ======================== 辅助方法 ========================

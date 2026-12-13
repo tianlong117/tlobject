@@ -91,7 +91,24 @@ public class TLHikariCP extends TLBaseModule implements TLBaseConnectorInterface
            cfg.addDataSourceProperty("prepStmtCacheSize", params.get("prepStmtCacheSize"));
         if(params.get("prepStmtCacheSqlLimit")!=null)
             cfg.addDataSourceProperty("prepStmtCacheSqlLimit", params.get("prepStmtCacheSqlLimit"));
-        dataSource = new HikariDataSource(cfg);
+        HikariDataSource newDataSource;
+        try {
+            newDataSource = new HikariDataSource(cfg);
+        } catch (RuntimeException e) {
+            // HikariDataSource 构造即建池并试连：数据库暂时不可达时抛 PoolInitializationException，
+            // 不能让它直接冒到框架异常链（保留已有旧池）
+            putLog("HikariCP 创建连接池失败（数据库不可达或配置错误）：" + e.getMessage(),
+                    LogLevel.ERROR, "init");
+            return;
+        }
+        // 先建新池再替换：重复 init 时旧池必须 close，否则 housekeeping 线程与连接一直留着
+        HikariDataSource old = dataSource;
+        dataSource = newDataSource;
+        if (old != null) {
+            try { old.close(); } catch (Exception e) {
+                putLog("关闭旧 Hikari 连接池失败: " + e, LogLevel.WARN, "init");
+            }
+        }
     }
 
     /** 取整数参数，缺失或非法时用默认值（原来直接 parseInt 会在配置缺项时崩） */
