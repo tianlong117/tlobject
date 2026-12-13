@@ -217,6 +217,8 @@ Config layout (e.g. under `demo/tlobject/src/main/resources/conf/`):
 
 ### AI Agent sub-framework (`aiagent/`)
 
+> Standalone showcase repository: **[TLagent](https://github.com/tianlong117/TLagent)** — project overview with links to the docs and source in this repository.
+
 A complete agent framework built on the message-object model: user input → LLM intent analysis → skill/tool execution → result.
 
 - Streaming & non-streaming channels, multi-turn chat, model routing with intent caching

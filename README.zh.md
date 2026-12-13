@@ -218,6 +218,8 @@ public class startup extends TLAppStartUp {
 
 ### AI Agent 子框架（`aiagent/`）
 
+> 独立展示仓：**[TLagent](https://github.com/tianlong117/TLagent)**（项目介绍 + 本仓库文档与源码导航）。
+
 在消息对象模型之上构建的**完整智能体框架**：Agent 接收用户输入 → LLM 分析意图 → 调用 Skill/工具执行 → 返回结果。
 
 - 流式 / 非流式双通道、多轮对话、三类模型路由与意图缓存
