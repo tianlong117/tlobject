@@ -99,9 +99,14 @@ public class TLDBServer extends TLBaseModule {
             return;
         }
         connector = (TLBaseConnectorInterface) getMyModule(dbconnector);
-        TLMsg initMsg = putMsg((IObject) connector, createMsg().setAction("init").setParam("params", params));
-        if (initMsg == null)
-            putLog("连接器 init 无响应: " + dbconnector, LogLevel.ERROR, "setConnector");
+        if (connector == null) {
+            // 真正的配置错误：连接器模块不存在。必须在 putMsg(null,...) 之前拦下（否则 NPE）
+            putLog("连接器模块不可用: " + dbconnector + "，数据库将无法连接", LogLevel.ERROR, "setConnector");
+            return;
+        }
+        // 连接器的 init 动作没有"返回消息"约定：c3p0/Hikari/SQLite 三个实现都只初始化、返回 null。
+        // 不能把 null 响应当成失败（此前每应用启动都误报"连接器 init 无响应"）
+        putMsg((IObject) connector, createMsg().setAction("init").setParam("params", params));
     }
 
     @Override
