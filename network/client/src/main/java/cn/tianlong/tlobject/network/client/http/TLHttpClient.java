@@ -32,6 +32,9 @@ public class TLHttpClient extends TLBaseModule {
     protected Long writeTimeOut =0L ;
     protected TLSslUtils.SSLParams moduleSslParams ;
     protected OkHttpClient okHttpClient;     // 实例级 OkHttpClient，替代 OkHttpUtils 全局单例
+    /** HTTPS 客户端缓存：按证书名复用（每个 client 自带连接池/调度线程池，不能每请求新建） */
+    protected final java.util.concurrent.ConcurrentHashMap<String, OkHttpClient> httpsClients =
+            new java.util.concurrent.ConcurrentHashMap<>();
     /** 是否信任任意主机名（仅开发/自签名排障用，默认 false=OkHttp 严格校验） */
     protected boolean trustAllHostnames = false;
 
@@ -108,21 +111,30 @@ public class TLHttpClient extends TLBaseModule {
     }
 
     private void cancel(Object fromWho, TLMsg msg) {
+        // HTTPS 请求用的是缓存的专用 client：取消必须覆盖默认 client + 所有 HTTPS client
+        java.util.ArrayList<OkHttpClient> clients = new java.util.ArrayList<>();
+        if (okHttpClient != null)
+            clients.add(okHttpClient);
+        clients.addAll(httpsClients.values());
         if(!msg.isNull(HTTP_P_TAG)) {
             Object tag = msg.getParam(HTTP_P_TAG);
-            for (Call call : okHttpClient.dispatcher().queuedCalls()) {
-                if (tag.equals(call.request().tag())) call.cancel();
-            }
-            for (Call call : okHttpClient.dispatcher().runningCalls()) {
-                if (tag.equals(call.request().tag())) call.cancel();
+            for (OkHttpClient c : clients) {
+                for (Call call : c.dispatcher().queuedCalls()) {
+                    if (tag.equals(call.request().tag())) call.cancel();
+                }
+                for (Call call : c.dispatcher().runningCalls()) {
+                    if (tag.equals(call.request().tag())) call.cancel();
+                }
             }
         } else if(!msg.isNull(HTTP_P_URL)){
             String url = msg.getStringParam(HTTP_P_URL, "");
-            for (Call call : okHttpClient.dispatcher().queuedCalls()) {
-                if (url.equals(call.request().url().toString())) call.cancel();
-            }
-            for (Call call : okHttpClient.dispatcher().runningCalls()) {
-                if (url.equals(call.request().url().toString())) call.cancel();
+            for (OkHttpClient c : clients) {
+                for (Call call : c.dispatcher().queuedCalls()) {
+                    if (url.equals(call.request().url().toString())) call.cancel();
+                }
+                for (Call call : c.dispatcher().runningCalls()) {
+                    if (url.equals(call.request().url().toString())) call.cancel();
+                }
             }
         }
     }
@@ -160,25 +172,30 @@ public class TLHttpClient extends TLBaseModule {
 
         OkHttpClient client;
         if(msg.getBooleanParam(HTTP_P_ISHTTPS, false)) {
-            String cerFile = msg.getStringParam(SSL_SCERFILE, null);
-            TLSslUtils.SSLParams sslParams;
-            if(cerFile != null) {
-                InputStream httpsCerFileStream = TLHttpClient.class.getResourceAsStream(cerFile);
-                InputStream[] certificates = new InputStream[1];
-                certificates[0] = httpsCerFileStream;
-                sslParams = TLSslUtils.getSslSocketFactory(certificates);
-            } else if(moduleSslParams != null) {
-                sslParams = moduleSslParams;
-            } else {
+            String cerFile = msg.getStringParam(SSL_SCERFILE, "module");
+            if(cerFile == null || cerFile.isEmpty())
+                cerFile = "module";
+            if(moduleSslParams == null && "module".equals(cerFile))
                 return null;
-            }
-            OkHttpClient.Builder clientBuilder = new OkHttpClient.Builder()
-                    .sslSocketFactory(sslParams.sSLSocketFactory, sslParams.trustManager);
-            // 默认不覆盖 hostnameVerifier = 使用 OkHttp 严格校验；只有显式配置
-            // trustAllHostnames=true 才关闭（自签名证书调试场景）
-            if (trustAllHostnames)
-                clientBuilder.hostnameVerifier((hostname, session) -> true);
-            client = clientBuilder.build();
+            final String cacheKey = "module".equals(cerFile) ? "module" : ("file:" + cerFile);
+            final String certResource = cerFile;
+            // 按证书复用 client：原来每次 HTTPS 请求都新建 OkHttpClient（各自带连接池/调度线程池）
+            client = httpsClients.computeIfAbsent(cacheKey, k -> {
+                TLSslUtils.SSLParams sslParams;
+                if ("module".equals(certResource)) {
+                    sslParams = moduleSslParams;
+                } else {
+                    InputStream httpsCerFileStream = TLHttpClient.class.getResourceAsStream(certResource);
+                    sslParams = TLSslUtils.getSslSocketFactory(new InputStream[]{httpsCerFileStream});
+                }
+                OkHttpClient.Builder clientBuilder = new OkHttpClient.Builder()
+                        .sslSocketFactory(sslParams.sSLSocketFactory, sslParams.trustManager);
+                // 默认不覆盖 hostnameVerifier = 使用 OkHttp 严格校验；只有显式配置
+                // trustAllHostnames=true 才关闭（自签名证书调试场景）
+                if (trustAllHostnames)
+                    clientBuilder.hostnameVerifier((hostname, session) -> true);
+                return clientBuilder.build();
+            });
         } else {
             client = this.okHttpClient;    // 使用实例级默认 client
         }
@@ -243,7 +260,7 @@ public class TLHttpClient extends TLBaseModule {
             return;
         addHeaders(pack, (LinkedHashMap<String, String>) msg.getMapParam("requestHeader", null));
         pack.builder.get();
-        httpCallExecuteAsync(pack, fileCallBack);
+        httpCallExecuteAsync(pack, fileCallBack, msg);
     }
 
     protected TLMsg uPost(Object fromWho, TLMsg msg){
@@ -381,8 +398,9 @@ public class TLHttpClient extends TLBaseModule {
         }
     }
 
-    private void httpCallExecuteAsync(RequestPack pack, okhttp3.Callback callback) {
-        OkHttpClient client = pack.client;
+    private void httpCallExecuteAsync(RequestPack pack, okhttp3.Callback callback, TLMsg msg) {
+        // 异步路径同样应用超时配置（原来 download 完全不看 conn/read/writeTimeOut）
+        OkHttpClient client = applyTimeout(pack.client, msg);
         client.newCall(pack.builder.build()).enqueue(callback);
     }
 
@@ -429,9 +447,19 @@ public class TLHttpClient extends TLBaseModule {
         @Override
         public void onResponse(Call call, Response response) throws IOException {
             this.httpResponse = response;
-            String body = response.body().string();
+            if (resultFor == null) {
+                response.close();          // 没人收结果：必须关响应，否则连接不归还
+                return;
+            }
+            String body = null;
+            try {
+                if (response.body() != null)
+                    body = response.body().string();   // 读完即归还连接
+            } catch (IOException ignored) { }
+            // 404/500 不能当成功：error 按 isSuccessful 判定，并带上状态码
             TLMsg responseMsg = createMsg().setAction(resultAction)
-                    .setParam("error", false)
+                    .setParam("error", !response.isSuccessful())
+                    .setParam("statusCode", response.code())
                     .setParam(WEBRESPONSE, body)
                     .setParam(HTTP_R_REPONSE, this.httpResponse)
                     .setParam(HTTP_P_SESSIONDATA, sesstionData);
@@ -470,33 +498,71 @@ public class TLHttpClient extends TLBaseModule {
 
         @Override
         public void onResponse(Call call, Response response) throws IOException {
-            if(resultFor == null) return;
+            if(resultFor == null) {
+                response.close();          // 没人收结果：必须关响应，否则 body 不消费、连接不归还
+                return;
+            }
+            // 404/500 的 body 是错误页，不能当文件内容写进目标文件
+            if (!response.isSuccessful()) {
+                String errBody = null;
+                try {
+                    if (response.body() != null)
+                        errBody = response.body().string();
+                } catch (IOException ignored) { }
+                putLog("download failed: HTTP " + response.code(), LogLevel.ERROR, "download");
+                TLMsg responseMsg = createMsg().setAction(resultAction).setParam(HTTP_ERROR, true)
+                        .setParam("statusCode", response.code())
+                        .setParam(WEBRESPONSE, errBody)
+                        .setParam(HTTP_P_SESSIONDATA, sesstionData);
+                putMsg((IObject) resultFor, responseMsg);
+                return;
+            }
             // 写入文件
             File dir = new File(destFileDir);
-            if(!dir.exists()) dir.mkdirs();
+            if(!dir.exists() && !dir.mkdirs())
+                putLog("download mkdirs failed: " + destFileDir, LogLevel.WARN, "download");
             File file = new File(dir, destFileName);
-            InputStream is = response.body().byteStream();
-            FileOutputStream fos = new FileOutputStream(file);
-            byte[] buf = new byte[4096];
-            int len;
-            long total = response.body().contentLength();
-            long downloaded = 0;
-            while((len = is.read(buf)) != -1) {
-                fos.write(buf, 0, len);
-                downloaded += len;
-                if(progressMsg != null && total > 0) {
-                    float p = downloaded * 100.0f / total;
-                    if(p - lastProgress >= 0.01f) {
-                        lastProgress = p;
-                        progressMsg.setParam(HTTP_R_FILE_PROGRESS, p)
-                                .setParam(HTTP_R_FILE_TOTAL, total)
-                                .setParam(HTTP_P_SESSIONDATA, sesstionData);
-                        putMsg(progressMsg.getDestination(), progressMsg);
+            InputStream is = null;
+            FileOutputStream fos = null;
+            boolean success = false;
+            try {
+                is = response.body().byteStream();
+                fos = new FileOutputStream(file);
+                byte[] buf = new byte[4096];
+                int len;
+                long total = response.body().contentLength();
+                long downloaded = 0;
+                while((len = is.read(buf)) != -1) {
+                    fos.write(buf, 0, len);
+                    downloaded += len;
+                    if(progressMsg != null && total > 0) {
+                        float p = downloaded * 100.0f / total;
+                        if(p - lastProgress >= 0.01f) {
+                            lastProgress = p;
+                            progressMsg.setParam(HTTP_R_FILE_PROGRESS, p)
+                                    .setParam(HTTP_R_FILE_TOTAL, total)
+                                    .setParam(HTTP_P_SESSIONDATA, sesstionData);
+                            putMsg(progressMsg.getDestination(), progressMsg);
+                        }
                     }
                 }
+                success = true;
+            } catch (IOException e) {
+                putLog("download write failed: " + e.getMessage(), LogLevel.ERROR, "download");
+                TLMsg responseMsg = createMsg().setAction(resultAction).setParam(HTTP_ERROR, true)
+                        .setParam("msg", e.getMessage())
+                        .setParam(HTTP_P_SESSIONDATA, sesstionData);
+                putMsg((IObject) resultFor, responseMsg);
+            } finally {
+                // 中途异常也必须关流，否则句柄泄漏 + 半截文件残留
+                if (fos != null) { try { fos.close(); } catch (IOException ignored) { } }
+                if (is != null) { try { is.close(); } catch (IOException ignored) { } }
             }
-            fos.close();
-            is.close();
+            if (!success) {
+                if (file.exists() && !file.delete())
+                    putLog("download partial file delete failed: " + file, LogLevel.WARN, "download");
+                return;
+            }
             if(progressMsg != null) {
                 progressMsg.setParam(HTTP_R_FILE_PROGRESS, 100.00f)
                         .setParam(HTTP_P_SESSIONDATA, sesstionData);
@@ -534,14 +600,23 @@ public class TLHttpClient extends TLBaseModule {
 
         @Override
         public void onResponse(Call call, Response response) throws IOException {
-            if(resultFor == null) return;
-            String body = response.body().string();
-            if(progressMsg != null) {
+            if(resultFor == null) {
+                response.close();          // 没人收结果：必须关响应，否则连接不归还
+                return;
+            }
+            String body = null;
+            try {
+                if (response.body() != null)
+                    body = response.body().string();
+            } catch (IOException ignored) { }
+            boolean ok = response.isSuccessful();
+            if(progressMsg != null && ok) {
                 progressMsg.setParam(HTTP_R_FILE_PROGRESS, 100.00f)
                         .setParam(HTTP_P_SESSIONDATA, sesstionData);
                 putMsg(progressMsg.getDestination(), progressMsg);
             }
-            TLMsg responseMsg = createMsg().setAction(resultAction).setParam(HTTP_ERROR, false)
+            TLMsg responseMsg = createMsg().setAction(resultAction).setParam(HTTP_ERROR, !ok)
+                    .setParam("statusCode", response.code())
                     .setParam(WEBRESPONSE, body).setParam(HTTP_P_SESSIONDATA, sesstionData);
             putMsg((IObject) resultFor, responseMsg);
         }

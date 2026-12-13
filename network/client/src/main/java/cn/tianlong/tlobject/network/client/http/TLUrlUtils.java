@@ -123,7 +123,10 @@ public class TLUrlUtils {
                 }
             }
         }
-        File file =new File(fileName);
+        // filePath 不只是用来建目录：文件必须写到该目录下。fileName 为绝对路径时保持不变
+        File file = (filePath != null && !filePath.isEmpty() && !new File(fileName).isAbsolute())
+                ? new File(filePath, fileName)
+                : new File(fileName);
         try {
             FileUtils.copyInputStreamToFile(inputStream,file);
             return file ;

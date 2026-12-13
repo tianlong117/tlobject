@@ -231,10 +231,14 @@ public class TLClientMsgHandler extends TLBaseModule {
         TLMsg cmsg=createMsg().setAction(USERMANAGER_PUTTOUSER)
                 .setSystemParam(USERMANAGER_P_USERCHANNEL,channel)
                 .setParam(WEBSOCKET_P_CONTENT, msg.getArgs());
+        // 先登记再发送：客户端回包可能早于 waitServerReturnUntilTimeOut 的线程登记到达
+        netSession.saveSessionId(sessionId);
         TLMsg resultMsg= putMsg(userManagerModule,cmsg);
-        Boolean result =  resultMsg.parseBoolean(RESULT,false);
-        if(result ==false)
-            return resultMsg ;
+        Boolean result = resultMsg != null && resultMsg.parseBoolean(RESULT,false);
+        if(result ==false) {
+            netSession.removeSessionId(sessionId);
+            return resultMsg != null ? resultMsg : createMsg().setParam(RESULT, false);
+        }
         TLBaseModule umodule = (TLBaseModule) getModule(userManagerModule);
         TLMsg clientReturnMsg = netSession.waitServerReturnUntilTimeOut(sessionId,umodule,cmsg,waitTime,retryTimes) ;
         if(clientReturnMsg.getMsgId() !=null)
@@ -273,7 +277,8 @@ public class TLClientMsgHandler extends TLBaseModule {
     }
 
     protected void receiveFileOver(TLMsg msg) {
-        if(msg.isNull(WEBSOCKET_P_BINARYSESSION) && !(msg.getParam(WEBSOCKET_P_BINARYSESSION) instanceof  Integer ))
+        // && 写反：参数非 null 但不是 Integer（如 String）时会走到下面的 (int) 强转 CCE
+        if(msg.isNull(WEBSOCKET_P_BINARYSESSION) || !(msg.getParam(WEBSOCKET_P_BINARYSESSION) instanceof  Integer ))
             return ;
         int sessionId = (int) msg.getParam(WEBSOCKET_P_BINARYSESSION);
         netSession.saveSesstiondata( String.valueOf(sessionId),msg);

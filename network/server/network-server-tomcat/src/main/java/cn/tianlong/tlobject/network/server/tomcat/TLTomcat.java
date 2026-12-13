@@ -283,6 +283,8 @@ public class TLTomcat extends TLBaseModule {
 
     @Override
     protected TLMsg destroy(Object fromWho, TLMsg msg) {
-        return doStop();
+        TLMsg result = doStop();
+        super.destroy(fromWho, msg);     // 与基类销毁契约保持一致（shutdownable 等待/destroy 标记）
+        return result;
     }
 }

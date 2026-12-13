@@ -49,6 +49,12 @@ public class TLServerManagerModule extends TLBaseServiceModule {
     }
     @Override
     protected TLBaseModule init() {
+        // 决策（2026-12-13）：本模块始终用 tokenSecret 签发服务器 token，仍是内置默认值则拒绝启动
+        if (DEFAULT_TOKEN_SECRET.equals(tokenSecret)) {
+            putLog("tokenSecret 未配置（内置默认值已公开，token 可被伪造）：serverManagerModule 拒绝启动",
+                    LogLevel.ERROR, "init");
+            return null;
+        }
         TLMsg onUserLogInMsg = createMsg().setDestination(name).setAction("onLogin");
         putMsg(msgBroadCast, createMsg().setAction(MSGBROADCAST_REGISTRECEIVER)
                 .setParam(MSGBROADCAST_P_MESSAGETYPE, C_MESSAGETYPE_LOGIN).setParam(MSGBROADCAST_P_RECEIVEMSG, onUserLogInMsg));

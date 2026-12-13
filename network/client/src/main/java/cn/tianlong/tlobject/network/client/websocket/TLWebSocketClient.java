@@ -41,6 +41,9 @@ public class TLWebSocketClient extends TLHttpClient {
     /** 重连中标志：防止一次失败触发多个 onFailure 时开出多条重连线程 */
     private final java.util.concurrent.atomic.AtomicBoolean reconnecting =
             new java.util.concurrent.atomic.AtomicBoolean(false);
+    /** 连接代际：release()/connect() 时递增，在途重连线程发现代际变化后放弃，避免在新连接上再开一条 */
+    private final java.util.concurrent.atomic.AtomicLong connectGeneration =
+            new java.util.concurrent.atomic.AtomicLong(0);
     protected TLNetSession netSession;
     protected binarySendModule binarySendModule;
     protected TLBaseModule threadPool;
@@ -125,7 +128,8 @@ public class TLWebSocketClient extends TLHttpClient {
         return binarySendModule.sendFile(msg);
     }
     private void   sendFileError(Object fromWho, TLMsg msg) {
-        if(msg.isNull(WEBSOCKET_P_BINARYSESSION) && !(msg.getParam(WEBSOCKET_P_BINARYSESSION) instanceof  Integer ))
+        // && 写反：参数非 null 但不是 Integer（如 String）时会走到下面的 (int) 强转 CCE
+        if(msg.isNull(WEBSOCKET_P_BINARYSESSION) || !(msg.getParam(WEBSOCKET_P_BINARYSESSION) instanceof  Integer ))
             return ;
         int sessionId = (int) msg.getParam(WEBSOCKET_P_BINARYSESSION);
         binarySendModule.setSendError(sessionId);
@@ -136,6 +140,9 @@ public class TLWebSocketClient extends TLHttpClient {
      * 只丢引用不释放的话，每次 connect 都会积一套线程与 Socket。
      */
     public synchronized void release() {
+        // 让在途重连线程失效：否则它醒来后会读到新建的 client/request，在新连接上再开一条 WebSocket
+        connectGeneration.incrementAndGet();
+        reconnecting.set(false);
         if (mWebSocket != null) {
             try { mWebSocket.close(1000, "release"); } catch (Exception ignored) {}
             try { mWebSocket.cancel(); } catch (Exception ignored) {}
@@ -403,11 +410,13 @@ public class TLWebSocketClient extends TLHttpClient {
         public void onFailure(WebSocket webSocket, Throwable t, Response response) {
             super.onFailure(webSocket, t, response);
             putLog("webSocket failure", LogLevel.DEBUG, "onFailure");
-            // mWebSocket 可能为 null（connect 时 newWebSocket 失败/尚未赋值）
-            if (mWebSocket != null) {
-                try { mWebSocket.close(1011, "failure"); } catch (Exception ignored) { }
+            // 只关"这个"失败的 socket；mWebSocket 可能已被新连接替换，关共享字段会误杀新连接
+            if (webSocket != null) {
+                try { webSocket.close(1011, "failure"); } catch (Exception ignored) { }
             }
-            connected = false;
+            // 旧连接的失败回调不能在已换新连接后把 connected 置 false
+            if (webSocket == null || webSocket == mWebSocket)
+                connected = false;
             if (response != null) {
                 String message = response.message();
                 if (message != null && message.equals(WEBSOCKET_V_AUTHFORBIDDEN))
@@ -422,9 +431,14 @@ public class TLWebSocketClient extends TLHttpClient {
                 // 每次重连用新的 listener，避免旧回调字段覆盖新连接
                 final IObject rf = resultFor;
                 final String ra = resultAction;
+                final long generation = connectGeneration.get();
                 Thread t2 = new Thread(() -> {
                     try {
                         Thread.sleep(reConnectTime);
+                        // release()/connect() 已让本次重连失效：此时 client/request 可能是新连接，
+                        // 继续执行会在新 client 上多开一条 WebSocket
+                        if (generation != connectGeneration.get())
+                            return;
                         OkHttpClient c = client;
                         Request r = request;
                         if (c == null || r == null) return;
@@ -437,7 +451,9 @@ public class TLWebSocketClient extends TLHttpClient {
                     } catch (Exception e) {
                         putLog("webSocket reconnect failed: " + e, LogLevel.ERROR, "onFailure");
                     } finally {
-                        reconnecting.set(false);
+                        // 只有仍属于当前代际的线程才复位标志，避免清掉新代际重连线程的占用
+                        if (generation == connectGeneration.get())
+                            reconnecting.set(false);
                     }
                 }, "ws-reconnect-" + name);
                 t2.setDaemon(true);

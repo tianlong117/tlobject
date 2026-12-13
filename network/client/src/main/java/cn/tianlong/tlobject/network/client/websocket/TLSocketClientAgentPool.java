@@ -239,7 +239,8 @@ public class TLSocketClientAgentPool extends TLBaseModule {
     }
 
     protected void receiveFileOver(TLMsg msg) {
-        if(msg.isNull(WEBSOCKET_P_BINARYSESSION) && !(msg.getParam(WEBSOCKET_P_BINARYSESSION) instanceof  Integer ))
+        // && 写反：参数非 null 但不是 Integer（如 String）时会走到下面的 (int) 强转 CCE
+        if(msg.isNull(WEBSOCKET_P_BINARYSESSION) || !(msg.getParam(WEBSOCKET_P_BINARYSESSION) instanceof  Integer ))
             return ;
         int sessionId = (int) msg.getParam(WEBSOCKET_P_BINARYSESSION);
         netSession.saveSesstiondata( String.valueOf(sessionId),msg);
@@ -308,9 +309,14 @@ public class TLSocketClientAgentPool extends TLBaseModule {
         systemArgs.put(WEBSOCKET_P_SESSION,sessionId);
         TLMsg serverMsg =createMsg().setAction(WEBSOCKET_PUT)
                 .setParam(WEBSOCKET_P_CONTENT,content);
+        // 先登记再发送：回包可能在 waitServerReturnUntilTimeOut 登记线程之前到达，
+        // saveSesstiondata 找不到等待线程会直接丢弃，调用方白等一个超时
+        netSession.saveSessionId(sessionId);
         TLMsg resultMsg=putMsg(server,serverMsg);
-        if(!resultMsg.parseBoolean(RESULT, true))
-            return resultMsg ;
+        if(resultMsg == null || !resultMsg.parseBoolean(RESULT, true)) {
+            netSession.removeSessionId(sessionId);
+            return resultMsg != null ? resultMsg : createMsg().setParam(RESULT, false);
+        }
         TLMsg serverReturnMsg = netSession.waitServerReturnUntilTimeOut(sessionId,server,serverMsg,waitTime,retryTimes) ;
         if(serverReturnMsg.getMsgId() !=null)
             return getMsg(this,serverReturnMsg);
@@ -433,7 +439,10 @@ public class TLSocketClientAgentPool extends TLBaseModule {
             sucessServers.put(serverName, serversModule.get(serverName));
             CountDownLatch latch = connectLatches.get(serverName);
             if (latch != null) latch.countDown();
-        } else if(status.equals(WEBSOCKET_R_FAILURE)) {
+        } else if(status.equals(WEBSOCKET_R_FAILURE)
+                || status.equals(WEBSOCKET_R_CLOSED)
+                || status.equals(WEBSOCKET_R_CLOSEING)) {
+             // 服务端正常关闭（closing/closed）也要移除，否则业务会继续把已断开的服务器当在线
              sucessServers.remove(serverName);
              CountDownLatch latch = connectLatches.get(serverName);
              if (latch != null) latch.countDown();

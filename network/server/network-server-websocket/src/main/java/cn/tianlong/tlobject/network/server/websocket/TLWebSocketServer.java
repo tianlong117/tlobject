@@ -75,9 +75,12 @@ public class TLWebSocketServer extends TLBaseServer {
                 String path = TLWebSocketServer.class.getResource(sslCerFile).getFile();
                 sslContext = SslUtil.createSSLContext("JKS", path, sslCerFilePwd);
             } catch (Exception e) {
+                // 不能因为一个模块的证书/口令配错就杀整个进程（且 exit(0) 还会让外部以为正常退出）；
+                // 返回 null 让本模块启动失败，由框架记录错误
                 putLog("ssl初始化错误，检查文件及口令是否正确文件:"+sslCerFile,LogLevel.ERROR,"init");
                 putLog(e,LogLevel.ERROR,"init");
-                System.exit(0);
+                putLog("SSL 初始化失败：WebSocket 服务器模块拒绝启动",LogLevel.ERROR,"init");
+                return null;
             }
         }
         return this ;
@@ -222,8 +225,18 @@ public class TLWebSocketServer extends TLBaseServer {
             tws = new TextWebSocketFrame((String) content);
         else if (content instanceof  ByteBuf)
             tws = new BinaryWebSocketFrame((ByteBuf) content);
-        else
-            tws = new TextWebSocketFrame(gson.toJson(content));
+        else {
+            // 与 handleClientMsg 同款：业务返回值里可能夹带 TLMsg/Channel 等对象引用，
+            // 直接 gson.toJson 会展开 Netty 内部结构产生巨大 JSON 甚至 StackOverflow
+            try {
+                tws = new TextWebSocketFrame(content instanceof Map
+                        ? safeToJson((Map<String, Object>) content)
+                        : gson.toJson(content));
+            } catch (StackOverflowError | RuntimeException ex) {
+                putLog("putToClient: JSON serialize failed: " + ex, LogLevel.ERROR, "putToClient");
+                tws = new TextWebSocketFrame("{\"error\":\"serialize_failed\"}");
+            }
+        }
         if (chanaelName == null)
         {
             result = putALlToClient(tws);

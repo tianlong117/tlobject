@@ -49,7 +49,8 @@ public class TLServiceClientInterface extends TLSocketClientAgentPool {
                 returnMsg = putToService(fromWho,msg) ;
                 break;
             default:
-                super.checkMsgAction(fromWho,msg);
+                // 必须接住父类返回值：否则 PUT/PUTANDWAIT/GETSERVER 等全部返回 null
+                returnMsg = super.checkMsgAction(fromWho,msg);
         }
         return returnMsg;
     }

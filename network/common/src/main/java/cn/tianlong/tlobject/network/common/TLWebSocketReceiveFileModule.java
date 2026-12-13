@@ -53,7 +53,7 @@ public class TLWebSocketReceiveFileModule extends TLBaseModule {
             if ( params.get("filePath") != null)
                 filePath = params.get("filePath");
             else
-                filePath = System.getProperty("user.dir") + "\\cache\\";
+                filePath = System.getProperty("user.dir") + File.separator + "cache";
             if ( params.get("msgHandler") != null)
                 msgHandler = params.get("msgHandler");
             if ( params.get("maxSessions") != null)
@@ -70,6 +70,10 @@ public class TLWebSocketReceiveFileModule extends TLBaseModule {
 
     @Override
     protected TLBaseModule init() {
+        // 接收目录不存在时 FileClass.createFile 会直接失败：启动时先建好
+        File fileDir = new File(filePath);
+        if (!fileDir.exists() && !fileDir.mkdirs())
+            putLog("接收文件目录创建失败: " + filePath, LogLevel.ERROR, "init");
         sessionPool = (TLReUsedModulePool) getNewModule(fileSessionPoolName,fileSessionPoolName);
         netSession = new TLNetSession(name + "_session", moduleFactory);
         netSession.start(null, params);
@@ -98,8 +102,14 @@ public class TLWebSocketReceiveFileModule extends TLBaseModule {
                 break;
             for (Integer sessionId : files.keySet())
             {
+                // keySet 遍历与 get 之间条目可能已被其他线程移除：判空后跳过，
+                // 否则 NPE 会把超时检查线程打断
                 HashMap<String, Object> fileSessionData = files.get(sessionId);
+                if (fileSessionData == null)
+                    continue;
                 Long time = (Long) fileSessionData.get("time");
+                if (time == null)
+                    continue;
                 if ((System.currentTimeMillis() - time) > timeOut)
                 {
                     FileClass file = (FileClass) fileSessionData.get("file");
@@ -118,7 +128,7 @@ public class TLWebSocketReceiveFileModule extends TLBaseModule {
                     }
                 }
             }
-        } while (true);
+        }
     }
     @Override
     protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
@@ -224,7 +234,7 @@ public class TLWebSocketReceiveFileModule extends TLBaseModule {
         TLBaseModule threadPool ;
         if(order==0 )
         {
-            if (files.size() > maxSessions)
+            if (files.size() >= maxSessions)   // "最大 N 个"：已有 N 个时不再接受第 N+1 个
             {
                 String channel = (String) msg.getSystemParam(USERMANAGER_P_USERCHANNEL);
                 putLog(    " 接收文件数已经达到最大值"+maxSessions, LogLevel.WARN, "receiveFile");
@@ -569,13 +579,21 @@ public class TLWebSocketReceiveFileModule extends TLBaseModule {
         File realFile = new File(realfilePath);
         if (realFile.exists())
             realFile.delete();
-        tmpFileObj.renameTo(realFile);
+        if (!tmpFileObj.renameTo(realFile)) {
+            // 改名失败（跨盘/占用/权限）时不能返回一个不存在的路径当成功
+            putLog("rename failed: " + tmpFileObj.getPath() + " -> " + realfilePath,
+                    LogLevel.ERROR, "returnFileMsg");
+            return createMsg().setParam(RESULT, false);
+        }
         return createMsg().setParam(WEBSOCKET_P_SENDFILENAME, realFileName)
                 .setParam("savePath", savePath)
                 .setParam("filePath", realfilePath);
     }
 
     private String changeFileName(String realFileName) {
+        // 文件名缺失时不能继续 indexOf(".")（NPE）：按无效名生成时间戳名
+        if (realFileName == null || realFileName.isEmpty())
+            return System.currentTimeMillis() + "";
         boolean result = isFileNameValid(realFileName);
         if (result == true)
             return realFileName;

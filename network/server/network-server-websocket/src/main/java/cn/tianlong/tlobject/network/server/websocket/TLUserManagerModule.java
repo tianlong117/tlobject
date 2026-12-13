@@ -91,6 +91,15 @@ public class TLUserManagerModule extends TLBaseModule {
 
     @Override
     protected TLBaseModule init() {
+        // 决策（2026-12-13）：token 认证在用且 tokenSecret 仍是内置默认值时拒绝启动，
+        // 不能再"只告警"——默认密钥已随开源公开，任何人都能伪造任意 userid 的 token。
+        // userType=username/anonymous 等不依赖 token 的模式不受影响。
+        if (DEFAULT_TOKEN_SECRET.equals(tokenSecret)
+                && ("token".equals(userType) || "all".equals(userType))) {
+            putLog("tokenSecret 未配置（token 认证在用），存在伪造 token 风险：userManagerModule 拒绝启动",
+                    LogLevel.ERROR, "init");
+            return null;
+        }
         netSession =new TLNetSession(name+"_session",moduleFactory);
         netSession.start(null,params);
         binarySendModule=new binarySendModule("binarySendModule",moduleFactory);
@@ -153,7 +162,8 @@ public class TLUserManagerModule extends TLBaseModule {
     }
 
     private void   sendFileError(Object fromWho, TLMsg msg) {
-        if(msg.isNull(WEBSOCKET_P_BINARYSESSION) && !(msg.getParam(WEBSOCKET_P_BINARYSESSION) instanceof  Integer ))
+        // && 写反：参数非 null 但不是 Integer（如 String）时会走到下面的 (int) 强转 CCE
+        if(msg.isNull(WEBSOCKET_P_BINARYSESSION) || !(msg.getParam(WEBSOCKET_P_BINARYSESSION) instanceof  Integer ))
             return ;
         int sessionId = (int) msg.getParam(WEBSOCKET_P_BINARYSESSION);
         binarySendModule.setSendError(sessionId);
@@ -214,6 +224,7 @@ public class TLUserManagerModule extends TLBaseModule {
                 BinaryWebSocketFrame tws = new BinaryWebSocketFrame(byteBuf);
                 Boolean isWrite ;
                 int retries = 0;
+                boolean written = false;
                 do{
                     if(!channel.isActive())
                     {
@@ -223,7 +234,13 @@ public class TLUserManagerModule extends TLBaseModule {
                     }
                    isWrite =channel.isWritable();
                     if(isWrite ==true) {
-                        channel.writeAndFlush(tws);
+                        try {
+                            channel.writeAndFlush(tws);   // 成功后帧归 Netty 所有，由编码器释放
+                            written = true;
+                        } catch (Exception e) {
+                            allWritten = false;
+                            break;
+                        }
                     } else if (++retries >= 100) {
                         allWritten = false;   // 背压持续 5 秒仍未写出：原来这里静默丢片却仍返回 true
                         break;
@@ -235,6 +252,10 @@ public class TLUserManagerModule extends TLBaseModule {
                         }
                     }
                 }while (isWrite==false);
+                if (!written) {
+                    // 未写出的 directBuffer 必须手动释放，否则通道失效/背压/中断路径每次泄漏一块堆外内存
+                    tws.release();
+                }
             }
             else
                 deadChannels.add(channel);
@@ -339,7 +360,10 @@ public class TLUserManagerModule extends TLBaseModule {
         if (logInOne) {
             if (usersInfo.containsKey(userid)) {
                 ArrayList<String> channels = getUserChannelAsList(userid);
-                if (!channels.contains(channel)) {
+                if (channels == null) {
+                    // 并发登出把通道列表清空了：按首次登录补登记，不能 NPE
+                    addUserChannel(userid, userSource, channel, ip);
+                } else if (!channels.contains(channel)) {
                     putContentToChanels("otherlogin", channels);
                     putMsg(this, createMsg().setAction(USERMANAGER_LOGOUT).setParam(USERMANAGER_P_USERID, userid));
                 } else {
@@ -598,9 +622,14 @@ public class TLUserManagerModule extends TLBaseModule {
 
     protected void userLogin(String userid, String userSource, String channel, String ip) {
         HashMap<String, String> channelMap = userChannel(userSource, channel, ip);
-        CopyOnWriteArrayList<HashMap<String, String>> userChannels = new CopyOnWriteArrayList<>();
-        userChannels.add(channelMap);
-        usersInfo.put(userid, userChannels);
+        // compute 原子化"判空+追加"：原来 containsKey 与 put 分离，同一用户并发首次登录
+        // 会互相覆盖通道列表，随后登出误删另一条在线会话
+        usersInfo.compute(userid, (k, userChannels) -> {
+            if (userChannels == null)
+                userChannels = new CopyOnWriteArrayList<>();
+            userChannels.add(channelMap);
+            return userChannels;
+        });
         channelToUser.put(channel, userid);
     }
 
@@ -615,13 +644,13 @@ public class TLUserManagerModule extends TLBaseModule {
 
     protected void addUserChannel(String userid, String userSource, String channel, String ip) {
         HashMap<String, String> channelMap = userChannel(userSource, channel, ip);
-        CopyOnWriteArrayList<HashMap<String, String>> userChannels = usersInfo.get(userid);
-        if (userChannels == null) {
-            userChannels = new CopyOnWriteArrayList<>();
+        // 同 userLogin：compute 原子追加，避免并发首次登录互相覆盖
+        usersInfo.compute(userid, (k, userChannels) -> {
+            if (userChannels == null)
+                userChannels = new CopyOnWriteArrayList<>();
             userChannels.add(channelMap);
-            usersInfo.put(userid, userChannels);
-        } else
-            userChannels.add(channelMap);
+            return userChannels;
+        });
         channelToUser.put(channel, userid);
     }
 

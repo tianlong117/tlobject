@@ -51,6 +51,8 @@ public class TLJettyServerEE8 extends TLBaseModule {
     protected int minThreads = 10;
     protected int maxThreads = 200;
     protected int idleTimeout = 30000;
+    /** HTTPS connector 是否真的创建成功（创建失败时启动日志要如实反映，不能无条件打 "HTTPS started"） */
+    private volatile boolean httpsStarted = false;
     private TLServletDispatch servletdispatch;
     /**
      * 额外 servlet 注册：path=类名;path=类名（类需有 (String, TLObjectFactory) 构造或默认构造）。
@@ -276,6 +278,7 @@ public class TLJettyServerEE8 extends TLBaseModule {
     }
 
     private Connector[] getConnectors() {
+        httpsStarted = false;
         ArrayList<String> connectorList = TLDataUtils.splitStrToList(connector, ";");
         HttpConfiguration httpConfig = new HttpConfiguration();
         httpConfig.setSecureScheme("https");
@@ -312,8 +315,10 @@ public class TLJettyServerEE8 extends TLBaseModule {
                 https.setHost(host);
                 https.setPort(httpsPort);
                 https.setIdleTimeout(idleTimeout);
+                httpsStarted = true;
                 putLog("Jetty HTTPS Connector: " + host + ":" + httpsPort, LogLevel.INFO);
             } catch (Exception e) {
+                httpsStarted = false;
                 putLog("SSL 配置错误: " + e.getMessage(), LogLevel.ERROR);
                 e.printStackTrace();
             }
@@ -534,7 +539,10 @@ public class TLJettyServerEE8 extends TLBaseModule {
         if (connectorList.contains("http"))
             putLog("Jetty HTTP started: " + host + ":" + port, LogLevel.INFO);
         if (connectorList.contains("https"))
-            putLog("Jetty HTTPS started: " + host + ":" + httpsPort, LogLevel.INFO);
+            // 只有 connector 真的加进去了才算启动（与 Tomcat 同口径）
+            putLog(httpsStarted ? "Jetty HTTPS started: " + host + ":" + httpsPort
+                                : "Jetty HTTPS 未启用（connector 创建失败）",
+                    httpsStarted ? LogLevel.INFO : LogLevel.ERROR);
 
         Thread waitThread = new Thread(() -> {
             try {
@@ -553,6 +561,8 @@ public class TLJettyServerEE8 extends TLBaseModule {
 
     @Override
     protected TLMsg destroy(Object fromWho, TLMsg msg) {
-        return doStop();
+        TLMsg result = doStop();
+        super.destroy(fromWho, msg);     // 与基类销毁契约保持一致（shutdownable 等待/destroy 标记）
+        return result;
     }
 }

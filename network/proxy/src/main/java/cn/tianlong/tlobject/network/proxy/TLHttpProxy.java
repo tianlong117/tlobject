@@ -164,10 +164,14 @@ public class TLHttpProxy extends TLBaseModule {
     }
 
     private String makeUrl(String url, String host) {
+        // 本方法只会在 isHttpURL(url) 通过后调用：url 已是完整地址，
+        // 再拼 host/urlHost 会得到 "http://hosthttp://..."。仅对相对地址才拼前缀。
+        if (TLUrlUtils.isHttpURL(url))
+            return url;
         if(host !=null)
-            url =host+ url ;
-        else if(urlHost !=null)
-            url =urlHost+ url ;
+            return host+ url ;
+        if(urlHost !=null)
+            return urlHost+ url ;
         return url ;
     }
 

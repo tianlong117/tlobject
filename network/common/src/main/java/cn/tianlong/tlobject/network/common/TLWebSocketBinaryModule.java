@@ -45,18 +45,23 @@ public class TLWebSocketBinaryModule extends TLBaseModule {
         if (params != null && params.get("cachePath") != null)
             filePath = params.get("cachePath");
         else
-            filePath = System.getProperty("user.dir") + "\\cache\\";
-        if (msgHandler != null && params.get("msgHandler") != null)
-            msgHandler = params.get("msgHandler");
-        if (msgHandler != null && params.get("maxSessions") != null)
-            maxSessions = Integer.valueOf(params.get("maxSessions"));
-        if (params.get("getFileTimeout") != null)
-            getFileTimeoutMs = Long.parseLong(params.get("getFileTimeout"));
+            filePath = System.getProperty("user.dir") + File.separator + "cache";
+        if (params != null) {
+            if (params.get("msgHandler") != null)
+                msgHandler = params.get("msgHandler");
+            if (params.get("maxSessions") != null)
+                maxSessions = Integer.valueOf(params.get("maxSessions"));
+            if (params.get("getFileTimeout") != null)
+                getFileTimeoutMs = Long.parseLong(params.get("getFileTimeout"));
+        }
     }
 
     @Override
     protected TLBaseModule init() {
-
+        // 接收目录不存在时 createFile 会直接失败：启动时先建好
+        File fileDir = new File(filePath);
+        if (!fileDir.exists() && !fileDir.mkdirs())
+            putLog("接收文件目录创建失败: " + filePath, LogLevel.ERROR, "init");
         TLMsg receivermsg = createMsg().setDestination(name).setAction("onUserLogout");
         putMsg(M_MSGBROADCAST, createMsg().setAction(MSGBROADCAST_REGISTRECEIVER)
                 .setParam(MSGBROADCAST_P_MESSAGETYPE, "logout").setParam(MSGBROADCAST_P_RECEIVEMSG, receivermsg));
@@ -113,8 +118,13 @@ public class TLWebSocketBinaryModule extends TLBaseModule {
             if (!checkRunning)
                 break;
             for (Integer sessionId : files.keySet()) {
+                // 遍历与 get 之间条目可能已被移除：判空跳过，避免 NPE 打断超时清理
                 HashMap<String, Object> channelFile = files.get(sessionId);
+                if (channelFile == null)
+                    continue;
                 Long time = (Long) channelFile.get("time");
+                if (time == null)
+                    continue;
                 if ((System.currentTimeMillis() - time) > 30000) {
                     String fileName = (String) channelFile.get("fileName");
                     putLog("file receive timeout:" + fileName, LogLevel.DEBUG, "heckSessions");
@@ -238,13 +248,24 @@ public class TLWebSocketBinaryModule extends TLBaseModule {
         try {
             bufferedOutputStream.write(bytes, 0, bytes.length);//再从buffer中取出来保存到本地
         } catch (IOException e) {
-            e.printStackTrace();
+            // 写盘失败不能继续报成功：关闭并移除会话、删掉半截文件，让发送方按失败处理
+            putLog("file write error: sessionId=" + sessionId + " " + e.getMessage(),
+                    LogLevel.ERROR, "receiveBinaryFile");
+            String partial = (String) channelFile.get("fileName");
+            closeStream(sessionId, false);
+            if (partial != null) {
+                File f = new File(partial);
+                if (f.exists()) f.delete();
+            }
+            return createMsg().setParam(RESULT, false);
         }
         putLog(" receive data:sessionid:" + sessionId, LogLevel.DEBUG, "receiveBinaryFile");
         return createMsg().setParam(RESULT, true);
     }
     protected TLMsg sendFileErrorMsg(int sessionId){
-        TLMsg msg = createMsg().setParam(WEBSOCKET_P_BINARYCMDCODE,sessionId)
+        // sessionId 必须写会话键：原来两次写 WEBSOCKET_P_BINARYCMDCODE，会话号被错误码覆盖，
+        // 对端 ErrorForSendFile 判空后直接返回，发送方永远不知道是哪个会话失败
+        TLMsg msg = createMsg().setParam(WEBSOCKET_P_BINARYSESSION,sessionId)
                                .setParam(WEBSOCKET_P_BINARYCMDCODE,WEBSOCKET_V_BINARYMFILEDATACMDERRORCODE)
                                .setParam(WEBSOCKET_P_BINARYMSGID,WEBSOCKET_V_BINARYRECEIVEFILEMSGID);
         return getMsg(this,msg.setMsgId("sendBinary")) ;
@@ -311,8 +332,11 @@ public class TLWebSocketBinaryModule extends TLBaseModule {
         }
         int sessionId = (int) resultMsg.getParam(WEBSOCKET_P_BINARYSESSION);
         List userChannels = getUserChannels(msg);
-        if (userChannels == null)
+        if (userChannels == null) {
+            // 已打开的输入流必须关闭（调用方传入的流也由本方法接管）
+            try { inputStream.close(); } catch (IOException ignored) { }
             return createMsg().setParam(RESULT, false);
+        }
         byte[] buf = new byte[4096];
         int size;
         int order = 1;   //包序列号 ,从1开始
@@ -439,7 +463,12 @@ public class TLWebSocketBinaryModule extends TLBaseModule {
         File realFile = new File(realfilePath);
         if (realFile.exists())
             realFile.delete();
-        tmpFileObj.renameTo(realFile);
+        if (!tmpFileObj.renameTo(realFile)) {
+            // 改名失败（跨盘/占用/权限）时不能返回一个不存在的路径当成功
+            putLog("rename failed: " + tmpFileObj.getPath() + " -> " + realfilePath,
+                    LogLevel.ERROR, "returnFileMsg");
+            return createMsg().setParam(RESULT, false);
+        }
         return createMsg().setParam("fileName", realFileName)
                 .setParam("savePath", savePath)
                 .setParam("filePath", realfilePath);
@@ -519,6 +548,9 @@ public class TLWebSocketBinaryModule extends TLBaseModule {
         return true;
     }
     private String changeFileName(String realFileName) {
+        // 文件名缺失时不能继续 indexOf(".")（NPE）：按无效名生成时间戳名
+        if (realFileName == null || realFileName.isEmpty())
+            return System.currentTimeMillis() + "";
         boolean result = isFileNameValid(realFileName);
         if (result == true)
             return realFileName;
@@ -576,7 +608,9 @@ public class TLWebSocketBinaryModule extends TLBaseModule {
         String channel = (String) msg.getParam(USERMANAGER_P_USERCHANNEL);
         if (channel == null)
             channel = Thread.currentThread().getId() + "";
-        if (!channelSessions.contains(channel))
+        // ConcurrentHashMap.contains 是按 value 查找（containsValue 语义），值类型是 List，
+        // 永远查不到 String channel → 登出清理被整体跳过。必须按 key 判断。
+        if (!channelSessions.containsKey(channel))
             return;
         List<Integer> sessionList = channelSessions.get(channel);
         if (sessionList.isEmpty())

@@ -231,6 +231,22 @@ public class TLWebSocketClientAgent extends TLBaseModule {
                     return putMsg(resultFor,msg.setAction(resultAction).setParam(WEBSOCKET_R_CLIENTAGENT,name));
                 }
                  break;
+            case WEBSOCKET_R_CLOSEING:
+            case WEBSOCKET_R_CLOSED:
+                // 服务端正常关闭：必须回落登录态并通知连接池（否则 connected/sucessServers
+                // 一直显示在线，业务继续往已断开的服务器发消息）
+                connected = false;
+                putLog("连接关闭:" + msg.getParam("status"), LogLevel.DEBUG, "loginclose");
+                if (connectNotifyMsg != null) {
+                    putMsg(this, connectNotifyMsg
+                            .setParam(WEBSOCKET_P_STATUS, msg.getParam("status"))
+                            .setParam(WEBSOCKET_R_CLIENTAGENT, name));
+                } else if (connectNotifyMsgId != null) {
+                    putMsg(this, createMsg().setMsgId(connectNotifyMsgId)
+                            .setParam(WEBSOCKET_P_STATUS, msg.getParam("status"))
+                            .setParam(WEBSOCKET_R_CLIENTAGENT, name));
+                }
+                break;
             case "failure":
                 connected =false ;
                 putLog("连接断开",LogLevel.DEBUG,"loginfailure");

@@ -19,7 +19,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  */
 public class TLServiceGateWayClientMsgHandler extends TLClientMsgHandler {
 
-    protected String userManagerModule ;
+    // 不能重复声明 userManagerModule：会遮蔽父类字段，父类方法读到的仍是父类字段
     protected String serverUserManagerModule;
     protected String insideSocketServer;
     protected Map<String,CopyOnWriteArrayList<String>> msgidToChannel =new ConcurrentHashMap<>();
@@ -47,7 +47,9 @@ public class TLServiceGateWayClientMsgHandler extends TLClientMsgHandler {
 
     @Override
     protected TLBaseModule init() {
-        return this ;
+        // 父类 init 会创建 netSession/sessionPool 并注册登出接收器；
+        // 不调用会让继承来的 putToClientAndWait/threadReturn/fromClient 全部 NPE
+        return super.init();
     }
 
     @Override

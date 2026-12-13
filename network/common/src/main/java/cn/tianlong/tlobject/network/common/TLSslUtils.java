@@ -33,11 +33,18 @@ public class TLSslUtils {
             KeyStore keyStore = KeyStore.getInstance(KeyStore.getDefaultType());
             keyStore.load(null);
             int index = 0;
-            for (InputStream certStream : certificates) {
-                if (certStream == null) continue;
-                X509Certificate cert = (X509Certificate) certificateFactory.generateCertificate(certStream);
-                keyStore.setCertificateEntry("alias_" + index++, cert);
-                certStream.close();
+            if (certificates != null) {
+                for (InputStream certStream : certificates) {
+                    if (certStream == null) continue;
+                    X509Certificate cert = (X509Certificate) certificateFactory.generateCertificate(certStream);
+                    keyStore.setCertificateEntry("alias_" + index++, cert);
+                    certStream.close();
+                }
+            }
+            if (index == 0) {
+                // 全空证书流会得到一个"不信任任何证书"的信任库，握手时只报模糊的
+                // "unable to find valid certification path"；这里直接给出可定位的错误
+                throw new IllegalArgumentException("证书加载失败：证书流为空，请检查证书资源路径是否存在");
             }
             TrustManagerFactory tmf = TrustManagerFactory.getInstance(
                     TrustManagerFactory.getDefaultAlgorithm());
@@ -53,8 +60,10 @@ public class TLSslUtils {
             SSLContext sslContext = SSLContext.getInstance("TLS");
             sslContext.init(null, new TrustManager[]{trustManager}, new SecureRandom());
             return new SSLParams(sslContext.getSocketFactory(), trustManager);
+        } catch (IllegalArgumentException e) {
+            throw e;        // "证书流为空"等可定位错误原样抛出，别包成笼统的 RuntimeException
         } catch (Exception e) {
-            throw new RuntimeException("Failed to create SSL socket factory", e);
+            throw new RuntimeException("Failed to create SSL socket factory: " + e.getMessage(), e);
         }
     }
 }

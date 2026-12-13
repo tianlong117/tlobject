@@ -33,11 +33,10 @@ public class TLJWT {
             claims.forEach(builder::withClaim);
             token= builder.sign(algorithm);
         } catch (JWTCreationException exception){
-            try {
-                throw new Exception("生成token失败");
-            } catch (Exception e) {
-                e.printStackTrace();
-            }
+            // 生成失败按约定返回 null（调用方需判空）；显式打印原因，不再用无意义的
+            // "throw 后再 catch" 把真正的原因埋掉
+            System.err.println("TLJWT.getToken failed: " + exception.getMessage());
+            exception.printStackTrace();
         }
         return token ;
     }

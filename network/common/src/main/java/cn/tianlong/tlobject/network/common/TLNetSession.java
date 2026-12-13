@@ -104,7 +104,9 @@ public class TLNetSession extends TLBaseModule {
     public TLMsg waitServerReturnUntilTimeOut(String sessionId,IObject agent,TLMsg agentMsg ,int waitTime,int retryTimes){
         if(waitTime ==0)
             waitTime =this.waitTime ;
-        threads.put(sessionId,Thread.currentThread());
+        synchronized (threads) {
+            threads.put(sessionId,Thread.currentThread());
+        }
         boolean ifWait  ;
          do {
              try {
@@ -130,34 +132,54 @@ public class TLNetSession extends TLBaseModule {
     public TLMsg waitUntilServerNoReturn(String sessionId,int waitTime){
         if(waitTime ==0)
             waitTime =this.waitTime ;
-        threads.put(sessionId,Thread.currentThread());
-        boolean ifWait =true ;
-        do {
-            try {
-                sleep(waitTime);
-                ifWait =false;
-            } catch (InterruptedException e) {
-                ifWait =true ;
-            }
-        }while (ifWait);
+        synchronized (threads) {
+            threads.put(sessionId,Thread.currentThread());
+        }
+        try {
+            sleep(waitTime);
+        } catch (InterruptedException e) {
+            // 回复到达时 saveSesstiondata 会 interrupt：立即去取，不再睡下一轮
+            return returnServerMsg( sessionId);
+        }
+        // 超时：清登记（否则 threads 里的条目永久残留），并回收恰好在结算时到达的回包
+        synchronized (threads) {
+            threads.remove(sessionId);
+        }
         return returnServerMsg( sessionId);
     }
     public boolean containsSessionId (String sessionId){
-        return  threads.containsKey(sessionId);
+        synchronized (threads) {
+            return  threads.containsKey(sessionId);
+        }
     }
     public void saveSessionId(String sessionId) {
-        threads.put(sessionId,Thread.currentThread());
+        synchronized (threads) {
+            threads.put(sessionId,Thread.currentThread());
+        }
     }
     public void removeSessionId(String sessionId) {
-        threads.remove(sessionId);
+        synchronized (threads) {
+            threads.remove(sessionId);
+        }
     }
     private TLMsg onWaitFail(String sessionId,TLMsg serverMsg) {
+        // 与 saveSesstiondata 用同一把锁（threads）：等待方放弃与回包写入是原子的，
+        // 消除"回包恰好在 sleep 结算后写入、无人消费"的窗口
+        TLMsg lateMsg;
+        synchronized (threads) {
+            threads.remove(sessionId);
+            lateMsg = msgSessions.remove(sessionId);
+        }
+        if (lateMsg != null) {
+            // 回包刚好在超时结算后到达：直接返回它；同时消费 saveSesstiondata 给本线程的唤醒中断
+            Thread.interrupted();
+            return lateMsg;
+        }
         if(onFailMsgid !=null)
         {
             TLMsg msg =createMsg().setMsgId(onFailMsgid).setParam(DOWITHMSG,serverMsg);
             getMsg(this,msg);
         }
-        threads.remove(sessionId) ;
         String content = null;
         if(serverMsg !=null)
            content =TLMsgUtils.msgToStr(serverMsg);
@@ -166,21 +188,18 @@ public class TLNetSession extends TLBaseModule {
     }
 
     public TLMsg  returnServerMsg(String sessionId){
-        if(msgSessions.containsKey(sessionId))
-        {
+        synchronized (threads) {
             threads.remove(sessionId) ;
-            TLMsg returnMsg =msgSessions.get(sessionId);
-            msgSessions.remove(sessionId) ;
-            return returnMsg;
+            return msgSessions.remove(sessionId);
         }
-        return null ;
     }
     public  void saveSesstiondata(String sessionId,TLMsg msg){
-          Thread thread =threads.get(sessionId);
-          if(thread ==null)
-              return;
-          msgSessions.put(sessionId,msg);
-          thread.interrupt();
-          return;
+          synchronized (threads) {
+              Thread thread =threads.get(sessionId);
+              if(thread ==null)
+                  return;
+              msgSessions.put(sessionId,msg);
+              thread.interrupt();
+          }
       }
 }
