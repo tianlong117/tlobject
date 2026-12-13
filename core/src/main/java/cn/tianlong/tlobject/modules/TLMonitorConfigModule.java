@@ -46,7 +46,7 @@ public class TLMonitorConfigModule extends TLBaseModule {
             fileLasttime.put(name, Long.valueOf(0));
         }
         // modules 未配置时只监听自身配置文件，而不是 NPE 掉整个模块启动
-        String modulesStr = params.get("modules");
+        String modulesStr = params == null ? null : params.get("modules");
         if(modulesStr ==null || modulesStr.trim().isEmpty())
             return;
         String modules[] = modulesStr.split(";");
@@ -147,11 +147,9 @@ public class TLMonitorConfigModule extends TLBaseModule {
         if(lasttime==null)
             continue;
         if(lasttime==0){
-            URL res =TLBaseModule.class.getResource(configFile);
-            if(res ==null)
+            Long nowTime = fileModifiedTime(configFile);
+            if(nowTime ==null)
                 continue;
-            File file = new File(res.getFile());
-            long nowTime = file.lastModified();
             fileLasttime.put(moduleName,nowTime);
             continue;
         }
@@ -164,15 +162,46 @@ public class TLMonitorConfigModule extends TLBaseModule {
      }
     }
     protected Long checkFileTime(String moduleConfigFile, Long lastTime) {
-        URL res =TLBaseModule.class.getResource(moduleConfigFile);
-        if(res ==null)
+        Long newTime = fileModifiedTime(moduleConfigFile);
+        if(newTime ==null)
             return Long.valueOf(0);
-        File file = new File(res.getFile());
-        long newTime = file.lastModified();
         if(newTime >lastTime)
             return newTime;
         else
             return Long.valueOf(0);
+    }
+
+    /**
+     * 配置文件最后修改时间（毫秒）；文件不存在/解析不到返回 null。
+     * <p>配置按文件系统路径加载，此前只用 {@code getResource} 查类路径——文件系统配置
+     * 恒为 null，首次时间戳永远记录不上，整个变更监控是死功能。</p>
+     */
+    private Long fileModifiedTime(String configFile) {
+        if (configFile == null || configFile.isEmpty())
+            return null;
+        File file = new File(configFile);
+        if (file.isFile())
+            return file.lastModified();
+        if (moduleFactory != null) {
+            String realPath = moduleFactory.getConfigRealPath(configFile);
+            if (realPath != null) {
+                File real = new File(realPath);
+                if (real.isFile())
+                    return real.lastModified();
+            }
+        }
+        // 兼容 setFileInputStream 的类路径回退加载场景
+        URL res = TLBaseModule.class.getResource(configFile);
+        if (res != null) {
+            try {
+                File clazzFile = new File(res.toURI());
+                if (clazzFile.isFile())
+                    return clazzFile.lastModified();
+            } catch (Exception ignored) {
+                // URI 转换失败按"不可监控"处理
+            }
+        }
+        return null;
     }
     protected TLMsg destroy(Object fromWho, TLMsg msg) {
         ifStop=true;

@@ -31,7 +31,8 @@ public   class TLReUsedModulePool extends TLBaseModule {
     protected String moduleInPool;
     protected AtomicInteger nowModulePoolIndex = new AtomicInteger(0);
     protected AtomicInteger nowUseingModulesSize = new AtomicInteger(0);
-    protected int nowUserNumber;
+    /** 计数快照，仅供日志展示；权威计数是 nowUseingModulesSize（Atomic） */
+    protected volatile int nowUserNumber;
     protected CopyOnWriteArrayList<Object> modulePool = new CopyOnWriteArrayList<>() ;
     protected ConcurrentHashMap<String, Object> useingModules = new ConcurrentHashMap<>();
     public TLReUsedModulePool(){
@@ -141,10 +142,13 @@ public   class TLReUsedModulePool extends TLBaseModule {
 
     }
     public boolean removeUser(String user){
-        if(useingModules.containsKey(user))
+        // 用户放弃使用 = 释放持有：移除映射的同时回减持有计数，否则计数只增不减，
+        // maxUserNumber 到达后新用户永远拿不到模块
+        if(useingModules.remove(user) !=null)
         {
-            useingModules.remove(user);
-            putLog("模块放弃使用，user:"+user,LogLevel.DEBUG,"getModuleInPool");
+            int left = nowUseingModulesSize.updateAndGet(x -> x > 0 ? x - 1 : 0);
+            nowUserNumber = left;
+            putLog("模块放弃使用，user:"+user+".当前使用数量:" + left,LogLevel.DEBUG,"getModuleInPool");
             return true ;
         }
         else
@@ -255,7 +259,8 @@ public   class TLReUsedModulePool extends TLBaseModule {
     private boolean ifReachMaxUser() {
         if (maxUserNumber ==0)
             return false ;
-        if (nowUserNumber >= maxUserNumber)
+        // 读原子计数而不是普通 int 快照：并发下旧值会让准入判断失真
+        if (nowUseingModulesSize.get() >= maxUserNumber)
         {
             try {
                 sleep(waitPoolTime);
@@ -263,7 +268,7 @@ public   class TLReUsedModulePool extends TLBaseModule {
                 Thread.currentThread().interrupt();
                 return true;
             }
-            if (nowUserNumber >= maxUserNumber)
+            if (nowUseingModulesSize.get() >= maxUserNumber)
                 return true;
             else
                 return false;

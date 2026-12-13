@@ -151,8 +151,11 @@ public class TLAuthModule extends TLBaseModule {
     private HashMap<String, Object> policyToSet(HashMap<String, String> policy) {
         HashMap<String, Object> newMap = new HashMap<>();
         for (String key : policy.keySet()) {
-            String value = policy.get(key).trim();
-            if (value == null || value.isEmpty())
+            String rawValue = policy.get(key);
+            if (rawValue == null)
+                continue;
+            String value = rawValue.trim();
+            if (value.isEmpty())
                 continue;
             if (key.equals("role") || key.equals("user") || key.equals("group")) {
                 String[] valueArray = TLDataUtils.splitStrToArray(value, ";");
@@ -348,13 +351,26 @@ public class TLAuthModule extends TLBaseModule {
     /**
      * 基于 tag 的认证检查。policy 可从消息中直接传入，或通过 tag 名查找。
      */
+    @SuppressWarnings("unchecked")
     protected TLMsg authTag(Object fromWho, TLMsg msg) {
         String policyName = null;
-        HashMap<String, Object> policy = (HashMap<String, Object>) msg.getParam(AUTH_P_POLICY);
+        Object policyObj = msg.getParam(AUTH_P_POLICY);
+        HashMap<String, Object> policy = null;
+        if (policyObj instanceof Map) {
+            // 消息传入的策略只接受 Map；字符串等类型按无效策略拒绝，不能 CCE 打停应用
+            policy = new HashMap<>();
+            policy.putAll((Map<String, Object>) policyObj);
+        } else if (policyObj != null) {
+            return createMsg()
+                    .setSystemParam(MODULE_DONEXTMSG, false)
+                    .setParam("resultFrom", "auth")
+                    .setParam("denyType", "policy")
+                    .setParam("denyValue", "invalid policy type");
+        }
         if (policy == null) {
-            policyName = (String) msg.getParam(AUTH_P_POLICYNAME);
+            policyName = TLDataUtils.parseString(msg.getParam(AUTH_P_POLICYNAME), null);
             if (policyName == null || policyName.isEmpty()) {
-                String tag = (String) msg.getParam(AUTH_P_TAG);
+                String tag = TLDataUtils.parseString(msg.getParam(AUTH_P_TAG), null);
                 policyName = getPolicyNameByTag(tag);
             }
             policy = getPolicies(policyName);
@@ -364,8 +380,8 @@ public class TLAuthModule extends TLBaseModule {
                     null, "authTag", null, policyName, msg);
             if (auditModule == null || auditModule.isEmpty()) {
                 StringBuilder logBuffer = new StringBuilder().append("没有对应认证策略:")
-                        .append(AUTH_P_POLICYNAME).append((String) msg.getParam(AUTH_P_POLICYNAME))
-                        .append(AUTH_P_TAG).append((String) msg.getParam(AUTH_P_TAG));
+                        .append(AUTH_P_POLICYNAME).append(TLDataUtils.parseString(msg.getParam(AUTH_P_POLICYNAME), ""))
+                        .append(AUTH_P_TAG).append(TLDataUtils.parseString(msg.getParam(AUTH_P_TAG), ""));
                 putLog(logBuffer.toString(), LogLevel.ERROR, "auth");
             }
             return createMsg()
@@ -631,15 +647,23 @@ public class TLAuthModule extends TLBaseModule {
      * @return null = 通过；String[]{type, value} = 拒绝原因
      */
     protected String[] checkPolicy(HashMap<String, Object> policy, TLMsg stateMsg) {
-        // 1. sameAs 递归
+        return checkPolicy(policy, stateMsg, new HashSet<>());
+    }
+
+    private String[] checkPolicy(HashMap<String, Object> policy, TLMsg stateMsg, Set<String> sameAsChain) {
+        // 1. sameAs 递归（带环检测：A.sameAs=B、B.sameAs=A 会无限递归到 StackOverflow）
         String sameAsPolicyName = (String) policy.get("sameAs");
         if (sameAsPolicyName != null && !sameAsPolicyName.isEmpty()) {
+            if (!sameAsChain.add(sameAsPolicyName)) {
+                putLog("policy sameAs cycle detected at: " + sameAsPolicyName, LogLevel.ERROR, "auth");
+                return new String[]{"policy", "sameAs cycle"};
+            }
             HashMap<String, Object> sameAsPolicy = getPolicies(sameAsPolicyName);
             if (sameAsPolicy == null)
                 return new String[]{"policy", "no exit"};
             if (sameAsPolicy.isEmpty())
                 return null;
-            return checkPolicy(sameAsPolicy, stateMsg);
+            return checkPolicy(sameAsPolicy, stateMsg, sameAsChain);
         }
 
         // BugFix: 延迟加载 — 只在需要时才获取用户状态
@@ -649,8 +673,10 @@ public class TLAuthModule extends TLBaseModule {
         if (defaultSuperUser != null) {
             userStateMsg = resolveUserState(stateMsg);
             if (userStateMsg != null && userStateMsg.getParam(USER_P_USERID) != null) {
-                String userid = (String) userStateMsg.getParam(USER_P_USERID);
-                if (userid.equals(defaultSuperUser))
+                // 消息参数可能来自 JSON（数字 userid 等），强转 String 会 CCE → 框架异常路径
+                // 在无 handler 时 shutdown(-1)，即认证模块自己把应用打停
+                String userid = TLDataUtils.parseString(userStateMsg.getParam(USER_P_USERID), null);
+                if (userid != null && userid.equals(defaultSuperUser))
                     return null;
             }
         }
@@ -690,7 +716,7 @@ public class TLAuthModule extends TLBaseModule {
                 userStateMsg = resolveUserState(stateMsg);
             String userid = null;
             if (userStateMsg != null && userStateMsg.getParam(USER_P_USERID) != null)
-                userid = (String) userStateMsg.getParam(USER_P_USERID);
+                userid = TLDataUtils.parseString(userStateMsg.getParam(USER_P_USERID), null);
             if (userid == null)
                 return new String[]{"user", ""};
             // 先检查否定: !userid 命中则拒绝
@@ -742,7 +768,7 @@ public class TLAuthModule extends TLBaseModule {
                 userStateMsg = resolveUserState(stateMsg);
             String userGroup = null;
             if (userStateMsg != null)
-                userGroup = (String) userStateMsg.getParam(USER_P_GROUP);
+                userGroup = TLDataUtils.parseString(userStateMsg.getParam(USER_P_GROUP), null);
             if (userGroup == null)
                 return new String[]{"group", ""};
             // 先检查否定: !group 命中则拒绝
@@ -760,7 +786,7 @@ public class TLAuthModule extends TLBaseModule {
                 userStateMsg = resolveUserState(stateMsg);
             String userid = null;
             if (userStateMsg != null && userStateMsg.getParam(USER_P_USERID) != null)
-                userid = (String) userStateMsg.getParam(USER_P_USERID);
+                userid = TLDataUtils.parseString(userStateMsg.getParam(USER_P_USERID), null);
             if (userid == null)
                 return new String[]{"user", ""};
             String policyResult = checkRefusedUser(refusedUserMsg, userid);

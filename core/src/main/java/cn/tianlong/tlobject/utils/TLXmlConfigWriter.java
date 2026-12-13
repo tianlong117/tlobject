@@ -76,7 +76,6 @@ public class TLXmlConfigWriter {
         filePath = normalizePath(filePath);
         Object lock = getLock(filePath);
         synchronized (lock) {
-            backupFile(filePath);
             Document doc = parseXml(filePath);
 
             Element parent = findParentElement(doc, parentTag);
@@ -95,6 +94,8 @@ public class TLXmlConfigWriter {
             }
 
             if (removed) {
+                // 备份只在确实要写盘时做：此前无条件 backup，未匹配到元素也留一份备份文件
+                backupFile(filePath);
                 // 父区段已无子元素则一并删除（避免残留空 <skills/> 等）
                 if (!hasElementChildren(parent)) {
                     parent.getParentNode().removeChild(parent);
@@ -380,7 +381,21 @@ public class TLXmlConfigWriter {
                 indent(sb, indent).append("<!--").append(node.getNodeValue()).append("-->\n");
                 break;
             }
-            // CDATA、processing instruction 等其他类型按原样输出
+            case Node.CDATA_SECTION_NODE: {
+                String data = node.getNodeValue();
+                if (data == null) data = "";
+                // "]]>" 在 CDATA 内非法，按标准做法拆成两段
+                indent(sb, indent).append("<![CDATA[")
+                        .append(data.replace("]]>", "]]]]><![CDATA[>"))
+                        .append("]]>\n");
+                break;
+            }
+            case Node.PROCESSING_INSTRUCTION_NODE: {
+                String data = node.getNodeValue();
+                indent(sb, indent).append("<?").append(node.getNodeName())
+                        .append(data == null || data.isEmpty() ? "" : " " + data).append("?>\n");
+                break;
+            }
             default:
                 break;
         }

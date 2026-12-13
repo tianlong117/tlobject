@@ -40,6 +40,10 @@ public class TLThreadPool extends TLBaseModule {
     }
     @Override
     protected TLBaseModule init() {
+        // 重复 init（restart 等路径）必须先收口旧池：直接覆盖引用会泄漏线程与队列
+        if (threadPool != null && !threadPool.isShutdown()) {
+            shutdownAndAwait();
+        }
         switch (poolType) {
             case "fixed":
                 threadPool = Executors.newFixedThreadPool(poolSize);

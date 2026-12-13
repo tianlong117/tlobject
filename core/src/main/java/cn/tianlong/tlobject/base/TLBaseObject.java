@@ -80,8 +80,9 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
         ThreadTask threadTask=  new ThreadTask(toWho,msg,this);
         if(TLDataUtils.parseBoolean(msg.getSystemParam(IFTASKDEAMON),false)==true)
             threadTask.setDaemon(true);
-        if(msg.getSystemParam(EXCEPTIONHANDLER) !=null )
-            threadTask.setUncaughtExceptionHandler((Thread.UncaughtExceptionHandler) msg.getSystemParam(EXCEPTIONHANDLER));
+        Object exceptionHandler = msg.getSystemParam(EXCEPTIONHANDLER);
+        if(exceptionHandler instanceof Thread.UncaughtExceptionHandler)
+            threadTask.setUncaughtExceptionHandler((Thread.UncaughtExceptionHandler) exceptionHandler);
         threadTask.start();
         if(TLDataUtils.parseBoolean(msg.getSystemParam(IFTASKJOIN),false)==true)
         {
@@ -133,7 +134,10 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
             this.toWho=toWho;
             this.msg =msg ;
             this.fromWho=fromWho;
-            exceptionMsg = (TLMsg) msg.getSystemParam(EXCEPTIONMSG);
+            // XML 配置的值只能是字符串，强转会在 ThreadTask 构造期抛 CCE；
+            // 类型不对按"未配置"处理
+            Object exceptionObj = msg.getSystemParam(EXCEPTIONMSG);
+            exceptionMsg = exceptionObj instanceof TLMsg ? (TLMsg) exceptionObj : null;
             taskResultFor = (IObject) msg.getAndRemoveSystemParam(TASKRESULTFOR);
             taskResultAction = (String) msg.getAndRemoveSystemParam(TASKRESULTACTION);
             if(taskResultAction==null )
@@ -158,7 +162,9 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
                executingThread.interrupt();
            }
            Object timeoutObj = msg.getAndRemoveSystemParam(TASKTIMEOUT);
-           int timeout = timeoutObj instanceof Number ? ((Number) timeoutObj).intValue() : 0;
+           // XML/CLI 来的参数是 String（strToMsg 不做类型转换）；只认 Number 会让
+           // "taskTimeout=5000" 这类配置静默失效
+           int timeout = TLDataUtils.getIntParam(timeoutObj, 0);
            try{
                // 暂停检查点 1 — 执行前
                checkPause();

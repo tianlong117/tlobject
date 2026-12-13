@@ -374,8 +374,11 @@ public class TLControlCenter extends TLBaseModule {
             Map<String, Object> params = new LinkedHashMap<>();
             Map<?, ?> raw = result.getArgs();
             if (raw != null) {
-                for (Map.Entry<?, ?> e : raw.entrySet())
-                    params.put(String.valueOf(e.getKey()), e.getValue());
+                for (Map.Entry<?, ?> e : raw.entrySet()) {
+                    String key = String.valueOf(e.getKey());
+                    // 参数查看必须脱敏：dbpass/apiKey/token 等原样返回 = 明文泄密
+                    params.put(key, isSensitiveParamKey(key) ? "***" : e.getValue());
+                }
             }
             data.put("params", params);
             summary = "参数 " + params.size() + " 个";
@@ -384,6 +387,15 @@ public class TLControlCenter extends TLBaseModule {
         if (lastReload != null) data.put("lastReload", lastReload);
         audit(userId, action, name, true, true, summary);
         return createMsg().setParam(RESULT, true).setParam("data", data);
+    }
+
+    /** 参数查看脱敏规则：键名命中敏感词时值替换为 ***。 */
+    private static boolean isSensitiveParamKey(String key) {
+        String k = key == null ? "" : key.toLowerCase();
+        return k.contains("password") || k.contains("passwd") || k.contains("dbpass")
+                || k.contains("apikey") || k.contains("api_key") || k.contains("accesskey")
+                || k.contains("secret") || k.contains("token") || k.contains("credential")
+                || k.contains("privatekey") || k.contains("keystore");
     }
 
     /** 查看策略/执行失败：写审计并返回失败（allowed 区分"白名单拒绝"与"放行后失败"）。 */

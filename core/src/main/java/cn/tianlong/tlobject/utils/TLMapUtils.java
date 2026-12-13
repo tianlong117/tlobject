@@ -26,15 +26,17 @@ public class TLMapUtils {
     public static Long getLongValue(Map map,String param ,Long defaultValue)
     {
          Object value  =getValue( map, param ,defaultValue);
-         if(value instanceof  Long)
-             return (Long) value ;
+         // 统一按 Number 转换（与 getIntParam 同口径）：JSON 经 Gson 是 Double、
+         // 代码里常是 Integer，严格匹配 Long 会把有效值误当默认值
+         if(value instanceof Number)
+             return ((Number) value).longValue() ;
          return defaultValue ;
     }
     public static Double getDoubleValue(Map map,String param ,Double defaultValue)
     {
         Object value  =getValue( map, param ,defaultValue);
-        if (value instanceof Double )
-            return (Double)value;
+        if (value instanceof Number )
+            return ((Number) value).doubleValue();
         return defaultValue ;
     }
     public static String getStringParam(Map map,String param ,String defaultValue)

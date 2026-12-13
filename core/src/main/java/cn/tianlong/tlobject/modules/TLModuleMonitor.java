@@ -179,7 +179,9 @@ public  class TLModuleMonitor extends TLBaseModule {
         return  getMsg(this,doMsg);
     }
     protected String  getDoMsg(String moduleName,String type){
-        HashMap<String,String> moduleConfig = moduleSetting.get(moduleName);
+        // 未配置 <moduleSetting> 时 moduleSetting 为 null（同文件 checkIfMonitor 已判空，
+        // 这里此前漏了）
+        HashMap<String,String> moduleConfig = moduleSetting == null ? null : moduleSetting.get(moduleName);
         String doEndMsgid ;
         if(moduleConfig ==null || !moduleConfig.containsKey(type))
             doEndMsgid =defaultMonitorMsg;

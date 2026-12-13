@@ -172,7 +172,10 @@ public class TLMsgScanner extends TLBaseModule {
             System.out.print("密码: ");
         }
 
-        try (Scanner sc = new Scanner(System.in)) {
+        // 不能放进 try-with-resources：关闭 Scanner 会连带关闭 System.in，
+        // 停止后再次 start 将无法读取任何输入
+        Scanner sc = new Scanner(System.in);
+        try {
             while (running.get() && sc.hasNextLine()) {
                 String line = sc.nextLine();
                 if (line == null) {

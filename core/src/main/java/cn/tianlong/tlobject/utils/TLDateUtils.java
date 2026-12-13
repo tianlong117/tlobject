@@ -36,13 +36,14 @@ public class TLDateUtils {
     public static String getIntervalDayStr(String day,int interval,String formatStr){
         if(formatStr ==null)
             formatStr ="yyyy-MM-dd HH:mm:ss" ;
-        Date date = null;
         try {
-            date = new SimpleDateFormat(formatStr).parse(day);
+            Date date = new SimpleDateFormat(formatStr).parse(day);
+            return getIntervalDayStr(date,interval,formatStr);
         } catch (ParseException e) {
+            // 解析失败返回 null：此前静默用"当前时间+offset"，调用方以为算的是传入日期
             e.printStackTrace();
+            return null;
         }
-       return getIntervalDayStr(date,interval,formatStr);
      }
     public static String getIntervalDayStr(Date date,int interval,String formatStr){
         if(formatStr ==null)
@@ -64,7 +65,8 @@ public class TLDateUtils {
         long beginMillisecond = date1.getTime();
         long endMillisecond = date2.getTime();
         long intval =beginMillisecond -endMillisecond;
-        if(intval <= second*1000)
+        // second*1000 是 int 运算：second 超过约 24.8 天（2,147,483 秒）就溢出
+        if(intval <= (long) second *1000)
             return false ;
         else
             return true;
@@ -80,12 +82,12 @@ public class TLDateUtils {
             dateFormat="yyyy-MM-dd";
         SimpleDateFormat f = new SimpleDateFormat(dateFormat);
         Calendar cal = Calendar.getInstance();
-        Date date;
         try {
-            date = f.parse(datetime);
-            cal.setTime(date);
+            cal.setTime(f.parse(datetime));
         } catch (ParseException e) {
+            // 解析失败返回 -1：此前静默返回"今天星期几"，调用方无法察觉
             e.printStackTrace();
+            return -1;
         }
         //一周的第几天
         int w = cal.get(Calendar.DAY_OF_WEEK) - 1;

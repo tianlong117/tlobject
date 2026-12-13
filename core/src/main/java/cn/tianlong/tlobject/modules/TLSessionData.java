@@ -30,7 +30,8 @@ public class TLSessionData extends TLBaseSessionData {
     protected void initProperty(){
         super.initProperty();
         if(params!=null && params.get("expire")!=null)
-            expire = Long.valueOf(Integer.parseInt(params.get("expire"))*1000*60);
+            // 必须用 long 运算：分钟数稍大（如一年 525600 分钟）int 乘法就溢出成负值/错误值
+            expire = Long.parseLong(params.get("expire").trim()) * 1000L * 60L;
 
     }
     @Override

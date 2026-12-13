@@ -21,6 +21,8 @@ import static java.lang.Thread.sleep;
 
 public   class TLMsgBlockingQueue extends TLBaseModule {
     protected String threadPoolName =DEFAULTTHREADPOOL;
+    /** 是否显式配置了 threadPoolName（true 才沿用池内 worker；否则用自有 daemon 线程） */
+    protected boolean threadPoolConfigured = false;
     protected int  maxNumbs=100;
     protected int  taskNumbs=10;
     protected LinkedBlockingQueue<TLMsg> msgQueue ;
@@ -44,20 +46,46 @@ public   class TLMsgBlockingQueue extends TLBaseModule {
                 maxNumbs = Integer.parseInt(params.get("maxNumbs"));
             if ( params.get("taskNumbs") != null)
                 taskNumbs = Integer.parseInt(params.get("taskNumbs"));
-            if ( params.get("threadPoolName") != null)
+            if ( params.get("threadPoolName") != null) {
                 threadPoolName = params.get("threadPoolName");
+                threadPoolConfigured = true;
+            }
         }
     }
     @Override
     protected TLBaseModule init() {
+        // 重复 init：先收口旧 worker，避免新旧两批同时消费同一队列
+        stopWorkers();
+        running = true;
         msgQueue = new LinkedBlockingQueue<TLMsg>(maxNumbs) ;
-        for (int i =0 ;i < taskNumbs ;i ++)
-        {
-            TLMsg msg =createMsg().setAction("autoTask").setWaitFlag(false)
-                    .setSystemParam(INTHREADPOOL,true).setSystemParam(THREADPOOLNAME,threadPoolName);
-            putMsg(this,msg) ;
+        if (threadPoolConfigured) {
+            // 显式指定线程池才走池内 worker（调用方需保证池容量 ≥ taskNumbs）
+            for (int i =0 ;i < taskNumbs ;i ++)
+            {
+                TLMsg msg =createMsg().setAction("autoTask").setWaitFlag(false)
+                        .setSystemParam(INTHREADPOOL,true).setSystemParam(THREADPOOLNAME,threadPoolName);
+                putMsg(this,msg) ;
+            }
+        } else {
+            // 默认不再占用共享线程池：taskNumbs 个常驻 poll 循环会占满默认池
+            // （poolSize=5 < 默认 taskNumbs=10），其他异步任务全部饿死。
+            // 改用模块自有的 daemon 线程，destroy 时统一 interrupt。
+            for (int i = 0; i < taskNumbs; i++) {
+                Thread worker = new Thread(() -> autoTask(null, null),
+                        name + "-queue-worker-" + i);
+                worker.setDaemon(true);
+                workers.add(worker);
+                worker.start();
+            }
         }
         return this ;
+    }
+
+    /** 停止现有 worker（重复 init 前调用）。 */
+    private void stopWorkers() {
+        for (Thread t : workers)
+            t.interrupt();
+        workers.clear();
     }
 
     @Override
@@ -118,7 +146,8 @@ public   class TLMsgBlockingQueue extends TLBaseModule {
     }
 
     private void autoTask(Object fromWho, TLMsg msg) {
-        workers.add(Thread.currentThread());
+        if (!workers.contains(Thread.currentThread()))
+            workers.add(Thread.currentThread());
         try {
             while (running){
                 TLMsg qmsg;
@@ -131,11 +160,20 @@ public   class TLMsgBlockingQueue extends TLBaseModule {
                     break;
                 }
                 if (qmsg == null) continue;
+                String destination = qmsg.getDestination();
+                if (destination == null || destination.isEmpty()) {
+                    // putMsg(null,…) 会在 getModule 里 ConcurrentHashMap.get(null) NPE
+                    putLog("出队消息无 destination，丢弃",LogLevel.WARN,"task");
+                    continue;
+                }
                 putLog("take a queue",LogLevel.DEBUG,"task");
                 // 必须走 systemArgs：TLBaseModule.getMsg 用 getSystemParam(IGNOREBEFORE) 判定，
                 // 写成 setParam 会无效，before 钩子会把消息再次入队（无限重入）
-                putMsg(qmsg.getDestination(),qmsg.setSystemParam(IGNOREBEFORE,true)) ;
+                putMsg(destination,qmsg.setSystemParam(IGNOREBEFORE,true)) ;
             }
+        } catch (Throwable t) {
+            // 自有 daemon 线程路径没有线程池的异常兜底，异常不能让 worker 静默消失
+            putLog("queue worker 异常退出: " + t, LogLevel.ERROR, "task");
         } finally {
             workers.remove(Thread.currentThread());
         }

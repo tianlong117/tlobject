@@ -139,7 +139,11 @@ public class TLMsgBroadCast extends TLBaseModule {
             else {
                 if(msg.getParam(MSGBROADCAST_P_RECEIVER) instanceof  String){
                     receiver = (String) msg.getParam(MSGBROADCAST_P_RECEIVER);
-                    receiverObj  = (IObject) fromWho;
+                    // receiver 是名字：先按名字解析已存在的模块，解析不到再回退 fromWho
+                    //（保留"用别名登记发送者自己"的旧用法）。此前一律登记 fromWho，
+                    // 把广播投给了发送者而不是同名模块
+                    Object named = getModuleInFactory(receiver);
+                    receiverObj = named instanceof IObject ? (IObject) named : (IObject) fromWho;
                 }
                 else if(msg.getParam(MSGBROADCAST_P_RECEIVER) instanceof  IObject){
                     receiverObj = (IObject) msg.getParam(MSGBROADCAST_P_RECEIVER);
@@ -185,7 +189,8 @@ public class TLMsgBroadCast extends TLBaseModule {
             TLMsg bmsg=createMsg().copyFrom(receiverMsg);
             bmsg.addArgs(mmsg.getArgs());
             putMsg(this,bmsg);
-            return mmsg ;
+            // 返回副本：直接返回缓存实例会让调用方的修改污染后续登记的补发消息
+            return createMsg().copyFrom(mmsg);
         }
     }
 }

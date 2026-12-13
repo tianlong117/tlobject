@@ -14,7 +14,7 @@ import java.util.regex.Pattern;
 
 public class TLParamValidation extends TLBaseModule {
     /** 整数  */
-    private static final String  V_INTEGER="^-?[1-9]\\d*$";
+    private static final String  V_INTEGER="^(0|-?[1-9]\\d*)$";
 
     /**  正整数 */
     private static final String V_Z_INDEX="^[1-9]\\d*$";
@@ -35,16 +35,16 @@ public class TLParamValidation extends TLBaseModule {
     private static final String V_FLOAT="^([+-]?)\\d*\\.\\d+$";
 
     /** 正浮点数 */
-    private static final String V_POSTTIVE_FLOAT="^[1-9]\\d*.\\d*|0.\\d*[1-9]\\d*$";
+    private static final String V_POSTTIVE_FLOAT="^[1-9]\\d*\\.\\d*|0\\.\\d*[1-9]\\d*$";
 
     /** 负浮点数 */
-    private static final String V_NEGATIVE_FLOAT="^-([1-9]\\d*.\\d*|0.\\d*[1-9]\\d*)$";
+    private static final String V_NEGATIVE_FLOAT="^-([1-9]\\d*\\.\\d*|0\\.\\d*[1-9]\\d*)$";
 
     /** 非负浮点数（正浮点数 + 0） */
-    private static final String V_UNPOSITIVE_FLOAT="^[1-9]\\d*.\\d*|0.\\d*[1-9]\\d*|0?.0+|0$";
+    private static final String V_UNPOSITIVE_FLOAT="^[1-9]\\d*\\.\\d*|0\\.\\d*[1-9]\\d*|0?.0+|0$";
 
     /** 非正浮点数（负浮点数 + 0） */
-    private static final String V_UN_NEGATIVE_FLOAT="^(-([1-9]\\d*.\\d*|0.\\d*[1-9]\\d*))|0?.0+|0$";
+    private static final String V_UN_NEGATIVE_FLOAT="^(-([1-9]\\d*\\.\\d*|0\\.\\d*[1-9]\\d*))|0?.0+|0$";
 
     /** 邮件 */
     private static final String V_EMAIL="^\\w+((-\\w+)|(\\.\\w+))*\\@[A-Za-z0-9]+((\\.|-)[A-Za-z0-9]+)*\\.[A-Za-z0-9]+$";
@@ -80,7 +80,7 @@ public class TLParamValidation extends TLBaseModule {
     private static final String V_RAR="(.*)\\.(rar|zip|7zip|tgz)$";
 
     /** 日期 */
-    private static final String V_DATE="^((((1[6-9]|[2-9]\\d)\\d{2})-(0?[13578]|1[02])-(0?[1-9]|[12]\\d|3[01]))|(((1[6-9]|[2-9]\\d)\\d{2})-(0?[13456789]|1[012])-(0?[1-9]|[12]\\d|30))|(((1[6-9]|[2-9]\\d)\\d{2})-0?2-(0?[1-9]|1\\d|2[0-8]))|(((1[6-9]|[2-9]\\d)(0[48]|[2468][048]|[13579][26])|((16|[2468][048]|[3579][26])00))-0?2-29-)) (20|21|22|23|[0-1]?\\d):[0-5]?\\d:[0-5]?\\d$";
+    private static final String V_DATE="^((((1[6-9]|[2-9]\\d)\\d{2})-(0?[13578]|1[02])-(0?[1-9]|[12]\\d|3[01]))|(((1[6-9]|[2-9]\\d)\\d{2})-(0?[13456789]|1[012])-(0?[1-9]|[12]\\d|30))|(((1[6-9]|[2-9]\\d)\\d{2})-0?2-(0?[1-9]|1\\d|2[0-8]))|(((1[6-9]|[2-9]\\d)(0[48]|[2468][048]|[13579][26])|((16|[2468][048]|[3579][26])00))-0?2-29)) (20|21|22|23|[0-1]?\\d):[0-5]?\\d:[0-5]?\\d$";
 
     /** QQ号码  */
     private static final String V_QQ_NUMBER="^[1-9]*[1-9][0-9]*$";
@@ -110,7 +110,7 @@ public class TLParamValidation extends TLBaseModule {
     private static final String V_PASSWORD_LENGTH="^\\d{6,18}$";
 
     /**验证两位数*/
-    private static final String V_TWO＿POINT="^[0-9]+(.[0-9]{2})?$";
+    private static final String V_TWO＿POINT="^[0-9]+(\\.[0-9]{2})?$";
 
     /**验证一个月的31天*/
     private static final String V_31DAYS="^((0?[1-9])|((1|2)[0-9])|30|31)$";
@@ -215,6 +215,12 @@ public class TLParamValidation extends TLBaseModule {
     }
     protected TLMsg validate(Object fromWho, TLMsg msg) {
         Map<String ,Object>  msgParams =msg.getArgs();
+        // 无参消息 args 为 null；未配置 <paramsTable> 时 paramsTable 为 null——
+        // 两种情况都视为"无需校验"，不能 NPE
+        if (msgParams == null || msgParams.isEmpty())
+            return null;
+        if (paramsTable == null || paramsTable.isEmpty())
+            return null;
         Set<String> paramSet = msgParams.keySet();
        for(String paramName : paramSet)
        {
@@ -302,6 +308,7 @@ public class TLParamValidation extends TLBaseModule {
             result =false ;
            if(methodName.startsWith("C_"))
            {
+               String rawMethodName = methodName;
                methodName =methodName.substring(2);
                Method method =validateMethodWithContion.get(methodName);
                if(method !=null)
@@ -316,8 +323,13 @@ public class TLParamValidation extends TLBaseModule {
                        e.printStackTrace();
                    }
                }
-               else
+               else {
+                   // 校验器名拼错时此前静默按"通过"处理——放过非法值。改为失败（fail-closed）
+                   putLog("未知校验器: " + rawMethodName + "，按校验失败处理",
+                           LogLevel.WARN, "validate");
+                   failureMethod = rawMethodName;
                    break;
+               }
            }
             else {
                Method method =validateMethod.get(methodName);
@@ -331,8 +343,12 @@ public class TLParamValidation extends TLBaseModule {
                        e.printStackTrace();
                    }
                }
-               else
+               else {
+                   putLog("未知校验器: " + methodName + "，按校验失败处理",
+                           LogLevel.WARN, "validate");
+                   failureMethod = methodName;
                    break;
+               }
            }
             if(result ==false)
             {

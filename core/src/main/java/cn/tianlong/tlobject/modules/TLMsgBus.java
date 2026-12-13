@@ -44,7 +44,12 @@ public class TLMsgBus extends TLBaseModule {
                 returnMsg = unRegistBus( fromWho,  msg);
                 break;
             default:
-                return onBus( fromWho,  msg);
+                // 无 destination = 框架/点对点消息（destroy/setParam/reloadConfig/setshutdown 等），
+                // 交给基类；此前一律走 onBus，框架动作对总线模块全部失效
+                if (msg.getDestination() == null || msg.getDestination().isEmpty())
+                    returnMsg = super.getMsg(fromWho, msg);
+                else
+                    returnMsg = onBus(fromWho, msg);
         }
         return returnMsg;
     }
@@ -77,8 +82,6 @@ public class TLMsgBus extends TLBaseModule {
         CopyOnWriteArrayList<Object> list = receivers.get(destination);
         if(list ==null || list.isEmpty())
             return null ;
-        // 总线已按 destination 完成路由，清除之，避免接收方 getMsg 按 destination 二次路由（可支持 topic 键，而非仅模块名）
-        msg.setDestination(null);
         // 扇出给全部订阅者；任一订阅者返回非 null 即整体 ack（兼容旧单订阅者语义）
         TLMsg ack = null;
         for (Object object : list) {
@@ -86,6 +89,9 @@ public class TLMsgBus extends TLBaseModule {
             // 导致首个订阅者异步、其余订阅者变同步直调；异步订阅者还会与总线线程并发读写
             // 同一个非并发容器 args/systemArgs（对照 TLMsgBroadCast 同样是逐接收者拷贝）
             TLMsg send = createMsg().copyFrom(msg);
+            // 总线已按 destination 完成路由：只在副本上清除，避免接收方 getMsg 二次路由；
+            // 不能改调用方原消息（此前 msg.setDestination(null) 会破坏发送方的消息状态）
+            send.setDestination(null);
             TLMsg r = object instanceof String ? putMsg((String)object,send) : putMsg((IObject)object,send);
             if (r != null && ack == null) ack = r;
         }

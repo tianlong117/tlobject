@@ -45,6 +45,7 @@ public class TLBaseHardeningSelfTest implements TLParamString {
         testAddFactoryEmptyConfigDir();
         testAddPackageNullPackageName();
         testCancelTaskStopsTimeoutWorker();
+        testStringTaskTimeout();
 
         System.out.println("\n==== TLBaseHardeningSelfTest: passed=" + passed + ", failed=" + failed + " ====");
         if (failed > 0)
@@ -83,6 +84,29 @@ public class TLBaseHardeningSelfTest implements TLParamString {
         @Override
         public void putLog(String content, LogLevel logLevel, String tag) {
             logs.add(String.valueOf(content));
+        }
+    }
+
+    /** 响应中断的慢目标：验证字符串 taskTimeout（XML 配置形态）生效。 */
+    public static class SlowTarget implements IObject {
+        @Override
+        public String getName() {
+            return "slowTarget";
+        }
+
+        @Override
+        public TLMsg putMsg(IObject toWho, TLMsg msg) {
+            return getMsg(toWho, msg);
+        }
+
+        @Override
+        public TLMsg getMsg(Object fromWho, TLMsg msg) {
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return new TLMsg().setParam(RESULT, true);
         }
     }
 
@@ -451,6 +475,36 @@ public class TLBaseHardeningSelfTest implements TLParamString {
             Thread.currentThread().interrupt();
             check("cancelTask 超时 worker（被中断）", false);
         }
+    }
+
+    /**
+     * #1（modules/utils 轮）：字符串 taskTimeout（XML/CLI 配置形态）必须生效。
+     * 修复前 ThreadTask 只认 Number，String 静默按 0 处理 → 超时永不触发。
+     */
+    private static void testStringTaskTimeout() {
+        CaptureLogModule owner = new CaptureLogModule();
+        SlowTarget target = new SlowTarget();
+        TLMsg msg = owner.createMsg().setAction("work")
+                .setSystemParam(INTHREADPOOL, "false")
+                .setSystemParam(TASKTIMEOUT, "200");
+        TLMsg ret = owner.putMsgNoWait(target, msg);
+        Object taskObj = ret == null ? null : ret.getParam(THREADPOOL_TASK);
+        if (!(taskObj instanceof TLBaseObject.ThreadTask)) {
+            check("字符串 taskTimeout 任务创建", false);
+            return;
+        }
+        TLBaseObject.ThreadTask task = (TLBaseObject.ThreadTask) taskObj;
+        long end = System.currentTimeMillis() + 3000;
+        while (!task.isThreadOver() && System.currentTimeMillis() < end) {
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        TLMsg result = task.getResult();
+        check("字符串 taskTimeout 生效",
+                result != null && result.parseBoolean(TASKTIMEOUT, false));
     }
 
     // ==================== 工具 ====================

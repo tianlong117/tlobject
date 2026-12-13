@@ -291,6 +291,12 @@ public class TLMsgTaskConsole extends TLMsgScanner {
 
     @SuppressWarnings("unchecked")
     private void listTask() {
+        // msgTaskModule 未配置时 init 仍会调用本方法：putMsg(null,…) 会在 getModule 里
+        // ConcurrentHashMap.get(null) NPE
+        if (msgTaskModule == null || msgTaskModule.isEmpty()) {
+            System.err.println("错误: msgTaskModule 未配置，无法列出任务");
+            return;
+        }
         System.out.println("========== 任务列表 ==========");
 
         TLMsg returnMsg = putMsg(msgTaskModule, createMsg().setAction("getTasks"));

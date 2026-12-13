@@ -573,7 +573,7 @@ public class TLMsgFlowAnalyzer extends TLBaseModule {
         html.append("<head>\n");
         html.append("  <meta charset=\"UTF-8\">\n");
         html.append("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n");
-        html.append("  <title>").append(title).append("</title>\n");
+        html.append("  <title>").append(escapeXml(title)).append("</title>\n");
         html.append("  <style>\n");
         html.append("    * { margin: 0; padding: 0; box-sizing: border-box; }\n");
         html.append("    body { font-family: -apple-system, 'Microsoft YaHei', sans-serif; ");
@@ -589,7 +589,7 @@ public class TLMsgFlowAnalyzer extends TLBaseModule {
         html.append("</head>\n");
         html.append("<body>\n");
         html.append("<div class=\"container\">\n");
-        html.append("  <h1>").append(title).append("</h1>\n");
+        html.append("  <h1>").append(escapeXml(title)).append("</h1>\n");
         html.append("  <div class=\"meta\">\n");
         html.append("    生成时间: ").append(time).append(" &nbsp;|&nbsp; ");
         html.append("数据来源: ").append(checkpointDir).append("*.history.jsonl &nbsp;|&nbsp; ");
@@ -653,14 +653,23 @@ public class TLMsgFlowAnalyzer extends TLBaseModule {
         // Step 3: save HTML (pure SVG) + MD
         TLMsg saveHtmlMsg = createMsg()
                 .setParam(FLOW_P_FLOWRECORDS, records)
-                .setParam(FLOW_P_FILEPATH, msg.getStringParam(FLOW_P_FILEPATH, null));
+                .setParam(FLOW_P_FILEPATH, msg.getStringParam(FLOW_P_FILEPATH, null))
+                .setParam("title", msg.getStringParam("title", "消息流时序图"));
         TLMsg saveResult = saveHtml(fromWho, saveHtmlMsg);
 
         // 同时保存 .md 文件
+        String htmlPath = msg.getStringParam(FLOW_P_FILEPATH, null);
+        String mdPath;
+        if (htmlPath == null || htmlPath.isEmpty()) {
+            mdPath = checkpointDir + "message_flow.md";
+        } else {
+            // 指定 filePath 时不能把同一个路径再写一遍 markdown——那会把刚生成的
+            // HTML 文件覆盖成 markdown 文本
+            mdPath = htmlPath.replaceFirst("(?i)\\.html?$", "") + ".md";
+        }
         TLMsg saveMdMsg = createMsg()
                 .setParam(FLOW_P_DIAGRAM, diagram)
-                .setParam(FLOW_P_FILEPATH, msg.getStringParam(FLOW_P_FILEPATH,
-                        checkpointDir + "message_flow.md"));
+                .setParam(FLOW_P_FILEPATH, mdPath);
         saveDiagram(fromWho, saveMdMsg);
 
         putLog("analyzeAndSaveHtml done: " + records.size() + " records → "

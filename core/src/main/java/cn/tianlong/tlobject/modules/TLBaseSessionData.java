@@ -39,7 +39,10 @@ public abstract class TLBaseSessionData extends TLBaseModule {
                 returnMsg=deleteSessionData( fromWho,  msg);
                 break;
             default:
-                returnMsg=checkMsgAction(fromWho,msg);
+                // 其余动作（含框架动作 destroy/setParam/reloadConfig 与子类业务动作）走基类，
+                // 才能享受 runAction 分发与 before/after/msgTable；此前直接 checkMsgAction
+                // 会让所有框架动作对会话数据模块失效
+                returnMsg=super.getMsg(fromWho,msg);
         }
         return returnMsg;
     }

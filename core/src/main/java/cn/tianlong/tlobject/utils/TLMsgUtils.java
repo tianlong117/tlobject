@@ -53,7 +53,9 @@ public class TLMsgUtils {
         msgSystemArgs.add(TASKDELAYTIME);
         msgSystemArgs.add(TASKWAITTIME);
         msgSystemArgs.add(TASKMAINTHREAD);
-        msgSystemArgs.add(TASKDELAYTIME);
+        msgSystemArgs.add(TASKTIMEOUT);
+        msgSystemArgs.add(EXCEPTIONMSG);
+        msgSystemArgs.add(EXCEPTIONHANDLER);
         msgSystemArgs.add(IFTASKRESULT);
         msgSystemArgs.add(MSG_P_TOWHO);
     }
@@ -200,7 +202,18 @@ public class TLMsgUtils {
     }
 
     public static String msgToStr(TLMsg msg) {
+        // 用身份集合防消息互引（A.params 含 B、B.params 含 A）无限递归到 StackOverflow
+        return msgToStr(msg, Collections.newSetFromMap(new IdentityHashMap<TLMsg, Boolean>()));
+    }
+
+    private static String msgToStr(TLMsg msg, Set<TLMsg> visited) {
+        if (msg == null)
+            return "";
         StringBuilder logBuffer = new StringBuilder();
+        if (!visited.add(msg)) {
+            logBuffer.append(msgActionToStr(msg)).append(" [循环引用 msg]");
+            return logBuffer.toString();
+        }
         logBuffer.append(msgActionToStr(msg));
         logBuffer.append(" params:");
         HashMap<String, Object> args = msg.getArgs();
@@ -225,8 +238,7 @@ public class TLMsgUtils {
                     logBuffer.append(df.format(value));
                 } else if (value instanceof TLMsg) {
                     logBuffer.append("[msg]: \r\n\t");
-                    if (!value.equals(msg))
-                        logBuffer.append(msgToStr((TLMsg) value));
+                    logBuffer.append(msgToStr((TLMsg) value, visited));
                 } else
                     logBuffer.append(value.toString());
                 logBuffer.append(" ; ");
@@ -291,6 +303,11 @@ public class TLMsgUtils {
         }
     }
 
+    /**
+     * Gson 反射序列化整条消息（含 nextMsg 链与 args 里的嵌套 TLMsg）。
+     * <p>注意：消息图存在环（如 args 互相引用）时 Gson 无环检测，会 StackOverflowError；
+     * 调用方（如断点模块）必须按可捕获的失败处理，不能假设只有 IOException。</p>
+     */
     public static String msgToJson(TLMsg msg) {
         GsonBuilder gsonBuilder = new GsonBuilder();
         String jsonString = gsonBuilder.serializeNulls().create().toJson(msg);
@@ -379,8 +396,14 @@ public class TLMsgUtils {
             LinkedTreeMap<String, Object> datas = (LinkedTreeMap<String, Object>) map.get(MSG_P_PARAMS);
             msg.addArgs(datas);
         }
-        else
+        else {
+            // 路由字段已提取到消息属性，不能作为普通参数混进 args
+            map.remove(MSG_P_MSGID);
+            map.remove(MSG_P_ACTION);
+            map.remove(MSG_P_DESTINATION);
+            map.remove(MSG_P_MODULE);
             msg.addArgs(map);
+        }
         return msg;
     }
 
@@ -551,7 +574,9 @@ public class TLMsgUtils {
         for(int i=0 ;i <4 ;i++)
             lengthary[i] = bytes[6+i];
         int length=byteArrayToInt(lengthary); // 数据包长
-        if (bytes.length<length) {
+        // 数据区从 binaryHeaderLength 之后开始：必须按"头 + 长度"校验总字节数；
+        // 负长度（畸形包 0xFFFFFFFF）直接判废，否则 new byte[length]/arraycopy 越界
+        if (length < 0 || (long) length + binaryHeaderLength > bytes.length) {
             return null;
         }
         map.put(WEBSOCKET_P_BINARYDATASIZE,length);
@@ -575,13 +600,6 @@ public class TLMsgUtils {
             return null ;
         TLMsg msg = new TLMsg().setMsgId(msgid).addArgs(content);
         return msg ;
-    }
-    private static int bytesToInt(byte[] bs) {
-        int a = 0;
-        for (int i = bs.length - 1; i >= 0; i--) {
-            a += bs[i] * Math.pow(0xFF, bs.length - i - 1);
-        }
-        return a;
     }
     /**
      * int到byte[] 由高位到低位

@@ -4,8 +4,6 @@ import cn.tianlong.tlobject.base.*;
 
 import java.time.LocalDate;
 import java.time.LocalTime;
-import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashMap;
 
 /**
@@ -38,14 +36,8 @@ public  class TLMsgLog extends TLBaseModule {
             case "transferLog":
                 returnMsg=transferLog(fromWho,msg);
                 break;
-            case "startLogOnRun":
-                returnMsg=startLogOnRun(fromWho,msg);
-                break;
             case "addLogModule" :
                 returnMsg=addLogModule(fromWho,msg);
-                break;
-            case "fromFactoryGetModule" :
-                returnMsg= fromFactoryGetModule(fromWho,msg);
                 break;
             default:
         }
@@ -54,43 +46,19 @@ public  class TLMsgLog extends TLBaseModule {
 
     protected TLMsg transferLog(Object fromWho, TLMsg msg) {
         TLMsg  domsg = (TLMsg) msg.getSystemParam(DOWITHMSG);
+        if (domsg == null) {
+            // 直接调用（非 before/after 钩子）时没有 DOWITHMSG；此前会 NPE
+            putLog("transferLog: missing DOWITHMSG, skip",LogLevel.WARN,"transferLog");
+            return null;
+        }
         TLMsg  transferMsg = (TLMsg) domsg.getParam("msg");
         String transferMsgstr=msgToStr(transferMsg);
         LocalDate today = LocalDate.now();
         LocalTime now = LocalTime.now().withNano(0);
         putLog(today.toString()+" "+now.toString()+" "+"传输消息"+":"+transferMsgstr ,LogLevel.DEBUG,"transferLog");
-        return domsg;
-    }
-
-    protected TLMsg fromFactoryGetModule(Object fromWho, TLMsg msg) {
-        if (msgTable == null || msgTable.isEmpty()) return msg;
-        TLMsg  returnMsg = (TLMsg) msg.getSystemParam(PRERESULT);
-        if(returnMsg ==null || returnMsg.getParam("new")==null) return msg;
-        String moduleName= (String) returnMsg.getParam("moduleName");
-        if(moduleName ==null || moduleName.equals(name)) return msg;
-        HashMap<String, Object> entry = msgTable.get(moduleName);
-        ArrayList<TLMsg> msgList = entry != null ? (ArrayList<TLMsg>) entry.get("msglist") : null;
-        if (msgList == null) return msg;
-        TLMsg logmsg=new TLMsg().setDestination(name).setAction("startLog");
-        for (int i = 0; i < msgList.size(); i++) {
-            TLMsg addlogMsg =createMsg();
-            addlogMsg.setAction(msgList.get(i).getAction());
-            addlogMsg.setParam("msg",logmsg);
-            addlogMsg.setParam("position",msgList.get(i).getParam("position"));
-            addlogMsg.setParam("action",msgList.get(i).getParam("maction"));
-            putMsg((IObject) returnMsg.getParam("instance"),addlogMsg);
-            putLog("监听 :"+moduleName+"->"+msgList.get(i).getParam("maction"),LogLevel.DEBUG);
-        }
-        return returnMsg;
-    }
-
-   protected TLMsg startLogOnRun(Object fromWho, TLMsg msg) {
-        TLMsg logmsg=new TLMsg().setDestination(name)
-                .setAction("fromFactoryGetModule");
-        TLMsg fmsg=createMsg().setAction("addAfterMsg").setParam("action","getModule")
-                .setParam("msg",logmsg).setParam("position",0);
-        putMsg(moduleFactory,fmsg);
-        return msg;
+        // 钩子必须返回 null：doMsgList 以非 null 返回作为动作的最终返回值，
+        // 返回 domsg 会把被拦截动作的真实结果覆盖掉
+        return null;
     }
 
     protected TLMsg addLogModule(Object fromWho, TLMsg msg) {
@@ -114,7 +82,8 @@ public  class TLMsgLog extends TLBaseModule {
         putLog(today.toString()+" "+now.toString()+" "+"执行消息"+":"+domsgStr ,LogLevel.DEBUG);
         putLog(today.toString()+" "+now.toString()+" "+"nextMsg"+":"+netxMsgstr ,LogLevel.DEBUG);
         putLog("       返回消息"+":"+returnMsgstr,LogLevel.DEBUG);
-        return domsg;
+        // 同上：日志钩子不得覆盖被拦截动作的真实返回
+        return null;
     }
     private String msgToStr(TLMsg msg){
         if(msg ==null ||(msg instanceof  TLMsg)==false)

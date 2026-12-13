@@ -9,6 +9,12 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -314,7 +320,10 @@ public class TLCheckpointModule extends TLBaseModule {
             int seq = counter.incrementAndGet();
 
             File file = new File(checkpointDir, moduleName + ".history.jsonl");
-            try (FileWriter writer = new FileWriter(file, true)) {
+            // 显式 UTF-8：FileWriter 用平台默认编码，Windows 中文环境下与
+            // TLMsgFlowAnalyzer 的 UTF-8 读取不一致 → 历史中文乱码
+            try (BufferedWriter writer = Files.newBufferedWriter(file.toPath(), StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
                 String time = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS").format(new Date());
                 String previous = msg.getPrevious() != null ? msg.getPrevious() : "";
                 String msgJson = TLMsgUtils.msgToJson(msg);
@@ -331,8 +340,10 @@ public class TLCheckpointModule extends TLBaseModule {
                 else
                     record.add("msg", new JsonObject());
                 writer.write(TLMsgUtils.getGson().toJson(record) + "\n");
-            } catch (IOException e) {
-                putLog("appendHistory failed for " + moduleName + ": " + e.getMessage(),
+            } catch (Throwable e) {
+                // msgToJson 是 Gson 反射序列化：环引用会 SO、不可序列化值会抛 RuntimeException，
+                // 都不是 IOException——断点记录失败不能打停业务线程
+                putLog("appendHistory failed for " + moduleName + ": " + e,
                         LogLevel.ERROR, "saveCheckpoint");
             }
         }
@@ -345,7 +356,7 @@ public class TLCheckpointModule extends TLBaseModule {
         synchronized (getLock(moduleName)) {
             File file = new File(checkpointDir, moduleName + ".history.jsonl");
             if (!file.exists()) return null;
-            try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
+            try (BufferedReader reader = Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8)) {
                 String line;
                 while ((line = reader.readLine()) != null) {
                     line = line.trim();
@@ -389,7 +400,7 @@ public class TLCheckpointModule extends TLBaseModule {
             if (!file.exists()) {
                 return createMsg().setParam(RESULT, records);
             }
-            try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
+            try (BufferedReader reader = Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8)) {
                 String line;
                 while ((line = reader.readLine()) != null) {
                     line = line.trim();
@@ -414,7 +425,7 @@ public class TLCheckpointModule extends TLBaseModule {
         File[] files = dir.listFiles((d, name) -> name.endsWith(".history.jsonl"));
         if (files != null) {
             for (File file : files) {
-                try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
+                try (BufferedReader reader = Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8)) {
                     String line;
                     while ((line = reader.readLine()) != null) {
                         line = line.trim();
@@ -471,14 +482,32 @@ public class TLCheckpointModule extends TLBaseModule {
     private void saveToFile(String moduleName, TLMsg msg) {
         synchronized (getLock(moduleName)) {
             File file = getCheckpointFile(moduleName);
-            try (FileWriter writer = new FileWriter(file)) {
+            Path tmp = null;
+            try {
                 String json = TLMsgUtils.msgToJson(msg);
-                if (json != null) {
-                    writer.write(json);
+                if (json == null)
+                    return;
+                // 原子写：先写同目录临时文件再 ATOMIC_MOVE 替换——直接写目标文件时
+                // 进程崩溃/断电会留下半截 JSON，下次恢复直接失败
+                Path target = file.toPath();
+                tmp = Files.createTempFile(target.toAbsolutePath().getParent(),
+                        moduleName + ".", ".tmp");
+                Files.write(tmp, json.getBytes(StandardCharsets.UTF_8));
+                try {
+                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException e) {
+                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
                 }
-            } catch (IOException e) {
-                putLog("saveCheckpoint failed for " + moduleName + ": " + e.getMessage(),
+                tmp = null;
+            } catch (Throwable e) {
+                // 同 appendToHistory：Gson 环引用 SO / 运行时错误也要收口在断点模块内
+                putLog("saveCheckpoint failed for " + moduleName + ": " + e,
                         LogLevel.ERROR, "saveCheckpoint");
+            } finally {
+                if (tmp != null) {
+                    try { Files.deleteIfExists(tmp); } catch (IOException ignored) {}
+                }
             }
         }
     }
@@ -489,7 +518,7 @@ public class TLCheckpointModule extends TLBaseModule {
             if (!file.exists()) {
                 return null;
             }
-            try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
+            try (BufferedReader reader = Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8)) {
                 StringBuilder sb = new StringBuilder();
                 String line;
                 while ((line = reader.readLine()) != null) {

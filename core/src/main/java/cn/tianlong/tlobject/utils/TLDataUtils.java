@@ -47,8 +47,11 @@ public class TLDataUtils {
         {
             if( value instanceof Integer)
                 return (int) value;
-            else if (value instanceof String && !((String) value).isEmpty())
-                return Integer.parseInt((String) value);
+            else if (value instanceof String && !((String) value).isEmpty()) {
+                // 非法字符串回落默认值（与 getIntParam 口径一致）：配置手误不该让业务线程崩
+                try { return Integer.parseInt(((String) value).trim()); }
+                catch (NumberFormatException e) { return defaultValue; }
+            }
             else if (value instanceof Double )
                 return  ((Double)value).intValue();
             else if ( value instanceof Long)
@@ -65,8 +68,10 @@ public class TLDataUtils {
         {
             if( value instanceof Long)
                 return (Long) value;
-            else if (value instanceof String && !((String) value).isEmpty())
-                return Long.parseLong((String) value);
+            else if (value instanceof String && !((String) value).isEmpty()) {
+                try { return Long.parseLong(((String) value).trim()); }
+                catch (NumberFormatException e) { return defaultValue; }
+            }
             else if (value instanceof Double )
                 return  ((Double)value).longValue();
             else if (value instanceof Integer )
@@ -83,8 +88,10 @@ public class TLDataUtils {
         {
             if( value instanceof Double)
                 return (Double) value;
-            else if (value instanceof String && !((String) value).isEmpty())
-                return Double.parseDouble((String) value);
+            else if (value instanceof String && !((String) value).isEmpty()) {
+                try { return Double.parseDouble(((String) value).trim()); }
+                catch (NumberFormatException e) { return defaultValue; }
+            }
             else if (value instanceof Integer )
                 return  ((Integer)value).doubleValue();
             else if (value instanceof Long )
@@ -319,11 +326,10 @@ public class TLDataUtils {
     }
     public  static  Map<String, Object> jsonDoubleToInt(Map<String,Object> map, String... keys){
         for(String key :keys){
-           if(map.containsKey(key))
-           {
-               Double value = (Double) map.get(key);
-               map.put(key, value.intValue());
-           }
+           Object value = map.get(key);
+           // 只认 Double 会在值已是 Integer/Long/String 时 ClassCastException
+           if(value instanceof Number )
+               map.put(key, ((Number) value).intValue());
         }
         return  map ;
     }
@@ -362,9 +368,9 @@ public class TLDataUtils {
                 continue;
             }
             for (String key : keys) {
-                if (((Map)map).containsKey(key)) {
-                    Double value = (Double)(((Map)map).get(key));
-                    ((Map)map).put(key, value.intValue());
+                Object value = ((Map)map).get(key);
+                if (value instanceof Number) {
+                    ((Map)map).put(key, ((Number) value).intValue());
                 }
             }
         }
@@ -472,24 +478,37 @@ public class TLDataUtils {
 
     public static List<Map> toTree(List<Map> treeList, Long pid) {
         List<Map> retList = new ArrayList<Map>();
+        Set<Object> visiting = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
         for (Map parent : treeList) {
-            if (pid.equals(parent.get("pid"))) {
-                retList.add(findChildren(parent, treeList));
+            if (sameId(pid, parent.get("pid"))) {
+                retList.add(findChildren(parent, treeList, visiting));
             }
         }
         return retList;
     }
-    private static Map findChildren(Map parent, List<Map> treeList) {
+    private static Map findChildren(Map parent, List<Map> treeList, Set<Object> visiting) {
+        if (!visiting.add(parent))
+            return parent;   // 自引用/互引用（A.pid=A 或 A↔B）：不再递归展开
+        Object parentId = parent.get("id");
         for (Map child : treeList) {
-            if (parent.get("id").equals(child.get("pid"))) {
+            if (sameId(parentId, child.get("pid"))) {
                 if (parent.get("child") == null) {
                     parent.put("child",new ArrayList<>());
                 }
                 List<Map> childList = (List<Map>) parent.get("child");
-                childList.add(findChildren(child, treeList));
+                childList.add(findChildren(child, treeList, visiting));
             }
         }
         return parent;
+    }
+
+    /** 树 id 比较：Long/Integer 类型不同也要相等（JSON 解析常给 Integer，配置侧常给 Long）。 */
+    private static boolean sameId(Object a, Object b) {
+        if (a == null || b == null)
+            return false;
+        if (a instanceof Number && b instanceof Number)
+            return ((Number) a).longValue() == ((Number) b).longValue();
+        return a.equals(b) || String.valueOf(a).equals(String.valueOf(b));
     }
     public static Map<Object, Map<String, Object>> mapDataToOrder(Map<String, Map<String, Object>> totaldatas) {
         Map<Object, Map<String, Object>> orderData = new TreeMap<>();
@@ -498,38 +517,47 @@ public class TLDataUtils {
     }
 
     public static List listMapDataByOrder(ArrayList<Object> totaldatas, String param) {
-        Map<Object, Map<String, Object>> orderData = new TreeMap<>();
-        for (int i = 0; i < totaldatas.size(); i++) {
-            Map<String, Object> unit = (Map<String, Object>) totaldatas.get(i);
-            Object value =unit.get(param) ;
-            if(value ==null)
+        List<Map<String, Object>> orderList = new ArrayList<>();
+        for (Object o : totaldatas) {
+            if (!(o instanceof Map))
                 continue;
-            String orderParam = value.toString();
-            if (orderData.containsKey(orderParam))
-                orderParam = orderParam + i;
-            orderData.put(orderParam, unit);
+            Map<String, Object> unit = (Map<String, Object>) o;
+            if (unit.get(param) == null)
+                continue;
+            orderList.add(unit);
         }
-        List<Map> orderList = new ArrayList<>();
-        for (Map value : orderData.values()) {
-            orderList.add(value);
-        }
+        // 数值按数值序，其余按字符串序。旧实现用 TreeMap<String> 字典序（"10" < "2"），
+        // 且键冲突时拼下标产生 "10"+i 这类伪排序键
+        orderList.sort((a, b) -> compareOrderValue(a.get(param), b.get(param)));
         return orderList;
     }
+    /** 排序值比较：Number 与"数字字符串"都按数值比，其余按字符串比。 */
+    private static int compareOrderValue(Object a, Object b) {
+        if (a instanceof Number && b instanceof Number)
+            return Double.compare(((Number) a).doubleValue(), ((Number) b).doubleValue());
+        String sa = String.valueOf(a);
+        String sb = String.valueOf(b);
+        try {
+            return new java.math.BigDecimal(sa.trim()).compareTo(new java.math.BigDecimal(sb.trim()));
+        } catch (RuntimeException ignored) {
+            return sa.compareTo(sb);
+        }
+    }
+
     public static Object[][] ListMapToArrayData(List<Map>datas) {
-        Map fistData = (Map) ((List) datas).get(0);
-        int totalNumber = datas.size();
-        int size =fistData.size() ;
-        Object[][] arrayData = new Object[totalNumber][size];
-        int j=0;
-        for (Map<String,Object> data: datas )
-        {
-            int i=0;
-            for(String key : data.keySet())
-            {
-                arrayData[j][i]=data.get(key);
-                i++;
-            }
-            j++ ;
+        if (datas == null || datas.isEmpty())
+            return new Object[0][0];
+        // 列取所有行键的并集（首见顺序）：各行键集不一致时不再列错位/越界；
+        // 旧实现只取首行键数，后续行多键会越界、键序不同会错列
+        LinkedHashSet<Object> columns = new LinkedHashSet<>();
+        for (Map data : datas)
+            columns.addAll(data.keySet());
+        Object[] keys = columns.toArray();
+        Object[][] arrayData = new Object[datas.size()][keys.length];
+        for (int j = 0; j < datas.size(); j++) {
+            Map row = datas.get(j);
+            for (int i = 0; i < keys.length; i++)
+                arrayData[j][i] = row.get(keys[i]);
         }
         return arrayData ;
     }

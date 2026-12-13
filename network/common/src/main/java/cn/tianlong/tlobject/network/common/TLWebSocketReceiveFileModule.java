@@ -113,8 +113,8 @@ public class TLWebSocketReceiveFileModule extends TLBaseModule {
                     if (netSession != null)
                         netSession.removeSessionId(String.valueOf(sessionId));
                     if (sessionPool != null) {
+                        // removeUser 已回减持有计数（2026-12-13），不能再配 useModuleOver 双重扣减
                         sessionPool.removeUser(String.valueOf(sessionId));
-                        sessionPool.useModuleOver();
                     }
                 }
             }
@@ -195,8 +195,8 @@ public class TLWebSocketReceiveFileModule extends TLBaseModule {
             netSession.removeBinSessionId(sessionId);
         }
         if (sessionPool != null) {
+            // 同上：removeUser 自带计数回减
             sessionPool.removeUser(String.valueOf(sessionId));
-            sessionPool.useModuleOver();
         }
     }
 
