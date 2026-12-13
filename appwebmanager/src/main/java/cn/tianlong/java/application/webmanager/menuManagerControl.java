@@ -15,6 +15,10 @@ import java.util.*;
 import static cn.tianlong.tlobject.servletutils.TLParamString.AUTH_P_DEFAULTSUPERUSER;
 
 public class menuManagerControl extends adminCommon {
+    /** urlMap 通配条目里的控制参数（不参与 url→action 菜单导入） */
+    private static final Set<String> URLMAP_CONTROL_PARAMS = new HashSet<>(Arrays.asList(
+            "clientUser", "clientType", "clientVars", "inInterface",
+            "beforeAction", "beforeMsgId", "outInterface"));
     protected String urlMapconfigfile;
     protected String superUser;
     protected String defaultMenusTableName="menus";
@@ -208,8 +212,13 @@ public class menuManagerControl extends adminCommon {
                 String prefix =key.substring(0,key.length()-1);
                 Map<String,Object> params = umsg.getArgs();
                 for(String url :params.keySet()){
+                    if (URLMAP_CONTROL_PARAMS.contains(url))
+                        continue;       // clientUser/clientVars/inInterface... 是控制参数，不是 url→action 映射
+                    Object v = params.get(url);
+                    if (!(v instanceof String))
+                        continue;       // 归一化后 clientVars 等已是 String[]：不能强转 String
                     LinkedHashMap<String ,String > dbmap =new LinkedHashMap<>();
-                    String action = (String) params.get(url);
+                    String action = (String) v;
                     if(action ==null)
                         continue;
                     String actionid=modulename+":"+action ;

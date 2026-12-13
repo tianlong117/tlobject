@@ -95,8 +95,9 @@ public class uploadFile extends TLWServModule {
     private TLMsg parseRequest(Object fromWho, TLMsg msg) {
         HttpServletRequest request = getRequest();
         if (request == null) {
+            // 文案不能用 UPLOADFILE_R_ERROR 键（值就是 "error"），会覆盖同名布尔标志
             return createMsg().setParam(UPLOADFILE_R_ERROR, true)
-                    .setParam("error", "no request context");
+                    .setParam(UPLOADFILE_R_ERRORMESSAGE, "no request context");
         }
         try {
             request.setCharacterEncoding(charset);// 设置获取字体
@@ -157,7 +158,7 @@ public class uploadFile extends TLWServModule {
         TLMsg returnMsg = createMsg();
         if (items == null) {
             return returnMsg.setParam(UPLOADFILE_R_ERROR, true)
-                    .setParam("error", "no upload items");
+                    .setParam(UPLOADFILE_R_ERRORMESSAGE, "no upload items");
         }
         // 文件数只统计文件项：items 里还混着普通表单字段（1 文件 + 3 字段会误判成多文件，
         // 单文件被命名成 xxx_0.ext）
@@ -181,7 +182,7 @@ public class uploadFile extends TLWServModule {
         HttpServletRequest request = getRequest();
         if (request == null) {
             return returnMsg.setParam(UPLOADFILE_R_ERROR, true)
-                    .setParam("error", "no request context");
+                    .setParam(UPLOADFILE_R_ERRORMESSAGE, "no request context");
         }
         ServletContext ctx = request.getServletContext();
         String realPath = ctx.getRealPath(filepath);
@@ -253,15 +254,12 @@ public class uploadFile extends TLWServModule {
                 // 最终文件名只保留文件名部分（无路径）
                 fileName = new File(fileName).getName(); // 再次净化，确保无路径分隔符
 
-                // --- 文件类型检查（保持不变） ---
-                String fileTypesStr = (String) msg.getParam(UPLOADFILE_P_FILETYPES);
-                if (fileTypesStr != null && !fileTypesStr.isEmpty()) {
-                    String[] fileTypes = fileTypesStr.split(FENHAO);
-                    if (fileTypes.length > 0 && !ifFileTypePermit(fileTypes, fileType)) {
-                        cleanupWritten(written);
-                        return returnMsg.setParam(UPLOADFILE_R_ERROR, true)
-                                .setParam(UPLOADFILE_R_FILETYPE, fileType);
-                    }
+                // --- 文件类型检查：消息参数优先，未传时用模块配置（模块级 fileTypes 此前从未生效） ---
+                String[] fileTypes = resolveFileTypes(msg);
+                if (fileTypes != null && fileTypes.length > 0 && !ifFileTypePermit(fileTypes, fileType)) {
+                    cleanupWritten(written);
+                    return returnMsg.setParam(UPLOADFILE_R_ERROR, true)
+                            .setParam(UPLOADFILE_R_FILETYPE, fileType);
                 }
                 // 基于文件名后缀二次校验：任一扩展名命中危险列表即拒绝（shell.jsp.png 不能只看 png）
                 if (fileName != null && isDangerousExtension(fileName)) {
@@ -281,7 +279,7 @@ public class uploadFile extends TLWServModule {
                         cleanupWritten(written);
                         return returnMsg.setParam(UPLOADFILE_R_ERROR, true)
                                 .setParam(UPLOADFILE_R_FILENAME, fileName)
-                                .setParam("error", "Invalid file path");
+                                .setParam(UPLOADFILE_R_ERRORMESSAGE, "Invalid file path");
                     }
                     // 写入文件：记录本次新建的文件（覆盖已有文件时不删除用户原文件）
                     if (!file.exists())
@@ -294,6 +292,10 @@ public class uploadFile extends TLWServModule {
                     cleanupWritten(written);
                     return returnMsg.setParam(UPLOADFILE_R_ERROR, true)
                             .setParam(UPLOADFILE_R_FILENAME, fileName);
+                } finally {
+                    // 写入完成（成功/失败）后清理 FileItem 的临时文件：不能只靠 finalize，
+                    // 大流量下临时文件会堆积到 GC 才释放
+                    try { fileItem.delete(); } catch (Exception ignored) { }
                 }
             }
         }
@@ -330,6 +332,21 @@ public class uploadFile extends TLWServModule {
             catch (NumberFormatException ignored) { }
         }
         return max;
+    }
+
+    /**
+     * 生效的文件类型白名单：消息参数优先（TLWUploadInInterface/webui 会传），
+     * 未传时回退模块自身配置的 fileTypes（此前该配置被静默忽略）。
+     */
+    String[] resolveFileTypes(TLMsg msg) {
+        Object msgTypes = msg == null ? null : msg.getParam(UPLOADFILE_P_FILETYPES);
+        if (msgTypes instanceof String) {
+            String s = ((String) msgTypes).trim();
+            return s.isEmpty() ? fileTypes : s.split(FENHAO);
+        }
+        if (msgTypes instanceof String[])      // 代码调用方直接传数组
+            return (String[]) msgTypes;
+        return fileTypes;
     }
 
     private boolean ifFileTypePermit(String[] fileTypes, String filetyp) {

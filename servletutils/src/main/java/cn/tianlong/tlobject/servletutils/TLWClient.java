@@ -99,11 +99,11 @@ public class TLWClient extends TLWServModule {
     }
 
     private TLMsg getOutContent(Object fromWho, TLMsg msg) {
-        return  putMsg(currentOutInterface(),msg.setAction("getOutContent"));
+        return  putMsgIfMissingOk(currentOutInterface(),msg.setAction("getOutContent"));
     }
 
     private TLMsg getInJson(Object fromWho, TLMsg msg) {
-        return putMsg(M_JSONININTERFACE,msg.setAction(ININTERFACE_GETDATAFROMUSER));
+        return putMsgIfMissingOk(M_JSONININTERFACE,msg.setAction(ININTERFACE_GETDATAFROMUSER));
     }
 
     private void recoveryOutInterface(Object fromWho, TLMsg msg) {
@@ -134,17 +134,17 @@ public class TLWClient extends TLWServModule {
         putLog("inInterface 更换:"+currentInInterface(),LogLevel.DEBUG);
     }
     private TLMsg getInContent(Object fromWho, TLMsg msg) {
-        return  putMsg(currentInInterface(),createMsg().setAction(ININTERFACE_GETCONTENTFROMUSER));
+        return  putMsgIfMissingOk(currentInInterface(),createMsg().setAction(ININTERFACE_GETCONTENTFROMUSER));
     }
 
     private TLMsg putContent(Object fromWho, TLMsg msg) {
-        return putMsg(currentOutInterface(),msg.setAction(OUTINTERFACE_PUTCONTENTTOUSER));
+        return putMsgIfMissingOk(currentOutInterface(),msg.setAction(OUTINTERFACE_PUTCONTENTTOUSER));
     }
     private TLMsg putOutData(Object fromWho, TLMsg msg) {
-        return   putMsg(currentOutInterface(),msg.setAction(OUTINTERFACE_PUTDATATOUSER));
+        return   putMsgIfMissingOk(currentOutInterface(),msg.setAction(OUTINTERFACE_PUTDATATOUSER));
     }
     protected TLMsg getInData(Object fromWho, TLMsg msg) {
-        return putMsg(currentInInterface(),msg.setAction(ININTERFACE_GETDATAFROMUSER));
+        return putMsgIfMissingOk(currentInInterface(),msg.setAction(ININTERFACE_GETDATAFROMUSER));
     }
 
 }

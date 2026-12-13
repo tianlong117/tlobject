@@ -42,10 +42,13 @@ public class TLWDirectInInterface extends TLBaseClientDataInInterface {
             return returnMsg;
         }
         try (BufferedReader br = new BufferedReader(new InputStreamReader(request.getInputStream(),charset))) {
-            String line;
+            // 按字符块读，不能用 readLine：readLine 会吃掉所有换行符，
+            // 非 JSON 的文本/XML 请求体会被改写（多行 JSON 也会变成一行拼接）
+            char[] buf = new char[4096];
+            int n;
             StringBuilder sb = new StringBuilder();
-            while ((line = br.readLine()) != null) {
-                sb.append(line);
+            while ((n = br.read(buf, 0, buf.length)) != -1) {
+                sb.append(buf, 0, n);
             }
             return returnMsg.setParam(CLIENT_R_CONTENT, sb.toString());
         } catch (IOException e) {

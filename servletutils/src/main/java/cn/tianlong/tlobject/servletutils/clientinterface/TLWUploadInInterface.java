@@ -4,6 +4,7 @@ package cn.tianlong.tlobject.servletutils.clientinterface;
 import cn.tianlong.tlobject.base.TLBaseModule;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
+import cn.tianlong.tlobject.modules.LogLevel;
 import java.util.HashMap;
 
 import static cn.tianlong.tlobject.servletutils.TLParamString.*;
@@ -33,11 +34,29 @@ public class TLWUploadInInterface extends TLBaseClientDataInInterface {
 
     @Override
     protected TLMsg getDataFromUser(Object fromWho, TLMsg msg) {
-        TLMsg umsg = createMsg().setAction(UPLOADFILE_UPLOAD)
-                .setParam(UPLOADFILE_P_FILESIZE, params.get(UPLOADFILE_P_FILESIZE))
-                .setParam(UPLOADFILE_P_FILETYPES ,params.get(UPLOADFILE_P_FILETYPES ))
-                .setParam(UPLOADFILE_P_FILEPATH, params.get(UPLOADFILE_P_FILEPATH));
-        TLMsg returnMsg= putMsg(M_UPLOADFILE, umsg);
+        TLMsg umsg = createMsg().setAction(UPLOADFILE_UPLOAD);
+        if (params != null) {
+            // 单位对齐 uploadFile 模块配置：本模块的 filesize 按 MB 配置，而消息参数
+            // UPLOADFILE_P_FILESIZE 在 uploadFile/webui 里是字节（原来原样透传成了"1 字节"）
+            Object fs = params.get(UPLOADFILE_P_FILESIZE);
+            if (fs != null && !String.valueOf(fs).trim().isEmpty()) {
+                try {
+                    long bytes = Long.parseLong(String.valueOf(fs).trim()) * 1024L * 1024L;
+                    umsg.setParam(UPLOADFILE_P_FILESIZE, bytes);
+                } catch (NumberFormatException e) {
+                    putLog("uploadInInterface: filesize 配置非法: " + fs, LogLevel.WARN, "getDataFromUser");
+                }
+            }
+            Object ft = params.get(UPLOADFILE_P_FILETYPES);
+            if (ft != null && !String.valueOf(ft).isEmpty())
+                umsg.setParam(UPLOADFILE_P_FILETYPES ,ft);
+            Object fp = params.get(UPLOADFILE_P_FILEPATH);
+            if (fp != null && !String.valueOf(fp).isEmpty())
+                umsg.setParam(UPLOADFILE_P_FILEPATH, fp);
+        }
+        TLMsg returnMsg= putMsgIfMissingOk(M_UPLOADFILE, umsg);
+        if (returnMsg == null)          // uploadFile 未配置/创建失败
+            return createMsg().setParam(UPLOADFILE_R_ERROR, true);
         HashMap<String ,String> dataMap= (HashMap<String, String>) returnMsg.getParam(UPLOADFILE_R_UPLOADPARAMS);
         if(dataMap !=null)
         {

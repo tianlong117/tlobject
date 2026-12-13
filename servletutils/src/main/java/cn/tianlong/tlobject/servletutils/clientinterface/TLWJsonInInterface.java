@@ -51,7 +51,8 @@ public class TLWJsonInInterface extends TLWDirectInInterface {
             // 将解析后的数据存入线程上下文，供后续模块使用
             setThreadData("jsonRequestBody", contentmap);
         }catch (JsonSyntaxException e){
-            putLog("客户端发送非json字符;"+jstr,LogLevel.WARN,"getContentFromUser");
+            // 只记摘要：登录等请求的完整 body 里有明文密码
+            putLog("客户端发送非json字符;"+bodyExcerpt(jstr),LogLevel.WARN,"getContentFromUser");
             return null ;
         }
         if(contentmap!=null )

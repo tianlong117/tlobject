@@ -53,8 +53,22 @@ public class TLFilterWithSingleFactory implements Filter{
             initConfigPath="conf";
         ServletContext context = config.getServletContext();
         String logConfigFile =context.getRealPath("/WEB-INF/"+initConfigPath+"/log4j2.xml");
-        System.setProperty("log4j.configurationFile",logConfigFile);
-        String configDir =context.getRealPath("/WEB-INF")+File.separator+initConfigPath;
+        // war 未解压/内嵌容器时 getRealPath 返回 null：System.setProperty(key, null) 会 NPE，且
+        // "null/conf" 这种拼接后 configDir 必然不可用——判空后回退，让工厂走"配置不可用"的明确报错
+        if (logConfigFile != null)
+            System.setProperty("log4j.configurationFile",logConfigFile);
+        else
+            System.out.println(filterName + ": getRealPath(/WEB-INF/" + initConfigPath
+                    + "/log4j2.xml) 返回 null，跳过 log4j 配置路径设置（使用 classpath 默认配置）");
+        String webInfRealPath = context.getRealPath("/WEB-INF");
+        String configDir;
+        if (webInfRealPath != null)
+            configDir = webInfRealPath + File.separator + initConfigPath;
+        else {
+            configDir = new File(initConfigPath).getAbsolutePath();
+            System.out.println(filterName + ": getRealPath(/WEB-INF) 返回 null，configDir 回退为 "
+                    + configDir);
+        }
         String  initConfigFile=config.getInitParameter("configFileOfFactory");
         if(initConfigFile==null || initConfigFile.isEmpty())
             initConfigFile="moduleFactory_config.xml";
@@ -111,6 +125,13 @@ public class TLFilterWithSingleFactory implements Filter{
            //   chain.doFilter(req,resp);
            return;
        }
+        // 与三个 Servlet 入口一致：init 未走完/模块缺失时给"服务未就绪"，不能每个请求 NPE
+        if(moduleFactory ==null || requestMap ==null || responseMap ==null || threadDatas ==null
+                || appCenter ==null){
+            resp.setContentType("text/html;charset=utf-8");
+            resp.getWriter().println("<h1>服务未就绪</h1>");
+            return;
+        }
         long startTime = System.currentTimeMillis();
         String threadName=Thread.currentThread().getName();
         HttpServletRequest request = (HttpServletRequest) req;
@@ -125,6 +146,13 @@ public class TLFilterWithSingleFactory implements Filter{
             if (uri == null || uri.isEmpty())
                 return ;
             appCenter.getMsg(moduleFactory, new TLMsg().setAction("start").setParam("uri",uri));
+        } catch (Exception e) {
+            // 与三个 Servlet 入口一致：业务异常转 500，不把栈甩给容器
+            moduleFactory.putLog("请求处理异常: " + e.getMessage(), LogLevel.ERROR, "doFilter");
+            try {
+                response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+                response.getWriter().println("<h1>服务器内部错误</h1>");
+            } catch (Exception ignored) {}
         } finally {
             requestMap.remove(threadName);
             responseMap.remove(threadName);
@@ -160,7 +188,8 @@ public class TLFilterWithSingleFactory implements Filter{
             moduleFactory.putLog(filterName+ " destroy timeout, remaining sessions:" + sessionNumb
                     + " threads:[" + active + "]", LogLevel.WARN, "destroy");
         }
-        moduleFactory.destroyModule();
+        if (moduleFactory != null)         // init 失败（如 getRealPath 判空前抛错）也可能走到 destroy
+            moduleFactory.destroyModule();
     }
 
     protected void registInfactory(TLObjectFactory modulefactory, String name, Object object)

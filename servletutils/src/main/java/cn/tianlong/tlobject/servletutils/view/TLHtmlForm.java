@@ -11,7 +11,8 @@ import java.util.List;
 public class TLHtmlForm extends TLBaseHtmlFormUnit{
     public String action ;
     public String method ;
-    public String name ;
+    // 不要在这里重复声明 name：会遮蔽父类字段——继承的 toString()/setParam 反射读的是父类 name，
+    // 而子类 getName()/formHeader() 读写子类 name，两处值会不一致
     public String target ;
     public String onreset ;
     public String onsubmit;
@@ -90,19 +91,19 @@ public class TLHtmlForm extends TLBaseHtmlFormUnit{
         StringBuilder sb = new StringBuilder();
             sb.append("<form ");
             if(action !=null)
-                sb.append(" action=\""+action+"\"");
+                sb.append(" action=\""+escape(action)+"\"");
             if(method !=null)
-                sb.append(" method=\""+method+"\"");
+                sb.append(" method=\""+escape(method)+"\"");
             if(name !=null)
-                sb.append(" name=\""+name+"\"");
+                sb.append(" name=\""+escape(name)+"\"");
             if(target !=null)
-                sb.append(" target=\""+target+"\"");
+                sb.append(" target=\""+escape(target)+"\"");
             if(enctype !=null)
-                sb.append(" enctype=\""+enctype+"\"");
+                sb.append(" enctype=\""+escape(enctype)+"\"");
             if(onreset !=null)
-                sb.append(" onreset=\""+onreset+"\"");
+                sb.append(" onreset=\""+escape(onreset)+"\"");
             if(onsubmit !=null)
-                sb.append(" onsubmit=\""+onsubmit+"\"");
+                sb.append(" onsubmit=\""+escape(onsubmit)+"\"");
             sb.append(" >\r\n");
             return sb.toString();
     }

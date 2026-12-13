@@ -53,8 +53,22 @@ public class TLServletFactory extends GenericServlet {
             initConfigPath="conf";
         ServletContext context = config.getServletContext();
         String logConfigFile =context.getRealPath("/WEB-INF/"+initConfigPath+"/log4j2.xml");
-        System.setProperty("log4j.configurationFile",logConfigFile);
-        String configDir =context.getRealPath("/WEB-INF")+File.separator+initConfigPath;
+        // war 未解压/内嵌容器时 getRealPath 返回 null：System.setProperty(key, null) 会 NPE，且
+        // "null/conf" 这种拼接后 configDir 必然不可用——判空后回退，让工厂走"配置不可用"的明确报错
+        if (logConfigFile != null)
+            System.setProperty("log4j.configurationFile",logConfigFile);
+        else
+            System.out.println(servletName + ": getRealPath(/WEB-INF/" + initConfigPath
+                    + "/log4j2.xml) 返回 null，跳过 log4j 配置路径设置（使用 classpath 默认配置）");
+        String webInfRealPath = context.getRealPath("/WEB-INF");
+        String configDir;
+        if (webInfRealPath != null)
+            configDir = webInfRealPath + File.separator + initConfigPath;
+        else {
+            configDir = new File(initConfigPath).getAbsolutePath();
+            System.out.println(servletName + ": getRealPath(/WEB-INF) 返回 null，configDir 回退为 "
+                    + configDir);
+        }
         String  initConfigFile=config.getInitParameter("configFileOfFactory");
         if(initConfigFile==null || initConfigFile.isEmpty())
             initConfigFile="moduleFactory_config.xml";

@@ -2,6 +2,7 @@ package cn.tianlong.tlobject.servletutils;
 
 import cn.tianlong.tlobject.base.*;
 import cn.tianlong.tlobject.modules.LogLevel;
+import cn.tianlong.tlobject.utils.TLDataUtils;
 import org.apache.commons.lang3.StringUtils;
 
 import javax.servlet.ServletContext;
@@ -12,6 +13,7 @@ import java.io.*;
 import java.net.URLEncoder;
 import java.util.*;
 
+import static cn.tianlong.tlobject.base.TLParamString.IGNOREMODULEISNULL;
 import static cn.tianlong.tlobject.servletutils.TLParamString.*;
 
 
@@ -115,7 +117,8 @@ public abstract class TLWServModule extends TLBaseModule {
                 createMsg().setAction(USER_SAVEDATA).setParam( varName,varValue));
         if(returnMsg ==null)
             return false ;
-        return (Boolean) returnMsg.getParam(RESULT);
+        // RESULT 缺失/类型不对时不能拆箱 NPE（putMsg 忽略标记等路径都可能没有 RESULT）
+        return TLDataUtils.parseBoolean(returnMsg.getParam(RESULT), false);
     }
     protected Boolean removeUserSessionData(String varName)
     {
@@ -126,7 +129,7 @@ public abstract class TLWServModule extends TLBaseModule {
                 createMsg().setAction(USER_REMOVEDATA).setParam( USER_P_DATANAMES,varName));
         if(returnMsg ==null)
             return false ;
-        return (Boolean) returnMsg.getParam(RESULT);
+        return TLDataUtils.parseBoolean(returnMsg.getParam(RESULT), false);
     }
     protected Object getUserSessionData(String varName)
     {
@@ -163,13 +166,17 @@ public abstract class TLWServModule extends TLBaseModule {
     protected  void setInInterface(String interfaceName){
         TLMsg msg =createMsg().setAction(WEBCLIENT_SETININTERFACE).setParam("interface",interfaceName);
         String client= getClient();
-        putMsg(client,msg);
+        if (client == null)          // 无用户/client 上下文：putMsg(null,...) 会在 getModule 里 NPE
+            return;
+        putMsgIfMissingOk(client,msg);
 
     }
     protected  void setOutInterface(String outInterfaceName){
         TLMsg msg =createMsg().setAction(WEBCLIENT_SETOUTINTERFACE).setParam("outInterface",outInterfaceName);
         String client= getClient();
-        putMsg(client,msg);
+        if (client == null)
+            return;
+        putMsgIfMissingOk(client,msg);
 
     }
     protected String getUserData(String varname){
@@ -220,7 +227,12 @@ public abstract class TLWServModule extends TLBaseModule {
     }
     private TLMsg putMsgToClient(TLMsg msg){
         String client= getClient();
-        return   putMsg(client, msg);
+        if (client == null) {        // 无用户/client 上下文（非请求线程/未配置 defaultClientUser）
+            putLog("putMsgToClient: 无 client 上下文, 消息被丢弃: " + (msg == null ? "" : msg.getAction()),
+                    LogLevel.WARN, "putMsgToClient");
+            return null;
+        }
+        return   putMsgIfMissingOk(client, msg);
     }
     protected String getClient()
     {
@@ -273,19 +285,16 @@ public abstract class TLWServModule extends TLBaseModule {
             filetype = "";
         filetype = filetype.toLowerCase(java.util.Locale.ROOT);
         HttpServletResponse response =getResponse();
-        if (response == null)             // 非请求线程/上下文未就绪
+        if (response == null) {           // 非请求线程/上下文未就绪
+            closeQuietly(inputStream);
             return false;
+        }
         // available() 只是"当前可无阻塞读取的字节数"，不等于总长度（设置错的 Content-Length 会截断下载）。
-        // 文件流用 channel.size() 拿准确长度；其他流拿不到就交给容器 chunked
+        // 只有文件流能拿到准确长度；其他流拿不到总长度就不设 Content-Length，交给容器 chunked
         long length = -1L;
         if (inputStream instanceof FileInputStream) {
             try { length = ((FileInputStream) inputStream).getChannel().size(); }
             catch (IOException ignored) { length = -1L; }
-        } else {
-            try {
-                int available = inputStream.available();
-                if (available > 0) length = available;
-            } catch (IOException ignored) { }
         }
         if (length > 0)
             response.setContentLengthLong(length);
@@ -322,12 +331,14 @@ public abstract class TLWServModule extends TLBaseModule {
             out = response.getOutputStream();
         } catch (IOException e) {
             e.printStackTrace();
+            closeQuietly(inputStream);
             return false;
         } catch (IllegalStateException e) {
             // 同一响应已经用过 getWriter()（getWriter/getOutputStream 二选一）：
             // 这不是 IO 错误，原 catch 接不住会直接抛到容器
             putLog("putStream: 响应已使用 getWriter(), 不能再取 OutputStream, file:" + fileName,
                     LogLevel.WARN, "putStream");
+            closeQuietly(inputStream);
             return false;
         }
         byte[] buf = new byte[64 * 1024];
@@ -363,7 +374,9 @@ public abstract class TLWServModule extends TLBaseModule {
         HashMap<String ,Object> datas =threadDatas.get(threadName);
         if(datas !=null)
            datas.put(varname,value);
-        else {
+        else if (hasRequestContext(threadName)) {
+            // 只有请求线程的条目会由入口在 finally 里清理；非请求线程新建的条目永远不会被清，
+            // 一次性线程（每个任务一个新线程名）会逐条泄漏，因此不为它们建新条目
             datas =new HashMap<>();
             datas.put(varname,value);
             threadDatas.put(threadName,datas) ;
@@ -378,11 +391,17 @@ public abstract class TLWServModule extends TLBaseModule {
         HashMap<String ,Object> datas =threadDatas.get(threadName);
         if(datas !=null)
             datas.putAll(inputdatas);
-        else {
+        else if (hasRequestContext(threadName)) {
             datas =new HashMap<>();
             datas.putAll(inputdatas);
             threadDatas.put(threadName,datas) ;
         }
+    }
+    /** 当前线程是否是 Servlet 入口登记的请求线程（其 threadDatas 条目由入口统一清理）。 */
+    private boolean hasRequestContext(String threadName) {
+        Map<String,HttpServletRequest> requestMap =
+                (Map<String, HttpServletRequest>) getModuleInFactory("servletRequest");
+        return requestMap != null && requestMap.containsKey(threadName);
     }
     protected Object getThreadData(String varname)
     {
@@ -436,7 +455,41 @@ public abstract class TLWServModule extends TLBaseModule {
         return  putMsg(moduleObj,msg) ;
     }
     protected TLMsg putError(String content){
-        return putMsg("error",creatOutMsg().setAction("setError").setParam("content",content));
+        // error 是可选模块（只用来输出错误提示）：未配置时不能因为一次 404 就 shutdown(-1)
+        return putMsgIfMissingOk("error",creatOutMsg().setAction("setError").setParam("content",content));
+    }
+    /**
+     * 发往"配置里可能没配/可能写错名"的模块：模块缺失时返回 null 并打 WARN。
+     * 默认 putMsg(moduleName,...) 找不到模块会 moduleFactory.shutdown(-1) 把整个应用退出，
+     * 对请求路径上的动态模块名（urlMap 的 destination、输入/输出接口、error 等）过于致命。
+     * 使用框架的 IGNOREMODULEISNULL 系统参数（TLAuthModule/TLWSSEOutInterface 对可选模块同款）。
+     */
+    protected TLMsg putMsgIfMissingOk(String moduleName, TLMsg msg){
+        if (moduleName == null || moduleName.isEmpty() || msg == null)
+            return null;
+        TLMsg returnMsg = putMsg(moduleName, msg.setSystemParam(IGNOREMODULEISNULL, true));
+        if (returnMsg != null && Boolean.FALSE.equals(returnMsg.getParam(IGNOREMODULEISNULL))) {
+            putLog("模块未配置或创建失败（消息已丢弃）: " + moduleName
+                    + ", action:" + msg.getAction(), LogLevel.WARN, "putMsgIfMissingOk");
+            return null;
+        }
+        return returnMsg;
+    }
+    /**
+     * 日志用的请求体摘要：只保留前 200 字符（完整请求体可能含明文密码/token，不能原样进日志）。
+     */
+    protected static String bodyExcerpt(String body) {
+        if (body == null)
+            return "";
+        int max = 200;
+        if (body.length() <= max)
+            return body;
+        return body.substring(0, max) + "...(len=" + body.length() + ")";
+    }
+    private static void closeQuietly(InputStream in) {
+        if (in == null)
+            return;
+        try { in.close(); } catch (IOException ignored) { }
     }
     protected void sendRedirect(String url){
         HttpServletResponse response =getResponse();
@@ -452,7 +505,7 @@ public abstract class TLWServModule extends TLBaseModule {
         }
     }
     protected void sendUrlMap(String url){
-        putMsg("urlMap",createMsg().setAction("doWithUrl").setParam("url",url));
+        putMsgIfMissingOk("urlMap",createMsg().setAction("doWithUrl").setParam("url",url));
     }
     protected class outData extends TLMsg{
         protected LinkedHashMap<String, Object> outDataMap=new LinkedHashMap<>();

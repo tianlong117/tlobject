@@ -101,6 +101,8 @@ public  class TLWUserInSession extends TLWAbstractUser {
         if(userSessionData ==null)
             return createMsg().setParam(RESULT,false) ;
         HashMap <String ,Object> datas =msg.getArgs();
+        if (datas == null)          // 不带参数的 saveData：no-op，不能 putAll(null) NPE
+            return createMsg().setParam(RESULT,true) ;
         HashMap <String ,Object> sessionDatas = (HashMap<String, Object>)userSessionData.getAttribute(USER_P_USERDATAS);
         if(sessionDatas ==null)
         {
@@ -215,6 +217,12 @@ public  class TLWUserInSession extends TLWAbstractUser {
         HttpSession userSessionData =getSesstion();
         if(userSessionData ==null)          // 无 session 上下文（非请求线程）
             return createMsg().setParam(RESULT,false) ;
+        if(userid ==null || userid.isEmpty()) {
+            // setAttribute(name, null) 在 Servlet 规范里等同 removeAttribute：
+            // 登录"成功"但 userid 属性被删掉，后续 getLoginState 全空
+            putLog("login: 缺少 userid，登录未生效", LogLevel.WARN, "login");
+            return createMsg().setParam(RESULT,false) ;
+        }
         if(params !=null && params.get(USER_P_TIMEOUT)!=null)
            userSessionData.setMaxInactiveInterval(Integer.valueOf(params.get(USER_P_TIMEOUT))*60);
         userSessionData.setAttribute(USER_P_USEROBJ,this);

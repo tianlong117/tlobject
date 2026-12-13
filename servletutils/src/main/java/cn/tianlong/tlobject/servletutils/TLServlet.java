@@ -21,6 +21,11 @@ public class TLServlet extends GenericServlet {
     protected Map<String,HashMap<String ,Object>>threadDatas ;
     protected TLObjectFactory moduleFactory;
     protected TLBaseModule appCenter;
+    /** stop 动作（appCenter）可关闭入口：其余三个入口都有，TLServlet 原来没有 */
+    protected volatile boolean isStartup = true;
+    public  void setIsStartup (boolean isStartup){
+        this.isStartup =isStartup ;
+    }
 
     @Override
     public void init(ServletConfig config) throws ServletException {
@@ -56,6 +61,11 @@ public class TLServlet extends GenericServlet {
             moduleFactory.putLog(servletName +" is statup,configPath:"+configDir,LogLevel.INFO,"filterInit");
         }
         appCenter = (TLBaseModule) moduleFactory.getModule(M_APPCENTER);
+        // 与另外三个入口一致：登记 filter，让 appCenter 的 stop 能关闭本入口（否则 stop 对 TLServlet 无效）
+        if (appCenter instanceof TLWAPPCenter) {
+            ((TLWAPPCenter) appCenter).setFilter(this);
+            ((TLWAPPCenter) appCenter).setFilterName(servletName);
+        }
         requestMap =   (Map<String, HttpServletRequest>) moduleFactory.getModule("servletRequest");
         responseMap =  (Map<String, HttpServletResponse>) moduleFactory.getModule("servletResponse");
         threadDatas = (Map<String, HashMap<String, Object>>) moduleFactory.getModule("threadDatas");
@@ -66,11 +76,19 @@ public class TLServlet extends GenericServlet {
     public void service(ServletRequest servletRequest, ServletResponse servletResponse)  {
         if(moduleFactory ==null || requestMap ==null || responseMap ==null || threadDatas ==null)
             return;                      // init 未走完/所需模块缺失：别在 put 时 NPE
+        if (!isStartup) {                // appCenter stop 后与其他入口同款提示
+            try {
+                servletResponse.setContentType("text/html;charset=utf-8");
+                servletResponse.getWriter().println("<h1>应用关闭</h1>");
+            } catch (java.io.IOException ignored) {}
+            return;
+        }
         long startTime = System.currentTimeMillis();
         String threadName=Thread.currentThread().getName();
         HttpServletRequest request = (HttpServletRequest) servletRequest;
         HttpServletResponse response = (HttpServletResponse) servletResponse;
         HashMap<String ,Object> datas =new HashMap<>();
+        datas.put("startTime", startTime);
         requestMap.put(threadName, request);
         responseMap.put(threadName,  response);
         threadDatas.put(threadName,datas);

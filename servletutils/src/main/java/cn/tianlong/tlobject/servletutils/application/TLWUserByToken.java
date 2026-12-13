@@ -21,7 +21,9 @@ import static cn.tianlong.tlobject.servletutils.TLParamString.*;
  * 作者:tianlong
  */
 public class TLWUserByToken extends TLWAbstractUser {
-    protected String tokenSecret ="tlwuserbytoken20190719";
+    /** 历史默认密钥（开源可见）：只作兼容默认值，启动时 WARN 提示生产环境必须覆盖 */
+    private static final String DEFAULT_TOKEN_SECRET = "tlwuserbytoken20190719";
+    protected String tokenSecret =DEFAULT_TOKEN_SECRET;
     protected String tokenIssure ="cn.tianlong";
     protected int tokenExpireMinute =30;
     public TLWUserByToken() {
@@ -51,6 +53,13 @@ public class TLWUserByToken extends TLWAbstractUser {
     @Override
     protected TLBaseModule init() {
         return this ;
+    }
+    @Override
+    public void runStartMsg() {
+        super.runStartMsg();
+        if (DEFAULT_TOKEN_SECRET.equals(tokenSecret))
+            putLog("tokenSecret 使用开源默认值，任何人都可伪造 token；请在 tokenUser 配置中覆盖 tokenSecret",
+                    LogLevel.WARN, "tokenSecret");
     }
 
     @Override
@@ -140,7 +149,6 @@ public class TLWUserByToken extends TLWAbstractUser {
     @Override
     protected TLMsg login(Object fromWho, TLMsg msg) {
 
-        boolean tokenExpire=false;
         String token = (String) msg.getParam(TOKENUSER_P_TOKEN);
         if (token == null )
         {
@@ -165,8 +173,11 @@ public class TLWUserByToken extends TLWAbstractUser {
             return null;
         if(claims.get("decode")!=null)       //解码错误
             return null;
-        if(claims.get("expire")!=null) //过期
-            tokenExpire= true;
+        if(claims.get("expire")!=null) {      //过期：TLJWT 过期时只返回 expire 标记，没有任何用户 claims
+            // 旧实现继续走完登录（userid 等全 null）并返回非 null，调用方只判 null 会当成已登录
+            putLog("login: token 已过期", LogLevel.DEBUG, "login");
+            return null;
+        }
         String userid = claims.get(USER_P_USERID);
         if (!checkUserValid(userid))
             return null;
@@ -182,7 +193,7 @@ public class TLWUserByToken extends TLWAbstractUser {
         userInfo.put(USER_P_USERID,userid);
         userInfo.put(USER_P_ROLE,roleStrToList(userRole));
         userInfo.put(TOKENUSER_P_EXPTIME,expTime);
-        userInfo.put("tokenExpire",tokenExpire);
+        userInfo.put("tokenExpire",false);      // 过期 token 已在上面拒绝，能走到这里一律视为未过期
         HashMap<String ,Object> datas =getThreadData();
         if (datas == null)
             putLog("login: 无请求线程上下文，用户状态未登记, userid:" + userid, LogLevel.WARN, "login");

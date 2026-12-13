@@ -91,7 +91,8 @@ public class TLUrlImageCache extends TLUrlFileCache {
             BufferedImage src = fileBuilder.asBufferedImage();
             if(src.getHeight(null) >height || src.getWidth(null) > width) {
                 Thumbnails.Builder<File> builder = Thumbnails.of(input);
-                builder.size(height, width); //取最大的尺寸变成size，然后等比缩放
+                // Thumbnailator 的签名是 size(width, height)：原来传 (height, width)，非方图会按错误的长宽比缩放
+                builder.size(width, height); //取最大的尺寸变成size，然后等比缩放
                 builder.outputQuality(quality).toFile(outputFile);
                 wrote = true;
             } else if(quality <1.0){

@@ -119,4 +119,6 @@ public interface TLParamString {
     final String UPLOADFILE_R_SAVEFILES = "saveFiles";
     final String UPLOADFILE_R_FILENAMES = "filenames";
     final String UPLOADFILE_R_ERROR ="error";
+    /** 错误文案（与布尔标志 UPLOADFILE_R_ERROR 同名会覆盖它，因此文案用独立键） */
+    final String UPLOADFILE_R_ERRORMESSAGE ="errorMessage";
 }

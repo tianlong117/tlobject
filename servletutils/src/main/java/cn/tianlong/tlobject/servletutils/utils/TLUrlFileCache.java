@@ -22,11 +22,19 @@ public class TLUrlFileCache extends TLFileCache {
 
     protected String getFileMsgid ;
     protected String msgidOnProxy ="getUrlFile" ;
-    /** per-缓存文件锁：同一 URL 并发 miss 时只允许一个线程下载/写文件（否则互相覆盖导致缓存损坏） */
-    private final java.util.concurrent.ConcurrentHashMap<String, Object> cacheLocks =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    /**
+     * 缓存文件锁：同一 URL 并发 miss 时只允许一个线程下载/写文件（否则互相覆盖导致缓存损坏）。
+     * 固定条带锁而不是 per-key 锁表——任意 URL 都会新增一条，锁表只增不减（无界增长）。
+     */
+    private static final int LOCK_STRIPES = 64;
+    private final Object[] cacheLocks = new Object[LOCK_STRIPES];
+    {
+        for (int i = 0; i < LOCK_STRIPES; i++)
+            cacheLocks[i] = new Object();
+    }
     private Object cacheLock(String key) {
-        return cacheLocks.computeIfAbsent(key, k -> new Object());
+        int h = key == null ? 0 : key.hashCode();
+        return cacheLocks[(h & 0x7fffffff) % LOCK_STRIPES];
     }
     public TLUrlFileCache() {
         super();
@@ -76,6 +84,13 @@ public class TLUrlFileCache extends TLFileCache {
         if (cacheName != null)
             cacheFileName = cacheName + "_" + cacheFileName;
         cacheFileName =filePath +File.separator+cacheFileName ;
+        // filepath/filename 参数会被拼进落盘路径：必须落在 cachePath 内（防 ../ 穿越）
+        String safeCacheFileName = containedCachePath(cachePath, cacheFileName);
+        if (safeCacheFileName == null) {
+            putLog("cache path escapes cachePath, reject: " + cacheFileName, LogLevel.WARN, "getCache");
+            return null;
+        }
+        cacheFileName = safeCacheFileName;
         // 同一缓存文件串行化：检查存在性 → 下载 → 写文件 必须在同一把锁里，
         // 否则并发 miss 的多个线程会同时写同一路径，产生"前半段 A + 后半段 B"的损坏文件
         synchronized (cacheLock(cacheFileName)) {
@@ -193,6 +208,26 @@ public class TLUrlFileCache extends TLFileCache {
         return ((FileClass) fileObj).getInputStream();
     }
 
+    /**
+     * 校验缓存文件路径必须落在 cachePath 目录内（filepath/filename 参数参与拼接，防止 ../ 穿越）。
+     * @return 规范化后的绝对路径；越界/非法返回 null
+     */
+    static String containedCachePath(String cachePath, String candidate) {
+        if (cachePath == null || candidate == null || candidate.isEmpty())
+            return null;
+        try {
+            File base = new File(cachePath).getCanonicalFile();
+            File file = new File(candidate).getCanonicalFile();
+            String basePath = base.getPath();
+            String filePath = file.getPath();
+            if (filePath.equals(basePath))
+                return filePath;
+            return filePath.startsWith(basePath + File.separator) ? filePath : null;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     private void deleteCache(String cacheFileName) {
         File file=new File(cacheFileName);
         if (file.exists()){
@@ -216,8 +251,20 @@ public class TLUrlFileCache extends TLFileCache {
                   exptime=dataHash.get(CACHE_P_EXPTTIME);
             }
         }
-        if(!exptime.equals("0"))
-           exptime=String.valueOf(System.currentTimeMillis()+(Integer.parseInt(exptime)*60*1000));
+        if(!exptime.equals("0")) {
+            try {
+                // int * 60 * 1000 在 exptime > 约 35791 分钟（24.8 天）时溢出为负数，
+                // 缓存被立即判过期、每次请求都重新下载；改用 long 运算
+                long minutes = Long.parseLong(exptime.trim());
+                exptime = String.valueOf(System.currentTimeMillis() + minutes * 60L * 1000L);
+            } catch (NumberFormatException e) {
+                // 配置坏值：不写 .conf（下次请求按未命中重新下载，与读路径的坏 conf 处理一致），
+                // 原来 Integer.parseInt 的 NumberFormatException 会一路抛出去让请求失败
+                putLog("cache exptime invalid: [" + exptime + "] cacheName:" + cacheName,
+                        LogLevel.WARN, "saveConfFile");
+                return;
+            }
+        }
         File conffile = new File(cacheConfFile);
         try {
             FileUtils.writeStringToFile(conffile,exptime);

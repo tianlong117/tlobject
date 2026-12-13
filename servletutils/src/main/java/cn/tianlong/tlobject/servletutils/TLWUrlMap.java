@@ -42,33 +42,43 @@ public class TLWUrlMap extends TLWServModule {
         setClientVarToArray() ;
     }
     protected void setClientVarToArray(){
-        if(urlMapTable ==null || urlMapTable.isEmpty())
+        setClientVarToArray(urlMapTable);
+    }
+    /** 对整张表做 clientVars/varType 归一化；convertClientVars 对已转换（String[]）的条目是幂等的。 */
+    protected void setClientVarToArray(HashMap<String, ArrayList<TLMsg>> table){
+        if(table ==null || table.isEmpty())
             return;
-        for(String url : urlMapTable.keySet()){
-            ArrayList<TLMsg> msgList = urlMapTable.get(url);
+        for(ArrayList<TLMsg> msgList : table.values()){
+            if (msgList == null)
+                continue;
             for (int i = 0; i <  msgList.size(); i++)
+                convertClientVars(msgList.get(i));
+        }
+    }
+    /**
+     * 单条消息归一化：varType=json → inInterface；clientVars 字符串拆数组，json 客户端默认 "*"。
+     * 可重复调用（clientVars 已是 String[] 时跳过），供热刷新/运行期新增路由复用。
+     */
+    protected void convertClientVars(TLMsg msg){
+        if (msg == null)
+            return;
+        if( !msg.isNull("varType") && msg.getParam("varType").equals(CLIENT_V_JSON) )
+        {
+            msg.setParam("inInterface",M_JSONININTERFACE) ;
+            msg.removeParam("varType");
+        }
+        Object clientVarsObj = msg.getParam("clientVars");
+        if(clientVarsObj instanceof String)
+        {
+            String[] paramskey =((String)clientVarsObj).trim().split(";");
+            msg.setParam("clientVars",paramskey) ;
+        }
+        else if (clientVarsObj == null) {
+            if((!msg.isNull("clientType") && msg.getParam("clientType").equals("jsonClient"))
+                    ||(!msg.isNull("inInterface") && msg.getParam("inInterface").equals(M_JSONININTERFACE)))
             {
-                TLMsg msg =msgList.get(i) ;
-                if( !msg.isNull("varType") && msg.getParam("varType").equals(CLIENT_V_JSON) )
-                {
-                    msg.setParam("inInterface",M_JSONININTERFACE) ;
-                    msg.removeParam("varType");
-                }
-                if(!msg.isNull("clientVars") )
-                {
-                    String[] paramskey =((String)msg.getParam("clientVars")).trim().split(";");
-                    if(paramskey !=null && paramskey.length >0)
-                        msg.setParam("clientVars",paramskey) ;
-                }
-                else {
-                    if((!msg.isNull("clientType") && msg.getParam("clientType").equals("jsonClient"))
-                            ||(!msg.isNull("inInterface") && msg.getParam("inInterface").equals(M_JSONININTERFACE)))
-                    {
-                        String[] clientVars ={"*"} ;
-                        msg.setParam("clientVars",clientVars) ;
-                    }
-                }
-
+                String[] clientVars ={"*"} ;
+                msg.setParam("clientVars",clientVars) ;
             }
         }
     }
@@ -94,9 +104,10 @@ public class TLWUrlMap extends TLWServModule {
                 returnMsg=getPrefixUrl( fromWho, msg);
                 break;
             case "addUrlMapTable":
-                if (urlMapTable == null)
-                    urlMapTable = new HashMap<>();
-                addMsgTable(urlMapTable, "url", msg);
+                // 复制写：请求线程正在读旧表（普通 HashMap），不能原地 add；新表归一化后整体替换
+                synchronized (this) {
+                    urlMapTable = addUrlMapEntry(urlMapTable, msg);
+                }
                 returnMsg=msg;
                 break;
             case"getUrlMapTable":
@@ -108,13 +119,43 @@ public class TLWUrlMap extends TLWServModule {
         return returnMsg ;
     }
 
+    /** 复制写：旧表（可能在请求线程手里）不动，副本上追加后归一化、整体替换引用。 */
+    private HashMap<String, ArrayList<TLMsg>> addUrlMapEntry(HashMap<String, ArrayList<TLMsg>> oldTable, TLMsg msg) {
+        HashMap<String, ArrayList<TLMsg>> newTable = new HashMap<>();
+        if (oldTable != null) {
+            for (String key : oldTable.keySet()) {
+                ArrayList<TLMsg> list = oldTable.get(key);
+                // 列表也要复制：命中已存在的 key 时 addMsg 是 msgList.add（原地追加）
+                newTable.put(key, list == null ? null : new ArrayList<>(list));
+            }
+        }
+        addMsgTable(newTable, "url", msg);
+        setClientVarToArray(newTable);
+        return newTable;
+    }
+
     private TLMsg getUrlMapTable(Object fromWho, TLMsg msg) {
         // 重新解析配置后必须把结果写回模块字段，否则"热刷新"只返回新表、路由仍用旧表
         synchronized (this) {
             mconfig.parse(configFile);
-            HashMap<String, ArrayList<TLMsg>> urlMap = ((myConfig) mconfig).getUrlMapTable();
-            if (urlMap != null)
+            myConfig cfg = (myConfig) mconfig;
+            HashMap<String, ArrayList<TLMsg>> urlMap = cfg.getUrlMapTable();
+            if (urlMap != null) {
+                // 新表来自 XML：varType/clientVars 还是原始字符串，必须重跑归一化，
+                // 否则 varType=json 的转换和 clientVars="*" 默认值丢失（JSON 路由刷新后读不到请求体）
+                setClientVarToArray(urlMap);
                 urlMapTable = urlMap;
+            }
+            // 配置里的模块参数同步刷新（与 initProperty 同口径：空值不覆盖默认）
+            HashMap cfgParams = cfg.getParams();
+            if (cfgParams != null) {
+                Object p = cfgParams.get("prefixUrl");
+                if (p != null && !String.valueOf(p).isEmpty())
+                    prefixUrl = String.valueOf(p);
+                p = cfgParams.get("defaultClientUser");
+                if (p != null && !String.valueOf(p).isEmpty())
+                    defaultClientUser = String.valueOf(p);
+            }
             return createMsg().setArgs(urlMap);
         }
     }
@@ -136,8 +177,11 @@ public class TLWUrlMap extends TLWServModule {
              return putError("no url");
         }
         // 必须先确认前缀真的匹配：appCenter 已剥过 contextPath 时，重复配置同一前缀
-        // 会把 url 再截一刀（甚至截成空串），导致所有请求 no urlmap
-        if(prefixUrl!=null && !prefixUrl.isEmpty() && url.startsWith(prefixUrl))
+        // 会把 url 再截一刀（甚至截成空串），导致所有请求 no urlmap。
+        // "/" 不能截（会把 "/baidu" 变成 "baidu"）；且要求前缀后是路径边界，避免 "/demolition" 误吃 "/demo"
+        if(prefixUrl!=null && !prefixUrl.isEmpty() && !"/".equals(prefixUrl)
+                && url.startsWith(prefixUrl)
+                && (url.length() == prefixUrl.length() || url.charAt(prefixUrl.length()) == '/'))
           url=url.substring(prefixUrl.length());
         ArrayList msgList = urlMapTable.get(url);
         if (msgList == null || msgList.isEmpty())
@@ -164,26 +208,12 @@ public class TLWUrlMap extends TLWServModule {
             if(action==null || action.isEmpty())
                 action="default";
             TLMsg smsg=(TLMsg) msgList.get(0);
-            TLMsg dmsg=createMsg();
-            if((smsg.getAction()==null || smsg.getAction().isEmpty()) && smsg.getMsgId()==null  )
-            {
-                String maction = (String) smsg.getParam(action);
-                if(maction==null || maction.isEmpty() || action.equals("clientUser"))
-                {
-                    maction = (String) smsg.getParam("default");
-                    if(maction!=null)
-                        dmsg.setAction(maction);
-                    else
-                       return putError("no urlmap");
-                }
-                else
-                    dmsg.setAction(maction);
-            }
+            TLMsg dmsg=createWildcardMsg(smsg, action);
+            if (dmsg == null)
+                return putError("no urlmap");
             setThreadData("url" ,url);
             putLog("url"+url,LogLevel.DEBUG,"doWithUrl");
             msg.removeParam("url");
-            dmsg.setDestination(smsg.getDestination());
-            dmsg.setWaitFlag(smsg.getWaitFlag());
             dmsg.addArgs(msg.getArgs());
             return doWithUrlMsg(dmsg);
         }
@@ -205,6 +235,43 @@ public class TLWUrlMap extends TLWServModule {
             }
             return returnMsg ;
         }
+    }
+
+    /** 通配映射配置里属于"控制参数"的键：必须复制到实际请求消息上，否则配置被静默忽略 */
+    private static final String[] URLMAP_CONTROL_PARAMS = {
+            "clientUser", "clientType", "clientVars", "inInterface",
+            "beforeAction", "beforeMsgId", "outInterface"
+    };
+
+    /**
+     * 通配映射（/{prefix}/*）构造实际请求消息。
+     * <p>原实现只复制 destination/waitFlag，配置里的 action/clientUser/clientType/clientVars/
+     * inInterface/beforeAction/beforeMsgId 全部被忽略（例如 demo 的 {@code /db/*} 配了
+     * clientUser="tokenUser" 实际仍走 webUser）。未写显式 action 时按 url 最后一段查动作表
+     * （{@code <msg default="..." bd="..."/>} 形式）。</p>
+     * @return 无法确定 action 时返回 null（调用方按 no urlmap 处理）
+     */
+    protected TLMsg createWildcardMsg(TLMsg smsg, String urlAction) {
+        TLMsg dmsg = createMsg();
+        dmsg.setDestination(smsg.getDestination());
+        dmsg.setWaitFlag(smsg.getWaitFlag());
+        if (smsg.getAction() != null && !smsg.getAction().isEmpty()) {
+            dmsg.setAction(smsg.getAction());
+        } else if (smsg.getMsgId() == null) {
+            String maction = (String) smsg.getParam(urlAction);
+            if (maction == null || maction.isEmpty() || urlAction.equals("clientUser")) {
+                maction = (String) smsg.getParam("default");
+                if (maction == null || maction.isEmpty())
+                    return null;
+            }
+            dmsg.setAction(maction);
+        }
+        for (String key : URLMAP_CONTROL_PARAMS) {
+            Object v = smsg.getParam(key);
+            if (v != null)
+                dmsg.setParam(key, v);
+        }
+        return dmsg;
     }
 
     private TLMsg doWithUrlMsg(TLMsg dmsg) {
@@ -230,12 +297,12 @@ public class TLWUrlMap extends TLWServModule {
                 return null;
             }
             if(beforeAction.equals("direct"))
-                return putMsg(destination,dmsg);
+                return putMsgIfMissingOk(destination,dmsg);
             else {
                 TLMsg smg =createMsg().setAction(beforeAction).setParam("domsg",dmsg);
                 TLMsg returnMsg= getMsg(this,smg);
                 if( ifDoNextMsg(returnMsg))
-                   return putMsg(destination,dmsg);
+                   return putMsgIfMissingOk(destination,dmsg);
                 else
                     return returnMsg ;
             }
@@ -250,7 +317,7 @@ public class TLWUrlMap extends TLWServModule {
                     putLog("urlmap 未配置 destination，丢弃消息: " + dmsg.getAction(), LogLevel.ERROR);
                     return null;
                 }
-                return putMsg(destination,dmsg);
+                return putMsgIfMissingOk(destination,dmsg);
             }
             else
                 return returnMsg ;
@@ -262,7 +329,7 @@ public class TLWUrlMap extends TLWServModule {
         dmsg.addArgs(getInputVar(dmsg));
         String destionation =dmsg.getDestination();
         if(destionation!=null && !destionation.isEmpty())
-            return   putMsg(destionation, dmsg);
+            return   putMsgIfMissingOk(destionation, dmsg);
         else
         {
             putLog("no destionation",LogLevel.ERROR);
@@ -283,25 +350,25 @@ public class TLWUrlMap extends TLWServModule {
         String inInterface = inInterfaceObj instanceof String ? (String) inInterfaceObj : null;
         TLMsg inputs ;
         if(inInterface !=null && !inInterface.isEmpty())
-            inputs=putMsg(inInterface,createMsg().setAction(ININTERFACE_GETDATAFROMUSER).setParam(CLIENT_P_VARNAME,clientVars ));
+            inputs=putMsgIfMissingOk(inInterface,createMsg().setAction(ININTERFACE_GETDATAFROMUSER).setParam(CLIENT_P_VARNAME,clientVars ));
         else{
             Object clientTypeObj =dmsg.getAndRemoveParam("clientType");
             String clientType = clientTypeObj instanceof String ? (String) clientTypeObj : null;
             if(clientType !=null && !clientType.isEmpty())
-                inputs=putMsg(clientType,createMsg().setAction(WEBCLIENT_GETINDATA).setParam(CLIENT_P_VARNAME,clientVars ));
+                inputs=putMsgIfMissingOk(clientType,createMsg().setAction(WEBCLIENT_GETINDATA).setParam(CLIENT_P_VARNAME,clientVars ));
             else {
                 Object clientUserObj = dmsg.getAndRemoveParam("clientUser", defaultClientUser);
                 String clientUser = clientUserObj instanceof String ? (String) clientUserObj : defaultClientUser;
                 if (clientUser == null || clientUser.isEmpty())   // 无用户模块可寻址
                     return null;
-                TLMsg returnMsg =putMsg(clientUser,createMsg().setAction(USER_GETCLIENT));
+                TLMsg returnMsg =putMsgIfMissingOk(clientUser,createMsg().setAction(USER_GETCLIENT));
                 if (returnMsg == null)
                     return null;
                 Object clientObj = returnMsg.getParam(USER_R_CLIENT);
                 if (!(clientObj instanceof String))
                     return null;
                 String client= (String) clientObj;
-                inputs=putMsg(client,createMsg().setAction(WEBCLIENT_GETINDATA).setParam(CLIENT_P_VARNAME,clientVars ));
+                inputs=putMsgIfMissingOk(client,createMsg().setAction(WEBCLIENT_GETINDATA).setParam(CLIENT_P_VARNAME,clientVars ));
             }
         }
         if(inputs !=null)

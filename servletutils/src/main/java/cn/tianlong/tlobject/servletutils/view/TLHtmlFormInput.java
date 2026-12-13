@@ -23,7 +23,7 @@ public class TLHtmlFormInput extends TLBaseHtmlFormUnit {
         StringBuilder sb = new StringBuilder();
         sb.append("<input ");
         if(type !=null)
-            sb.append(" type=\""+type+"\"");
+            sb.append(" type=\""+escape(type)+"\"");
         if(superStr !=null)
            sb.append(superStr) ;
         sb.append(" >") ;

@@ -20,7 +20,6 @@ import static cn.tianlong.tlobject.servletutils.TLParamString.M_DIRECTININTERFAC
 public class TLWClientJsonToMsg extends TLWServModule {
     protected  Gson gson;
     protected IObject inInterface;
-    protected TLMsg  getInMsg =createMsg().setAction("getContentFromUser");
     protected  Type jsonType = new TypeToken<Map<String, Object>>() {}.getType();
     public TLWClientJsonToMsg() {
         super();
@@ -63,7 +62,8 @@ public class TLWClientJsonToMsg extends TLWServModule {
     private TLMsg fromClient(Object fromWho, TLMsg msg) {
         if (inInterface == null)          // init 时 M_DIRECTININTERFACE 未注册/创建失败
             return null;
-        TLMsg returnMsg=  putMsg( inInterface,getInMsg);
+        // 每请求新建消息：实例字段共用同一个 TLMsg，任何接收方对消息的改写都会串到并发请求
+        TLMsg returnMsg=  putMsg( inInterface,createMsg().setAction("getContentFromUser"));
         if (returnMsg == null)
             return null;
         Object contentObj = returnMsg.getParam("content");
@@ -75,7 +75,8 @@ public class TLWClientJsonToMsg extends TLWServModule {
             contentmap = gson.fromJson(jstr, jsonType);
         }catch (JsonSyntaxException e){
             contentmap=null;
-            putLog("客户端发送非json字符;"+jstr,LogLevel.WARN);
+            // 只记摘要：完整请求体可能含明文密码/token
+            putLog("客户端发送非json字符;"+bodyExcerpt(jstr),LogLevel.WARN);
         }
         if(contentmap==null )
             return null ;

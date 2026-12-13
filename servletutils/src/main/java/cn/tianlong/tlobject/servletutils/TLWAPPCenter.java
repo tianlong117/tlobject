@@ -113,7 +113,7 @@ public  class TLWAPPCenter extends TLWServModule {
                 returnMsg=getThreadData(fromWho,msg);
                 break;
             default:
-                putMsg("error",creatOutMsg().setAction("setError").setParam("content","no action"));
+                putError("no action");
         }
         return returnMsg ;
     }
@@ -140,6 +140,10 @@ public  class TLWAPPCenter extends TLWServModule {
             ((TLFilterWithSingleFactory)filter).setIsStartup(false);
         else  if(filter instanceof  TLServletFactory)
             ((TLServletFactory)filter).setIsStartup(false);
+        else  if(filter instanceof  TLServletDispatch)      // 四入口里唯一漏掉的：它也有 setIsStartup
+            ((TLServletDispatch)filter).setIsStartup(false);
+        else  if(filter instanceof  TLServlet)
+            ((TLServlet)filter).setIsStartup(false);
         return createMsg().setParam(RESULT,true);
     }
 
@@ -163,9 +167,13 @@ public  class TLWAPPCenter extends TLWServModule {
     protected String getClient()
     {
         String userObj =  getUserObjName();
-        TLMsg returnMsg =putMsg(userObj,createMsg().setAction("getClient"));
-        String client= (String) returnMsg.getParam("client");
-        return client;
+        if (userObj == null || userObj.isEmpty())     // 未配置 defaultClientUser：putMsg(null,...) 会 NPE
+            return null;
+        TLMsg returnMsg =putMsgIfMissingOk(userObj,createMsg().setAction("getClient"));
+        if (returnMsg == null)
+            return null;
+        Object clientObj = returnMsg.getParam("client");
+        return clientObj instanceof String ? (String) clientObj : null;
     }
     private TLMsg getDefaultClient(Object fromWho, TLMsg msg) {
         return createMsg().setParam("client",params.get("defaultClient"));
@@ -177,7 +185,11 @@ public  class TLWAPPCenter extends TLWServModule {
 
 
     private TLMsg dispatchUrl(Object fromWho, TLMsg msg) {
-        putMsg("urlMap",createMsg().setAction("doWithUrl").setParam("url",msg.getParam("url")));
+        // 返回 null 是正常结果（很多 action 自己写响应后返回 null，如验证码/图片/SSE），
+        // 不能把 null 当成"urlMap 缺失"再补写错误——响应已提交，二次写会抛
+        // IllegalStateException: STREAM 并触发框架异常处理 shutdown(-1)。urlMap 真缺失时
+        // putMsgIfMissingOk 已用 IGNOREMODULEISNULL 拦下（只 WARN，不关停应用）。
+        putMsgIfMissingOk("urlMap",createMsg().setAction("doWithUrl").setParam("url",msg.getParam("url")));
         return msg ;
     }
 
@@ -189,18 +201,29 @@ public  class TLWAPPCenter extends TLWServModule {
             if (uri == null) {
                 return null;
             }
-            // 安全截取：如果 prefixUrl 为空或长度超过 uri，则使用完整 uri
-            if (prefixUrl == null || prefixUrl.isEmpty() || uri.length() <= prefixUrl.length()) {
-                url = uri;
-            } else {
-                url = uri.substring(prefixUrl.length());
-            }
-            // 如果截取后为空，则设为根路径（"/"），保证后续路由能找到默认映射
-            if (url == null || url.isEmpty()) {
-                url = "/";
-            }
+            url = resolveUrlFromUri(uri);
             msg.removeParam("uri");
         }
-        return putMsg("urlMap", msg.setAction("doWithUrl").setParam("url", url));
+        // 同 dispatchUrl：null 响应是正常语义，不能再写第二遍错误
+        return putMsgIfMissingOk("urlMap", msg.setAction("doWithUrl").setParam("url", url));
+    }
+
+    /**
+     * 从请求 uri 解析 urlMap 使用的 url。
+     * <p>① prefixUrl 为 "/"（root context + 默认 tlobjectPath）时不能截：否则 "/baidu" 变 "baidu"，
+     * 路由表里按 "/baidu" 配的映射永远查不到；<br>
+     * ② 只有 uri 真正以 prefixUrl 开头且其后是路径边界时才截，避免 "/demolition" 误吃 "/demo"。</p>
+     */
+    protected String resolveUrlFromUri(String uri) {
+        String url = uri;
+        if (prefixUrl != null && !prefixUrl.isEmpty() && !"/".equals(prefixUrl)
+                && uri.startsWith(prefixUrl)
+                && (uri.length() == prefixUrl.length() || uri.charAt(prefixUrl.length()) == '/')) {
+            url = uri.substring(prefixUrl.length());
+        }
+        // 截取后为空（如 uri 恰好等于 prefixUrl）：设为根路径，保证后续路由能找到默认映射
+        if (url.isEmpty())
+            url = "/";
+        return url;
     }
 }

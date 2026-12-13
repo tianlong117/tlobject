@@ -118,21 +118,40 @@ public class TLBaseHtmlFormUnit {
         }
         return this ;
     }
+    /** 属性值 HTML 转义：表单值可能来自用户输入，直接拼接会产生 XSS / 破坏属性结构。 */
+    protected static String escape(String value) {
+        if (value == null)
+            return null;
+        StringBuilder sb = new StringBuilder(value.length() + 16);
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '&': sb.append("&amp;"); break;
+                case '<': sb.append("&lt;"); break;
+                case '>': sb.append("&gt;"); break;
+                case '"': sb.append("&quot;"); break;
+                case '\'': sb.append("&#39;"); break;
+                default: sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
     @Override
     public String toString() {
         StringBuilder sb = new StringBuilder();
         if(id !=null)
-            sb.append(" id=\""+id+"\"");
+            sb.append(" id=\""+escape(id)+"\"");
         if(name !=null)
-            sb.append(" name=\""+name+"\"");
+            sb.append(" name=\""+escape(name)+"\"");
         if(value !=null)
-            sb.append(" value=\""+value+"\"");
+            sb.append(" value=\""+escape(value)+"\"");
         if(style !=null)
-            sb.append(" style=\""+style+"\"");
+            sb.append(" style=\""+escape(style)+"\"");
         if(tabindex !=null)
-            sb.append(" tabindex=\""+tabindex+"\"");
+            sb.append(" tabindex=\""+escape(tabindex)+"\"");
         if(hidden !=null)
-            sb.append(" "+hidden+" ");
+            sb.append(" "+hidden+" ");      // 有意原样输出：hidden 允许传任意属性片段（如 disabled）
         return sb.toString();
     }
 }
