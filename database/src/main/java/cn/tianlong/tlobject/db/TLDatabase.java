@@ -106,7 +106,8 @@ public class TLDatabase extends TLBaseModule {
             TLMsg msg =createMsg().setAction(DB_GETSERVER).setParam(DB_P_SERVERNAME,array[0]);
             String database =array[1]+"@"+array[2];
             TLMsg returnMsg =putMsg(database,msg);
-            serverobj = (TLBaseModule) returnMsg.getParam(INSTANCE);
+            // putMsg 返回 null 时不能直接解引用
+            serverobj = (returnMsg == null) ? null : (TLBaseModule) returnMsg.getParam(INSTANCE);
         }
         else
             serverobj =  (TLBaseModule)getModule( serverName,sameClassAs,false,false,config) ;
@@ -160,7 +161,11 @@ public class TLDatabase extends TLBaseModule {
         }
         if( ifCreate.equals("copy")){
             String copyTable = tableparams.get(DB_P_COPYTABLE);
-            result= createDBtableFromCopy(tableName,copyTable,dbserver);
+            // 新表也可能逻辑名≠物理名：建表用 dbtable
+            String newDbTable = tableparams.get("dbtable");
+            if (newDbTable == null || newDbTable.isEmpty())
+                newDbTable = tableName;
+            result= createDBtableFromCopy(newDbTable,copyTable,dbserver);
         }
         else {
             String createSql = tableparams.get("createSql");
@@ -190,6 +195,23 @@ public class TLDatabase extends TLBaseModule {
         else
             putLog("表创建失败: "+tableName, LogLevel.ERROR);
         return result ;
+    }
+
+    /** JDBC metadata 搜索模式的通配符转义（getSearchStringEscape 由驱动定义，通常为 "\"）。 */
+    static String escapeSearchPattern(DatabaseMetaData metaData, String value) {
+        if (value == null)
+            return null;
+        String escape;
+        try {
+            escape = metaData.getSearchStringEscape();
+        } catch (SQLException e) {
+            escape = "\\";
+        }
+        if (escape == null || escape.isEmpty())
+            escape = "\\";
+        return value.replace(escape, escape + escape)
+                .replace("_", escape + "_")
+                .replace("%", escape + "%");
     }
 
     private boolean isTableExistInDb(String dbserver, String tableName) {
@@ -485,7 +507,15 @@ public class TLDatabase extends TLBaseModule {
     }
 
     private Boolean createDBtableFromCopy(String tablename, String copyTable, String dbserver) {
-        String sql = "CREATE  TABLE IF NOT EXISTS " + tablename + " LIKE " + copyTable;
+        // LIKE 必须跟源表的**物理名 dbtable**：配置名（逻辑名）与物理表名不一定相同，
+        // 旧实现用逻辑名会复制错表或直接失败
+        HashMap<String, String> src = (tables != null) ? tables.get(copyTable) : null;
+        if (src == null)
+            src = runtimeTables.get(copyTable);
+        String srcDbTable = (src != null) ? src.get("dbtable") : null;
+        if (srcDbTable == null || srcDbTable.isEmpty())
+            srcDbTable = copyTable;
+        String sql = "CREATE  TABLE IF NOT EXISTS " + tablename + " LIKE " + srcDbTable;
           return  prepareCall(dbserver,sql)  ;
     }
 
@@ -499,8 +529,21 @@ public class TLDatabase extends TLBaseModule {
            }
         else {
             String viewName = msg.getStringParam(DB_P_VIEWNAME,"");
-            if(!viewName.isEmpty())
+            if(!viewName.isEmpty()) {
                tableobj = (TLBaseModule) dbObjs.get(prefixView+viewName);
+               if (tableobj == null) {
+                   // 视图尚未实例化：先实例化；失败必须显式报错，
+                   // 不能静默落穿到裸 SQL（旧行为：没有 SQL 时执行 null 语句，有 SQL 时绕过视图）
+                   TLMsg vmsg = putMsg(this, createMsg().setAction(DB_GETVIEW)
+                           .setParam(DB_P_VIEWNAME, viewName));
+                   tableobj = (vmsg == null) ? null : (TLBaseModule) vmsg.getParam(INSTANCE);
+               }
+               if (tableobj == null) {
+                   putLog("view 不可用: " + viewName, LogLevel.ERROR, "execQuery");
+                   return createMsg().setParam(RESULT, false)
+                           .setParam("error", "view not available: " + viewName);
+               }
+            }
         }
         if (tableobj != null)
            return   putMsg(tableobj,msg) ;
@@ -541,12 +584,15 @@ public class TLDatabase extends TLBaseModule {
                 conn.setAutoCommit(false);
             } catch (SQLException e) {
                 e.printStackTrace();
+                // 连接由本方法获取，失败路径必须关闭，否则每次失败泄漏一条连接
+                try { conn.close(); } catch (SQLException ignored) {}
                 return createMsg().setParam(RESULT, false);
             }
         }
         ResultSetHandler rsh = getResultSetHandler(sqlResultType,msg);
         if (rsh == null) {
             putLog("ResultSetHandler is wrong :" +  msg.getParam(DB_P_RESULTTYPE), LogLevel.WARN, "query");
+            try { conn.close(); } catch (SQLException ignored) {}
             return createMsg().setParam(RESULT, false);
         }
         QueryRunner runner = new QueryRunner();
@@ -574,12 +620,18 @@ public class TLDatabase extends TLBaseModule {
             if(ifCloseConn)
             {
                 // 事务连接直接关闭 = 隐式回滚（驱动行为不一致）：显式 rollback 并留痕
+                boolean rolledBack = false;
                 if (inTransaction) {
-                    try { conn.rollback(); } catch (SQLException ignored) {}
+                    try { conn.rollback(); rolledBack = true; } catch (SQLException ignored) {}
                     putLog("事务连接未提交即关闭，已显式回滚（事务边界应走 startTranscation）",
                             LogLevel.WARN, "execQuery");
                 }
                 conn.close();
+                if (rolledBack) {
+                    // 回滚 = 数据被丢弃：不能返回无 RESULT 的"成功"（调用方按默认 true 判成功）
+                    return returnMsg.setParam(DB_R_RESULT, result).setParam(RESULT, false)
+                            .setParam("error", "transaction rolled back on close");
+                }
             }
             else
                 returnMsg.setParam(DB_R_CONN,conn);
@@ -708,9 +760,11 @@ public class TLDatabase extends TLBaseModule {
         if (views == null)
             return createMsg().setParam(RESULT, false);
         String viewName = (String) msg.getParam("viewName");
-        HashMap<String, String> tparams = views.get(viewName);
-        if (tparams != null)
+        HashMap<String, String> cfg = views.get(viewName);
+        if (cfg != null)
         {
+            // 用副本：不能把 defaultDBserver 写回配置对象（此前的实现污染了 views 配置）
+            HashMap<String, String> tparams = new HashMap<>(cfg);
             tparams.put("defaultDBserver", params == null ? null : params.get("defaultDBserver"));
             return createMsg().addMap(tparams);
         }
@@ -765,16 +819,20 @@ public class TLDatabase extends TLBaseModule {
         String tablename = msg.getStringParam(DB_P_TABLENAME,"");
         if(tablename == null || tablename.isEmpty())
             return createMsg().setParam(INSTANCE, null);
-        TLBaseModule tableobj = (TLBaseModule) dbObjs.get(prefixBeanTable+tablename);
+        // 缓存键必须包含主键配置：只按表名缓存时，后续用不同 primaryKey/自动标志的调用
+        // 会复用第一次创建的实例（行为错乱）。prefixBeanTable 仅本方法使用，改键安全
+        String beanKey = prefixBeanTable + tablename
+                + "|" + msg.getStringParam(DB_P_PRIMARYKEY, "")
+                + "|" + msg.getStringParam(DB_P_IFPRIMARYKEYAUTO, "");
+        TLBaseModule tableobj = (TLBaseModule) dbObjs.get(beanKey);
         if (tableobj != null)
             return createMsg().setParam(INSTANCE, tableobj);
         // 按 key 加锁（原来 synchronized(BeanTable.class) 会让所有 bean 表串行创建）
-        String lockKey = prefixBeanTable + tablename;
-        Object lock = dbLocks.computeIfAbsent(lockKey, k -> new Object());
+        Object lock = dbLocks.computeIfAbsent(beanKey, k -> new Object());
         try {
             synchronized (lock)
             {
-                tableobj = (TLBaseModule) dbObjs.get(prefixBeanTable+tablename);
+                tableobj = (TLBaseModule) dbObjs.get(beanKey);
                 if (tableobj != null)
                     return createMsg().setParam(INSTANCE, tableobj);
                 HashMap<String, String> tableparams =new HashMap<>();
@@ -783,10 +841,10 @@ public class TLDatabase extends TLBaseModule {
                 tableparams.put("database", name);
                 tableobj = (TLBaseModule) getNewModule(tablename,"beanTable",tableparams);
                 if(tableobj !=null)
-                   dbObjs.put(prefixBeanTable+tablename, tableobj);
+                   dbObjs.put(beanKey, tableobj);
             }
         } finally {
-            dbLocks.remove(lockKey, lock);
+            dbLocks.remove(beanKey, lock);
         }
         return createMsg().setParam(INSTANCE, tableobj);
     }
@@ -856,7 +914,8 @@ public class TLDatabase extends TLBaseModule {
             TLMsg msg =createMsg().setAction(DB_GETTABLE).setParam(DB_P_TABLENAME,array[0]);
             String database =array[1]+"@"+array[2];
             TLMsg returnMsg =putMsg(database,msg);
-            tableobj = (TLBaseModule) returnMsg.getParam(INSTANCE);
+            // putMsg 返回 null 时不能直接解引用
+            tableobj = (returnMsg == null) ? null : (TLBaseModule) returnMsg.getParam(INSTANCE);
         }
         else
         {
@@ -888,20 +947,29 @@ public class TLDatabase extends TLBaseModule {
         }
         HashMap<String, String> tableparams = new HashMap<>(src);
         tableparams.put("dbtable", tablename);
-        // 写运行时表，不回写配置（配置对象保持只读）
-        runtimeTables.put(tablename, tableparams);
         if (dbserver == null)
             dbserver = tableparams.get("dbserver");
         boolean result = createDBtableFromCopy(tablename, copyTable, dbserver);
-        if (result == true)
+        if (result == true) {
+            // 物理建表成功后才登记运行时表：旧实现在建表前 put，失败会残留脏配置，
+            // 之后的同名请求不会再尝试建表而直接失败
+            runtimeTables.put(tablename, tableparams);
             return new HashMap<>(tableparams);
-        else
-            return null;
+        }
+        return null;
     }
 
     private void addTrigger(TLBaseModule tbobj, HashMap<String, String> viewparams) {
         if (viewparams == null)
             return;
+        // 表配置了 beforeTrigger/afterTrigger 但 <triggers> 段未配置时 triggers 为 null，
+        // triggers.get(...) 会 NPE
+        if (triggers == null) {
+            if (viewparams.get("beforeTrigger") != null || viewparams.get("afterTrigger") != null)
+                putLog("配置了触发器但 <triggers> 段不存在，忽略触发器: " + tbobj.getName(),
+                        LogLevel.WARN, "addTrigger");
+            return;
+        }
         for (String key : triggerName.keySet()) {
             String triggersStr = viewparams.get(key);
             if (triggersStr != null && !triggersStr.isEmpty()) {
@@ -964,38 +1032,51 @@ public class TLDatabase extends TLBaseModule {
     private TLMsg getViews(Object fromWho, TLMsg msg) {
         String viewName = (String) msg.getParam(DB_P_VIEWNAME);
         TLBaseModule viewobj = (TLBaseModule) dbObjs.get(prefixView+viewName);
-        if (viewobj == null) {
-            HashMap<String, String> viewCfg = (views != null) ? views.get(viewName) : null;
-            if (viewCfg == null) {
-                putLog("view 未配置: " + viewName, LogLevel.ERROR, "getViews");
-                return createMsg().setParam(INSTANCE, null);
+        if (viewobj != null)
+            return createMsg().setParam(INSTANCE, viewobj);
+        // 并发创建保护：与 getTable/getBeanTable 同款按 key 加锁，避免同一视图被重复实例化
+        String lockKey = prefixView + viewName;
+        Object lock = dbLocks.computeIfAbsent(lockKey, k -> new Object());
+        try {
+            synchronized (lock) {
+                viewobj = (TLBaseModule) dbObjs.get(prefixView+viewName);
+                if (viewobj != null)
+                    return createMsg().setParam(INSTANCE, viewobj);
+                HashMap<String, String> viewCfg = (views != null) ? views.get(viewName) : null;
+                if (viewCfg == null) {
+                    putLog("view 未配置: " + viewName, LogLevel.ERROR, "getViews");
+                    return createMsg().setParam(INSTANCE, null);
+                }
+                // 用副本：下面 putIfAbsent("database") 不能写回配置
+                HashMap<String, String> viewparams = new HashMap<>(viewCfg);
+                String sameClassAs = viewparams.get(MODULE_SameClassAs);
+                if(sameClassAs != null && sameClassAs.indexOf("@") >0)
+                {
+                    String[] array =TLDataUtils.splitStrToArray(sameClassAs,"@");
+                    if(array.length !=3)
+                        return createMsg().setParam(INSTANCE, null);
+                    TLMsg vmsg =createMsg().setAction(DB_GETVIEW).setParam(DB_P_VIEWNAME,array[0]);
+                    String database =array[1]+"@"+array[2];
+                    TLMsg returnMsg =putMsg(database,vmsg);
+                    // putMsg 返回 null 时不能直接解引用
+                    viewobj = (returnMsg == null) ? null : (TLBaseModule) returnMsg.getParam(INSTANCE);
+                }
+                else
+                {
+                    viewparams.putIfAbsent("database", name);
+                    viewobj = (TLBaseModule) getNewModule(viewName,DB_DBTVIEWMODULENAME,viewparams);
+                }
+                if (viewobj == null) {               // CHM 禁 null value
+                    putLog("view 创建失败: " + viewName, LogLevel.ERROR, "getViews");
+                    return createMsg().setParam(INSTANCE, null);
+                }
+                dbObjs.put(prefixView+viewName, viewobj);
+                addTrigger(viewobj, viewparams);
+                return createMsg().setParam(INSTANCE, viewobj);
             }
-            // 用副本：下面 putIfAbsent("database") 不能写回配置
-            HashMap<String, String> viewparams = new HashMap<>(viewCfg);
-            String sameClassAs = viewparams.get(MODULE_SameClassAs);
-            if(sameClassAs != null && sameClassAs.indexOf("@") >0)
-            {
-                String[] array =TLDataUtils.splitStrToArray(sameClassAs,"@");
-                if(array.length !=3)
-                    return null;
-                TLMsg vmsg =createMsg().setAction(DB_GETVIEW).setParam(DB_P_VIEWNAME,array[0]);
-                String database =array[1]+"@"+array[2];
-                TLMsg returnMsg =putMsg(database,vmsg);
-                viewobj = (TLBaseModule) returnMsg.getParam(INSTANCE);
-            }
-            else
-            {
-                viewparams.putIfAbsent("database", name);
-                viewobj = (TLBaseModule) getNewModule(viewName,DB_DBTVIEWMODULENAME,viewparams);
-            }
-            if (viewobj == null) {               // CHM 禁 null value
-                putLog("view 创建失败: " + viewName, LogLevel.ERROR, "getViews");
-                return createMsg().setParam(INSTANCE, null);
-            }
-            dbObjs.put(prefixView+viewName, viewobj);
-            addTrigger(viewobj, viewparams);
+        } finally {
+            dbLocks.remove(lockKey, lock);
         }
-        return createMsg().setParam(INSTANCE, viewobj);
     }
 
     protected TLMsg getConnection(Object fromWho, TLMsg msg) {

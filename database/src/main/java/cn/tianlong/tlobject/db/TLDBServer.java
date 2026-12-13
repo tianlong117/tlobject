@@ -99,7 +99,9 @@ public class TLDBServer extends TLBaseModule {
             return;
         }
         connector = (TLBaseConnectorInterface) getMyModule(dbconnector);
-        putMsg((IObject) connector, createMsg().setAction("init").setParam("params", params));
+        TLMsg initMsg = putMsg((IObject) connector, createMsg().setAction("init").setParam("params", params));
+        if (initMsg == null)
+            putLog("连接器 init 无响应: " + dbconnector, LogLevel.ERROR, "setConnector");
     }
 
     @Override
@@ -160,6 +162,8 @@ public class TLDBServer extends TLBaseModule {
             try {
                 conn = DriverManager.getConnection(params.get("dburl"), params.get("dbuser"), params.get("dbpass"));
             } catch (SQLException e) {
+                // 不能静默吞异常：连接失败无日志会让上层表现成"无可用连接器"无从排查
+                putLog("获取数据库连接失败: " + e.getMessage(), LogLevel.ERROR, "connect");
                 return null;
             }
             return conn;

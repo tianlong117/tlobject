@@ -88,8 +88,18 @@ public class ListInDB extends MapInDB {
         Map<String,Object> dbmap =super.getAll() ;
         if(dbmap ==null)
             return null ;
+        // 按下标数值排序输出：getAll 是写入序（dbid），删除后重写的元素会排到末尾，
+        // 导致 getList().get(i) 与 get(i) 不一致
+        ArrayList<String> keys = new ArrayList<>(dbmap.keySet());
+        keys.sort((a, b) -> {
+            try {
+                return Integer.compare(Integer.parseInt(a), Integer.parseInt(b));
+            } catch (NumberFormatException e) {
+                return String.valueOf(a).compareTo(String.valueOf(b));
+            }
+        });
         ArrayList list = new ArrayList();
-        for(String key : dbmap.keySet()){
+        for(String key : keys){
             list.add(dbmap.get(key));
         }
         return list ;

@@ -39,18 +39,21 @@ public class TLDBSqlCondition {
     }
     public  LinkedHashMap<String, Object> getSqlParam(){
         LinkedHashMap<String, Object> sqlParams = new LinkedHashMap<>();
+        int idx = 0;
         for (sqlCondition ce : ceList) {
             Object value =ce.getValue() ;
-            if(value !=null)
+            if(value ==null)
+                continue;
+            if(value instanceof LinkedHashMap)
             {
-                if(value instanceof LinkedHashMap)
-                    sqlParams.putAll((LinkedHashMap<String, Object>)value);
-                else {
-                    String varName =ce.getVarName() ;
-                    if(varName !=null && !varName.isEmpty())
-                        sqlParams.putIfAbsent(varName, ce.getValue());
-                }
+                // IN / NOT IN 生成的多值参数：按占位符顺序用唯一键追加。
+                // 旧实现 putAll/putIfAbsent 按列名去重：同列多个条件（age>? and age<?）
+                // 第二个值会被丢弃，占位符与参数个数不一致
+                for (Object v : ((LinkedHashMap<String, Object>) value).values())
+                    sqlParams.put("p" + (idx++), v);
             }
+            else
+                sqlParams.put("p" + (idx++), value);
         }
         if(!sqlParams.isEmpty())
           return sqlParams ;
@@ -105,7 +108,9 @@ public class TLDBSqlCondition {
             Object [] array = toArray(this.value);
             int numb =array.length;
             if(numb ==0)
-                return varName+" "+relation+" ( null ) " ;   // 空集合：in 语义下匹配不到任何行
+                // 空集合：in 应匹配不到任何行；not in 应匹配全部。
+                // 旧实现统一生成 "( null )"——not in 空集合会永远返回空结果
+                return relation.equals(DB_P_EXP_NOTIN) ? " ( 1=1 ) " : " ( 1=0 ) " ;
             int i=0;
             String insql=varName+" "+relation+" ( " ;
             for(Object value :array){

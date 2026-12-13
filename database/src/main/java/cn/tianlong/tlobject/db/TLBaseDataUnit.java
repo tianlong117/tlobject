@@ -145,9 +145,11 @@ public abstract class TLBaseDataUnit extends TLBaseModule {
         {
             if(connector ==null) {
                 synchronized (this) {
-                    if (connector == null)
-                        connector = (TLBaseConnectorInterface) putMsg(dbserver, createMsg().setAction(DB_GETCONNECTOR))
-                                .getParam(DB_R_CONNECTOR);
+                    if (connector == null) {
+                        // putMsg 返回 null（dbserver 不可用）时不能解引用
+                        TLMsg cmsg = putMsg(dbserver, createMsg().setAction(DB_GETCONNECTOR));
+                        connector = (cmsg == null) ? null : (TLBaseConnectorInterface) cmsg.getParam(DB_R_CONNECTOR);
+                    }
                 }
             }
             if (connector == null) {          // dbserver 未配置/启动失败

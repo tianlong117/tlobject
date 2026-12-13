@@ -25,11 +25,13 @@ public abstract class TLDBTrigger extends TLBaseModule {
     }
     @Override
     protected void initProperty() {
-        if(params !=null )
+        // 缩进曾导致 database 的读取落在 if(params != null) 之外：params 为 null 时 NPE
+        if(params !=null ) {
             if( params.get("tableName")!=null && !params.get("tableName").isEmpty())
                tableName=params.get("tableName");
-          if( params.get("database")!=null && !params.get("database").isEmpty())
+            if( params.get("database")!=null && !params.get("database").isEmpty())
               database=params.get("database");
+        }
     }
     @Override
     protected TLBaseModule init() {
@@ -42,8 +44,11 @@ public abstract class TLDBTrigger extends TLBaseModule {
             return (TLBaseDataUnit) modules.get(mtable);
         TLMsg tmsg = createMsg().setAction(DB_GETTABLE).setParam(DB_P_TABLENAME,tableName);
         TLMsg returnmsg=putMsg(database,tmsg);
-        TLBaseDataUnit tb = (TLBaseDataUnit) returnmsg.getParam(TLObjectFactory.FACTORY_R_MODULEINSTANCE);
-        modules.put(mtable,tb);
+        // putMsg 返回 null 时不能解引用；tb 为 null 也不能放进 modules（CHM 禁 null）
+        TLBaseDataUnit tb = (returnmsg == null) ? null
+                : (TLBaseDataUnit) returnmsg.getParam(TLObjectFactory.FACTORY_R_MODULEINSTANCE);
+        if (tb != null)
+            modules.put(mtable,tb);
         return tb;
     }
     protected TLBaseDataUnit getTableForCopy(String tableName ,String copyTable){
@@ -52,8 +57,10 @@ public abstract class TLDBTrigger extends TLBaseModule {
             return (TLBaseDataUnit) modules.get(mtable);
         TLMsg tmsg = createMsg().setAction(DB_GETTABLE).setParam(DB_P_TABLENAME,tableName).setParam(DB_P_COPYTABLE,copyTable);
         TLMsg returnmsg=putMsg(database,tmsg);
-        TLBaseDataUnit tb = (TLBaseDataUnit) returnmsg.getParam(TLObjectFactory.FACTORY_R_MODULEINSTANCE);
-        modules.put(mtable,tb);
+        TLBaseDataUnit tb = (returnmsg == null) ? null
+                : (TLBaseDataUnit) returnmsg.getParam(TLObjectFactory.FACTORY_R_MODULEINSTANCE);
+        if (tb != null)
+            modules.put(mtable,tb);
         return tb;
     }
     protected TLMsg changeTable(String table, TLMsg msg) {

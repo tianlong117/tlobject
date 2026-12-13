@@ -71,10 +71,22 @@ public class BeanTable extends TLBaseTableModel {
         return null;
     }
 
+    /** putMsg 到表模块；模块不可用（null 返回）时打错误日志，调用方按失败处理。 */
+    private TLMsg putToTable(TLMsg msg, String op) {
+        TLMsg ret = putMsg(table, msg);
+        if (ret == null)
+            putLog("BeanTable [" + name + "] " + op + ": 表模块无响应", LogLevel.ERROR, op);
+        return ret;
+    }
+
     public int add(LinkedHashMap<String, Object> data ) {
         if( !containsPrimaryKey( data))
             return 0 ;
         TLMsg returnMsg = insertHashMap(data);
+        if (returnMsg == null) {
+            putLog("BeanTable [" + name + "] add: 表模块无响应", LogLevel.ERROR, "add");
+            return 0;
+        }
         return  returnMsg.getIntParam(DB_R_RESULT,0);
     }
     public int add(Object bean ) {
@@ -105,6 +117,10 @@ public class BeanTable extends TLBaseTableModel {
         if( !containsPrimaryKey( data))
             return 0 ;
         TLMsg returnMsg = replaceHashMap(data);
+        if (returnMsg == null) {
+            putLog("BeanTable [" + name + "] replace: 表模块无响应", LogLevel.ERROR, "replace");
+            return 0;
+        }
         return  returnMsg.getIntParam(DB_R_RESULT,0);
     }
     //通过 insert 每条数据插入 ，启动表前插入触发器
@@ -128,7 +144,9 @@ public class BeanTable extends TLBaseTableModel {
                 .setParam(DB_P_RESULTTYPE, TLDatabase.RESULT_TYPE.MAPLIST);
         if(sqlparams !=null)
             sqlmsg.setParam(DB_P_PARAMS, sqlparams);
-        TLMsg returnMsg = putMsg(table,sqlmsg);
+        TLMsg returnMsg = putToTable(sqlmsg, "query");
+        if (returnMsg == null)
+            return null;
         return (ArrayList<Map<String, Object>>) returnMsg.getParam(DB_R_RESULT,ArrayList.class);
     }
     public int updateBySql(String sql, LinkedHashMap<String, Object> sqlparams ) {
@@ -136,7 +154,9 @@ public class BeanTable extends TLBaseTableModel {
                 .setParam(DB_P_SQL,sql);
         if(sqlparams !=null)
             sqlmsg.setParam(DB_P_PARAMS, sqlparams);
-        TLMsg returnMsg = putMsg(table,sqlmsg);
+        TLMsg returnMsg = putToTable(sqlmsg, "updateBySql");
+        if (returnMsg == null)
+            return 0;
         return  returnMsg.getIntParam(DB_R_RESULT,0);
     }
     public int delete(String sql,LinkedHashMap<String, Object> sqlparams ) {
@@ -144,7 +164,9 @@ public class BeanTable extends TLBaseTableModel {
                 .setParam(DB_P_SQL,sql);
         if(sqlparams !=null)
             sqlmsg.setParam(DB_P_PARAMS, sqlparams);
-        TLMsg returnMsg = putMsg(table,sqlmsg);
+        TLMsg returnMsg = putToTable(sqlmsg, "delete");
+        if (returnMsg == null)
+            return 0;
         return  returnMsg.getIntParam(DB_R_RESULT,0);
     }
     public Map<String,Object> get(Object primaryKeyValue ) {
@@ -155,7 +177,9 @@ public class BeanTable extends TLBaseTableModel {
                 .setParam(DB_P_SQL,sql)
                 .setParam(DB_P_RESULTTYPE, TLDatabase.RESULT_TYPE.MAP)
                 .setParam(DB_P_PARAMS, sqlparams);
-       TLMsg returnMsg = putMsg(table,sqlmsg);
+       TLMsg returnMsg = putToTable(sqlmsg, "get");
+       if (returnMsg == null)
+           return null;
        return (Map<String, Object>) returnMsg.getParam(DB_R_RESULT,Map.class);
     }
     public Map<String,Object> getBean(Object primaryKeyValue ,Class beanClass) {
@@ -166,19 +190,29 @@ public class BeanTable extends TLBaseTableModel {
                 .setParam(DB_P_SQL,sql)
                 .setParam(DB_P_RESULTTYPE, TLDatabase.RESULT_TYPE.BEANMAP)
                 .setParam(DB_P_BEANCLASS,beanClass)
+                // BeanMapHandler 默认按 "id" 列取 key：主键不是 id 时必须显式告知
+                .setParam(DB_P_PRIMARYKEY, primaryKey)
                 .setParam(DB_P_PARAMS, sqlparams);
-        TLMsg returnMsg = putMsg(table,sqlmsg);
+        TLMsg returnMsg = putToTable(sqlmsg, "getBean");
+        if (returnMsg == null)
+            return null;
         return (Map<String, Object>) returnMsg.getParam(DB_R_RESULT,Map.class);
     }
     public Map<String,Object> get(Object primaryKeyValue ,String[] fields) {
         TLMsg returnMsg= queryBy(this.primaryKey,primaryKeyValue, fields,TLDatabase.RESULT_TYPE.MAP ,null );
+        if (returnMsg == null) {
+            putLog("BeanTable [" + name + "] get(fields): 表模块无响应", LogLevel.ERROR, "get");
+            return null;
+        }
         return (Map<String, Object>) returnMsg.getParam(DB_R_RESULT,Map.class);
     }
     public ArrayList<Map<String,Object>> get(TLDBSqlCondition sqlCondition) {
         TLMsg idmsg=createMsg().setAction(DB_QUERY)
                 .setParam(DB_P_RESULTTYPE, TLDatabase.RESULT_TYPE.MAPLIST)
                 .setParam(DB_P_SQLCONDITION, sqlCondition);
-        TLMsg returMsg = putMsg(table, idmsg);
+        TLMsg returMsg = putToTable(idmsg, "get(condition)");
+        if (returMsg == null)
+            return null;
         return (ArrayList<Map<String, Object>>) returMsg.getParam(DB_R_RESULT,ArrayList.class);
     }
     public Map<String,Object> getBeanMap(TLDBSqlCondition sqlCondition, Class beanClass) {
@@ -187,7 +221,9 @@ public class BeanTable extends TLBaseTableModel {
                 .setParam(DB_P_BEANCLASS,beanClass)
                 .setParam(DB_P_PRIMARYKEY,primaryKey)
                 .setParam(DB_P_SQLCONDITION, sqlCondition);
-        TLMsg  returnMsg = putMsg(table, idmsg);
+        TLMsg  returnMsg = putToTable(idmsg, "getBeanMap");
+        if (returnMsg == null)
+            return null;
         return (Map<String, Object>) returnMsg.getParam(DB_R_RESULT,Map.class);
     }
     public ArrayList<Object> getBeanList(TLDBSqlCondition sqlCondition, Class beanClass) {
@@ -195,7 +231,9 @@ public class BeanTable extends TLBaseTableModel {
                 .setParam(DB_P_RESULTTYPE, TLDatabase.RESULT_TYPE.BEANLIST)
                 .setParam(DB_P_BEANCLASS,beanClass)
                 .setParam(DB_P_SQLCONDITION, sqlCondition);
-        TLMsg returMsg = putMsg(table, idmsg);
+        TLMsg returMsg = putToTable(idmsg, "getBeanList");
+        if (returMsg == null)
+            return null;
         return (ArrayList<Object>) returMsg.getParam(DB_R_RESULT,ArrayList.class);
     }
     public ArrayList<Map<String,Object>> get(TLDBSqlCondition sqlCondition, String[] fields) {

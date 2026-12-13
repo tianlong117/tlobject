@@ -16,7 +16,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * 作者:tianlong
  */
 public class MapInDB extends TLBaseTableModel {
-    private  String  defaultTable ="tldataunits";
+    /** 默认数据表名；static：minute 构造需要在 super(...) 实参里引用 */
+    private static final String defaultTable ="tldataunits";
     protected  Long cacheExptime =0L ;   //缓存过期时间毫秒
     protected Map<String, Object> cacheMap ;
     /** 已验证"表存在/已创建"的表名，按工厂弱引用分区：避免每次 new MapInDB 都查一次元数据 */
@@ -94,12 +95,16 @@ public class MapInDB extends TLBaseTableModel {
         this( name , moduleFactory,minute,null);
     }
     public MapInDB(String name , TLObjectFactory moduleFactory ,Long minute ,String tableName){
-        super( name ,moduleFactory,tableName);
-        if(minute >0)
+        // 表名必须在进父类前归一化：父类只在非空时赋值，null/空会让 table 永远为 null。
+        // 带 minute 的重载（含 TLDataInDBUtils 的便捷方法与 VariableInDB）此前全部命中
+        super( name ,moduleFactory, (tableName==null || tableName.isEmpty()) ? defaultTable : tableName);
+        if(minute !=null && minute >0)
         {
             this.cacheExptime =minute * 60 * 1000 ;
             cacheMap = new ConcurrentHashMap<>() ;
         }
+        // 与 (String tableName) 构造对齐：确认/创建数据表
+        isTableExist();
     }
     @Override
     protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
@@ -153,6 +158,8 @@ public class MapInDB extends TLBaseTableModel {
     protected String saveSonMap(String key,Map<String,Object> value){
         String mname =getValueId(key);
         MapInDB map =getMapModule(mname,"map");
+        // 替换语义：putAll 是合并，新值比旧值少 key 时旧键会残留（"删除"会失效）
+        map.clear();
         map.putAll( value);
         return  mname ;
     }
@@ -178,6 +185,8 @@ public class MapInDB extends TLBaseTableModel {
     protected String saveSonList(String key,List value){
         String mname =getValueId(key);
         ListInDB map = (ListInDB) getMapModule(mname,"list");
+        // 同上：先清旧元素再整体写入（替换语义）
+        map.clear();
         map.addAll(0,value);
         return  mname ;
     }
@@ -288,6 +297,9 @@ public class MapInDB extends TLBaseTableModel {
 
     protected Object stringToObject(String value,String type){
         Object  mvalue ;
+        // type 列为 NULL 的行会走到这里：旧实现 type.equals 直接 NPE，按字符串处理
+        if (type == null)
+            type = "String";
         if(type.equals("Map"))
         {
             MapInDB smap = getMapModule(value,"map");
@@ -415,6 +427,8 @@ public class MapInDB extends TLBaseTableModel {
     }
 
     protected  void deleteSonMap(String name ,String type){
+        if (name == null || type == null)
+            return;   // type 列 NULL 的行：没有可识别的子表，跳过而不是 NPE
         if(type.equals("Map"))
         {
             MapInDB map = getMapModule(name,"map");

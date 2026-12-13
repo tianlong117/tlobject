@@ -70,7 +70,8 @@ public class TLDBView extends TLTable {
         return returnMsg;
     }
 
-    private void replaceSql(Object fromWho, TLMsg msg) {
+    /** 替换视图 SQL 中的 [SQL] 占位。runSql 是实例级状态：并发写入互相覆盖属已知边界。 */
+    private synchronized void replaceSql(Object fromWho, TLMsg msg) {
         Object part = msg.getParam(DB_P_SQL);
         if (sql == null || part == null) {      // String.replace(target, null) 会 NPE
             putLog("replaceSql: sql 或参数为空，忽略替换", LogLevel.WARN, "replaceSql");
@@ -83,14 +84,17 @@ public class TLDBView extends TLTable {
         return  createMsg().setParam(DB_P_SQL,sql) ;
     }
 
-    private void setSql(Object fromWho, TLMsg msg) {
+    private synchronized void setSql(Object fromWho, TLMsg msg) {
         sql= (String) msg.getParam(DB_P_SQL);
         runSql =sql ;
     }
     @Override
     protected TLMsg query(Object fromWho, TLMsg msg) {
-        msg.setParam(DB_P_SQL,runSql);
-        msg.setParam(DB_P_RESULTTYPE,resultType);
+        // 调用方显式传入 SQL/结果类型时尊重调用方；未传才用视图默认（旧实现无条件覆盖）
+        if (msg.getParam(DB_P_SQL) == null)
+            msg.setParam(DB_P_SQL,runSql);
+        if (msg.getParam(DB_P_RESULTTYPE) == null)
+            msg.setParam(DB_P_RESULTTYPE,resultType);
         if(ifCache)
         {
             String cacheName=(params.get(DB_P_CACHENAME)!=null)? params.get(DB_P_CACHENAME) :name;

@@ -139,6 +139,16 @@ public class TLDBUtils {
                     }
                 }
                 break;
+            case "Double":
+                // getObjectType 会产出 "Double"：旧 switch 没有该分支，put("k",3.14) 读回字符串
+                if (value ==null || value.isEmpty())
+                    result = 0D ;
+                else
+                    result = parseNumberOrNull(value, Double.class);
+                break;
+            case "Boolean":
+                result = value != null && Boolean.parseBoolean(value.trim());
+                break;
             default:
                 result=value;
         }
@@ -233,7 +243,10 @@ public class TLDBUtils {
                 else
                 {
                     String ftype =dbFields.get(fieldName);
-                    bparams[i][j] =TLDBUtils.stringToDBValue(ftype, (String) map.get(fieldName));
+                    // 参数值可能是 Integer/Double 等，直接 (String) 强转会 ClassCastException
+                    Object raw = map.get(fieldName);
+                    bparams[i][j] =TLDBUtils.stringToDBValue(ftype,
+                            raw == null ? null : String.valueOf(raw));
                 }
             }
         }

@@ -8,6 +8,7 @@ import org.apache.commons.lang3.StringUtils;
 
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 创建日期：${Date}${time}
@@ -88,13 +89,25 @@ public abstract class TLBaseTableModel extends TLBaseModule {
         TLMsg reply = putMsg(table,totalMsg);
         if (reply == null)
             return createMsg().setParam("result", 0L);
-        List totalDatas = (List) reply.getParam("result");
+        // TLTable.total 的结果在 DB_R_RESULT（"dbresult"）；旧实现读 "result" 恒 0。
+        // 兼容历史 List<Object[]> / Map 形状
+        Object raw = reply.getParam(DB_R_RESULT);
+        if (raw == null)
+            raw = reply.getParam("result");
         long totalNumber = 0L;
-        if (totalDatas != null) {
-            for (Object obj : totalDatas) {
-                if (!(obj instanceof Object[]) || ((Object[]) obj).length == 0)
-                    continue;
-                Object v = ((Object[]) obj)[0];
+        if (raw instanceof Number) {
+            totalNumber = ((Number) raw).longValue();
+        } else if (raw instanceof Map) {
+            Object v = ((Map<?, ?>) raw).get("total");
+            if (v instanceof Number)
+                totalNumber = ((Number) v).longValue();
+        } else if (raw instanceof List) {
+            for (Object obj : (List<?>) raw) {
+                Object v = null;
+                if (obj instanceof Object[] && ((Object[]) obj).length > 0)
+                    v = ((Object[]) obj)[0];
+                else if (obj instanceof Number)
+                    v = obj;
                 // count(*) 的驱动返回值可能是 Integer/Long/BigInteger：一律走 Number
                 if (v instanceof Number)
                     totalNumber += ((Number) v).longValue();

@@ -2,6 +2,7 @@ package cn.tianlong.tlobject.db;
 
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
+import cn.tianlong.tlobject.modules.LogLevel;
 import java.util.*;
 
 /**
@@ -44,6 +45,10 @@ public class ModuleParamsInDBModel extends TLBaseTableModel {
                 .setParam(DB_P_RESULTTYPE, TLDatabase.RESULT_TYPE.MAPLIST)
                 .setParam(DB_P_PARAMS, sqlparams);
         TLMsg returnMsg = putMsg(table, qmsg);
+        if (returnMsg == null) {
+            putLog("ModuleParamsInDBModel query: 表模块无响应", LogLevel.ERROR, "query");
+            return null;
+        }
         ArrayList<HashMap<String, Object>> result = (ArrayList<HashMap<String, Object>>) returnMsg.getParam(DB_R_RESULT);
         if(result ==null || result.isEmpty())
             return null ;
