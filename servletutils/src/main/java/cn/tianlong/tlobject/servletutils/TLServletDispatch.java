@@ -137,10 +137,16 @@ public class TLServletDispatch extends GenericServlet {
         } catch (Exception e) {
             moduleFactory.putLog("请求处理异常: " + e.getMessage(), LogLevel.ERROR);
             e.printStackTrace();
+            // 业务可能已调用 getOutputStream()/已提交响应：getWriter() 会抛 IllegalStateException，
+            // 必须独立 try/catch（catch Exception）且先判 committed，避免异常逃出 service 或吞错
             try {
-                response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
-                response.getWriter().println("<h1>服务器内部错误</h1>");
-            } catch (IOException ignored) {}
+                if (!response.isCommitted())
+                    response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+            } catch (Exception ignored) {}
+            try {
+                if (!response.isCommitted())
+                    response.getWriter().println("<h1>服务器内部错误</h1>");
+            } catch (Exception ignored) {}
         } finally {
             requestMap.remove(threadName);
             responseMap.remove(threadName);

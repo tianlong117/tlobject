@@ -48,8 +48,15 @@ public  class TLWAPPCenter extends TLWServModule {
         // 在 setModuleParams() 中
         if (prefixUrl == null) {
             ServletContext context = getContext();
-            String contextPath = context.getContextPath();
-            prefixUrl = contextPath + (tlobjectPath != null ? tlobjectPath : "/");
+            if (context != null) {
+                String contextPath = context.getContextPath();
+                prefixUrl = (contextPath == null ? "" : contextPath)
+                        + (tlobjectPath != null ? tlobjectPath : "/");
+            } else {
+                // servletContext 尚未注册（appCenter 被提前实例化/非容器场景）：
+                // 回退到 tlobjectPath，随后容器入口注册 context 时仍可正常工作
+                prefixUrl = tlobjectPath != null ? tlobjectPath : "/";
+            }
         }
 // 规范化：去掉末尾斜杠（但根路径 "/" 保留）
         if (prefixUrl != null && prefixUrl.length() > 1 && prefixUrl.endsWith("/")) {

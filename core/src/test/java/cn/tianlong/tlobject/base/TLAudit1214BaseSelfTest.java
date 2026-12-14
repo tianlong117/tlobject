@@ -31,6 +31,7 @@ public class TLAudit1214BaseSelfTest implements TLParamString {
         testConfigParseReset();
         testJoinPath();
         testReloadFamilyName();
+        testFactoryPutLogNullTag();
         System.out.println("\n==== TLAudit1214BaseSelfTest: passed=" + passed + ", failed=" + failed + " ====");
         if (failed > 0)
             System.exit(1);
@@ -318,6 +319,16 @@ public class TLAudit1214BaseSelfTest implements TLParamString {
             check("reload familyName 用例异常: " + t, false);
         } finally {
             try { factory.destroyModule(); } catch (Throwable ignored) { }
+        }
+    }
+
+    static void testFactoryPutLogNullTag() {
+        try {
+            TLObjectFactory factory = new TLObjectFactory("logTagTest", (String) null);
+            factory.putLog("probe", LogLevel.DEBUG, null);
+            check("TLObjectFactory.putLog tag=null 不 NPE", true);
+        } catch (Throwable t) {
+            check("TLObjectFactory.putLog tag=null 不 NPE（异常：" + t + "）", false);
         }
     }
 

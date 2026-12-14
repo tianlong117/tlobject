@@ -32,6 +32,7 @@ public class ServletUtilsHardeningSelfTest {
         testAppCenterUrl();
         testStop();
         testUrlMapConvert();
+        testAppCenterNullContextParam();
         testWildcardMsg();
         testReadBodyKeepsNewlines();
         testUserInSession();
@@ -83,6 +84,24 @@ public class ServletUtilsHardeningSelfTest {
         Method m = TLWAPPCenter.class.getDeclaredMethod("stop", Object.class, TLMsg.class);
         m.setAccessible(true);
         m.invoke(app, null, app.createMsg());
+    }
+
+    // ---------- appCenter：无 ServletContext 时 setModuleParams 不 NPE ----------
+    static void testAppCenterNullContextParam() {
+        TLWAPPCenter app = new TLWAPPCenter("appCenterNullCtxTest");
+        try {
+            java.lang.reflect.Field paramsField =
+                    Class.forName("cn.tianlong.tlobject.base.TLBaseModule").getDeclaredField("params");
+            paramsField.setAccessible(true);
+            paramsField.set(app, new HashMap<String, String>());
+            java.lang.reflect.Method setParams = TLWAPPCenter.class.getDeclaredMethod("setModuleParams");
+            setParams.setAccessible(true);
+            setParams.invoke(app);
+            check("controller 无 context 回退 tlobjectPath（不 NPE）",
+                    "/".equals(app.prefixUrl));
+        } catch (Throwable t) {
+            check("controller 无 context 回退 tlobjectPath（异常：" + t + "）", false);
+        }
     }
 
     // ---------- urlMap：clientVars/varType 归一化幂等 ----------

@@ -6,15 +6,13 @@ import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
 import cn.tianlong.tlobject.db.dbdata.ListInDB;
 import cn.tianlong.tlobject.servletutils.utils.CapchaHelper;
+import cn.tianlong.tlobject.modules.LogLevel;
 import cn.tianlong.tlobject.utils.RSAUtils;
 import cn.tianlong.tlobject.utils.TLDataUtils;
-import org.apache.commons.codec.digest.DigestUtils;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
-import java.security.NoSuchAlgorithmException;
 import java.security.interfaces.RSAPrivateKey;
-import java.security.spec.InvalidKeySpecException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -26,6 +24,8 @@ public class managerControl extends adminCommon {
 
     protected String superUser;
     protected String loginUrl ;
+    /** 会员模型模块名：默认 memberModule，可通过 params.memberModule 覆盖；缺失时只报错不关停应用 */
+    protected String memberModuleName = "memberModule";
     public managerControl() {
         super();
     }
@@ -45,7 +45,12 @@ public class managerControl extends adminCommon {
     }
     @Override
     protected void setModuleParams() {
+        if (params == null)
+            return;
         loginUrl =params.get("loginUrl");
+        String memberModule = params.get("memberModule");
+        if (memberModule != null && !memberModule.trim().isEmpty())
+            memberModuleName = memberModule.trim();
     }
     @Override
     protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
@@ -118,7 +123,7 @@ public class managerControl extends adminCommon {
         else if(message.equals("noauth"))
             content="没有权限";
         String client =getClient();
-        if(client.equals("jsonClient"))
+        if("jsonClient".equals(client))
         {
             putResultToClient( false,"error",content);
             return;
@@ -141,11 +146,16 @@ public class managerControl extends adminCommon {
         logoInfo.put("href","index");
         logoInfo.put("image", "/static/images/logo.png");
         TLMsg returnMsg =putMsg("menuManagerControl",createMsg().setAction("getAllMenus"));
-        List<Map> menuList    = (List<Map>) returnMsg.getParam(RESULT);
+        List<Map> menuList = returnMsg == null ? null : (List<Map>) returnMsg.getParam(RESULT);
         List<Map> nobuttonList = new ArrayList<Map>();
-        for (Map map : menuList) {
-            if ((int)map.get("type")!=1) {
-                nobuttonList.add(map);
+        if (menuList != null) {
+            for (Map map : menuList) {
+                if (map == null)
+                    continue;
+                int type = TLDataUtils.parseInt(map.get("type"), -1);
+                if (type != 1) {
+                    nobuttonList.add(map);
+                }
             }
         }
         ArrayList menuInfo =new ArrayList( ) ;
@@ -205,7 +215,7 @@ public class managerControl extends adminCommon {
         TLMsg umsg = createMsg().setAction("updateUsername")
                 .setParam("username", username)
                 .setParam("userid", getUserid());
-        TLMsg returnMsg = putMsg("memberModule", umsg);
+        TLMsg returnMsg = putMsgIfMissingOk(memberModuleName, umsg);
         putVar("updateUsername ", null);
     }
 
@@ -222,19 +232,32 @@ public class managerControl extends adminCommon {
             putVar("1002", "密码解密错误");
             return;
         }
-        String userid = (String) msg.getParam("userid");
+        // 只用当前登录用户：不能拿请求参数里的 userid 改别人密码
+        String userid = getUserid();
+        if (userid == null || userid.isEmpty()) {
+            putVar("1002", "未登录");
+            return;
+        }
         TLMsg usermsg = createMsg().setAction("changePassword")
                 .setParam("userid", userid)
                 .setParam("password", password)
                 .setParam("newPassword", newPassword);
-        TLMsg returnMsg = putMsg("memberModule", usermsg);
-        if (returnMsg.getParam("status").equals("0"))
-            putVar("1003", "密码错误");
-        else {
-            HashMap<String, Object> result = new HashMap<>();
-            result.put("userid", userid);
-            putVar("0000", "change password ok ");
+        TLMsg returnMsg = putMsgIfMissingOk(memberModuleName, usermsg);
+        if (returnMsg == null) {
+            putVar("1003", "密码修改失败");
+            return;
         }
+        Object status = returnMsg.getParam("status");
+        if (status != null && "0".equals(String.valueOf(status))) {
+            putVar("1003", "密码错误");
+            return;
+        }
+        if (status == null && returnMsg.getParam(RESULT) != null
+                && !returnMsg.parseBoolean(RESULT, true)) {
+            putVar("1003", "密码修改失败");
+            return;
+        }
+        putVar("0000", "change password ok ");
     }
 
     private void logOut(Object fromWho, TLMsg msg) {
@@ -260,7 +283,7 @@ public class managerControl extends adminCommon {
         }
         String userid = (String) msg.getParam("userid");
         TLMsg usermsg = createMsg().setAction("findUser").setParam("userid", userid);
-        TLMsg returnMsg = putMsg("managerModel", usermsg);
+        TLMsg returnMsg = putMsgIfMissingOk("managerModel", usermsg);
         if(returnMsg==null)
         {
              outData.addData("code","2");
@@ -268,7 +291,7 @@ public class managerControl extends adminCommon {
              putOutData(outData);
              return;
         }
-        int status= (int) returnMsg.getParam("status");
+        int status= TLDataUtils.parseInt(returnMsg.getParam("status"), 0);
         if (status==0)
         {
             outData.addData("code","3");
@@ -276,15 +299,19 @@ public class managerControl extends adminCommon {
             putOutData(outData);
             return;
         }
-        String loginpasswd = (String) msg.getParam("password");
-        String loginmd5 = DigestUtils.md5Hex(loginpasswd + userid);
+        String loginpasswd = msg.getParam("password") == null ? null : String.valueOf(msg.getParam("password"));
         String dbpassword = (String) returnMsg.getParam("password");
-        if (!loginmd5.equals(dbpassword))
+        if (!PasswordUtils.verify(loginpasswd, userid, dbpassword))
         {
             outData.addData("code","4");
             outData.addData("message","密码错误");
             putOutData(outData);
             return;
+        }
+        if (PasswordUtils.needsUpgrade(dbpassword)) {
+            // 旧 md5 哈希登录成功后透明升级为 PBKDF2
+            putMsgIfMissingOk("managerModel", createMsg().setAction("changePassword")
+                    .setParam("userid", userid).setParam("password", loginpasswd));
         }
         String username = (String) returnMsg.getParam("username");
         String role = (String) returnMsg.getParam("roleid");
@@ -294,7 +321,7 @@ public class managerControl extends adminCommon {
                 .setParam("userName", username).setParam("role", role).
                         setParam("userid", userid));
         TLMsg loginmsg =createMsg().setAction("updateLoginState").setParam("loginip",userip).setParam("userid",userid);
-        putMsg("managerModel", loginmsg);
+        putMsgIfMissingOk("managerModel", loginmsg);
         outData.addData("code","0");
         outData.addData("message","系统登录");
         putOutData(outData);
@@ -310,14 +337,18 @@ public class managerControl extends adminCommon {
         }
         String userid = (String) msg.getParam("userid");
         String username = (String) msg.getParam("username");
-        HttpServletRequest request = (HttpServletRequest) getModuleInFactory("servletRequest");
-        String userip = request.getRemoteAddr();
+        HttpServletRequest request = getRequest();
+        String userip = request == null ? "" : request.getRemoteAddr();
         TLMsg usermsg = createMsg().setAction("userRegist")
                 .setParam("userid", userid)
                 .setParam("password", password)
                 .setParam("registip", userip)
                 .setParam("username", username);
-        TLMsg returnMsg = putMsg("memberModule", usermsg);
+        TLMsg returnMsg = putMsgIfMissingOk(memberModuleName, usermsg);
+        if (returnMsg == null) {
+            putVar("1002", "注册失败");
+            return;
+        }
         if (returnMsg.getParam("status") != null)
             putVar("1002", "用户名已存在");
         else {
@@ -330,18 +361,20 @@ public class managerControl extends adminCommon {
     }
 
     private String decryptPasswd(String encryptedpasswd) {
-        String password;
-        try {
-            RSAPrivateKey privatekey = RSAUtils.getPrivateKey(params.get("privateKey"));
-            password = RSAUtils.privateDecrypt(encryptedpasswd, privatekey);
-        } catch (NoSuchAlgorithmException e) {
-            //  e.printStackTrace();
+        if (encryptedpasswd == null || encryptedpasswd.isEmpty())
             return null;
-        } catch (InvalidKeySpecException e) {
-            //   e.printStackTrace();
+        String privateKeyStr = params == null ? null : params.get("privateKey");
+        if (privateKeyStr == null || privateKeyStr.isEmpty())
+            return null;
+        try {
+            RSAPrivateKey privatekey = RSAUtils.getPrivateKey(privateKeyStr);
+            return RSAUtils.privateDecrypt(encryptedpasswd, privatekey);
+        } catch (Exception e) {
+            // 畸形密文/密钥配置错误：不能把非受检异常甩成 500，统一按解密失败处理
+            putLog("decryptPasswd 解密失败: " + e.getClass().getSimpleName(),
+                    LogLevel.WARN, "decryptPasswd");
             return null;
         }
-        return password;
     }
 
     private String createToken(String userid, String role,String username) {

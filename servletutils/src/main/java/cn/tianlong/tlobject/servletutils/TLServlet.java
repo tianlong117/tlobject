@@ -107,9 +107,14 @@ public class TLServlet extends GenericServlet {
         } catch (Exception e) {
             // 与 TLServletDispatch 一致：业务异常转 500，不把栈甩给容器
             moduleFactory.putLog("请求处理异常: " + e.getMessage(), LogLevel.ERROR, "servletService");
+            // 业务可能已获取 OutputStream/提交响应：独立保护 setStatus 与 getWriter，避免异常逃逸或静默丢状态
             try {
-                response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
-                response.getWriter().println("<h1>服务器内部错误</h1>");
+                if (!response.isCommitted())
+                    response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+            } catch (Exception ignored) {}
+            try {
+                if (!response.isCommitted())
+                    response.getWriter().println("<h1>服务器内部错误</h1>");
             } catch (Exception ignored) {}
         } finally {
             requestMap.remove(threadName);

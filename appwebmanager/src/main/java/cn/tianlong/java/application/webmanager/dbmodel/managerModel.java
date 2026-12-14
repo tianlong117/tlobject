@@ -1,10 +1,10 @@
 package cn.tianlong.java.application.webmanager.dbmodel;
 
+import cn.tianlong.java.application.webmanager.PasswordUtils;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
 import cn.tianlong.tlobject.db.TLBaseTableModel;
 import cn.tianlong.tlobject.db.TLDatabase;
-import org.apache.commons.codec.digest.DigestUtils;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -258,10 +258,11 @@ public class managerModel extends TLBaseTableModel {
         String userid = (String) msg.getParam("userid");
         if(userid==null || userid.isEmpty())
             return  null ;
-        String passwdmd5 = DigestUtils.md5Hex(msg.getParam("password") + userid);
+        String passwdHash = PasswordUtils.hash(
+                msg.getParam("password") == null ? "" : String.valueOf(msg.getParam("password")));
         String sql ="update  [table]  set password=?  where userid=?";
         LinkedHashMap<String, Object> sqlparams = new LinkedHashMap<>();
-        sqlparams.put("password", passwdmd5);
+        sqlparams.put("password", passwdHash);
         sqlparams.put("userid", userid);
         TLMsg idmsg=createMsg().setAction(DB_UPDATE).setParam(DB_P_SQL, sql)
                 .setParam(DB_P_PARAMS, sqlparams);
@@ -326,11 +327,12 @@ public class managerModel extends TLBaseTableModel {
         String dateStr = format.format(date);
         String sql = "insert into  [table] (userid,username,password,roleid,creator,registtime) values(?,?,?,?,?,?)";
         String userid = (String) msg.getParam("userid");
-        String passwdmd5 = DigestUtils.md5Hex(msg.getParam("password") + userid);
+        String passwdHash = PasswordUtils.hash(
+                msg.getParam("password") == null ? "" : String.valueOf(msg.getParam("password")));
         LinkedHashMap<String, Object> sqlparams = new LinkedHashMap<>();
         sqlparams.put("userid", userid);
         sqlparams.put("username", msg.getParam("username"));
-        sqlparams.put("password", passwdmd5);
+        sqlparams.put("password", passwdHash);
         sqlparams.put("roleid", msg.getParam("roleid"));
         sqlparams.put("creator", creator);
         sqlparams.put("registtime", dateStr);

@@ -119,6 +119,8 @@ public class menuManagerControl extends adminCommon {
         TLDBSqlCondition inCondition =new TLDBSqlCondition();
         inCondition.add("rolemenus.roleid",roleidArray,"in",null);
         LinkedHashMap<String,Object> sqlparams= inCondition.getSqlParam();
+        if (sqlparams == null)
+            sqlparams = new LinkedHashMap<>();
         String inSql = inCondition.getSqlCondition();
         menusIndb.replaceSql(inSql);
         ArrayList<Map<String, Object>> menuList =  menusIndb.get(sqlparams);
@@ -147,6 +149,8 @@ public class menuManagerControl extends adminCommon {
             TLDBSqlCondition inCondition =new TLDBSqlCondition();
             inCondition.add("rolemenus.roleid",roleidArray,"in",null);
             LinkedHashMap<String,Object> sqlparams=  inCondition.getSqlParam();
+            if (sqlparams == null)
+                sqlparams = new LinkedHashMap<>();
             sqlparams.put("userid",userid);
             String inSql = inCondition.getSqlCondition();
             menusIndb.replaceSql(inSql);
@@ -252,7 +256,9 @@ public class menuManagerControl extends adminCommon {
         String idstr = (String) msg.getParam("id");
         Long id = Long.valueOf(idstr);
         Map<String,Object> menudata =menusIndb.get(id);
-        int ifsystem = (int) menudata.get("ifsystem");
+        if (menudata == null)
+            return putResultToClient(0,"menuEditSubmit");
+        int ifsystem = TLDataUtils.parseInt(menudata.get("ifsystem"), 0);
         if(ifsystem ==1)
             return putResultToClient(0,"menuEditSubmit");
         String name = (String)msg.getParam("name");
@@ -265,9 +271,9 @@ public class menuManagerControl extends adminCommon {
         int status = Integer.parseInt(statusstr);
         String href = (String)msg.getParam("href");
         String relatedurls = (String)msg.getParam("relatedurls");
-        if(href.isEmpty())
+        if(href == null || href.isEmpty())
             href=null;
-        if(relatedurls.isEmpty())
+        if(relatedurls == null || relatedurls.isEmpty())
             relatedurls=null;
         String remark = (String)msg.getParam("remark");
         updateRole(href,relatedurls,id) ;
@@ -346,7 +352,9 @@ public class menuManagerControl extends adminCommon {
         String idstr = (String) msg.getParam("id");
         Long id = Long.valueOf(idstr);
         Map<String,Object> menu =menusIndb.get(id);
-        int ifsystem = (int) menu.get("ifsystem");
+        if (menu == null)
+            return putResultToClient(0,"menuDelete");
+        int ifsystem = TLDataUtils.parseInt(menu.get("ifsystem"), 0);
         if(ifsystem ==1)
             return putResultToClient(0,"menuDelete");
         int result = menuDeleteById(id);
@@ -355,7 +363,7 @@ public class menuManagerControl extends adminCommon {
 
     private int menuDeleteById(Long id) {
         ArrayList<Map<String,Object>> menusons = getMenuSons(id) ;
-        if( menusons !=null || menusons.size() >0)
+        if( menusons !=null && !menusons.isEmpty())
         {
             for(Map<String,Object> menu : menusons)
             {
@@ -407,9 +415,9 @@ public class menuManagerControl extends adminCommon {
         menu.put("title",title);
         menu.put("type",type);
         menu.put("sort",sort);
-        if(!href.isEmpty())
+        if(href != null && !href.isEmpty())
             menu.put("href",href);
-        if(!relatedurls.isEmpty())
+        if(relatedurls != null && !relatedurls.isEmpty())
             menu.put("relatedurls",relatedurls);
         menu.put("remark",remark);
         int result =menusIndb.add(menu);

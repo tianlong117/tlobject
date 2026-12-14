@@ -32,6 +32,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   <li>{@code indexRedirect} — 可选，挂载根的 302 目标（如 {@code /webui/chat.html}）。</li>
  *   <li>{@code welcomeFile} — 可选，无 indexRedirect 时挂载根直接返回的文件名（如 index.html）。</li>
  *   <li>{@code cacheControl} — 可选，Cache-Control 响应头，默认 {@code no-cache}（开发期改文件刷新即生效）。</li>
+ *   <li>{@code debugNotFound} — 可选，默认 false；开启后 404 JSON 额外返回 staticRoot/looked 排障字段。</li>
  * </ul>
  *
  * <p>无 root 且无 fallbackClasspath 时是"重定向壳"：仅 context root 302 到 indexRedirect，
@@ -50,6 +51,7 @@ public class TLStaticFileServlet extends HttpServlet {
     private static final String P_INDEX_REDIRECT = "indexRedirect";
     private static final String P_WELCOME_FILE = "welcomeFile";
     private static final String P_CACHE_CONTROL = "cacheControl";
+    private static final String P_DEBUG_NOT_FOUND = "debugNotFound";
     private static final String LOG_TAG = "staticFileServlet";
 
     private static final Map<String, String> MIME = Map.ofEntries(
@@ -76,6 +78,8 @@ public class TLStaticFileServlet extends HttpServlet {
     private String indexRedirect;
     private String welcomeFile;
     private String cacheControl = "no-cache";
+    /** 默认不把服务器路径暴露给客户端；排障时显式开启 debugNotFound=true */
+    private boolean debugNotFound = false;
 
     /** TLJettyServer extraServlets 优先使用本构造器（同 TLServletDispatch 模式） */
     public TLStaticFileServlet(String name, TLObjectFactory modulefactory) {
@@ -96,6 +100,8 @@ public class TLStaticFileServlet extends HttpServlet {
         welcomeFile = trimToNull(config.getInitParameter(P_WELCOME_FILE));
         String cc = trimToNull(config.getInitParameter(P_CACHE_CONTROL));
         if (cc != null) cacheControl = cc;
+        String debugNotFoundStr = trimToNull(config.getInitParameter(P_DEBUG_NOT_FOUND));
+        if (debugNotFoundStr != null) debugNotFound = Boolean.parseBoolean(debugNotFoundStr);
 
         if (rootParam != null) {
             staticRoot = resolveRoot(moduleFactory == null ? null : moduleFactory.getConfigDir(), rootParam);
@@ -320,6 +326,13 @@ public class TLStaticFileServlet extends HttpServlet {
     }
 
     private void writeNotFound(HttpServletResponse resp, String resourceOrUri, Path root) throws IOException {
+        StringBuilder sb = new StringBuilder("{\"success\":false,\"error\":\"资源不存在: ")
+                .append(escapeJson(resourceOrUri)).append('"');
+        if (!debugNotFound) {
+            sb.append('}');
+            writeJson(resp, 404, sb.toString());
+            return;
+        }
         String fsPath = null;
         if (root != null && resourceOrUri != null && resourceOrUri.startsWith("/")
                 && !resourceOrUri.equals("/")) {
@@ -328,8 +341,6 @@ public class TLStaticFileServlet extends HttpServlet {
             } catch (InvalidPathException ignored) {
             }
         }
-        StringBuilder sb = new StringBuilder("{\"success\":false,\"error\":\"资源不存在: ")
-                .append(escapeJson(resourceOrUri)).append('"');
         sb.append(",\"staticRoot\":");
         if (staticRoot == null) sb.append("null");
         else sb.append('"').append(escapeJson(staticRoot.toString())).append('"');

@@ -26,6 +26,7 @@ public class TLStaticFileServletSelfTest {
         testFallback();
         testMime();
         testContextRoot();
+        testNotFoundDetails();
         System.out.println("[TLStaticFileServletSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }
@@ -169,6 +170,53 @@ public class TLStaticFileServletSelfTest {
         check("51 子 context 精确", TLStaticFileServlet.isContextRoot("/app", "/app"));
         check("52 子 context 带斜杠", TLStaticFileServlet.isContextRoot("/app/", "/app"));
         check("53 子 context 其他路径", !TLStaticFileServlet.isContextRoot("/app/x", "/app"));
+    }
+
+    static void testNotFoundDetails() throws Exception {
+        TLStaticFileServlet servlet = new TLStaticFileServlet();
+        java.lang.reflect.Field rootField = TLStaticFileServlet.class.getDeclaredField("staticRoot");
+        rootField.setAccessible(true);
+        rootField.set(servlet, Paths.get("D:/secret/static/root"));
+        java.lang.reflect.Field fbField = TLStaticFileServlet.class.getDeclaredField("fallbackPrefix");
+        fbField.setAccessible(true);
+        fbField.set(servlet, "/webui");
+        java.lang.reflect.Method writeNotFound = TLStaticFileServlet.class.getDeclaredMethod(
+                "writeNotFound", javax.servlet.http.HttpServletResponse.class,
+                String.class, Path.class);
+        writeNotFound.setAccessible(true);
+
+        String body1 = captureNotFound(servlet, writeNotFound, "/missing.txt");
+        check("54 默认 404 JSON 不泄露 staticRoot/looked",
+                body1 != null && body1.contains("资源不存在")
+                        && !body1.contains("staticRoot") && !body1.contains("looked")
+                        && !body1.contains("D:/secret/static/root"));
+
+        java.lang.reflect.Field debugField = TLStaticFileServlet.class.getDeclaredField("debugNotFound");
+        debugField.setAccessible(true);
+        debugField.set(servlet, Boolean.TRUE);
+        String body2 = captureNotFound(servlet, writeNotFound, "/missing.txt");
+        check("55 debugNotFound=true 时保留排障字段",
+                body2 != null && body2.contains("staticRoot") && body2.contains("looked"));
+    }
+
+    static String captureNotFound(TLStaticFileServlet servlet, java.lang.reflect.Method writeNotFound,
+                                  String resource) throws Exception {
+        java.io.StringWriter sw = new java.io.StringWriter();
+        java.io.PrintWriter pw = new java.io.PrintWriter(sw);
+        javax.servlet.http.HttpServletResponse resp =
+                (javax.servlet.http.HttpServletResponse) java.lang.reflect.Proxy.newProxyInstance(
+                        TLStaticFileServletSelfTest.class.getClassLoader(),
+                        new Class[]{javax.servlet.http.HttpServletResponse.class},
+                        (proxy, method, args) -> {
+                            if ("getWriter".equals(method.getName())) return pw;
+                            Class<?> rt = method.getReturnType();
+                            if (rt == boolean.class) return false;
+                            if (rt == int.class) return 0;
+                            return null;
+                        });
+        writeNotFound.invoke(servlet, resp, resource, Paths.get("D:/secret/static/root"));
+        pw.flush();
+        return sw.toString();
     }
 
     static void check(String name, boolean ok) {

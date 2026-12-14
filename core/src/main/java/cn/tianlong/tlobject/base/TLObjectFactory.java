@@ -197,7 +197,7 @@ public class TLObjectFactory extends TLBaseModule {
 
     @Override
     public void putLog(String content, LogLevel logLevel, String tag) {
-        if (tag.equals("getMsg"))
+        if ("getMsg".equals(tag))
             return;
         super.putLog(content, logLevel, tag);
     }
