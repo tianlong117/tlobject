@@ -58,6 +58,8 @@ public class menuManagerControl extends adminCommon {
     @Override
     protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
         TLMsg returnMsg = null;
+        if (!checkIfLogin())
+            return noLoginResult(msg);
         switch (msg.getAction()) {
             case "index":
                 index(fromWho, msg);
@@ -134,7 +136,7 @@ public class menuManagerControl extends adminCommon {
     private ArrayList<Map<String, Object>> getAllMenus() {
         String userid =getUserid() ;
         ArrayList<Map<String, Object>> menuList ;
-        if(superUser !=null && userid.equals(superUser)){
+        if(superUser !=null && userid !=null && userid.equals(superUser)){
           //  menuList =  menusIndb.getAll();
             ViewTable menusIndb =new ViewTable("menusview",moduleFactory);
             menuList =  menusIndb.get();

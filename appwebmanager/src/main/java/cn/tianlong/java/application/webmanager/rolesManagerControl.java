@@ -92,6 +92,8 @@ public class rolesManagerControl extends adminCommon {
     @Override
     protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
         TLMsg returnMsg = null;
+        if (!checkIfLogin())
+            return noLoginResult(msg);
         switch (msg.getAction()) {
             case "index":
                 index(fromWho, msg);
@@ -226,13 +228,16 @@ public class rolesManagerControl extends adminCommon {
          if(roleid ==null)
              return false ;
         String userid =getUserid();
-        if(!userid.equals(superUser)){
-            Map<String,Object> role =rolesIndb.get(roleid);
-            String creator = (String)role.get("creator");
-            if(!userid.equals(creator))
-                return false ;
-        }
-        return  true ;
+        if (userid == null || userid.isEmpty())
+            return false;
+        if (superUser != null && userid.equals(superUser))
+            return true;
+        Map<String,Object> role =rolesIndb.get(roleid);
+        if (role == null)
+            return false;
+        Object creatorObj = role.get("creator");
+        String creator = creatorObj == null ? null : String.valueOf(creatorObj);
+        return userid.equals(creator);
     }
     private void getRoleMenus(Object fromWho, TLMsg msg) {
         String roleid = (String) msg.getParam("roleid");
@@ -271,11 +276,17 @@ public class rolesManagerControl extends adminCommon {
     private TLMsg roleDelete(Object fromWho, TLMsg msg) {
         String roleid = (String) msg.getParam("id");
         Map<String,Object> role =rolesIndb.get(roleid);
-        int ifsystem = (int) role.get("ifsystem");
+        if (role == null)
+            return putResultToClient(false,"roleDelete","角色不存在");
+        int ifsystem = TLDataUtils.parseInt(role.get("ifsystem"), 0);
         if(ifsystem ==1)
             return putResultToClient(false,"roleDelete","系统角色，无法删除");
-        TLMsg returnMsg =putMsg("managerModel",createMsg().setAction("countByRole").setParam("roleid",roleid));
-        Long roleUserNumbers= (Long) returnMsg.getParam("number");
+        TLMsg returnMsg =putMsgIfMissingOk("managerModel",createMsg().setAction("countByRole").setParam("roleid",roleid));
+        if (returnMsg == null)
+            return putResultToClient(false,"roleDelete","查询角色用户失败");
+        Object numberObj = returnMsg.getParam("number");
+        long roleUserNumbers = numberObj instanceof Number ? ((Number) numberObj).longValue()
+                : TLDataUtils.parseLong(numberObj, 0L);
         if(roleUserNumbers >0L){
             return putResultToClient(false,"roleDelete","该角色下有用户，无法删除");
         }
@@ -382,10 +393,10 @@ public class rolesManagerControl extends adminCommon {
         }
         ArrayList<Map<String, Object>> rolesList =  rolesIndb.getAll();
         for(Map<String,Object> role :rolesList){
-            String roleid = (String) role.get("id");
+            String roleid = String.valueOf(role.get("id"));
             role.put("state",0);
             for(Map<String ,Object> menu: roleMenus){
-                String mroleid = (String) menu.get("roleid");
+                String mroleid = String.valueOf(menu.get("roleid"));
                 if(roleid.equals(mroleid)){
                     role.put("state",1);
                     break;
@@ -428,7 +439,7 @@ public class rolesManagerControl extends adminCommon {
     private  ArrayList<Map<String, Object>> getUserRoles(){
         String userid =getUserid() ;
         ArrayList<Map<String, Object>>  rolesList ;
-        if(superUser ==null || userid.equals(superUser))
+        if(superUser ==null || (userid != null && userid.equals(superUser)))
             rolesList =  rolesIndb.getAll();
         else
             rolesList =  rolesIndb.getAll("creator",userid);

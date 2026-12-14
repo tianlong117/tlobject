@@ -84,11 +84,14 @@ public class TLRedisZSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result = jedis.zadd(key, score, member);
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            Long result = jedis.zadd(key, score, member);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     /**
      *  增加map类型
@@ -113,9 +116,12 @@ public class TLRedisZSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result = jedis.zrem(key, members);
-        jedis.close();
-        return result ;
+        try {
+            Long result = jedis.zrem(key, members);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     /**
      * 通过key增加该zset中value的score的值
@@ -130,9 +136,12 @@ public class TLRedisZSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Double result = jedis.zincrby(key, score, member);
-        jedis.close();
-        return result ;
+        try {
+            Double result = jedis.zincrby(key, score, member);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -146,9 +155,14 @@ public class TLRedisZSet extends TLRedisTable {
     public Long zrank(String key, String member) {
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection("read");
-        Long result =  jedis.zrank(key, member);
-        jedis.close();
-        return result ;
+        if (jedis == null)
+            return null;
+        try {
+            Long result =  jedis.zrank(key, member);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -162,9 +176,14 @@ public class TLRedisZSet extends TLRedisTable {
     public Long zrevrank(String key, String member) {
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection("read");
-        Long result = jedis.zrevrank(key, member);
-        jedis.close();
-        return result ;
+        if (jedis == null)
+            return null;
+        try {
+            Long result = jedis.zrevrank(key, member);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -182,9 +201,12 @@ public class TLRedisZSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        Set result = jedis.zrevrange(key, start, end);
-        jedis.close();
-        return result ;
+        try {
+            Set result = jedis.zrevrange(key, start, end);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     /**
      * 通过key返回指定score内zset中的value
@@ -199,9 +221,12 @@ public class TLRedisZSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        Set result = jedis.zrange(key, start, stop);
-        jedis.close();
-        return result ;
+        try {
+            Set result = jedis.zrange(key, start, stop);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     /**
      * 通过key返回指定score内zset中的value
@@ -214,9 +239,14 @@ public class TLRedisZSet extends TLRedisTable {
     public Set<String> zrangebyscore(String key, String min, String max) {
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection("read");
-        Set result = jedis.zrangeByScore(key, min, max);
-        jedis.close();
-        return result ;
+        if (jedis == null)
+            return null;
+        try {
+            Set result = jedis.zrangeByScore(key, min, max);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -232,81 +262,108 @@ public class TLRedisZSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if (jedis ==null)
             return null ;
-        Set result = jedis.zrangeByScore(key, min, max);
-        jedis.close();
-        return result ;
+        try {
+            Set result = jedis.zrangeByScore(key, min, max);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     public Set<String> zrevrangeByScore(String key, String max, String min) {
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection("read");
         if (jedis ==null)
             return null ;
-        Set result = jedis.zrevrangeByScore(key,  min,  max);
-        jedis.close();
-        return result ;
+        try {
+            Set result = jedis.zrevrangeByScore(key,  min,  max);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     public Set<String> zrevrangeByScore(String key, double min, double max, int offset, int count) {
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection("read");
         if (jedis ==null)
             return null ;
-        Set result = jedis.zrevrangeByScore(key,  min,  max, offset,  count);
-        jedis.close();
-        return result ;
+        try {
+            Set result = jedis.zrevrangeByScore(key,  min,  max, offset,  count);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     public Set<String> zrangeByScore(String key, String min, String max, int offset, int count) {
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection("read");
         if (jedis ==null)
             return null ;
-        Set result = jedis.zrangeByScore(key,  min,  max, offset,  count);
-        jedis.close();
-        return result ;
+        try {
+            Set result = jedis.zrangeByScore(key,  min,  max, offset,  count);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     public Set<String> zrevrangeByScore(String key, String min, String max, int offset, int count) {
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection("read");
         if (jedis ==null)
             return null ;
-        Set result = jedis.zrevrangeByScore(key,  min,  max, offset,  count);
-        jedis.close();
-        return result ;
+        try {
+            Set result = jedis.zrevrangeByScore(key,  min,  max, offset,  count);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     public Set<String> zrangeByLex(String key, String min, String max, int offset, int count) {
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection("read");
         if (jedis ==null)
             return null ;
-        Set result = jedis.zrangeByLex(key, min,max,offset,count);
-        jedis.close();
-        return result ;
+        try {
+            Set result = jedis.zrangeByLex(key, min,max,offset,count);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     public Set<String> zrangeByLex(String key, String min, String max) {
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection("read");
         if (jedis ==null)
             return null ;
-        Set result = jedis.zrangeByLex(key, min,max);
-        jedis.close();
-        return result ;
+        try {
+            Set result = jedis.zrangeByLex(key, min,max);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     public Set<String> zrevrangeByLex(String key, String max,String min ) {
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection("read");
         if (jedis ==null)
             return null ;
-        Set result = jedis.zrevrangeByLex(key, max,min);
-        jedis.close();
-        return result ;
+        try {
+            Set result = jedis.zrevrangeByLex(key, max,min);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     public Set<String> zrevrangeByLex(String key, String max ,String min, int offset, int count ) {
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection("read");
         if (jedis ==null)
             return null ;
-        Set result = jedis.zrevrangeByLex(key, max,min,offset,count);
-        jedis.close();
-        return result ;
+        try {
+            Set result = jedis.zrevrangeByLex(key, max,min,offset,count);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     /**
      * 返回指定区间内zset中value的数量
@@ -321,9 +378,12 @@ public class TLRedisZSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if (jedis ==null)
             return null ;
-        Long result = jedis.zcount(key, min, max);
-        jedis.close();
-        return result ;
+        try {
+            Long result = jedis.zcount(key, min, max);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -337,9 +397,12 @@ public class TLRedisZSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if (jedis ==null)
             return null ;
-        Long result = jedis.zcard(key);
-        jedis.close();
-        return result ;
+        try {
+            Long result = jedis.zcard(key);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -354,9 +417,12 @@ public class TLRedisZSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if (jedis ==null)
             return null ;
-        Double result = jedis.zscore(key, member);
-        jedis.close();
-        return result ;
+        try {
+            Double result = jedis.zscore(key, member);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -372,9 +438,12 @@ public class TLRedisZSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if (jedis ==null)
             return null ;
-        Long result =jedis.zremrangeByRank(key, start, end);
-        jedis.close();
-        return result ;
+        try {
+            Long result =jedis.zremrangeByRank(key, start, end);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -390,9 +459,12 @@ public class TLRedisZSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if (jedis ==null)
             return null ;
-        Long result = jedis.zremrangeByScore(key, start, end);
-        jedis.close();
-        return result ;
+        try {
+            Long result = jedis.zremrangeByScore(key, start, end);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
 }

@@ -104,18 +104,24 @@ public abstract class TLRedisTable extends TLBaseDataUnit {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result =jedis.expire(key,time);
-        jedis.close();
-        return result ;
+        try {
+            Long result =jedis.expire(key,time);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     public Long expireAt(String key, long unixTime) {
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result =jedis.expireAt(key,unixTime);
-        jedis.close();
-        return result ;
+        try {
+            Long result =jedis.expireAt(key,unixTime);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     public Long del(String key) {
@@ -123,9 +129,12 @@ public abstract class TLRedisTable extends TLBaseDataUnit {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result =jedis.del(key);
-        jedis.close();
-        return result ;
+        try {
+            Long result =jedis.del(key);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     public Long del(String... key) {
         for(int i=0 ; i<key.length; i++)
@@ -133,27 +142,36 @@ public abstract class TLRedisTable extends TLBaseDataUnit {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result =jedis.del(key);
-        jedis.close();
-        return result ;
+        try {
+            Long result =jedis.del(key);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     public Set<String> keys(String pattern){
         pattern=prefix+pattern;
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        Set<String> result =jedis.keys(pattern);
-        jedis.close();
-        return result ;
+        try {
+            Set<String> result =jedis.keys(pattern);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     public Boolean exists(String key){
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        boolean result =jedis.exists(key);
-        jedis.close();
-        return result ;
+        try {
+            boolean result =jedis.exists(key);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     public Long exists(String... key) {
         for(int i=0 ; i<key.length; i++)
@@ -161,15 +179,26 @@ public abstract class TLRedisTable extends TLBaseDataUnit {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        Long result =jedis.exists(key);
-        jedis.close();
-        return result ;
+        try {
+            Long result =jedis.exists(key);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     @Override
     protected Object getConnection(String connType){
         Object redis =super.getConnection(connType);
-        if(redis!=null)
-            ((Jedis)redis).select(databaseIndex);
+        if(redis instanceof Jedis) {
+            Jedis jedis = (Jedis) redis;
+            try {
+                jedis.select(databaseIndex);
+            } catch (RuntimeException e) {
+                // select 失败（Redis 抖动/库号非法）也必须归还连接，否则借用出去的 Jedis 泄漏
+                try { jedis.close(); } catch (Exception ignored) { }
+                throw e;
+            }
+        }
         return redis ;
     }
     public Jedis getConn(String connType){

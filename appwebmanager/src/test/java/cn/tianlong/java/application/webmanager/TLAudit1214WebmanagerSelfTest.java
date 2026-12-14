@@ -28,6 +28,7 @@ public class TLAudit1214WebmanagerSelfTest {
         testDecryptAndPasswordFlows();
         testRegistRequestIp();
         testNumericCastAndErrorNullClient();
+        testAdminAuthAndNullFixes();
         System.out.println("\n==== TLAudit1214WebmanagerSelfTest: passed=" + passed + ", failed=" + failed + " ====");
         if (failed > 0)
             System.exit(1);
@@ -252,6 +253,175 @@ public class TLAudit1214WebmanagerSelfTest {
             check("error 无 client 上下文不 NPE", true);
         } catch (Throwable t) {
             check("error 无 client 上下文不 NPE（异常：" + t + "）", false);
+        }
+    }
+
+    // ==================== 1214-2：控制器鉴权与空指针/Long 比较 ====================
+    static class FakeRolesTable extends cn.tianlong.tlobject.db.dbdata.BeanTable {
+        final Map<String, Map<String, Object>> byKey = new HashMap<>();
+        final ArrayList<Map<String, Object>> all = new ArrayList<>();
+
+        FakeRolesTable() {
+            super(new cn.tianlong.tlobject.db.TLTable("fakeRolesTable"), "id");
+        }
+
+        @Override public Map<String, Object> get(Object primaryKeyValue) {
+            return byKey.get(String.valueOf(primaryKeyValue));
+        }
+
+        @Override public ArrayList<Map<String, Object>> getAll() {
+            return all;
+        }
+
+        @Override public ArrayList<Map<String, Object>> getAll(String fieldName, Object value) {
+            return all;
+        }
+    }
+
+    static class ManagersProbe extends managersManagerControl {
+        String loginUser = "alice";
+        TLMsg managerReply;
+        TLMsg rolesReply;
+
+        ManagersProbe() { super("managersProbeTest"); }
+
+        void initParams() { params = new HashMap<>(); }
+        void setRoles(FakeRolesTable roles) { this.rolesIndb = roles; }
+        void setLoginUser(String u) { loginUser = u; }
+
+        @Override protected String getUserid() { return loginUser; }
+        @Override protected String getUserObjName() { return null; }
+
+        @Override protected TLMsg putMsgIfMissingOk(String moduleName, TLMsg msg) {
+            if ("getRolesList".equals(msg.getAction()))
+                return rolesReply;
+            return managerReply;
+        }
+
+        @Override public TLMsg putMsg(String moduleName, TLMsg msg) {
+            return managerReply != null ? managerReply : new TLMsg();
+        }
+
+        @Override public void putLog(String content, LogLevel level) { }
+        @Override public void putLog(String content, LogLevel level, String tag) { }
+        @Override public void putLog(Exception e, LogLevel level, String tag) { }
+    }
+
+    static class RolesProbe extends rolesManagerControl {
+        String loginUser = "alice";
+        RolesProbe() { super("rolesProbeTest"); }
+        void initParams() { params = new HashMap<>(); }
+        void setLoginUser(String u) { loginUser = u; }
+        @Override protected String getUserid() { return loginUser; }
+        @Override protected String getUserObjName() { return null; }
+        @Override public void putLog(String content, LogLevel level) { }
+        @Override public void putLog(String content, LogLevel level, String tag) { }
+        @Override public void putLog(Exception e, LogLevel level, String tag) { }
+    }
+
+    static void testAdminAuthAndNullFixes() throws Exception {
+        // 1) 未登录访问各后台控制器入口被拒（纵深防御）
+        ManagersProbe noLoginMgr = new ManagersProbe();
+        noLoginMgr.initParams();
+        noLoginMgr.setLoginUser(null);
+        TLMsg r1 = noLoginMgr.checkMsgAction(null, noLoginMgr.createMsg().setAction("managersList"));
+        check("未登录 managersManagerControl 被拒",
+                r1 != null && !r1.parseBoolean("result", true));
+
+        RolesProbe noLoginRoles = new RolesProbe();
+        noLoginRoles.initParams();
+        noLoginRoles.setLoginUser(null);
+        TLMsg r2 = noLoginRoles.checkMsgAction(null, noLoginRoles.createMsg().setAction("rolesList"));
+        check("未登录 rolesManagerControl 被拒",
+                r2 != null && !r2.parseBoolean("result", true));
+
+        menuManagerControl noLoginMenu = new menuManagerControl("menuNoLoginProbe") {
+            @Override protected String getUserid() { return null; }
+            @Override protected String getUserObjName() { return null; }
+            @Override public void putLog(String content, LogLevel level) { }
+            @Override public void putLog(String content, LogLevel level, String tag) { }
+        };
+        java.lang.reflect.Field pf = cn.tianlong.tlobject.base.TLBaseModule.class.getDeclaredField("params");
+        pf.setAccessible(true);
+        pf.set(noLoginMenu, new HashMap<String, String>());
+        TLMsg r3 = noLoginMenu.checkMsgAction(null, noLoginMenu.createMsg().setAction("menuList"));
+        check("未登录 menuManagerControl 被拒",
+                r3 != null && !r3.parseBoolean("result", true));
+
+        // 2) checkUser：登录态 null / 角色不存在不 NPE
+        RolesProbe roles = new RolesProbe();
+        roles.initParams();
+        roles.superUser = "admin";
+        FakeRolesTable rolesTable = new FakeRolesTable();
+        roles.rolesIndb = rolesTable;
+        Method checkUser = rolesManagerControl.class.getDeclaredMethod("checkUser", TLMsg.class);
+        checkUser.setAccessible(true);
+        roles.setLoginUser(null);
+        TLMsg cuMsg = roles.createMsg().setParam("id", "missingRole");
+        check("checkUser userid=null 返回 false 不 NPE",
+                Boolean.FALSE.equals(checkUser.invoke(roles, cuMsg)));
+        roles.setLoginUser("alice");
+        check("checkUser 角色不存在返回 false 不 NPE",
+                Boolean.FALSE.equals(checkUser.invoke(roles, cuMsg)));
+        Map<String, Object> owned = new HashMap<>();
+        owned.put("id", 1L);
+        owned.put("creator", "alice");
+        rolesTable.byKey.put("1", owned);
+        check("checkUser 角色归属匹配返回 true",
+                Boolean.TRUE.equals(checkUser.invoke(roles, roles.createMsg().setParam("id", "1"))));
+
+        // 3) managersList：无角色用户 roleid=null 不 NPE，role 表 id 为 Long 不 CCE
+        ManagersProbe mgr = new ManagersProbe();
+        mgr.initParams();
+        FakeRolesTable managerRoles = new FakeRolesTable();
+        Map<String, Object> roleRow = new HashMap<>();
+        roleRow.put("id", 1L);
+        roleRow.put("name", "管理员");
+        managerRoles.all.add(roleRow);
+        mgr.setRoles(managerRoles);
+        ArrayList<Map<String, Object>> managers = new ArrayList<>();
+        Map<String, Object> noRoleUser = new HashMap<>();
+        noRoleUser.put("userid", "bob");
+        noRoleUser.put("roleid", null);
+        managers.add(noRoleUser);
+        Map<String, Object> withRoleUser = new HashMap<>();
+        withRoleUser.put("userid", "carol");
+        withRoleUser.put("roleid", "1");
+        managers.add(withRoleUser);
+        mgr.managerReply = new TLMsg().setParam("dbresult", managers).setParam("number", 2L);
+        try {
+            mgr.checkMsgAction(null, mgr.createMsg().setAction("managersList"));
+            check("managersList 无角色用户不 NPE", true);
+            check("managersList Long 角色 id 不 CCE 且角色名映射成功",
+                    "管理员".equals(String.valueOf(roleRow.get("name")))
+                            && "管理员".equals(String.valueOf(withRoleUser.get("roleid"))));
+            check("managersList 无角色用户 roleid 为空串",
+                    "".equals(String.valueOf(noRoleUser.get("roleid"))));
+        } catch (Throwable t) {
+            check("managersList 无角色用户不 NPE（异常：" + t + "）", false);
+        }
+
+        // 4) getManagerForEdit：Long 角色 id 正确勾选
+        ManagersProbe edit = new ManagersProbe();
+        edit.initParams();
+        FakeRolesTable editRoles = new FakeRolesTable();
+        Map<String, Object> editRole = new HashMap<>();
+        editRole.put("id", 2L);
+        editRole.put("name", "编辑角色");
+        editRoles.all.add(editRole);
+        edit.setRoles(editRoles);
+        Map<String, Object> targetUser = new HashMap<>();
+        targetUser.put("userid", "bob");
+        targetUser.put("roleid", "2");
+        edit.managerReply = new TLMsg().setParam("dbresult", targetUser);
+        edit.rolesReply = new TLMsg().setParam("result", editRoles.all);
+        try {
+            edit.checkMsgAction(null, edit.createMsg().setAction("getManagerForEdit")
+                    .setParam("userid", "bob"));
+            check("getManagerForEdit Long 角色 id 被勾选",
+                    "true".equals(String.valueOf(editRole.get("LAY_CHECKED"))));
+        } catch (Throwable t) {
+            check("getManagerForEdit Long 角色 id 被勾选（异常：" + t + "）", false);
         }
     }
 

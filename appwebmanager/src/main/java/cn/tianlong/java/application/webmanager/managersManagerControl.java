@@ -88,6 +88,8 @@ public class managersManagerControl extends adminCommon {
     @Override
     protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
         TLMsg returnMsg = null;
+        if (!checkIfLogin())
+            return noLoginResult(msg);
         switch (msg.getAction()) {
             case "index":
                 index(fromWho, msg);
@@ -541,17 +543,22 @@ public class managersManagerControl extends adminCommon {
             return;
         }
         String roleid = (String) userinfo.get("roleid");
-        TLMsg roleMsg = putMsg("rolesManagerControl",createMsg().setAction("getRolesList"));
-        ArrayList<Map<String, Object>>  rolesList = (ArrayList<Map<String, Object>>) roleMsg.getParam(RESULT);
-        String[] roldidArray =TLDataUtils.splitStrToArray(roleid,";");
-        for(Map<String,Object> role : rolesList)
-        {
-            for(int i =0 ;i <roldidArray.length ; i++)
+        TLMsg roleMsg = putMsgIfMissingOk("rolesManagerControl",createMsg().setAction("getRolesList"));
+        ArrayList<Map<String, Object>>  rolesList = roleMsg == null ? null
+                : (ArrayList<Map<String, Object>>) roleMsg.getParam(RESULT);
+        String[] roldidArray = TLDataUtils.splitStrToArray(roleid, ";");
+        if (rolesList != null && roldidArray != null) {
+            for(Map<String,Object> role : rolesList)
             {
-                if(role.get("id").equals(roldidArray[i]))
+                if (role == null) continue;
+                String rid = String.valueOf(role.get("id"));
+                for(int i =0 ;i <roldidArray.length ; i++)
                 {
-                    role.put("LAY_CHECKED","true");
-                    break;
+                    if(rid.equals(roldidArray[i]))
+                    {
+                        role.put("LAY_CHECKED","true");
+                        break;
+                    }
                 }
             }
         }
@@ -562,11 +569,13 @@ public class managersManagerControl extends adminCommon {
     }
     protected Boolean  ifHaveAuth(){
         String userid =getUserid() ;
-        if(userid.equals(superUser))
+        if (userid == null || userid.isEmpty())
+            return false;
+        if (superUser != null && userid.equals(superUser))
             return true;
-        else {
-           return  isRole(managerRole) ;
-        }
+        if (managerRole == null || managerRole.isEmpty())
+            return false;
+        return  isRole(managerRole) ;
     }
     protected  Map<String,Object> getUserInfo(String selectedUser){
        String userid =getUserid() ;
@@ -576,7 +585,9 @@ public class managersManagerControl extends adminCommon {
         else
             userMsg =createMsg().setAction("getByCreator").setParam("creator",userid);
         userMsg.setParam("userid",selectedUser);
-        TLMsg returnMsg =putMsg("managerModel",userMsg);
+        TLMsg returnMsg =putMsgIfMissingOk("managerModel",userMsg);
+        if (returnMsg == null)
+            return null;
         Map<String,Object> userInfo = (Map<String, Object>) returnMsg.getParam(DB_R_RESULT);
         return  userInfo ;
     }
@@ -677,30 +688,43 @@ public class managersManagerControl extends adminCommon {
         TLMsg userMsg=createMsg().setAction("getAllUser").setArgs(msg.getArgs());
         if(! ifHaveAuth())
             userMsg.setParam("creator",userid);
-        TLMsg returnMsg =putMsg("managerModel",userMsg);
-        ArrayList<Map<String, Object>> managerList = (ArrayList<Map<String, Object>>) returnMsg.getParam(DB_R_RESULT);
+        TLMsg returnMsg =putMsgIfMissingOk("managerModel",userMsg);
+        ArrayList<Map<String, Object>> managerList = returnMsg == null ? null
+                : (ArrayList<Map<String, Object>>) returnMsg.getParam(DB_R_RESULT);
+        if (managerList == null)
+            managerList = new ArrayList<>();
         Long count ;
-        if(!returnMsg.isNull("number"))
+        Object countObj = null;
+        if(returnMsg != null && !returnMsg.isNull("number"))
         {
-            count = (Long) returnMsg.getParam("number") ;
-            setUserSessionData("usersNumbers",count);
+            countObj = returnMsg.getParam("number");
+            setUserSessionData("usersNumbers", countObj);
         }
         else
-            count = (Long) getUserSessionData("usersNumbers");
+            countObj = getUserSessionData("usersNumbers");
+        count = countObj instanceof Number ? ((Number) countObj).longValue()
+                : TLDataUtils.parseLong(countObj, 0L);
         ArrayList<Map<String, Object>> roleList =rolesIndb.getAll();
         HashMap<String,String> roles = new HashMap<>() ;
-        for(Map<String,Object> role : roleList){
-            roles.put((String) role.get("id"),(String)role.get("name"));
+        if (roleList != null) {
+            for(Map<String,Object> role : roleList){
+                if (role == null) continue;
+                roles.put(String.valueOf(role.get("id")), role.get("name") == null ? null : String.valueOf(role.get("name")));
+            }
         }
         for(Map<String,Object> manager : managerList){
-            String roleidstr = (String) manager.get("roleid");
+            if (manager == null) continue;
+            String roleidstr = manager.get("roleid") == null ? null : String.valueOf(manager.get("roleid"));
             String[] roleidArray =TLDataUtils.splitStrToArray(roleidstr,";");
-            String[] roleNameArray = new String[roleidArray.length];
-            for(int i =0 ; i < roleidArray.length ; i ++){
-                String roleid = roleidArray[i] ;
-                roleNameArray[i]=roles.get(roleid);
+            String roleidName = "";
+            if (roleidArray != null && roleidArray.length > 0) {
+                String[] roleNameArray = new String[roleidArray.length];
+                for(int i =0 ; i < roleidArray.length ; i ++){
+                    String roleid = roleidArray[i] ;
+                    roleNameArray[i]=roles.get(roleid);
+                }
+                roleidName =StringUtils.join(roleNameArray, ";");
             }
-            String roleidName =StringUtils.join(roleNameArray, ";");
             manager.put("roleid",roleidName);
         }
         outData odata =  creatOutDataMsg("managerList");
@@ -712,14 +736,20 @@ public class managersManagerControl extends adminCommon {
     }
     protected boolean isRoleCreator(String roleid){
          String userid =getUserid();
+         if (userid == null || userid.isEmpty())
+             return false;
          if( ifHaveAuth())
              return true ;
          TLMsg msg =createMsg().setAction("getRoleById").setParam("roleid",roleid);
-         TLMsg returnMsg =putMsg("rolesManagerControl",msg);
-         String  dbroleid = (String) returnMsg.getParam("id");
+         TLMsg returnMsg =putMsgIfMissingOk("rolesManagerControl",msg);
+         if (returnMsg == null)
+             return false;
+         Object idObj = returnMsg.getParam("id");
+         String  dbroleid = idObj == null ? null : String.valueOf(idObj);
          if(dbroleid ==null || dbroleid.isEmpty())
              return false ;
-         String creator = (String) returnMsg.getParam("creator");
+         Object creatorObj = returnMsg.getParam("creator");
+         String creator = creatorObj == null ? null : String.valueOf(creatorObj);
          if(creator ==null || !userid.equals(creator))
              return false ;
          return  true ;

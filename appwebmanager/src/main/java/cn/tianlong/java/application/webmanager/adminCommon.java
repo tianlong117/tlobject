@@ -32,6 +32,17 @@ public abstract class adminCommon extends TLWServModule {
         return this ;
     }
 
+    /** 后台控制器自身登录校验（纵深防御：不依赖 urlMap 是否配了 beforeMsgId） */
+    protected boolean checkIfLogin() {
+        String userid = getUserid();
+        return userid != null && !userid.isEmpty();
+    }
+
+    protected TLMsg noLoginResult(TLMsg msg) {
+        String action = msg == null ? "noLogin" : msg.getAction();
+        return putResultToClient(false, action == null ? "noLogin" : action, "未登录");
+    }
+
     protected void errorInput(Object fromWho, TLMsg msg) {
         String message =(String)msg.getParam("paramName")+"输入错误 :"+msg.getParam("message");
         outData outData =creatOutDataMsg("errorInput");

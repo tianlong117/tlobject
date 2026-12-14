@@ -105,12 +105,14 @@ public class TLRedisMap extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result = jedis.hsetnx(key, field, value);
-        if (result == null) { jedis.close(); return null; }
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            Long result = jedis.hsetnx(key, field, value);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -126,12 +128,14 @@ public class TLRedisMap extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result = jedis.hset(key, field, value);
-        if (result == null) { jedis.close(); return null; }
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            Long result = jedis.hset(key, field, value);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -146,11 +150,14 @@ public class TLRedisMap extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        String result = jedis.hmset(key, hash);
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            String result = jedis.hmset(key, hash);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -165,9 +172,12 @@ public class TLRedisMap extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        String result = jedis.hget(key, field);
-        jedis.close();
-        return result ;
+        try {
+            String result = jedis.hget(key, field);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     /**
      * 通过key 和 fields 获取指定的value 如果没有对应的value则返回null
@@ -181,9 +191,12 @@ public class TLRedisMap extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        List result = jedis.hmget(key, fields);
-        jedis.close();
-        return result ;
+        try {
+            List result = jedis.hmget(key, fields);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     /**
      * 通过key 和 fields 获取指定的value 如果没有对应的value则返回null
@@ -220,8 +233,9 @@ public class TLRedisMap extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Pipeline pipelined = jedis.pipelined();
+        Pipeline pipelined = null;
         try {
+            pipelined = jedis.pipelined();
             for(String key : keys){
                 key =(preFix ==null)?key :preFix+key;
                 key =prefix +key ;
@@ -229,8 +243,10 @@ public class TLRedisMap extends TLRedisTable {
             }
             return pipelined.syncAndReturnAll();
         } finally {
-            pipelined.close();
-            jedis.close();
+            if (pipelined != null) {
+                try { pipelined.close(); } catch (Exception ignored) { }
+            }
+            try { jedis.close(); } catch (Exception ignored) { }
         }
     }
     public   List hmgetToMapOrderByKeys( List<String> keys,String preFix )
@@ -240,8 +256,9 @@ public class TLRedisMap extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Pipeline pipelined = jedis.pipelined();
+        Pipeline pipelined = null;
         try {
+            pipelined = jedis.pipelined();
             Map<String,Response<Map<String,String>>> responses = new HashMap<String,Response<Map<String,String>>>(keys.size());
             for(String key : keys){
                 key =(preFix ==null)?key :preFix+key;
@@ -261,8 +278,10 @@ public class TLRedisMap extends TLRedisTable {
             }
             return result ;
         } finally {
-            pipelined.close();
-            jedis.close();
+            if (pipelined != null) {
+                try { pipelined.close(); } catch (Exception ignored) { }
+            }
+            try { jedis.close(); } catch (Exception ignored) { }
         }
     }
     /**
@@ -278,11 +297,14 @@ public class TLRedisMap extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result = jedis.hincrBy(key, field, value);
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            Long result = jedis.hincrBy(key, field, value);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -297,9 +319,12 @@ public class TLRedisMap extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        Boolean result = jedis.hexists(key, field);
-        jedis.close();
-        return result ;
+        try {
+            Boolean result = jedis.hexists(key, field);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -313,9 +338,12 @@ public class TLRedisMap extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        Long result = jedis.hlen(key);
-        jedis.close();
-        return result ;
+        try {
+            Long result = jedis.hlen(key);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -330,9 +358,12 @@ public class TLRedisMap extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result = jedis.hdel(key, fields);
-        jedis.close();
-        return result ;
+        try {
+            Long result = jedis.hdel(key, fields);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -346,9 +377,12 @@ public class TLRedisMap extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        Set result = jedis.hkeys(key);
-        jedis.close();
-        return result ;
+        try {
+            Set result = jedis.hkeys(key);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -362,9 +396,12 @@ public class TLRedisMap extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        List result = jedis.hvals(key);
-        jedis.close();
-        return result ;
+        try {
+            List result = jedis.hvals(key);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -378,9 +415,12 @@ public class TLRedisMap extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        Map result = jedis.hgetAll(key);
-        jedis.close();
-        return result ;
+        try {
+            Map result = jedis.hgetAll(key);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     /**
      * 通过key获取所有的field和value

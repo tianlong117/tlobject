@@ -168,11 +168,14 @@ public class TLRedisList extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result= jedis.lpush(key, strs);
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            Long result= jedis.lpush(key, strs);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -187,11 +190,14 @@ public class TLRedisList extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result =jedis.rpush(key, strs);
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            Long result =jedis.rpush(key, strs);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -209,11 +215,14 @@ public class TLRedisList extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result = jedis.linsert(key, where, pivot, value);
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            Long result = jedis.linsert(key, where, pivot, value);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -230,11 +239,14 @@ public class TLRedisList extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        String result =  jedis.lset(key, index, value);
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            String result =  jedis.lset(key, index, value);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -250,9 +262,12 @@ public class TLRedisList extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result = jedis.lrem(key, count, value);
-        jedis.close();
-        return result ;
+        try {
+            Long result = jedis.lrem(key, count, value);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -268,9 +283,12 @@ public class TLRedisList extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        String result = jedis.ltrim(key, start, end);
-        jedis.close();
-        return result ;
+        try {
+            String result = jedis.ltrim(key, start, end);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -284,9 +302,12 @@ public class TLRedisList extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        String result =jedis.lpop(key);
-        jedis.close();
-        return result ;
+        try {
+            String result =jedis.lpop(key);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -300,9 +321,12 @@ public class TLRedisList extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        String result =  jedis.rpop(key);
-        jedis.close();
-        return result ;
+        try {
+            String result =  jedis.rpop(key);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -319,9 +343,12 @@ public class TLRedisList extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        String result =jedis.rpoplpush(srckey, dstkey);
-        jedis.close();
-        return result ;
+        try {
+            String result =jedis.rpoplpush(srckey, dstkey);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -336,9 +363,12 @@ public class TLRedisList extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        String result = jedis.lindex(key, index);
-        jedis.close();
-        return result ;
+        try {
+            String result = jedis.lindex(key, index);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -352,9 +382,12 @@ public class TLRedisList extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        Long result = jedis.llen(key);
-        jedis.close();
-        return result ;
+        try {
+            Long result = jedis.llen(key);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -371,9 +404,12 @@ public class TLRedisList extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        List<String> result = jedis.lrange(key, start, end);
-        jedis.close();
-        return result ;
+        try {
+            List<String> result = jedis.lrange(key, start, end);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
 }

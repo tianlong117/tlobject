@@ -77,11 +77,14 @@ public class TLRedisSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result =  jedis.sadd(key, members);
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            Long result =  jedis.sadd(key, members);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     /**
      * 通过key删除set中对应的value值
@@ -95,9 +98,12 @@ public class TLRedisSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result =jedis.srem(key, members);
-        jedis.close();
-        return result ;
+        try {
+            Long result =jedis.srem(key, members);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -111,9 +117,12 @@ public class TLRedisSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        String result =   jedis.spop(key);
-        jedis.close();
-        return result ;
+        try {
+            String result =   jedis.spop(key);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -129,9 +138,12 @@ public class TLRedisSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        Set result =   jedis.sdiff(keys);
-        jedis.close();
-        return result ;
+        try {
+            Set result =   jedis.sdiff(keys);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -148,9 +160,12 @@ public class TLRedisSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result =  jedis.sdiffstore(dstkey, keys);
-        jedis.close();
-        return result ;
+        try {
+            Long result =  jedis.sdiffstore(dstkey, keys);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -165,9 +180,12 @@ public class TLRedisSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        Set result =  jedis.sinter(keys);
-        jedis.close();
-        return result ;
+        try {
+            Set result =  jedis.sinter(keys);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -183,9 +201,12 @@ public class TLRedisSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result = jedis.sinterstore(dstkey, keys);
-        jedis.close();
-        return result ;
+        try {
+            Long result = jedis.sinterstore(dstkey, keys);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -200,9 +221,12 @@ public class TLRedisSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        Set result =jedis.sunion(keys);
-        jedis.close();
-        return result ;
+        try {
+            Set result =jedis.sunion(keys);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -218,9 +242,12 @@ public class TLRedisSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result =jedis.sunionstore(dstkey, keys);
-        jedis.close();
-        return result ;
+        try {
+            Long result =jedis.sunionstore(dstkey, keys);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -235,9 +262,12 @@ public class TLRedisSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result =jedis.smove(prefix+srckey, prefix+dstkey, member);
-        jedis.close();
-        return result ;
+        try {
+            Long result =jedis.smove(prefix+srckey, prefix+dstkey, member);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -251,9 +281,12 @@ public class TLRedisSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        Long result = jedis.scard(key);
-        jedis.close();
-        return result ;
+        try {
+            Long result = jedis.scard(key);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -268,9 +301,12 @@ public class TLRedisSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        Boolean result = jedis.sismember(key, member);
-        jedis.close();
-        return result ;
+        try {
+            Boolean result = jedis.sismember(key, member);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -284,9 +320,12 @@ public class TLRedisSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        String result = jedis.srandmember(key);
-        jedis.close();
-        return result ;
+        try {
+            String result = jedis.srandmember(key);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     /**
      * 通过key获取set中随机的value,不删除元素
@@ -300,9 +339,12 @@ public class TLRedisSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        List<String>  result = jedis.srandmember( key,  count);
-        jedis.close();
-        return result ;
+        try {
+            List<String>  result = jedis.srandmember( key,  count);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     /**
      * 通过key获取set中所有的value
@@ -315,9 +357,12 @@ public class TLRedisSet extends TLRedisTable {
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
-        Set result = jedis.smembers(key);
-        jedis.close();
-        return result ;
+        try {
+            Set result = jedis.smembers(key);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
 

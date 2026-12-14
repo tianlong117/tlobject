@@ -30,6 +30,8 @@ public class systemManagerControl extends adminCommon {
     @Override
     protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
         TLMsg returnMsg = null;
+        if (!checkIfLogin())
+            return noLoginResult(msg);
         switch (msg.getAction()) {
             case "index":
                 index(fromWho, msg);

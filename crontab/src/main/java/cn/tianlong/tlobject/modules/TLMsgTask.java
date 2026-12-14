@@ -523,8 +523,14 @@ public class TLMsgTask extends TLBaseModule {
 
             try {
                 executeTask(taskId, config);
-                rt.executedCount.incrementAndGet();
+                int executed = rt.executedCount.incrementAndGet();
                 rt.lastExecuteTime = new Date();
+                if (maxTimes > 0 && executed >= maxTimes) {
+                    // 达到次数上限：立即收口，不再计算/公开下一次时间，也不再续排（旧实现要等下一次 cron 触发才停）
+                    putLog("任务 [" + taskId + "] 达到执行次数上限 " + maxTimes + "，自动停止", LogLevel.INFO);
+                    stopTask(taskId);
+                    return;
+                }
 
                 // 计算下一次执行时间
                 Date next = cron.getTimeAfter(rt.lastExecuteTime);
@@ -570,8 +576,14 @@ public class TLMsgTask extends TLBaseModule {
                 executeTask(taskId, config);
                 TaskRuntime rt = taskRuntimes.get(taskId);
                 if (rt != null) {
-                    rt.executedCount.incrementAndGet();
+                    int executed = rt.executedCount.incrementAndGet();
                     rt.lastExecuteTime = new Date();
+                    if (maxTimes > 0 && executed >= maxTimes) {
+                        // 固定周期任务达到次数上限：立即停止并取消后续调度（不再等下一周期唤醒）
+                        putLog("任务 [" + taskId + "] 达到执行次数上限 " + maxTimes + "，自动停止", LogLevel.INFO);
+                        stopTask(taskId);
+                        return;
+                    }
                 }
                 // 下次执行时间 = 本次执行时刻 + 周期（固定间隔任务本轮执行完才刷新）；
                 // 仅当任务还会继续执行时刷新（达到次数上限的最后一轮不刷新，避免出现幽灵下次时间）
@@ -690,6 +702,8 @@ public class TLMsgTask extends TLBaseModule {
         TaskRuntime rt = taskRuntimes.get(taskId);
         if (rt != null) {
             rt.error(e.getMessage());
+            // 保留该条目用于 getTask 查询 error 状态/lastError/executedCount（每个 taskId 仅一条，
+            // 数量按任务数有界；unregister/stop/destroy 时移除）。异常后取消后续调度（失败即停）。
         }
         // 现状设计：任务异常后状态置 ERROR 并取消后续调度（失败即停），需要用户手动重启
     }

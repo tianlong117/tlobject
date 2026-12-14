@@ -74,11 +74,14 @@ public class TLRedisGeo extends TLRedisZSet {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Long result =  jedis.geoadd(key, longitude,latitude,member);
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            Long result =  jedis.geoadd(key, longitude,latitude,member);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -99,11 +102,14 @@ public class TLRedisGeo extends TLRedisZSet {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        Double result =  jedis.geodist(key,member1,member2,unit);
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            Double result =  jedis.geodist(key,member1,member2,unit);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -118,11 +124,14 @@ public class TLRedisGeo extends TLRedisZSet {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        List<GeoCoordinate> result =  jedis.geopos(key,member);
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            List<GeoCoordinate> result =  jedis.geopos(key,member);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -137,11 +146,14 @@ public class TLRedisGeo extends TLRedisZSet {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        List<String> result =  jedis.geohash(key,member);
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            List<String> result =  jedis.geohash(key,member);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 
     /**
@@ -158,32 +170,41 @@ public class TLRedisGeo extends TLRedisZSet {
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        List<GeoRadiusResponse> result =  jedis.georadius(key,longitude,latitude,radius,unit);
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            List<GeoRadiusResponse> result =  jedis.georadius(key,longitude,latitude,radius,unit);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     public  List<GeoRadiusResponse>  georadius(String key, double longitude,double latitude,Double radius,GeoUnit unit , GeoRadiusParam param) {
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        List<GeoRadiusResponse> result =  jedis.georadius(key,longitude,latitude,radius,unit,param);
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            List<GeoRadiusResponse> result =  jedis.georadius(key,longitude,latitude,radius,unit,param);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
     public  List<GeoRadiusResponse>  georadiusByMember(String key, String member,Double radius,GeoUnit unit , GeoRadiusParam param) {
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
-        List<GeoRadiusResponse> result =  jedis.georadiusByMember(key,member,radius,unit,param);
-        if(expire > 0)
-            jedis.expire(key,expire);
-        jedis.close();
-        return result ;
+        try {
+            List<GeoRadiusResponse> result =  jedis.georadiusByMember(key,member,radius,unit,param);
+            if(expire > 0)
+                jedis.expire(key,expire);
+            return result ;
+        } finally {
+            try { jedis.close(); } catch (Exception ignored) { }
+        }
     }
 }
