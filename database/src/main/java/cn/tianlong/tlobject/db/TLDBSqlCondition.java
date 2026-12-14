@@ -87,10 +87,24 @@ public class TLDBSqlCondition {
             if(sql !=null)
                 return sql ;
             String str ;
-            if(relation.equals(DB_P_EXP_IN) || relation.equals(DB_P_EXP_NOTIN))
+            String rel = relation == null ? "=" : relation.trim();
+            if(value == null) {
+                // null 不能生成 "col = ?"：getSqlParam() 会跳过 null，占位符与参数个数对不上。
+                // 等值/不等值转成 is null / is not null；in 空集合语义保留（1=0 / 1=1）；
+                // 其它比较（like / > / < 等）与 null 比较恒为假，生成不匹配任何行的条件。
+                if("=".equals(rel))
+                    str = varName + " is null ";
+                else if("!=".equals(rel) || "<>".equals(rel))
+                    str = varName + " is not null ";
+                else if(rel.equals(DB_P_EXP_IN) || rel.equals(DB_P_EXP_NOTIN))
+                    str = sqlOfIn();
+                else
+                    str = " ( 1=0 ) ";
+            }
+            else if(rel.equals(DB_P_EXP_IN) || rel.equals(DB_P_EXP_NOTIN))
                 str=  sqlOfIn();
-            else if(relation.equals(DB_P_EXP_LIKELEFT) || relation.equals(DB_P_EXP_LIKERIGHT)
-                    || relation.equals(DB_P_EXP_LIKE))
+            else if(rel.equals(DB_P_EXP_LIKELEFT) || rel.equals(DB_P_EXP_LIKERIGHT)
+                    || rel.equals(DB_P_EXP_LIKE))
                 // SQL 里只能是单个占位符（原来的 like ?"%" 是非法语法）；
                 // % 由 getValue() 拼进参数值
                 str =  varName +" like ? " ;
@@ -110,7 +124,8 @@ public class TLDBSqlCondition {
             if(numb ==0)
                 // 空集合：in 应匹配不到任何行；not in 应匹配全部。
                 // 旧实现统一生成 "( null )"——not in 空集合会永远返回空结果
-                return relation.equals(DB_P_EXP_NOTIN) ? " ( 1=1 ) " : " ( 1=0 ) " ;
+                return (relation != null && relation.trim().equals(DB_P_EXP_NOTIN))
+                        ? " ( 1=1 ) " : " ( 1=0 ) " ;
             int i=0;
             String insql=varName+" "+relation+" ( " ;
             for(Object value :array){
@@ -128,17 +143,18 @@ public class TLDBSqlCondition {
         }
         public Object getValue(){
             // 与 getSqlStr 用同一判断（原来只认硬编码 "in"，not in 时 SQL 出 N 个 ? 却返回裸数组）
-            if(relation.equals(DB_P_EXP_IN) || relation.equals(DB_P_EXP_NOTIN))
+            String rel = relation == null ? "=" : relation.trim();
+            if(rel.equals(DB_P_EXP_IN) || rel.equals(DB_P_EXP_NOTIN))
                 return valueOfIn();
             if (value == null)
                 return null;
             // LIKE 的 % 放在参数值里（SQL 只有 like ?）：like% = 值+%，%like = %+值，%like% = 两侧
             String s = String.valueOf(value);
-            if (relation.equals(DB_P_EXP_LIKELEFT))
+            if (rel.equals(DB_P_EXP_LIKELEFT))
                 return s + "%";
-            if (relation.equals(DB_P_EXP_LIKERIGHT))
+            if (rel.equals(DB_P_EXP_LIKERIGHT))
                 return "%" + s;
-            if (relation.equals(DB_P_EXP_LIKE))
+            if (rel.equals(DB_P_EXP_LIKE))
                 return "%" + s + "%";
             return value ;
         }

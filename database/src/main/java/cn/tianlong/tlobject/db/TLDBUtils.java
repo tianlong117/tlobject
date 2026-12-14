@@ -264,7 +264,9 @@ public class TLDBUtils {
             return  result.length;
     }
 
-    public static TLDBSqlCondition makeSqlCondition(LinkedHashMap<String,Object> params){
+    public static TLDBSqlCondition makeSqlCondition(Map<String,Object> params){
+        if (params == null)
+            return null;
         TLDBSqlCondition sqlCondition = new TLDBSqlCondition();
         int i =0;
         int size =params.size();

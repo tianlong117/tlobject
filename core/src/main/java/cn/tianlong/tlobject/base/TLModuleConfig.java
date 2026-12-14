@@ -94,6 +94,10 @@ public  class TLModuleConfig extends TLBaseModule {
     }
 
     public TLModuleConfig parse(String configFile){
+        // 同一配置对象重复 parse（reloadConfig 路径复用 mconfig）时必须先复位解析产物：
+        // 旧实现 append/merge 会在多次重载后累积 initMsg/startMsg，并保留已删除的
+        // msgTable/before/after/params 键
+        resetParseState();
         parseOk = true;
         parseError = null;
         if(configFile !=null)
@@ -104,6 +108,18 @@ public  class TLModuleConfig extends TLBaseModule {
             parseError = "配置文件不可用: " + this.configFile;
         }
         return result;
+    }
+
+    protected void resetParseState() {
+        modulesClass = new ConcurrentHashMap<>();
+        modulesParams = new ConcurrentHashMap<>();
+        paramsModules = new ConcurrentHashMap<>();
+        params = null;
+        initMsgTable = null;
+        startMsgTable = null;
+        beforeMsgTable = null;
+        afterMsgTable = null;
+        msgTable = null;
     }
     protected TLBaseModule init(){
         InputStream xmlData= setFileInputStream(null);

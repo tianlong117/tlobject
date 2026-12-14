@@ -2,6 +2,7 @@ package cn.tianlong.tlobject.base;
 
 import cn.tianlong.tlobject.modules.LogLevel;
 import cn.tianlong.tlobject.utils.TLDataUtils;
+import cn.tianlong.tlobject.utils.TLMsgUtils;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -41,7 +42,8 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
             return toWho.getMsg(this, msg);
         else
         {
-            msg.setWaitFlag(true);
+            // 不修改调用方消息的 waitFlag：异步执行使用 ThreadTask 内的副本，
+            // 调用方循环复用同一 msg 时不会从第二次起悄悄退化成同步等待
             if (msg.systemParamIsNull(TASKWAITTIME))
                 return  putMsgNoWait( toWho, msg) ;
             int waitTime = TLDataUtils.getIntParam(msg.getSystemParam(TASKWAITTIME),0) ;
@@ -110,6 +112,8 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
         private IObject fromWho ;
         private TLMsg msg;
         private TLMsg returnMsg;
+        /** 调用方传入的原始消息：仅用于回填 TASKRESULT 结果与一次性参数清理 */
+        private TLMsg callerMsg;
         private TLMsg exceptionMsg ;
         private TLMsg taskResultMsg ;
         private IObject taskResultFor ;
@@ -132,19 +136,42 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
         static final ThreadLocal<ThreadTask> currentTask = new ThreadLocal<>();
         public ThreadTask(IObject toWho ,TLMsg msg,IObject fromWho){
             this.toWho=toWho;
-            this.msg =msg ;
             this.fromWho=fromWho;
+            this.callerMsg = msg;
+            // 执行使用独立副本：避免就地改写调用方消息（waitFlag/destination/previous/
+            // 一次性系统参数），调用方可以在异步发送后安全复用同一消息对象。
+            TLMsg execMsg = new TLMsg();
+            execMsg.copyFromWithChain(msg);
+            execMsg.setWaitFlag(true);
+            this.msg = execMsg;
             // XML 配置的值只能是字符串，强转会在 ThreadTask 构造期抛 CCE；
             // 类型不对按"未配置"处理
-            Object exceptionObj = msg.getSystemParam(EXCEPTIONMSG);
+            Object exceptionObj = execMsg.getSystemParam(EXCEPTIONMSG);
             exceptionMsg = exceptionObj instanceof TLMsg ? (TLMsg) exceptionObj : null;
-            taskResultFor = (IObject) msg.getAndRemoveSystemParam(TASKRESULTFOR);
-            taskResultAction = (String) msg.getAndRemoveSystemParam(TASKRESULTACTION);
-            if(taskResultAction==null )
-               taskResultMsg = (TLMsg)  msg.getAndRemoveSystemParam(TASKRESULTMSG);
-            if(!msg.systemParamIsNull(IFTASKRESULT))
-               ifTaskResult = TLDataUtils.parseBoolean(msg.getAndRemoveSystemParam(IFTASKRESULT),false);
-            taskSessionData=  msg.getSystemParam(TASKRESESSIONDATA);
+            Object taskResultForObj = execMsg.getAndRemoveSystemParam(TASKRESULTFOR);
+            taskResultFor = taskResultForObj instanceof IObject ? (IObject) taskResultForObj : null;
+            Object traObj = execMsg.getAndRemoveSystemParam(TASKRESULTACTION);
+            taskResultAction = traObj instanceof String ? (String) traObj
+                    : (traObj == null ? null : String.valueOf(traObj));
+            if(taskResultAction==null) {
+                Object trmObj = execMsg.getAndRemoveSystemParam(TASKRESULTMSG);
+                if (trmObj instanceof TLMsg)
+                    taskResultMsg = (TLMsg) trmObj;
+                else if (trmObj instanceof String && !((String) trmObj).trim().isEmpty())
+                    taskResultMsg = TLMsgUtils.strToMsg(((String) trmObj).trim());
+                else
+                    taskResultMsg = null;
+            }
+            if(!execMsg.systemParamIsNull(IFTASKRESULT))
+               ifTaskResult = TLDataUtils.parseBoolean(execMsg.getAndRemoveSystemParam(IFTASKRESULT),false);
+            taskSessionData=  execMsg.getSystemParam(TASKRESESSIONDATA);
+            // 一次性参数从调用方消息同步移除（保持旧行为：发送即消费）
+            if (callerMsg != null && callerMsg != execMsg) {
+                callerMsg.removeSystemParam(TASKRESULTFOR);
+                callerMsg.removeSystemParam(TASKRESULTACTION);
+                callerMsg.removeSystemParam(TASKRESULTMSG);
+                callerMsg.removeSystemParam(IFTASKRESULT);
+            }
         }
        /** 共享 worker 线程池，daemon 线程，供超时 task 的 getMsg 外包执行 */
        private static final ExecutorService timeoutWorkerPool =
@@ -162,6 +189,8 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
                executingThread.interrupt();
            }
            Object timeoutObj = msg.getAndRemoveSystemParam(TASKTIMEOUT);
+           if (callerMsg != null && callerMsg != msg)
+               callerMsg.removeSystemParam(TASKTIMEOUT);
            // XML/CLI 来的参数是 String（strToMsg 不做类型转换）；只认 Number 会让
            // "taskTimeout=5000" 这类配置静默失效
            int timeout = TLDataUtils.getIntParam(timeoutObj, 0);
@@ -193,8 +222,10 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
                    returnMsg = doExecute(0);
                }
 
-               if(ifTaskResult)
-                   msg.setSystemParam(TASKRESULT,returnMsg);
+               if(ifTaskResult) {
+                   TLMsg resultTarget = callerMsg != null ? callerMsg : msg;
+                   resultTarget.setSystemParam(TASKRESULT, returnMsg);
+               }
                isThreadOver =true ;
                if(taskResultFor !=null)
                {
@@ -275,6 +306,8 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
                // TASKDELAYTIME 可能来自 XML/JSON（String/Long/Double），直接 (int) 强转会 CCE；
                // 非数字值按 0 处理（不阻塞），与"没设延迟"语义一致。
                int time;
+               if (callerMsg != null && callerMsg != msg)
+                   callerMsg.removeSystemParam(TASKDELAYTIME);
                try {
                    time = TLDataUtils.parseInt(msg.getAndRemoveSystemParam(TASKDELAYTIME), 0);
                } catch (NumberFormatException e) {

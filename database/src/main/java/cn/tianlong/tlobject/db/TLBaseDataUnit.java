@@ -9,6 +9,8 @@ import cn.tianlong.tlobject.modules.LogLevel;
 import cn.tianlong.tlobject.utils.TLDataUtils;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 
@@ -129,9 +131,23 @@ public abstract class TLBaseDataUnit extends TLBaseModule {
     protected abstract TLMsg query(Object fromWho, TLMsg msg);
 
     protected void setTableParams(Object fromWho, TLMsg msg) {
-        params= (HashMap)msg.getParam("params");
-        if(params!=null )
-            setTableParams();
+        Object raw = msg.getParam("params");
+        if (!(raw instanceof Map)) {
+            putLog("setTableParams: params 不是 Map，忽略", LogLevel.ERROR, "setTableParams");
+            return;
+        }
+        if (params == null)
+            params = new HashMap<>();
+        Map<?, ?> incoming = (Map<?, ?>) raw;
+        for (Object keyObj : incoming.keySet()) {
+            if (keyObj == null)
+                continue;
+            Object v = incoming.get(keyObj);
+            // 合并而不是整体替换：database/dbserver 等未在消息中出现的配置必须保留。
+            // 统一转成字符串，避免非 String 值在 setTableParams() 读取时 CCE。
+            params.put(String.valueOf(keyObj), v == null ? null : String.valueOf(v));
+        }
+        setTableParams();
     }
 
     protected void setConnection(Object fromWho, TLMsg msg) {
@@ -178,17 +194,76 @@ public abstract class TLBaseDataUnit extends TLBaseModule {
 
 
     protected boolean writeCache(String tableName,String cacheKey,Object cacheValue, TLDatabase.RESULT_TYPE resultType,int exptime){
-
         String valueType =resultType.toString().toLowerCase();
-        return cacheModule.writeCache( tableName,cacheKey,cacheValue,exptime,valueType);
+        // 写缓存与读缓存都做防御性复制：缓存中的 List/Map 不能让某个调用方的排序/增删
+        // 污染所有后续读缓存的人。只复制容器/数组，不可仿制的业务对象保持原引用。
+        Object stored = deepCopyCacheValue(cacheValue);
+        return cacheModule.writeCache( tableName,cacheKey,stored,exptime,valueType);
     }
 
     protected Object getCache (String tableName,String cacheKey ,TLDatabase.RESULT_TYPE resultType){
         String valueType =resultType.toString().toLowerCase();
-        return cacheModule.getCache( tableName,cacheKey,valueType);
+        Object cacheValue = cacheModule.getCache( tableName,cacheKey,valueType);
+        if (!cacheModule.isCacheValue(cacheValue))
+            return cacheValue;
+        return deepCopyCacheValue(cacheValue);
     }
 
     public Boolean isCacheValue(Object value){
         return cacheModule.isCacheValue(value) ;
+    }
+
+    /** 查询结果缓存值的防御性复制：Map/List/Set/数组递归复制，标量与业务 bean 保持原引用。 */
+    public static Object deepCopyCacheValue(Object value) {
+        return deepCopyCacheValue(value, new java.util.IdentityHashMap<Object, Object>());
+    }
+
+    private static Object deepCopyCacheValue(Object value, Map<Object, Object> copies) {
+        if (value == null)
+            return null;
+        if (value instanceof Map) {
+            Object copied = copies.get(value);
+            if (copied != null)
+                return copied;
+            Map<Object, Object> out = (value instanceof java.util.SortedMap)
+                    ? new java.util.TreeMap<>() : new LinkedHashMap<>();
+            copies.put(value, out);
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) value).entrySet())
+                out.put(deepCopyCacheValue(e.getKey(), copies), deepCopyCacheValue(e.getValue(), copies));
+            return out;
+        }
+        if (value instanceof List) {
+            Object copied = copies.get(value);
+            if (copied != null)
+                return copied;
+            List<Object> out = new java.util.ArrayList<>(((List<?>) value).size());
+            copies.put(value, out);
+            for (Object item : (List<?>) value)
+                out.add(deepCopyCacheValue(item, copies));
+            return out;
+        }
+        if (value instanceof java.util.Set) {
+            Object copied = copies.get(value);
+            if (copied != null)
+                return copied;
+            java.util.Set<Object> out = new java.util.LinkedHashSet<>();
+            copies.put(value, out);
+            for (Object item : (java.util.Set<?>) value)
+                out.add(deepCopyCacheValue(item, copies));
+            return out;
+        }
+        Class<?> cls = value.getClass();
+        if (cls.isArray()) {
+            Object copied = copies.get(value);
+            if (copied != null)
+                return copied;
+            int len = java.lang.reflect.Array.getLength(value);
+            Object out = java.lang.reflect.Array.newInstance(cls.getComponentType(), len);
+            copies.put(value, out);
+            for (int i = 0; i < len; i++)
+                java.lang.reflect.Array.set(out, i, deepCopyCacheValue(java.lang.reflect.Array.get(value, i), copies));
+            return out;
+        }
+        return value;
     }
 }

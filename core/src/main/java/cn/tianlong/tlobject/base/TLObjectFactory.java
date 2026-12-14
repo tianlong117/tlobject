@@ -540,7 +540,27 @@ public class TLObjectFactory extends TLBaseModule {
             }
         }
         msg.setParam("singleton", "false");
-        TLMsg returnMsg = getModule(fromWho, msg);
+        // 保留旧实例 familyName（嵌套模块的 parent:child）。旧实现以模块自身为 fromWho
+        // 调 getModule，getModule 把 fromWho.familyName 当前缀拼成 parent:child:child；
+        // 这里改为以工厂为 fromWho（不触发父级前缀），并显式把旧 familyName 传入参数。
+        String lookupName = getModuleName(moduleName);
+        Object oldModuleBefore = modules.get(lookupName);
+        if (oldModuleBefore instanceof TLBaseModule) {
+            String oldFamilyName = ((TLBaseModule) oldModuleBefore).getFamilyName();
+            if (oldFamilyName != null && !oldFamilyName.isEmpty()) {
+                Object rawParams = msg.getParam(MODULE_PARAMS);
+                HashMap<String, String> reloadParams = new HashMap<>();
+                if (rawParams instanceof Map) {
+                    for (Map.Entry<?, ?> e : ((Map<?, ?>) rawParams).entrySet()) {
+                        if (e.getKey() != null && e.getValue() != null)
+                            reloadParams.put(String.valueOf(e.getKey()), String.valueOf(e.getValue()));
+                    }
+                }
+                reloadParams.put("familyName", oldFamilyName);
+                msg.setParam(MODULE_PARAMS, reloadParams);
+            }
+        }
+        TLMsg returnMsg = getModule(this, msg);
         Object module = returnMsg == null ? null : returnMsg.getParam(FACTORY_R_MODULEINSTANCE);
         moduleName =getModuleName(moduleName);
         if (module != null) {
@@ -654,11 +674,11 @@ public class TLObjectFactory extends TLBaseModule {
         if (configFile == null || configFile.isEmpty())
             return null;
         if(configFile.length() >9 && configFile.substring(0, 9).equals(CLASSPATH))
-            realPath =classPath+configFile.substring(9) ;
+            realPath =joinClassPath(classPath, configFile.substring(9));
         else
         {
             if ( !isAbsolutePath(configFile) )
-                realPath = configDir + configFile;
+                realPath = joinPath(configDir, configFile);
             else
                 return  configFile;
         }
@@ -670,16 +690,56 @@ public class TLObjectFactory extends TLBaseModule {
         if (configFile == null || configFile.isEmpty())
             return null;
         if(configFile.length() >9 && configFile.substring(0, 9).equals(CLASSPATH))
-            realPath =classPath+configFile.substring(9) ;
+            realPath = joinClassPath(classPath, configFile.substring(9));
         else
         {
             if ( !isAbsolutePath(configFile) )
-                realPath = configDir + configFile;
+                realPath = joinPath(configDir, configFile);
             else
                 return  configFile;
         }
         System.out.println("path:"+realPath);
         return realPath ;
+    }
+
+    /**
+     * CLASSPATH 前缀路径：substring(9) 通常以 "/" 开头（如 "/conf/demo/"），
+     * 它是 classpath 根下的相对路径，不是操作系统绝对路径——不能按 joinPath 的
+     * 绝对路径规则把 classPath 丢掉（否则 /conf/... 找不到任何配置）。
+     */
+    private static String joinClassPath(String classPath, String resourcePath) {
+        if (classPath == null || classPath.isEmpty())
+            return resourcePath;
+        if (resourcePath == null || resourcePath.isEmpty())
+            return classPath;
+        char last = classPath.charAt(classPath.length() - 1);
+        char first = resourcePath.charAt(0);
+        if (last == '/' || last == '\\') {
+            if (first == '/' || first == '\\')
+                return classPath + resourcePath.substring(1);
+            return classPath + resourcePath;
+        }
+        if (first == '/' || first == '\\')
+            return classPath + resourcePath;
+        return classPath + File.separator + resourcePath;
+    }
+
+    /**
+     * 目录 + 相对路径拼接：补齐分隔符，避免 "conf" + "app.xml" 这类跨目录拼接；
+     * base 为空时按相对当前工作目录原样返回，不再拼出 "nullconf"。
+     */
+    public static String joinPath(String base, String path) {
+        if (base == null || base.isEmpty())
+            return path;
+        if (path == null || path.isEmpty())
+            return base;
+        if (isAbsolutePath(path))
+            return path;
+        char last = base.charAt(base.length() - 1);
+        char first = path.charAt(0);
+        if (last == '/' || last == '\\' || first == '/' || first == '\\')
+            return base + path;
+        return base + File.separator + path;
     }
     /**
      * 判定是否为绝对路径。不能只看 File.separator——Windows 上它是 "\"，

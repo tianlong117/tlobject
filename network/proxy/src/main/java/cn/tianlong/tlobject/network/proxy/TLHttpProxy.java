@@ -105,10 +105,15 @@ public class TLHttpProxy extends TLBaseModule {
         Map<String,Object> postData = (Map<String, Object>) msg.getParam(MSG_P_PARAMS);
         ArrayList<HashMap<String,Object>> fileList = (ArrayList<HashMap<String, Object>>) msg.getParam(WEBSOCKET_R_RECEIVEDFILEGROUP);
         HashMap<String,String> fileMap =new HashMap<>();
-        for(HashMap<String,Object> file :fileList){
-            String filename = (String) file.get("fileName");
-            String realfilename = (String) file.get("realFileName");
-            fileMap.put(realfilename,filename);
+        if (fileList != null) {
+            for(HashMap<String,Object> file :fileList){
+                if (file == null)
+                    continue;
+                String filename = (String) file.get("fileName");
+                String realfilename = (String) file.get("realFileName");
+                if (realfilename != null)
+                    fileMap.put(realfilename,filename);
+            }
         }
         TLMsg pmsg=createMsg().addMap(postData).setParam("files",fileMap);
         return postReturnDoc(this,pmsg);
@@ -185,6 +190,8 @@ public class TLHttpProxy extends TLBaseModule {
     private InputStream getCacheFile(String url) {
         TLMsg returnMsg = putMsg(M_URLFILECACHE,createMsg()
                 .setAction(CACHE_GETCACHE).setParam("url",url));
+        if (returnMsg == null)
+            return null;
         return (InputStream) returnMsg.getParam(CACHE_R_VALUE);
     }
     private void putFile(InputStream cacheFileInputStream, TLMsg msg) {

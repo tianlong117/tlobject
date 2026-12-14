@@ -44,6 +44,8 @@ public class NetworkCommonHardeningSelfTest {
         testWriteFailureResult();
         testNetSessionWait();
         testEmptyCertificate();
+        testBinSessionIdSecureRandom();
+        testJwtTokenWithoutExp();
         System.out.println("[NetworkCommonHardeningSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }
@@ -166,6 +168,35 @@ public class NetworkCommonHardeningSelfTest {
             threw = true;
         }
         check("17 空证书流抛出明确错误", threw);
+    }
+
+    // ---------- 1214：二进制会话号改用 SecureRandom ----------
+    static void testBinSessionIdSecureRandom() {
+        TLNetSession s = new TLNetSession("binSidTest");
+        s.init();
+        java.util.HashSet<Integer> ids = new java.util.HashSet<>();
+        boolean ok = true;
+        for (int i = 0; i < 200; i++) {
+            int id = s.makeBinSessionId();
+            if (id <= 0 || !ids.add(id))
+                ok = false;
+        }
+        for (Integer id : ids)
+            s.removeBinSessionId(id);
+        check("18 makeBinSessionId 生成非零且唯一的会话号", ok && ids.size() == 200);
+    }
+
+    // ---------- 1214：无 exp 的合法 token 不再 NPE ----------
+    static void testJwtTokenWithoutExp() {
+        try {
+            String token = com.auth0.jwt.JWT.create().withIssuer("issuerNoExp")
+                    .sign(com.auth0.jwt.algorithms.Algorithm.HMAC256("secret"));
+            HashMap<String, String> m = TLJWT.parserToken("secret", token, "issuerNoExp");
+            check("19 无 exp 合法 token 解析不 NPE",
+                    m != null && !m.containsKey("expire") && !m.containsKey("decode"));
+        } catch (Throwable t) {
+            check("19 无 exp 合法 token 解析（异常：" + t + "）", false);
+        }
     }
 
     // ---------- harness ----------

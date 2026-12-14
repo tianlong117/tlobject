@@ -1293,7 +1293,7 @@ public abstract class TLBaseModule extends TLBaseObject {
      * - params 只合并、不清理已删除的键；
      * - 预检不运行子类自定义 myConfig，子类语义由模块自己的 reload 逻辑保证；
      * - params.reload=true 的工厂重建路径不保证外部缓存引用更新；
-     * - 重复重载含 initMsg/startMsg 的配置沿用 mconfig 复用行为，列表可能累积（既有边界，本次不修）；
+     * - 重复重载含 initMsg/startMsg 的配置现由 TLModuleConfig.parse 复位解析状态（不再累积）；
      * - 预检与 configure 之间文件若被改写存在 TOCTOU；configure 中途失败可能留下部分状态；
      * - 本方法按模块串行（synchronized），但同一模块的其它配置入口仍需外部协调。
      */
@@ -1345,8 +1345,13 @@ public abstract class TLBaseModule extends TLBaseObject {
         if(params==null)
             params =new HashMap<>();
         HashMap<String, Object> args = msg.getArgs();
-        for (String key : args.keySet()) {
-            params.put(key, (String) args.get(key));
+        if (args != null) {
+            for (String key : args.keySet()) {
+                // 参数表是 HashMap<String,String>：非 String（Integer/Boolean 等代码侧传值）
+                // 统一转字符串，不能直接强转 (String) 抛 CCE
+                Object value = args.get(key);
+                params.put(key, value == null ? null : String.valueOf(value));
+            }
         }
         setModuleParams();
         setSystemParams();
@@ -1430,7 +1435,7 @@ public abstract class TLBaseModule extends TLBaseObject {
                 return returnMsg;
             for (int i = 0; i < getParams.length; i++) {
                 String key =getParams[i].trim() ;
-                if (params.containsKey(key))
+                if (params != null && params.containsKey(key))
                     returnMsg.setParam(key, params.get(key));
             }
             return returnMsg;

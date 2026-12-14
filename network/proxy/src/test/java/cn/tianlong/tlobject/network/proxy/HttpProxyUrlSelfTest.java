@@ -1,5 +1,8 @@
 package cn.tianlong.tlobject.network.proxy;
 
+import cn.tianlong.tlobject.base.TLMsg;
+
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 
 /**
@@ -22,6 +25,15 @@ public class HttpProxyUrlSelfTest {
                 "https://a.com/x".equals(makeUrl.invoke(proxy, "https://a.com/x", null)));
         String relative = (String) makeUrl.invoke(proxy, "y", "http://proxy");
         check("3 相对地址仍追加 host 前缀", relative != null && relative.startsWith("http://proxy"));
+
+        Method postForm = TLHttpProxy.class.getDeclaredMethod("postFormReturnDoc", Object.class, TLMsg.class);
+        postForm.setAccessible(true);
+        try {
+            postForm.invoke(proxy, null, new TLMsg().setAction("postFormReturnDoc"));
+            check("4 无文件列表的 postFormReturnDoc 不 NPE", true);
+        } catch (InvocationTargetException e) {
+            check("4 无文件列表的 postFormReturnDoc 不 NPE（异常：" + e.getCause() + "）", false);
+        }
 
         System.out.println("[HttpProxyUrlSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);

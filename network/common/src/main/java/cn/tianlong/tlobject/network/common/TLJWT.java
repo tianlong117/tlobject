@@ -61,8 +61,11 @@ public class TLJWT {
             return resultMap;
         }
         map.forEach((k, v) -> resultMap.put(k, v.asString()));
-        SimpleDateFormat df = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
-        resultMap.put("exp", df.format(expiresAt));
+        // verify 不强制要求 exp 声明；无 exp 的合法签名 token 在此前会 df.format(null) NPE
+        if (expiresAt != null) {
+            SimpleDateFormat df = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
+            resultMap.put("exp", df.format(expiresAt));
+        }
         return resultMap;
     }
 }

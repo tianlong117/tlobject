@@ -201,7 +201,10 @@ public class TLTable extends TLBaseDataUnit {
     }
 
     protected TLMsg find(Object fromWho, TLMsg msg) {
-        LinkedHashMap<String, Object> params = (LinkedHashMap<String, Object>) msg.getParam(DB_P_PARAMS);
+        Object rawParams = msg.getParam(DB_P_PARAMS);
+        if (!(rawParams instanceof Map))
+            return createMsg().setParam(RESULT, false).setParam("error", "find: empty params");
+        LinkedHashMap<String, Object> params = snapshotParams((Map<?, ?>) rawParams);
         if (params == null || params.isEmpty())
             return createMsg().setParam(RESULT, false).setParam("error", "find: empty params");
         Set<String> paramsSet = params.keySet();
@@ -216,7 +219,8 @@ public class TLTable extends TLBaseDataUnit {
         Object fields = msg.getParam(DB_P_FIELDS);
         String queryfields = makeSqlField(fields);
         String sql = "select " + queryfields + " from [table] where " + condition;
-        msg.setAction(DB_QUERY).setParam(DB_P_SQL, sql);
+        // 快照与 SQL 列顺序一致，后续 query(TLMsg) 绑定参数时不会因 HashMap 顺序产生错位
+        msg.setAction(DB_QUERY).setParam(DB_P_SQL, sql).setParam(DB_P_PARAMS, params);
         return getMsg(fromWho, msg);
     }
 
@@ -276,23 +280,37 @@ public class TLTable extends TLBaseDataUnit {
         return getMsg(fromWho, querymsg);
     }
 
-    private TLDBSqlCondition makeSqlConditionByMsg(TLMsg msg){
-       TLDBSqlCondition sqlconditon = (TLDBSqlCondition) msg.getParam(DB_P_SQLCONDITION, TLDBSqlCondition.class);
-        if (sqlconditon == null)
-        {
-            LinkedHashMap<String, Object> sqlParams = (LinkedHashMap<String, Object>) msg.getParam(DB_P_PARAMS,LinkedHashMap.class);
-            if (sqlParams ==null || sqlParams.isEmpty())
-                return null;
-            else
-                sqlconditon=TLDBUtils.makeSqlCondition(sqlParams);
-        }
-        return sqlconditon ;
+    /** 任意 Map 归一化为保持迭代顺序的 LinkedHashMap 快照（null → null） */
+    private static LinkedHashMap<String, Object> snapshotParams(Map<?, ?> raw) {
+        if (raw == null)
+            return null;
+        LinkedHashMap<String, Object> snapshot = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> e : raw.entrySet())
+            snapshot.put(e.getKey() == null ? null : String.valueOf(e.getKey()), e.getValue());
+        return snapshot;
     }
+
     @Override
     protected TLMsg query(Object fromWho, TLMsg msg) {
         if (msg.getParam(DB_P_SQL) != null)
             return query(msg);
-        TLDBSqlCondition sqlconditon =makeSqlConditionByMsg( msg);
+        Object condObj = msg.getParam(DB_P_SQLCONDITION);
+        boolean explicitCondition = condObj instanceof TLDBSqlCondition;
+        Object paramsObj = msg.getParam(DB_P_PARAMS);
+        LinkedHashMap<String, Object> rawSnapshot = null;
+        if (paramsObj != null) {
+            if (!(paramsObj instanceof Map)) {
+                putLog("query: 参数类型不支持 " + paramsObj.getClass().getName()
+                        + "（需要 Map）", LogLevel.ERROR, "query");
+                return createMsg().setParam(RESULT, false)
+                        .setParam("error", "query: params must be Map");
+            }
+            rawSnapshot = snapshotParams((Map<?, ?>) paramsObj);
+        }
+        TLDBSqlCondition sqlconditon = explicitCondition
+                ? (TLDBSqlCondition) condObj
+                : ((rawSnapshot == null || rawSnapshot.isEmpty()) ? null
+                        : TLDBUtils.makeSqlCondition(rawSnapshot));
         String condition = (sqlconditon == null) ? "" : makeSqlCondition(sqlconditon);
         Object fields = msg.getParam(DB_P_FIELDS);
         String queryfields = makeSqlField(fields);
@@ -302,14 +320,21 @@ public class TLTable extends TLBaseDataUnit {
         sb.append(" from [table] ");
         sb.append(condition);
         String sql = sb.toString();
-        LinkedHashMap<String, Object> sqlParams = (LinkedHashMap<String, Object>) msg.getParam(DB_P_PARAMS,LinkedHashMap.class);
-        LinkedHashMap<String, Object> csSqlParam = (sqlconditon == null) ? null : sqlconditon.getSqlParam();
-        if (sqlParams == null && csSqlParam!=null)
-        {
-            sqlParams =new LinkedHashMap<>(csSqlParam);
-        }
-        else  if (sqlParams != null && csSqlParam!=null) {
-            sqlParams.putAll(csSqlParam);
+        LinkedHashMap<String, Object> sqlParams;
+        if (explicitCondition) {
+            // 显式条件：条件参数按占位符顺序生成；若调用方另外提供了 DB_P_PARAMS 也保留合并
+            sqlParams = rawSnapshot == null ? null : new LinkedHashMap<>(rawSnapshot);
+            LinkedHashMap<String, Object> csSqlParam = sqlconditon.getSqlParam();
+            if (csSqlParam != null) {
+                if (sqlParams == null)
+                    sqlParams = new LinkedHashMap<>(csSqlParam);
+                else
+                    sqlParams.putAll(csSqlParam);
+            }
+        } else {
+            // 条件从 DB_P_PARAMS 生成：只绑定条件参数。原实现把原始 map 与 pN 条件参数
+            // putAll 合并 → 参数数量翻倍（2N 个参数对 N 个占位符）导致 SQLException
+            sqlParams = sqlconditon == null ? rawSnapshot : sqlconditon.getSqlParam();
         }
         msg.setAction(DB_QUERY).setParam(DB_P_SQL, sql).setParam(DB_P_PARAMS, sqlParams);
         return query(msg);
@@ -330,7 +355,17 @@ public class TLTable extends TLBaseDataUnit {
             putLog("ResultSetHandler is wrong :" +  msg.getParam(DB_P_RESULTTYPE), LogLevel.WARN, "query");
             return createMsg().setParam(RESULT, false);
         }
-        LinkedHashMap<String, Object> sqlParamsList = (LinkedHashMap<String, Object>) msg.getParam(DB_P_PARAMS,LinkedHashMap.class);
+        LinkedHashMap<String, Object> sqlParamsList = null;
+        Object rawParamsObj = msg.getParam(DB_P_PARAMS);
+        if (rawParamsObj != null) {
+            if (!(rawParamsObj instanceof Map)) {
+                putLog("query: 参数类型不支持 " + rawParamsObj.getClass().getName()
+                        + "（需要 Map）", LogLevel.ERROR, "query");
+                return createMsg().setParam(RESULT, false)
+                        .setParam("error", "query: params must be Map");
+            }
+            sqlParamsList = snapshotParams((Map<?, ?>) rawParamsObj);
+        }
         boolean ifQueryCache= ifCache && !msg.isNull(DB_P_CACHENAME) ;
         String cacheKey = null;
         String cacheName =null ;
@@ -339,7 +374,8 @@ public class TLTable extends TLBaseDataUnit {
             cacheName= (String) msg.getParam(DB_P_CACHENAME);
             cacheKey =msg.getStringParam(DB_P_CACHEKEY,null);
             if(cacheKey ==null || cacheKey.isEmpty())
-                 cacheKey =TLDatabase.makeCacheKey(sql,sqlParamsList);
+                 cacheKey =TLDatabase.makeCacheKey(sql, sqlParamsList,
+                         dbType + "|" + dbtable + "|" + database);
             Object cacheValue =getCache(cacheName,cacheKey, dbType);
             if(isCacheValue(cacheValue))
             {
@@ -436,23 +472,48 @@ public class TLTable extends TLBaseDataUnit {
     @Override
     protected TLMsg delete(Object fromWho, TLMsg msg) {
         if (msg.getParam(DB_P_SQL) == null) {
-           TLDBSqlCondition sqlconditon =makeSqlConditionByMsg( msg);
+            Object condObj = msg.getParam(DB_P_SQLCONDITION);
+            boolean explicitCondition = condObj instanceof TLDBSqlCondition;
+            Object paramsObj = msg.getParam(DB_P_PARAMS);
+            LinkedHashMap<String, Object> snapshot = null;
+            if (paramsObj != null) {
+                if (!(paramsObj instanceof Map)) {
+                    putLog("delete: 参数类型不支持 " + paramsObj.getClass().getName()
+                            + "（需要 Map）", LogLevel.ERROR, "delete");
+                    return createMsg().setParam(RESULT, false)
+                            .setParam("error", "delete: params must be Map");
+                }
+                snapshot = snapshotParams((Map<?, ?>) paramsObj);
+            }
+            TLDBSqlCondition sqlconditon = explicitCondition
+                    ? (TLDBSqlCondition) condObj
+                    : ((snapshot == null || snapshot.isEmpty()) ? null
+                            : TLDBUtils.makeSqlCondition(snapshot));
             if (sqlconditon == null)
                 return createMsg().setParam(DB_R_RESULT, 0);
             String condition = makeSqlCondition(sqlconditon);
             String sql = "delete from [table]  " + condition;
             msg.setParam(DB_P_SQL, sql);
-            // 条件参数必须写回（query 同款）：显式 DB_P_SQLCONDITION 的占位符此前没有对应值
-            LinkedHashMap<String, Object> csSqlParam = sqlconditon.getSqlParam();
-            if (csSqlParam != null) {
-                LinkedHashMap<String, Object> merged = new LinkedHashMap<>();
-                Object exist = msg.getParam(DB_P_PARAMS);
-                if (exist instanceof Map)
-                    merged.putAll((Map<String, Object>) exist);
-                merged.putAll(csSqlParam);
-                msg.setParam(DB_P_PARAMS, merged);
+            // 条件参数必须写回；条件从 DB_P_PARAMS 生成时只用条件参数，避免原始 map + pN 重复绑定
+            LinkedHashMap<String, Object> params;
+            if (explicitCondition) {
+                params = snapshot == null ? null : new LinkedHashMap<>(snapshot);
+                LinkedHashMap<String, Object> csSqlParam = sqlconditon.getSqlParam();
+                if (csSqlParam != null) {
+                    if (params == null)
+                        params = new LinkedHashMap<>(csSqlParam);
+                    else
+                        params.putAll(csSqlParam);
+                }
+            } else {
+                params = sqlconditon.getSqlParam();
             }
+            msg.setParam(DB_P_PARAMS, params);
         }
+        Object connObj = msg.getParam(DB_P_CONNECTION);
+        Connection sharedConn = connObj instanceof Connection ? (Connection) connObj : null;
+        boolean useSharedForBackup = deleteBackUpTable != null && sharedConn != null
+                && isSameDbserver(deleteBackUpTable);
         TLMsg qreturnMsg = null;
         if (msg.parseBoolean(DB_P_RETURNRECORD, false) == true || deleteBackUpTable != null) {
             String sql = (String) msg.getParam(DB_P_SQL);
@@ -462,6 +523,11 @@ public class TLTable extends TLBaseDataUnit {
             TLMsg qmsg = createMsg().setAction(DB_QUERY)
                     .setParam(DB_P_SQL, sql)
                     .copyParam(DB_P_PARAMS, msg);
+            if (useSharedForBackup) {
+                // 事务共享连接：备份预查询走同一连接，既能看到本事务未提交的变更，也不会关闭连接
+                qmsg.setParam(DB_P_CONNECTION, sharedConn);
+                qmsg.setParam(DB_P_IFCLOSECONNECTION, false);
+            }
             TLDatabase.RESULT_TYPE result_type;
             Object specifiedType = msg.getParam(DB_P_RESULTTYPE);
             if (specifiedType != null)
@@ -472,6 +538,11 @@ public class TLTable extends TLBaseDataUnit {
                 result_type = TLDatabase.RESULT_TYPE.MAP;               // deleteReturn 兼容 Map 形状
             qmsg.setParam(DB_P_RESULTTYPE, result_type);
             qreturnMsg = query(qmsg);
+            if (deleteBackUpTable != null && (qreturnMsg == null
+                    || (qreturnMsg.getParam(RESULT) != null && !qreturnMsg.parseBoolean(RESULT, true)))) {
+                putLog("delete: 备份预查询失败，取消删除", LogLevel.ERROR, "delete");
+                return createMsg().setParam(RESULT, false).setParam("error", "delete backup query failed");
+            }
         }
         TLMsg returnMsg = insertAndupdateAndDelete(fromWho, msg);
         if(returnMsg.parseBoolean(RESULT,true)==false)
@@ -482,22 +553,49 @@ public class TLTable extends TLBaseDataUnit {
         if (msg.parseBoolean(DB_P_RETURNRECORD, false) == true)
             returnMsg.setParam(DB_R_RECORD, qreturnMsg == null ? null : qreturnMsg.getParam(DB_R_RESULT));
         if (deleteBackUpTable != null && qreturnMsg != null) {
+            boolean backupOk = true;
             Object deletedResult = qreturnMsg.getParam(DB_R_RESULT);
             if (deletedResult instanceof Map) {
-                Map<String, Object> queryResult = (Map<String, Object>) qreturnMsg.getParam(DB_R_RESULT);
-                if (queryResult != null && !queryResult.isEmpty()) {
-                    TLMsg imsg = createMsg().setAction(DB_INSERT).setParam(DB_P_PARAMS, queryResult);
-                    putMsg(deleteBackUpTable, imsg);
-                }
+                Map<String, Object> queryResult = (Map<String, Object>) deletedResult;
+                if (queryResult != null && !queryResult.isEmpty())
+                    backupOk = writeBackupRow(queryResult, sharedConn, useSharedForBackup);
             } else if (deletedResult instanceof List) {
                 List<Map<String, Object>> dataList = (List<Map<String, Object>>) deletedResult;
                 for (Map<String, Object> data : dataList) {
-                    TLMsg imsg = createMsg().setAction(DB_INSERT).setParam(DB_P_PARAMS, data);
-                    putMsg(deleteBackUpTable, imsg);
+                    if (!writeBackupRow(data, sharedConn, useSharedForBackup)) {
+                        backupOk = false;
+                        break;
+                    }
                 }
+            }
+            if (!backupOk) {
+                putLog("delete: 备份表写入失败（删除已执行/事务内交由调用方回滚）", LogLevel.ERROR, "delete");
+                returnMsg.setParam(RESULT, false).setParam("error", "delete backup failed");
             }
         }
         return returnMsg;
+    }
+
+    private boolean isSameDbserver(TLBaseDataUnit other) {
+        return other != null && this.dbserver != null && this.dbserver == other.dbserver;
+    }
+
+    private boolean writeBackupRow(Map<String, Object> row, Connection sharedConn, boolean useSharedConn) {
+        if (row == null)
+            return true;
+        TLMsg imsg = createMsg().setAction(DB_INSERT).setParam(DB_P_PARAMS, new LinkedHashMap<>(row));
+        if (useSharedConn) {
+            // 与删除同一事务连接：外层事务回滚时备份记录一起回滚，不留脏数据
+            imsg.setParam(DB_P_CONNECTION, sharedConn);
+            imsg.setParam(DB_P_IFCLOSECONNECTION, false);
+        }
+        TLMsg backupRet = putMsg(deleteBackUpTable, imsg);
+        if (backupRet == null || !backupRet.parseBoolean(RESULT, true)) {
+            putLog("delete: 备份表写入失败 " + (backupRet == null ? "无响应"
+                    : backupRet.getStringParam("error", "")), LogLevel.ERROR, "writeBackupRow");
+            return false;
+        }
+        return true;
     }
 
     @Override
@@ -562,6 +660,10 @@ public class TLTable extends TLBaseDataUnit {
         if (msg.getParam(DB_P_SQL) != null)
             return insertAndupdateAndDelete(fromWho, msg);
         Object datas = msg.getParam(DB_P_PARAMS);
+        if (datas instanceof Map && !(datas instanceof LinkedHashMap)) {
+            datas = snapshotParams((Map<?, ?>) datas);
+            msg.setParam(DB_P_PARAMS, datas);
+        }
         Set<String> keySet = null;
         if(datas instanceof  Map)
            keySet = ((Map)datas).keySet();
@@ -622,6 +724,10 @@ public class TLTable extends TLBaseDataUnit {
         sql = sql.replace("[table]", dbtable);
         QueryRunner runner = new QueryRunner();
         Object data = msg.getParam(DB_P_PARAMS);
+        if (data instanceof Map && !(data instanceof LinkedHashMap)) {
+            data = snapshotParams((Map<?, ?>) data);
+            msg.setParam(DB_P_PARAMS, data);
+        }
         putLog(sql, LogLevel.DEBUG, "insertAndupdateAndDelete");
         int sucessNumb = 0;
         if (data == null)
@@ -631,7 +737,7 @@ public class TLTable extends TLBaseDataUnit {
             } catch (SQLException e) {
                 e.printStackTrace();
                 putLog(sql, LogLevel.ERROR);
-                connClose(wconn,msg.setParam(DB_P_IFCLOSECONNECTION,true));
+                handleWriteFailure(wconn, msg, isTransaction);
                 return createMsg().setParam(DB_R_RESULT, 0).setParam(RESULT,false);
             }
             connClose(wconn,msg);
@@ -643,7 +749,7 @@ public class TLTable extends TLBaseDataUnit {
             int result= insertData( wconn, runner , (LinkedHashMap<String, Object>) data, sql);
             if(result < 0)
             {
-                connClose(wconn,msg.setParam(DB_P_IFCLOSECONNECTION,true));
+                handleWriteFailure(wconn, msg, isTransaction);
                 return createMsg().setParam(DB_R_RESULT, 0).setParam(RESULT,false);
             }
             sucessNumb += result;
@@ -655,15 +761,15 @@ public class TLTable extends TLBaseDataUnit {
             List<String> firstKeys = null;
             for (int rowIndex = 0; rowIndex < rows.size(); rowIndex++) {
                 Object rowObj = rows.get(rowIndex);
-                if (!(rowObj instanceof LinkedHashMap)) {
+                if (!(rowObj instanceof Map)) {
                     // 旧实现直接强转 List<LinkedHashMap> → ClassCastException
-                    putLog("insert: List 元素不是 LinkedHashMap（" +
+                    putLog("insert: List 元素不是 Map（" +
                             (rowObj == null ? "null" : rowObj.getClass().getName()) + "），拒绝写入",
                             LogLevel.ERROR, "insert");
-                    connClose(wconn, msg.setParam(DB_P_IFCLOSECONNECTION, true));
+                    handleWriteFailure(wconn, msg, isTransaction);
                     return createMsg().setParam(DB_R_RESULT, sucessNumb).setParam(RESULT, false);
                 }
-                LinkedHashMap<String, Object> item = (LinkedHashMap<String, Object>) rowObj;
+                LinkedHashMap<String, Object> item = snapshotParams((Map<?, ?>) rowObj);
                 List<String> rowKeys = new ArrayList<>(item.keySet());
                 if (firstKeys == null)
                     firstKeys = rowKeys;
@@ -672,13 +778,13 @@ public class TLTable extends TLBaseDataUnit {
                     // 契约要求各行 LinkedHashMap 键顺序一致，这里只做校验不改变绑定方式
                     putLog("insert: 第 " + rowIndex + " 行键顺序与首行不一致（" + rowKeys
                             + " vs " + firstKeys + "），拒绝写入", LogLevel.ERROR, "insert");
-                    connClose(wconn, msg.setParam(DB_P_IFCLOSECONNECTION, true));
+                    handleWriteFailure(wconn, msg, isTransaction);
                     return createMsg().setParam(DB_R_RESULT, sucessNumb).setParam(RESULT, false);
                 }
                 int result = insertData( wconn, runner , item, sql);
                 if(result < 0)
                 {
-                    connClose(wconn,msg.setParam(DB_P_IFCLOSECONNECTION,true));
+                    handleWriteFailure(wconn, msg, isTransaction);
                     return createMsg().setParam(DB_R_RESULT, sucessNumb).setParam(RESULT,false);
                 }
                 sucessNumb += result;
@@ -687,7 +793,7 @@ public class TLTable extends TLBaseDataUnit {
         else {
             putLog("insert: 参数类型不支持 "
                     + (data == null ? "null" : data.getClass().getName())
-                    + "（需要 LinkedHashMap 或 List<LinkedHashMap>）", LogLevel.ERROR, "insert");
+                    + "（需要 Map/List<Map>）", LogLevel.ERROR, "insert");
             return createMsg().setParam(DB_R_RESULT, 0).setParam(RESULT, false);
         }
         if (isTransaction) {
@@ -708,6 +814,21 @@ public class TLTable extends TLBaseDataUnit {
         }
 
         return msg.setParam(DB_R_RESULT, sucessNumb).setParam(RESULT, true);
+    }
+
+    /**
+     * 写入失败收口：只关闭调用方允许关闭的连接（自建连接）；事务/调用方共享连接
+     * （ifCloseConnection=false）保持打开交由调用方 rollback/重试，且不改写调用方消息。
+     */
+    private void handleWriteFailure(Connection wconn, TLMsg msg, boolean isTransaction) {
+        if (msg.parseBoolean(DB_P_IFCLOSECONNECTION, true)) {
+            if (isTransaction) {
+                try { wconn.rollback(); } catch (SQLException ignored) {}
+            }
+            connClose(wconn, msg);
+        } else {
+            msg.setParam(DB_R_CONN, wconn);
+        }
     }
     /**
      * @return 实际影响行数；执行失败返回 -1（旧实现丢弃返回值、调用方固定 +1，

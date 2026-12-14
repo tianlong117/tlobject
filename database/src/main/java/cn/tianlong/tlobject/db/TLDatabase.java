@@ -12,6 +12,9 @@ import org.apache.commons.dbutils.handlers.*;
 import org.xmlpull.v1.XmlPullParser;
 
 import java.sql.*;
+import java.lang.reflect.Array;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.*;
 
 
@@ -551,7 +554,19 @@ public class TLDatabase extends TLBaseModule {
         Object resultType = msg.getParam(DB_P_RESULTTYPE);
         RESULT_TYPE sqlResultType =getResultType(resultType);
         String action = msg.getAction();
-        LinkedHashMap<String, Object> sqlParamsMap = (LinkedHashMap<String, Object>) msg.getMapParam(DB_P_PARAMS,null);
+        Object rawParamsObj = msg.getParam(DB_P_PARAMS);
+        LinkedHashMap<String, Object> sqlParamsMap = null;
+        if (rawParamsObj != null) {
+            if (!(rawParamsObj instanceof Map)) {
+                putLog("execQuery: 参数类型不支持 " + rawParamsObj.getClass().getName()
+                        + "（需要 Map）", LogLevel.ERROR, "execQuery");
+                return createMsg().setParam(RESULT, false)
+                        .setParam("error", "execQuery: params must be Map");
+            }
+            sqlParamsMap = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) rawParamsObj).entrySet())
+                sqlParamsMap.put(e.getKey() == null ? null : String.valueOf(e.getKey()), e.getValue());
+        }
         String sql = (String) msg.getParam(DB_P_SQL);
         String cacheKey = null;
         String cacheName = null;
@@ -562,14 +577,23 @@ public class TLDatabase extends TLBaseModule {
             if(!msg.isNull(DB_P_CACHENAME))
             {
                 String  cacheModuleName = msg.getStringParam(DB_P_CACHEMODULE ,"memoryCache");
-                cacheModule= (TLBaseCache) getModule(cacheModuleName);
-                cacheName= (String) msg.getParam(DB_P_CACHENAME);
-                cacheKey =msg.getStringParam(DB_P_CACHEKEY,null);
-                if(cacheKey ==null)
-                    cacheKey =makeCacheKey(sql,sqlParamsMap);
-                Object cacheValue =cacheModule.getCache(cacheName,cacheKey, cacheValueType);
-                if(cacheModule.isCacheValue(cacheValue))
-                    return   returnMsg.setParam(DB_R_RESULT, cacheValue).setParam(RESULT, true);
+                Object cm = getModule(cacheModuleName);
+                if (cm instanceof TLBaseCache)
+                    cacheModule = (TLBaseCache) cm;
+                else
+                    putLog("execQuery: 缓存模块不可用，跳过缓存: " + cacheModuleName,
+                            LogLevel.WARN, "execQuery");
+                if (cacheModule != null) {
+                    cacheName= (String) msg.getParam(DB_P_CACHENAME);
+                    cacheKey =msg.getStringParam(DB_P_CACHEKEY,null);
+                    if(cacheKey ==null || cacheKey.isEmpty())
+                        cacheKey =makeCacheKey(sql, sqlParamsMap,
+                                sqlResultType + "|" + dbserver);
+                    Object cacheValue = cacheModule.getCache(cacheName, cacheKey, cacheValueType);
+                    if (cacheModule.isCacheValue(cacheValue))
+                        return returnMsg.setParam(DB_R_RESULT,
+                                TLBaseDataUnit.deepCopyCacheValue(cacheValue)).setParam(RESULT, true);
+                }
             }
         }
 
@@ -650,10 +674,11 @@ public class TLDatabase extends TLBaseModule {
             putLog(e, LogLevel.ERROR, "execQuery");
             return returnMsg.setParam(RESULT, false);
         }
-        if( cacheKey !=null && action.equals(DB_QUERY))
+        if( cacheKey !=null && action.equals(DB_QUERY) && cacheModule != null)
         {
             int exptime = msg.getIntParam(DB_P_CACHEEXPTIME,cacheExptime);
-            cacheModule.writeCache(cacheName,cacheKey, result,  exptime,cacheValueType);
+            cacheModule.writeCache(cacheName, cacheKey,
+                    TLBaseDataUnit.deepCopyCacheValue(result), exptime, cacheValueType);
         }
         returnMsg .setParam(DB_R_RESULT, result);
         return returnMsg;
@@ -1130,19 +1155,89 @@ public class TLDatabase extends TLBaseModule {
             return null;
         return (Connection) reply.getParam(DB_R_CONN);
     }
-    static public String makeCacheKey(String sql, Map<String,Object> sqlParams  ){
-       String cacheKey =String.valueOf(sql.hashCode());
-        StringBuilder strBuffer = new StringBuilder();
-        if(sqlParams !=null)
-            for(String key :sqlParams.keySet())
-            {
-                strBuffer.append(key) ;
-                Object value =sqlParams.get(key);
-                if(value !=null)
-                    strBuffer.append(String.valueOf(value)) ;
+    static public String makeCacheKey(String sql, Map<String,Object> sqlParams) {
+        return makeCacheKey(sql, sqlParams, null);
+    }
+
+    /**
+     * 查询缓存 key：SQL + 上下文（结果类型/表/库）+ 按顺序、长度前缀编码的参数，
+     * 再做 SHA-256。旧实现用 hashCode 拼接且键值无分隔符：{a:"bc"} 与 {ab:"c"} 碰撞，
+     * 32 位 hash 碰撞也会让两条不同查询共用缓存条目。
+     */
+    static public String makeCacheKey(String sql, Map<String,Object> sqlParams, String context) {
+        StringBuilder sb = new StringBuilder();
+        appendCacheKeyPart(sb, sql);
+        appendCacheKeyPart(sb, context);
+        if (sqlParams != null) {
+            for (Map.Entry<String, Object> e : sqlParams.entrySet()) {
+                appendCacheKeyPart(sb, e.getKey());
+                appendCacheKeyPart(sb, cacheValueString(e.getValue(),
+                        new IdentityHashMap<Object, Boolean>()));
             }
-       cacheKey =cacheKey+ String.valueOf( strBuffer.toString().hashCode());
-       return cacheKey ;
+        }
+        return sha256Hex(sb.toString());
+    }
+
+    private static void appendCacheKeyPart(StringBuilder sb, String part) {
+        if (part == null) {
+            sb.append("-1:");
+            return;
+        }
+        sb.append(part.length()).append(':').append(part);
+    }
+
+    private static String cacheValueString(Object value, IdentityHashMap<Object, Boolean> seen) {
+        if (value == null)
+            return "null";
+        Class<?> cls = value.getClass();
+        if (cls.isArray()) {
+            if (seen.put(value, Boolean.TRUE) != null)
+                return "<cycle>";
+            StringBuilder sb = new StringBuilder(cls.getName()).append('[');
+            int len = Array.getLength(value);
+            for (int i = 0; i < len; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(cacheValueString(Array.get(value, i), seen));
+            }
+            sb.append(']');
+            seen.remove(value);
+            return sb.toString();
+        }
+        if (value instanceof Map) {
+            if (seen.put(value, Boolean.TRUE) != null)
+                return "<cycle>";
+            StringBuilder sb = new StringBuilder("{");
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) value).entrySet())
+                sb.append(cacheValueString(e.getKey(), seen)).append('=')
+                  .append(cacheValueString(e.getValue(), seen)).append(';');
+            sb.append('}');
+            seen.remove(value);
+            return sb.toString();
+        }
+        if (value instanceof Iterable) {
+            if (seen.put(value, Boolean.TRUE) != null)
+                return "<cycle>";
+            StringBuilder sb = new StringBuilder("[");
+            for (Object item : (Iterable<?>) value)
+                sb.append(cacheValueString(item, seen)).append(',');
+            sb.append(']');
+            seen.remove(value);
+            return sb.toString();
+        }
+        return cls.getName() + ":" + value;
+    }
+
+    private static String sha256Hex(String text) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(text.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest)
+                sb.append(String.format("%02x", b & 0xff));
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(text.hashCode());
+        }
     }
 
     static public TLTable  getTable(String tableName,TLBaseModule caller){

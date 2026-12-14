@@ -153,7 +153,7 @@ public class TLAppStartUp extends TLBaseModule {
         appFactory =moduleFactory ;
         modules.put(MODULEFACTORY,moduleFactory);
         if (configFile != null) {
-            configFile = realConfigDir + configFile;
+            configFile = TLObjectFactory.joinPath(realConfigDir, configFile);
             start(configFile, params);
         } else
             start(null, params);

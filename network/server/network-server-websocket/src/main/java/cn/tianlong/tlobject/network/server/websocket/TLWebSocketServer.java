@@ -240,18 +240,18 @@ public class TLWebSocketServer extends TLBaseServer {
         if (chanaelName == null)
         {
             result = putALlToClient(tws);
-            putLog(serverName+" 服务器广播发送:"+result+"内容:"+ content.toString(), LogLevel.DEBUG, "handleClientMsg");
+            putLog(serverName+" 服务器广播发送:"+result+"内容:"+ String.valueOf(content), LogLevel.DEBUG, "handleClientMsg");
         }
         else if (chanaelName instanceof String)
         {
             result = putSingleToClient(tws, (String) chanaelName);
-            putLog(serverName+" 服务器发送:" +result+"通道:"+ chanaelName +" " +content.toString(), LogLevel.DEBUG, "handleClientMsg");
+            putLog(serverName+" 服务器发送:" +result+"通道:"+ chanaelName +" " +String.valueOf(content), LogLevel.DEBUG, "handleClientMsg");
         }
         else if (chanaelName instanceof String[])
         {
             result = putGroupToClient(tws, (String[]) chanaelName);
             putLog(serverName+" 服务器发送:" +result+"通道:"
-                    + java.util.Arrays.toString((String[]) chanaelName) +" " +content.toString(),
+                    + java.util.Arrays.toString((String[]) chanaelName) +" " +String.valueOf(content),
                     LogLevel.DEBUG, "handleClientMsg");
         }
         return createMsg().setParam(RESULT, result);
@@ -269,12 +269,13 @@ public class TLWebSocketServer extends TLBaseServer {
     }
     protected int putALlToClient(Object tws) {
         ChannelGroup group = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
-        for (String cName : channels.keySet()) {
-            Channel channel = channels.get(cName);
-            group.add(channel);
+        for (Channel channel : channels.values()) {
+            // 并发 remove 时 get/value 都可能拿到 null；ChannelGroup.add(null) 会抛 NPE
+            if (channel != null)
+                group.add(channel);
         }
         group.writeAndFlush(tws);
-        return channels.size();
+        return group.size();
     }
 
     protected int putSingleToClient(Object tws, String channelName) {

@@ -88,12 +88,14 @@ public class TLNetSession extends TLBaseModule {
     public String makeSessionId() {
       return name+"_"+Thread.currentThread().getId()+"_"+System.currentTimeMillis() ;
     }
+    private static final java.security.SecureRandom SECURE_RANDOM = new java.security.SecureRandom();
     public synchronized int makeBinSessionId( ) {
        int start =1;
        int end =Integer.MAX_VALUE;
        int id ;
        do {
-           id = (int)(Math.random() * (end-start+1) + start);
+           // 会话号用于文件传输握手，必须不可预测（Math.random 可被推算）
+           id = SECURE_RANDOM.nextInt(end) + start;
        }while (sessionsId.containsKey(id));
        sessionsId.put(id,System.currentTimeMillis());
        return id ;
