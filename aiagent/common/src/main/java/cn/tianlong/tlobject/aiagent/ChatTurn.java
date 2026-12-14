@@ -203,7 +203,9 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
 
             // 推理文本要挂到 assistant 消息上回传（DeepSeek thinking 模式要求），
             // 与"是否展示给用户"无关——off 模式也要保留，只是不打印/不注入独立 reasoning 条目。
+            int historySizeBeforeReasoning = history.size();
             String assistantReasoning = extractReasoning(llmResponse);
+            boolean reasoningEntryAdded = history.size() > historySizeBeforeReasoning;
             boolean hasToolCalls = llmResponse.parseBoolean("hasToolCalls", false);
             @SuppressWarnings("unchecked")
             List<TLToolCall> toolCalls =
@@ -324,7 +326,7 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                     ? (List<TLToolExecutor.ToolTask>) frResolveMsg.getListParam("tasks", new ArrayList<>())
                     : new ArrayList<>();
             if (tasks.isEmpty()) {
-                history.remove(aMsgIdx);
+                removeAssistantForFailure(history, aMsgIdx, reasoningEntryAdded);
                 String fail = "（工具解析失败：本轮未执行任何工具）";
                 history.add(new TLConversationHistory(TLConversationHistory.Role.assistant, fail));
                 finalAssistantIdx = history.size() - 1;
@@ -346,7 +348,7 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             }
             if (execResult == null) {
                 putLog("toolExecutor returned null, no tool executed", LogLevel.ERROR);
-                history.remove(aMsgIdx);
+                removeAssistantForFailure(history, aMsgIdx, reasoningEntryAdded);
                 String fail = "（工具执行器无响应，本轮未完成）";
                 history.add(new TLConversationHistory(TLConversationHistory.Role.assistant, fail));
                 finalAssistantIdx = history.size() - 1;
@@ -428,7 +430,7 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 // 副作用）。先把已执行工具的**结果配平成独立的 assistant(tool_calls 子集)+tool
                 // 对**保留，再走原控制分支。
                 List<TLToolExecutor.ToolResult> executed = resultsOf(execResult);
-                history.remove(aMsgIdx);
+                removeAssistantForFailure(history, aMsgIdx, reasoningEntryAdded);
                 keepExecutedSubset(aMsg, toolCalls, tasks, executed);
             }
             if (execRejected) {
@@ -716,6 +718,21 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             kept.setMetadata(new HashMap<>(original.getMetadata()));
         history.add(kept);
         appendToolResults(tasks, executed);
+    }
+
+    /**
+     * 失败分支撤掉本轮 assistant 消息时，连同 extractReasoning 刚插入的独立 reasoning
+     * 条目一起移除（否则 history 遗留孤立 reasoning）。执行成功时 reasoning 已在
+     * keepExecutedSubset 中随原 assistant 的 reasoningContent 保留，这里移除也不丢。
+     */
+    private static void removeAssistantForFailure(List<TLConversationHistory> history,
+                                                  int aMsgIdx, boolean reasoningEntryAdded) {
+        if (aMsgIdx < 0 || aMsgIdx >= history.size()) return;
+        history.remove(aMsgIdx);
+        if (reasoningEntryAdded && aMsgIdx - 1 >= 0 && aMsgIdx - 1 < history.size()
+                && history.get(aMsgIdx - 1).getRole() == TLConversationHistory.Role.reasoning) {
+            history.remove(aMsgIdx - 1);
+        }
     }
 
     private static boolean hasTodoTask(List<TLToolExecutor.ToolTask> tasks) {

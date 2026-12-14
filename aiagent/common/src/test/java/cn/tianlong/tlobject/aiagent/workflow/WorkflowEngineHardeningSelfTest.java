@@ -54,6 +54,7 @@ public class WorkflowEngineHardeningSelfTest implements TLAiAgentParamString {
         nodeExceptionBecomesFailureResult();
         ownerMatchFallsBackToSession();
         resumeExceptionWakesApprovalWaiter();
+        pausedDrainHonorsWorkflowTimeout();
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
     }
@@ -331,6 +332,35 @@ public class WorkflowEngineHardeningSelfTest implements TLAiAgentParamString {
         check("等待者收到失败结果（含原因）", delivered != null
                 && !delivered.parseBoolean(RESULT, true)
                 && delivered.getStringParam(AI_P_RESPONSE, "").contains("续跑失败"));
+    }
+
+    // ==================== 1214-3 暂停排空超时 ====================
+
+    /** 审批暂停时仍在跑的卡死节点不能无限 poll（必须受 workflowTimeout 约束并取消）。 */
+    static void pausedDrainHonorsWorkflowTimeout() {
+        Map<String, TLWorkflowNode> nodes = nodes(agent("A"), approval("G"));
+        final boolean[] cancelled = {false};
+        TLWorkflowEngine.NodeTask neverOver = new TLWorkflowEngine.NodeTask() {
+            @Override public boolean isOver() { return false; }
+            @Override public TLMsg getResult() { return null; }
+            @Override public void cancel() { cancelled[0] = true; }
+        };
+        TLWorkflowEngine.NodeRunner runner = new TLWorkflowEngine.NodeRunner() {
+            @Override public TLWorkflowEngine.NodeTask runAgentNode(TLWorkflowNode node, TLMsg nodeInput) {
+                return neverOver;
+            }
+        };
+        TLWorkflowEngine eng = engine(nodes, new ArrayList<>(), runner);
+        eng.setWorkflowTimeout(250);
+        long t0 = System.currentTimeMillis();
+        TLMsg r = eng.execute();
+        long elapsed = System.currentTimeMillis() - t0;
+        check("暂停排空在 workflowTimeout 内返回（不再无限跑）", elapsed < 3000);
+        check("暂停排空超时取消在跑节点", cancelled[0]);
+        Object statusObj = r.getParam("nodeStatus");
+        Map<?, ?> status = statusObj instanceof Map ? (Map<?, ?>) statusObj : Map.of();
+        check("超时在跑节点标 WORKFLOW_TIMEOUT",
+                "WORKFLOW_TIMEOUT".equals(String.valueOf(status.get("A"))));
     }
 
     // ==================== 夹具 ====================

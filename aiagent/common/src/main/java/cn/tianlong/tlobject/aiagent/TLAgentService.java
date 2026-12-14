@@ -1745,10 +1745,16 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         if (subAction == null || approvalId == null) {
             return fail("缺少参数: subAction(approve/reject), approvalId");
         }
+        // 审批决策必须携带调用方身份：gate 侧会与审批请求的 userId 比对，防止拿到他人
+        // approvalId 的登录用户代批/代拒/改写参数（纵深防御；无身份拒绝）
+        String actor = resolveUid(msg);
+        if (actor == null || actor.isEmpty())
+            return fail("缺少用户身份，无法审批");
 
         if ("approve".equals(subAction)) {
             TLMsg approveMsg = createMsg().setAction(APPROVAL_APPROVE)
-                    .setParam("approvalId", approvalId);
+                    .setParam("approvalId", approvalId)
+                    .setSystemParam("userId", actor);
             if (msg.containsParam("approvalModifiedArguments")) {
                 approveMsg.setParam("approvalModifiedArguments", msg.getParam("approvalModifiedArguments"));
             }
@@ -1778,7 +1784,8 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             String reason = msg.getStringParam("reason", msg.getStringParam("approvalRejectReason", "用户拒绝"));
             TLMsg rejectMsg = createMsg().setAction(APPROVAL_REJECT)
                     .setParam("approvalId", approvalId)
-                    .setParam("approvalRejectReason", reason);
+                    .setParam("approvalRejectReason", reason)
+                    .setSystemParam("userId", actor);
             rejectMsg.setSystemParam(IGNOREMODULEISNULL, true);
             TLMsg r = putToApproval(rejectMsg);
             if (r == null || !r.parseBoolean(RESULT, false)) {
@@ -1830,8 +1837,10 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             }
         }
         int abandoned = 0;
+        String actor = resolveUid(msg);
         for (String id : ids) {
             TLMsg ab = createMsg().setAction(APPROVAL_ABANDON).setParam(AI_P_APPROVAL_ID, id);
+            if (actor != null && !actor.isEmpty()) ab.setSystemParam("userId", actor);
             ab.setSystemParam(IGNOREMODULEISNULL, true);
             TLMsg r = putToApproval(ab);
             if (r != null && r.parseBoolean(RESULT, false)) abandoned++;

@@ -1020,7 +1020,11 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             TLMsg result = putMsg(task.module, execMsg);
             long elapsed = System.currentTimeMillis() - startTs;
 
-            if (Thread.currentThread().isInterrupted()) {
+            // 工具线程被中断时，若工具已正常返回成功结果（RESULT=true），不得把成功结果
+            // 丢弃成 [超时] 占位（文件已写/请求已发却被模型当失败重做）。仅在无成功结果时
+            // 按中断/超时收口；成功结果保留后中断标志仍原样保留，由轮次取消逻辑决定终态。
+            if (Thread.currentThread().isInterrupted()
+                    && (result == null || !result.parseBoolean(RESULT, false))) {
                 Thread.currentThread().interrupt();
                 healthTransportFailure = true;
                 String st = state.aborted ? TOOL_STATUS_ABORTED : TOOL_STATUS_TIMEOUT;
@@ -1030,6 +1034,8 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                         st, elapsed, state.aborted ? "已中断" : "执行超时");
                 return null;
             }
+            if (Thread.currentThread().isInterrupted())
+                Thread.currentThread().interrupt();   // 恢复中断标志，结果仍按成功继续收口
             // parseBoolean 兼容 Boolean 与 String（Mock/外部技能可能传 "true"）
             if (result != null && result.parseBoolean(TASKTIMEOUT, false)) {
                 healthTransportFailure = true;

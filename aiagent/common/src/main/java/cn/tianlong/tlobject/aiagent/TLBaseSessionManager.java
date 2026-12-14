@@ -310,8 +310,21 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
     private TLMsg denyIfNotOwner(String sessionId, String userId) {
         if (sessionId == null || sessionId.isEmpty()) return null;
         if (userId == null || userId.isEmpty()) return null;
+        // 先清 ThreadLocal 错误标记（DB 实现按线程记，线程池复用不能读到上次的残留）
+        clearSessionOwnerLookupError();
         String owner = sessionOwnerOf(sessionId);
-        if (owner != null && !owner.isEmpty() && !owner.equals(userId)) {
+        if (sessionOwnerLookupError()) {
+            // 查询故障 ≠ 无属主：fail-closed，拒绝访问
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "会话属主查询失败，拒绝访问: " + sessionId);
+        }
+        if (owner != null && owner.isEmpty()) {
+            // DB 实现区分"行存在但 user_id 为空"（返回 ""）与"行不存在"（返回 null）：
+            // 无主会话不允许多人共享读取，fail-closed
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "会话无有效属主，拒绝访问: " + sessionId);
+        }
+        if (owner != null && !owner.equals(userId)) {
             return createMsg().setParam(RESULT, false)
                     .setParam("error", "无权访问该会话: " + sessionId);
         }
@@ -597,6 +610,8 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         int maxSnippetChars = msg.getIntParam("maxSnippetChars", 400);
         if (sessionId.isEmpty())
             return createMsg().setParam(RESULT, false).setParam("error", "sessionId 必填");
+        TLMsg deny = denyIfNotOwner(sessionId, userId);
+        if (deny != null) return deny;
         if (query.isEmpty())
             return createMsg().setParam(RESULT, false).setParam("error", "query 必填");
         if (limit <= 0) limit = 5;
@@ -674,6 +689,8 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         int maxChars = msg.getIntParam("maxChars", 20000);
         if (sessionId.isEmpty())
             return createMsg().setParam(RESULT, false).setParam("error", "sessionId 必填");
+        TLMsg deny = denyIfNotOwner(sessionId, userId);
+        if (deny != null) return deny;
         if (roundId.isEmpty() && wantedSeq < 0)
             return createMsg().setParam(RESULT, false).setParam("error", "roundId 或 roundSeq 必填");
         if (maxChars <= 0) maxChars = 20000;
@@ -748,7 +765,8 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
     private static boolean roundBelongsToUser(Map<String, Object> round, String userId) {
         if (userId == null || userId.isEmpty()) return true;
         String roundUser = strOf(round.get("userId"));
-        return roundUser.isEmpty() || roundUser.equals(userId);
+        // 无主轮次（user_id 为空/缺失）不再对任意用户放行：fail-closed
+        return userId.equals(roundUser);
     }
 
     private static boolean containsQuery(String text, String needle) {

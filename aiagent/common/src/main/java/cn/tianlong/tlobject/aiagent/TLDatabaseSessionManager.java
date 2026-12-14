@@ -196,7 +196,8 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
             java.util.List<java.util.Map<String, Object>> rows = getResultList(r);
             if (rows == null || rows.isEmpty()) return null;
             Object v = rows.get(0).get("user_id");
-            return v == null ? null : String.valueOf(v);
+            // 行存在但 user_id 为空/缺失：返回 ""（与"行不存在"的 null 区分；denyIfNotOwner 据此 fail-closed）
+            return v == null ? "" : String.valueOf(v);
         } catch (Exception e) {
             // 查询故障 ≠ 无属主：置错误标记，webui claim/stop 据此 fail-closed
             ownerLookupError.set(true);
@@ -216,8 +217,13 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
         try {
             LinkedHashMap<String, Object> params = new LinkedHashMap<>();
             params.put("session_id", sessionId);
+            boolean scopeUser = userId != null && !userId.isEmpty();
+            String sql = "select * from [table] where session_id=?"
+                    + (scopeUser ? " and user_id=?" : "")
+                    + " order by round_seq, id";
+            if (scopeUser) params.put("user_id", userId);
             TLMsg result = putMsg(roundsTable, createMsg().setAction(DB_QUERY)
-                    .setParam(DB_P_SQL, "select * from [table] where session_id=? order by round_seq, id")
+                    .setParam(DB_P_SQL, sql)
                     .setParam(DB_P_PARAMS, params));
             java.util.List<java.util.Map<String, Object>> rows = getResultList(result);
             if (rows == null) return rounds;

@@ -141,6 +141,12 @@ public class TLAgentGroupCheckpointHostSelfTest implements TLAiAgentParamString 
         Object args = rows.get(0).get("toolArgs");
         check("findRuns 解码原始 toolArgs", args instanceof Map
                 && "out-task".equals(((Map<?, ?>) args).get("task")));
+
+        // 1214-3：空 owner fail-closed（不得按 owner_user_id='' 列出无主 run）
+        TLMsg noOwner = g.getMsg(g, new TLMsg().setAction(TLAgentGroup.GROUP_FINDRUNS)
+                .setParam("roundId", "round-o"));
+        check("findRuns 空 owner 拒绝", !noOwner.parseBoolean(RESULT, true)
+                && "owner_required".equals(noOwner.getStringParam("errorCode", "")));
     }
 
     private static void groupSchemaExposesResumeParamOnlyWhenEnabled() {

@@ -56,6 +56,7 @@ public class TLBaseSessionManagerSearchHistorySelfTest implements TLAiAgentParam
         readDefaultAndIndexed();
         readTruncationAndErrors();
         readDuplicateRoundIdLastWins();
+        emptyRoundUserIdFailClosed();
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
@@ -159,6 +160,20 @@ public class TLBaseSessionManagerSearchHistorySelfTest implements TLAiAgentParam
         check("同 roundId 多行按 last-wins 读取（roundSeq）",
                 bySeq.parseBoolean(RESULT, false)
                         && bySeq.getStringParam("content", "").contains("最终答案"));
+    }
+
+    /** 1214-3：轮次 user_id 为空/缺失不再对任意用户放行（原 roundBelongsToUser 返回 true） */
+    private static void emptyRoundUserIdFailClosed() {
+        List<Map<String, Object>> rounds = new ArrayList<>();
+        rounds.add(round("s1", "", 1, "r-empty", "无主轮问题",
+                msg(TLConversationHistory.Role.user, "无主轮问题"),
+                msg(TLConversationHistory.Role.assistant, "无主轮答案 可能的爱")));
+        FakeSessionManager sm = new FakeSessionManager("fakeSessionManager", rounds);
+        TLMsg s = search(sm, "s1", "u1", "可能的爱", 5, "assistant", "");
+        check("无主轮次不被他用户检索到", results(s).isEmpty());
+        TLMsg r = read(sm, "s1", "u1", "r-empty", -1, -1, 2000);
+        check("无主轮次不被他用户读取", !r.parseBoolean(RESULT, true)
+                && String.valueOf(r.getParam("error")).contains("轮次不存在"));
     }
 
     // ======================== 数据与辅助 ========================

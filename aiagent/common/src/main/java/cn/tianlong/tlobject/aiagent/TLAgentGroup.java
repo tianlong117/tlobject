@@ -1078,6 +1078,12 @@ public class TLAgentGroup extends TLBaseModule
     private TLMsg doGroupFindRuns(TLMsg msg) {
         String owner = String.valueOf(msg.getSystemParam(AI_P_USERID, ""));
         String roundId = msg.getStringParam("roundId", "");
+        // fail-closed：无 userId 时不得按 owner_user_id='' 列出无主 run（含 input_json/toolArgs）
+        if (owner == null || owner.isEmpty()) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "owner_required")
+                    .setParam(AI_P_RESPONSE, "缺少用户身份，无法查询组运行");
+        }
         GroupCheckpointStore store = getCheckpointStore();
         if (store == null) {
             return createMsg().setParam(RESULT, false)
@@ -1668,7 +1674,16 @@ public class TLAgentGroup extends TLBaseModule
                                     "timeout", dur, attempt, "timeout");
                             checkpoint(ctx, "MEMBER_TIMEOUT");
                         }
-                        // 不 cancel：waitTime 是等待上限，成员可能仍在跑（保持原语义）
+                        // 超时成员主动取消：否则成员线程继续写自己的会话上下文，
+                        // 组已按 TIMEOUT 收口/checkpoint 不重试，产出既不被收集又白白消耗资源
+                        if (h.task != null) {
+                            try {
+                                h.task.cancelTask();
+                                h.task.interrupt();
+                            } catch (Throwable ignored) {
+                                // 取消是尽力而为
+                            }
+                        }
                     }
                     break;
                 }
@@ -1728,12 +1743,13 @@ public class TLAgentGroup extends TLBaseModule
                 checkpoint(ctx, "MEMBER_DONE");
             }
         } else {
-            String err = r != null ? r.getStringParam(AI_P_RESPONSE, "failed") : "timeout";
+            // r==null 是成员无响应（目标返回 null/线程任务无结果），不是超时（超时在等待
+            // 循环 deadline 分支已单独处理）；错误分类如实标 failed + "无响应"
+            String err = r != null ? r.getStringParam(AI_P_RESPONSE, "failed") : "无响应";
             results.put(mn, "[错误] " + err);
-            markMemberFailed(ctx, mn, h.attempt, dur, r != null ? "failed" : "timeout");
+            markMemberFailed(ctx, mn, h.attempt, dur, "failed");
             if (ctx.state != null) {
-                ctx.state.setMember(mn, TLGroupSnapshot.FAILED, err, dur, h.attempt,
-                        r != null ? "failed" : "timeout");
+                ctx.state.setMember(mn, TLGroupSnapshot.FAILED, err, dur, h.attempt, "failed");
                 checkpoint(ctx, "MEMBER_FAILED");
             }
         }
@@ -2186,7 +2202,7 @@ public class TLAgentGroup extends TLBaseModule
         for (Map.Entry<String, String> e : candidates.entrySet()) {
             String value = e.getValue();
             if (value == null) continue;
-            String key = value.trim();
+            String key = normalizeVoteValue(value);
             if (key.isEmpty()) continue;
             counts.merge(key, 1, Integer::sum);
             firstMember.putIfAbsent(key, e.getKey());
@@ -2200,6 +2216,35 @@ public class TLAgentGroup extends TLBaseModule
             }
         }
         return bestKey == null ? null : firstMember.get(bestKey);
+    }
+
+    /** 表决文本归一化：空白折叠、大小写不敏感、去首尾引号/句末标点（减少表面差异导致各投各票） */
+    private static String normalizeVoteValue(String value) {
+        if (value == null) return "";
+        String s = value.replaceAll("\\s+", " ").trim();
+        // 去首尾包裹引号/括号（中英文）
+        while (s.length() > 1) {
+            char first = s.charAt(0);
+            char last = s.charAt(s.length() - 1);
+            if ((first == '"' && last == '"') || (first == '\'' && last == '\'')
+                    || (first == '“' && last == '”') || (first == '‘' && last == '’')
+                    || (first == '「' && last == '」') || (first == '『' && last == '』')
+                    || (first == '(' && last == ')') || (first == '（' && last == '）')) {
+                s = s.substring(1, s.length() - 1).trim();
+            } else {
+                break;
+            }
+        }
+        while (s.length() > 1) {
+            char last = s.charAt(s.length() - 1);
+            if (last == '.' || last == '。' || last == '!' || last == '！'
+                    || last == '?' || last == '？' || last == ';' || last == '；') {
+                s = s.substring(0, s.length() - 1).trim();
+            } else {
+                break;
+            }
+        }
+        return s.toLowerCase(java.util.Locale.ROOT);
     }
 
     /**

@@ -29,12 +29,16 @@ import java.util.*;
  * <ul>
  *   <li>userModule — 用户信息模块名（契约：action=getUserInfo, 入参 userId, 出参 userid/role/group）</li>
  *   <li>authModule  — 授权模块名，默认 "auth"</li>
+ *   <li>failClosedOnError — 默认 false（保持既有语义：用户/授权模块不可用时跳过鉴权放行）；
+ *       设 true 时用户模块或授权模块不可用/异常一律拒绝本批非内建工具（生产建议开启）</li>
  * </ul>
  */
 public class TLAppAuthModule extends TLBaseModule {
 
     private String userModule;
     private String authModule = "auth";
+    /** 用户/授权模块不可用时是否 fail-closed（默认 false 保持既有 fail-open 语义） */
+    private boolean failClosedOnError = false;
 
     public TLAppAuthModule() { super(); }
     public TLAppAuthModule(String name) { super(name); }
@@ -47,6 +51,7 @@ public class TLAppAuthModule extends TLBaseModule {
             userModule = params.get("userModule");
             if (params.get("authModule") != null)
                 authModule = params.get("authModule");
+            failClosedOnError = "true".equalsIgnoreCase(params.get("failClosedOnError"));
         }
     }
 
@@ -96,7 +101,15 @@ public class TLAppAuthModule extends TLBaseModule {
             // 1. 获取用户信息
             TLMsg userInfo = resolveUserInfo(userId);
             if (userInfo == null) {
-                putLog("authForBatch: cannot resolve user info for " + userId + ", skip auth", LogLevel.WARN, "appAuth");
+                if (failClosedOnError) {
+                    putLog("authForBatch: DENIED (fail-closed) cannot resolve user info for "
+                            + userId + ", module=" + task.moduleName, LogLevel.WARN, "appAuth");
+                    deniedList.add(deniedEntry(task.toolCallId, "auth_unavailable", "无法解析用户信息"));
+                    it.remove();
+                } else {
+                    putLog("authForBatch: cannot resolve user info for " + userId + ", skip auth",
+                            LogLevel.WARN, "appAuth");
+                }
                 continue;
             }
 
@@ -111,20 +124,41 @@ public class TLAppAuthModule extends TLBaseModule {
                     .setParam("userid", userInfo.getParam("userid"))
                     .setParam("role", userInfo.getParam("role"))
                     .setParam("group", userInfo.getParam("group"));
+            authMsg.setSystemParam(IGNOREMODULEISNULL, true);   // 授权模块缺失由下方按 failClosed 处理，不关停应用
 
-            TLMsg authResult = putMsg(authModule, authMsg);
+            TLMsg authResult = null;
+            boolean authCallFailed = false;
+            try {
+                authResult = putMsg(authModule, authMsg);
+            } catch (Exception e) {
+                authCallFailed = true;
+                putLog("authForBatch: auth module call failed: " + e, LogLevel.WARN, "appAuth");
+            }
+            // 注意：TLAuthModule 放行时返回 null（约定 donextMsg!=false 即通过）；null 不是不可用。
+            // 不可用只由两类证据判定：抛异常，或框架返回的 missing-module 标记 IGNOREMODULEISNULL=false。
+            boolean authUnavailable = authCallFailed
+                    || (authResult != null && Boolean.FALSE.equals(authResult.getParam(IGNOREMODULEISNULL)));
 
-            // 3. 拒绝 → 移除
-            if (authResult != null && Boolean.FALSE.equals(authResult.getSystemParam("donextMsg"))) {
+            // 3. 拒绝 / 授权模块不可用 → 移除
+            if (authUnavailable) {
+                if (failClosedOnError) {
+                    putLog("authForBatch: DENIED (fail-closed) auth module unavailable: "
+                            + authModule + ", module=" + task.moduleName, LogLevel.WARN, "appAuth");
+                    deniedList.add(deniedEntry(task.toolCallId, "auth_unavailable", "授权模块不可用"));
+                    it.remove();
+                } else {
+                    putLog("authForBatch: auth module unavailable (" + authModule
+                            + "), skip auth (fail-open)", LogLevel.WARN, "appAuth");
+                }
+            } else if (authResult != null
+                    && Boolean.FALSE.equals(authResult.getSystemParam("donextMsg"))) {
                 putLog("authForBatch: DENIED module=" + task.moduleName + " action=" + task.action
                         + " userId=" + userId
                         + " reason=" + authResult.getParam("denyType") + "/" + authResult.getParam("denyValue"),
                         LogLevel.WARN, "appAuth");
-                Map<String, String> denied = new HashMap<>();
-                denied.put("toolCallId", task.toolCallId);
-                denied.put("denyType", (String) authResult.getParam("denyType"));
-                denied.put("denyValue", (String) authResult.getParam("denyValue"));
-                deniedList.add(denied);
+                deniedList.add(deniedEntry(task.toolCallId,
+                        (String) authResult.getParam("denyType"),
+                        (String) authResult.getParam("denyValue")));
                 it.remove();
             } else {
                 putLog("authForBatch: PASS module=" + task.moduleName + " action=" + task.action
@@ -140,13 +174,24 @@ public class TLAppAuthModule extends TLBaseModule {
         return null;
     }
 
+    private static Map<String, String> deniedEntry(String toolCallId, String denyType, String denyValue) {
+        Map<String, String> denied = new HashMap<>();
+        denied.put("toolCallId", toolCallId);
+        denied.put("denyType", denyType == null ? "auth_unavailable" : denyType);
+        denied.put("denyValue", denyValue == null ? "" : denyValue);
+        return denied;
+    }
+
     /** 调 userModule 获取用户角色/分组 */
     private TLMsg resolveUserInfo(String userId) {
         if (userModule == null || userModule.isEmpty())
             return null;
         try {
-            TLMsg result = putMsg(userModule, createMsg().setAction("getUserInfo").setParam("userId", userId));
+            TLMsg q = createMsg().setAction("getUserInfo").setParam("userId", userId);
+            q.setSystemParam(IGNOREMODULEISNULL, true);   // 用户模块缺失走 failClosedOnError 判定，不关停应用
+            TLMsg result = putMsg(userModule, q);
             if (result == null) return null;
+            if (Boolean.FALSE.equals(result.getParam(IGNOREMODULEISNULL))) return null;
             // 确保有 userid 字段
             if (result.getParam("userid") == null)
                 result.setParam("userid", userId);

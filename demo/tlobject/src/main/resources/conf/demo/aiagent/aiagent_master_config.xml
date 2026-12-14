@@ -347,7 +347,9 @@
 
         <!-- 定时任务：对接应用工厂声明的 taskScheduler（TLMsgTask）引擎。
              ownerAgent 显式配 aiagent_master——任务消息 destination 用它；
-             msgTaskModule 指定引擎模块名（与 moduleFactory_chat_config.xml 的实例名一致）。 -->
+             msgTaskModule 指定引擎模块名（与 moduleFactory_chat_config.xml 的实例名一致）。
+             message 型任务（到点直接向内部模块发消息）默认禁止，如需启用须配置白名单：
+             allowedMessageTargets="someModule.someAction;otherModule.*;*.ping" -->
         <skill name="schedule_task"
                sameClassAs="scheduleTaskSkill"
                statup="true"

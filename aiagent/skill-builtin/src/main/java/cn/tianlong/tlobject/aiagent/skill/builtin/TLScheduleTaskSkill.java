@@ -52,6 +52,12 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
     private final Map<String, RunState> runningBySession = new java.util.concurrent.ConcurrentHashMap<>();
     /** 后台任务并发上限（per-user；仅约束 kind=background 的用户主动创建） */
     private int maxConcurrentTasks = 3;
+    /**
+     * message 型任务（不经 LLM、到点向任意内部模块发消息）目标白名单。
+     * 条目格式：module.action / module.* / *.action，分号或逗号分隔。
+     * 未配置 = 禁止 message 型任务（fail-closed，防提示注入借定时任务绕过工具审批派发任意内部消息）。
+     */
+    private List<String> allowedMessageTargets = new ArrayList<>();
     /** 进度推送节流间隔（毫秒；工具事件不节流） */
     private long progressPushIntervalMs = 250;
     /** 单次执行超时（分钟）：运行态超过此时限未收尾则被看门狗强制收尾并按失败投递；0=关闭 */
@@ -140,6 +146,13 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
                 try { bgContextChars = Integer.parseInt(params.get("bgContextChars")); } catch (Exception ignored) {}
             if (params.get("taskStaleMinutes") != null)
                 try { taskStaleMinutes = Integer.parseInt(params.get("taskStaleMinutes")); } catch (Exception ignored) {}
+            if (params.get("allowedMessageTargets") != null) {
+                allowedMessageTargets = new ArrayList<>();
+                for (String part : params.get("allowedMessageTargets").split("[;,]")) {
+                    String t = part == null ? "" : part.trim();
+                    if (!t.isEmpty()) allowedMessageTargets.add(t);
+                }
+            }
         }
         super.setModuleParams();
         if (ownerAgent == null || ownerAgent.isEmpty()) ownerAgent = ownerName();
@@ -772,6 +785,14 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
             updateRecordAfterRun(taskId);
             return null;
         }
+        // 执行前再次校验白名单（防升级前已落盘的记录 / 配置变更后残留任务绕过）
+        if (!isAllowedMessageTarget(destModule, destAction)) {
+            putLog("任务 [" + taskId + "] message 型目标未授权（检查 schedule_task 的 allowedMessageTargets）: "
+                    + destModule + "." + destAction, LogLevel.ERROR);
+            updateRecordAfterRun(taskId);
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "message target not allowed: " + destModule + "." + destAction);
+        }
         TLMsg m = createMsg().setAction(destAction);
         String argsJson = msg.getStringParam("destArgsJson", "");
         if (argsJson != null && !argsJson.isEmpty()) {
@@ -957,6 +978,12 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
             return fail("prompt (agent task) and module/action (message task) are mutually exclusive");
         if (prompt == null && (module == null || action == null))
             return fail("agent task needs 'prompt'; message task needs 'module' + 'action'");
+        if (prompt == null && !isAllowedMessageTarget(module, action)) {
+            // message 型任务到点直接 putMsg 内部模块/动作、不经工具执行器/审批：
+            // 仅允许管理员在 allowedMessageTargets 显式配置的目标（默认 fail-closed 全部禁止）
+            return fail("message 型任务目标未授权: " + module + "." + action
+                    + "（需在 schedule_task 技能的 allowedMessageTargets 配置白名单，格式 module.action / module.* / *.action）");
+        }
 
         // ---- 任务种类：schedule（定时，缺省）| background（后台立即，不注册调度）----
         String kind = str(input, "kind", "schedule");
@@ -1087,6 +1114,22 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
             if (r != null && userId.equals(r.userId) && "background".equals(recKind(r))) n++;
         }
         return n;
+    }
+
+    /** message 型任务目标白名单判定（module.action / module.* / *.action；未配置=全拒绝） */
+    private boolean isAllowedMessageTarget(String module, String action) {
+        if (module == null || module.isEmpty() || action == null || action.isEmpty())
+            return false;
+        if (allowedMessageTargets == null || allowedMessageTargets.isEmpty())
+            return false;
+        String full = module + "." + action;
+        String moduleWild = module + ".*";
+        String actionWild = "*." + action;
+        for (String t : allowedMessageTargets) {
+            if (full.equals(t) || moduleWild.equals(t) || actionWild.equals(t))
+                return true;
+        }
+        return false;
     }
 
     /** 按记录构造引擎注册消息；记录不可构造（如目标模块缺失）返回 null */

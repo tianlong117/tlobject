@@ -669,6 +669,42 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         }
     }
 
+    /** 决策消息的调用方身份（系统参数 userId 优先，兼容参数区） */
+    private static String approvalActorOf(TLMsg msg) {
+        if (msg == null) return "";
+        Object v = msg.getSystemParam("userId", null);
+        if (v == null) v = msg.getParam("userId");
+        if (v == null) return "";
+        String s = String.valueOf(v);
+        return "null".equals(s) ? "" : s;
+    }
+
+    /**
+     * 审批请求归属校验：请求带 userId 时，决策/转断点/放弃方必须携带相同 userId。
+     * 防止任意登录用户拿到他人 approvalId 后跨用户批准/拒绝/改写参数。
+     */
+    private TLMsg rejectIfActorMismatch(TLApprovalRequest request, TLMsg msg) {
+        String owner = request.getUserId();
+        if (owner == null || owner.isEmpty() || "null".equals(owner))
+            return null;   // 历史/测试请求无属主：维持内部调用兼容
+        String actor = approvalActorOf(msg);
+        if (actor.isEmpty()) {
+            putLog("Approval decision missing actor: id=" + request.getApprovalId()
+                    + " owner=" + owner, LogLevel.WARN);
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "审批操作缺少调用方身份，拒绝执行")
+                    .setParam("errorCode", "approval_actor_required");
+        }
+        if (!owner.equals(actor)) {
+            putLog("Approval actor mismatch: id=" + request.getApprovalId()
+                    + " owner=" + owner + " actor=" + actor, LogLevel.WARN);
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "无权操作该审批请求")
+                    .setParam("errorCode", "approval_forbidden");
+        }
+        return null;
+    }
+
     /**
      * 批准审批请求（外部回调，如 Web 审批回调、控制台 /approve 命令等）。
      */
@@ -693,6 +729,8 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         // handleApprove/handleReject/handleAbandon/markExpired/中断收口。
         ApprovalGrant granted = null;
         synchronized (request) {
+            TLMsg forbidden = rejectIfActorMismatch(request, msg);
+            if (forbidden != null) return forbidden;
             if (!TLApprovalRequest.PENDING.equals(request.getState())) {
                 // approvalEnded：已决策/已超时——同上，让弹框自愈关闭
                 return createMsg().setParam(RESULT, false)
@@ -762,6 +800,8 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
 
         // 与 handleApprove 同一把锁：批准/拒绝并发时只允许先到者生效（见该处注释）
         synchronized (request) {
+            TLMsg forbidden = rejectIfActorMismatch(request, msg);
+            if (forbidden != null) return forbidden;
             if (!TLApprovalRequest.PENDING.equals(request.getState())) {
                 return createMsg().setParam(RESULT, false)
                         .setParam("error", "approval already " + request.getState())
@@ -806,6 +846,8 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
                     .setParam("approvalEnded", true);
         }
         synchronized (request) {
+            TLMsg forbidden = rejectIfActorMismatch(request, msg);
+            if (forbidden != null) return forbidden;
             if (!TLApprovalRequest.PENDING.equals(request.getState())) {
                 return createMsg().setParam(RESULT, false)
                         .setParam("error", "approval already " + request.getState())
@@ -1647,6 +1689,8 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         // request 锁：否则 defer 可能读到 PENDING 后，批准线程把状态改成 APPROVED，
         // defer 再把 deferred 置上（或反之），断点态/批准态互相覆盖。
         synchronized (request) {
+            TLMsg forbidden = rejectIfActorMismatch(request, msg);
+            if (forbidden != null) return forbidden;
             if (!TLApprovalRequest.PENDING.equals(request.getState())) {
                 return createMsg().setParam(RESULT, true);   // 已决策/已失效：defer 无意义，幂等成功
             }
@@ -1744,6 +1788,11 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         result.setParam(AI_P_APPROVAL_ID, request.getApprovalId());
         result.setParam(AI_P_APPROVAL_TOOLNAME, request.getToolName());
         result.setParam(AI_P_APPROVAL_TOOLARGS, request.getToolArguments());
+        // 恢复路径校验用：审批记录所属会话/工具调用/用户（防跨会话伪造 approvalId 重放）
+        result.setParam("sessionId", request.getSessionId() != null ? request.getSessionId() : "");
+        result.setParam("rootSessionId", request.getRootSessionId() != null ? request.getRootSessionId() : "");
+        result.setParam("toolCallId", request.getToolCallId() != null ? request.getToolCallId() : "");
+        result.setParam("userId", request.getUserId() != null ? request.getUserId() : "");
 
         switch (state) {
             case TLApprovalRequest.APPROVED:

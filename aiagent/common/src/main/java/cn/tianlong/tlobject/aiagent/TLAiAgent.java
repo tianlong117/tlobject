@@ -183,10 +183,11 @@ public class TLAiAgent extends TLBaseModule
     /**
      * 会话运行轮次计数（doChat + chatStream 统一登记；0=空闲）。多会话并行/后台任务注入排队的基础。
      * 与 sessionRoundLocks 配合：计数变更与"空闲判定+注入写 context"在同一把会话锁内，防 saveContextHistory
-     * 的 REPLACE 语义互相覆盖。计数归零即从 map 移除；锁对象永不删除（与 cancelFlags 同取舍，量级=会话数）。
+     * 的 REPLACE 语义互相覆盖。计数归零即从 map 移除；锁对象由 clearSessionRuntime/purgeSessionRuntime
+     * 在持锁并锁内确认空闲后清理（purge 等锁期间有新轮开始则保留并返回 still_running）。
      */
     private final Map<String, java.util.concurrent.atomic.AtomicInteger> sessionRunCounts = new ConcurrentHashMap<>();
-    /** 会话级互斥锁（轮次开始/结束 vs 注入写入互斥） */
+    /** 会话级互斥锁（轮次开始/结束 vs 注入写入互斥；空闲清理见 clear/purgeSessionRuntime） */
     private final Map<String, Object> sessionRoundLocks = new ConcurrentHashMap<>();
     /** 待注入父会话的任务结果（父会话忙时排队，轮末 flush）；key=父会话 sessionId */
     private final Map<String, List<TLMsg>> pendingTaskInjections = new ConcurrentHashMap<>();
@@ -202,9 +203,15 @@ public class TLAiAgent extends TLBaseModule
     /** 注入轮 roundId 唯一序号（防同毫秒两条互相覆盖） */
     private final java.util.concurrent.atomic.AtomicLong injectSeq = new java.util.concurrent.atomic.AtomicLong();
 
-    /** 会话锁对象（永不删除，量级=会话数） */
+    /** 会话锁对象（按会话共享；clearSessionRuntime/purgeSessionRuntime 在持锁确认空闲后清理） */
     private Object sessionLock(String sessionId) {
         return sessionRoundLocks.computeIfAbsent(sessionId, k -> new Object());
+    }
+
+    /** 当前会话是否仍有活着的 worker 线程（仅看 chatThreads 登记的线程） */
+    private boolean hasActiveChatThread(String sessionId) {
+        Thread t = chatThreads.get(sessionId);
+        return t != null && t.isAlive();
     }
 
     /** 轮次开始：计数 +1（持锁——与注入的"空闲判定+写入"原子化） */
@@ -1724,14 +1731,38 @@ public class TLAiAgent extends TLBaseModule
                         ? (TLToolCall) msg.getParam("pendingToolCall") : null;
                 String savedApprovalId = msg.getStringParam(AI_P_APPROVAL_ID, "");
 
-                // 决策写回：调用方带了 decision（外部驱动）直接用；否则向审批模块查终态。
-                // 审批来源（path_access/static）必须查：线上同一次调用可能先后过路径门禁与静态门禁，
-                // 恢复时只跳过"发起断点的那道门禁"——一律跳过会让路径审批断点绕过静态规则。
-                String decision = msg.getStringParam(AI_P_APPROVAL_DECISION, "");
+                // 决策只信审批模块终态（不再接受调用方消息里的 approvalDecision 覆盖）：
+                // 否则任何能发 resume 消息的调用方只要带 approvalDecision=approved 就能跳过
+                // 静态审批并执行 pendingToolCall。同时校验审批记录所属会话与工具调用，
+                // 防止拿同用户其他会话的 approvalId / 伪造 pendingToolCall 重放。
                 TLMsg approvalState = queryApproval(savedApprovalId);
-                if (decision.isEmpty()) {
-                    decision = approvalState != null
-                            ? approvalState.getStringParam("decision", "pending") : "pending";
+                String decision;
+                if (approvalState == null) {
+                    decision = "pending";
+                } else {
+                    String approvalSid = approvalState.getStringParam("sessionId", "");
+                    String approvalRootSid = approvalState.getStringParam("rootSessionId", "");
+                    boolean sidOk = approvalSid.isEmpty()
+                            || approvalSid.equals(sessionId)
+                            || (!approvalRootSid.isEmpty()
+                                    && (approvalRootSid.equals(sessionId)
+                                            || approvalRootSid.equals(ctx.rootSid)));
+                    String approvalTcId = approvalState.getStringParam("toolCallId", "");
+                    boolean tcOk = approvalTcId.isEmpty() || savedTc == null
+                            || savedTc.getId() == null || approvalTcId.equals(savedTc.getId());
+                    String approvalTool = approvalState.getStringParam(AI_P_APPROVAL_TOOLNAME, "");
+                    boolean toolOk = approvalTool.isEmpty() || savedTc == null
+                            || approvalTool.equals(savedTc.getFunctionName());
+                    if (!sidOk || !tcOk || !toolOk) {
+                        putLog("Approval resume verification failed: approvalId=" + savedApprovalId
+                                + " sidOk=" + sidOk + " tcOk=" + tcOk + " toolOk=" + toolOk,
+                                LogLevel.WARN);
+                        ctx.terminalResult = createMsg().setParam(RESULT, false)
+                                .setParam(AI_P_RESPONSE, "审批记录校验失败：与当前会话或待执行工具调用不匹配，拒绝恢复")
+                                .setParam(AI_P_SESSIONID, sessionId);
+                        return;
+                    }
+                    decision = approvalState.getStringParam("decision", "pending");
                 }
                 // 查询失败/gate 不可用 → 按 static：静态门禁按已批准跳过，路径门禁照常评估（兼容旧调用方）
                 String approvalOrigin = approvalState != null
@@ -1739,10 +1770,8 @@ public class TLAiAgent extends TLBaseModule
                         ? "path_access" : "static";
                 if ("approved".equals(decision) && savedTc != null) {
                     @SuppressWarnings("unchecked")
-                    java.util.Map<String, Object> modifiedArgs =
-                            msg.getMapParam(AI_P_APPROVAL_MODIFIEDARGS,
-                                    approvalState != null
-                                            ? approvalState.getMapParam(AI_P_APPROVAL_MODIFIEDARGS, null) : null);
+                    java.util.Map<String, Object> modifiedArgs = approvalState != null
+                            ? approvalState.getMapParam(AI_P_APPROVAL_MODIFIEDARGS, null) : null;
                     if (modifiedArgs != null && !modifiedArgs.isEmpty()) {
                         savedTc.setArguments(modifiedArgs);
                     }
@@ -2447,6 +2476,11 @@ public class TLAiAgent extends TLBaseModule
         if (outcome instanceof TurnOutcome.Failed f) {
             putLog("LLM error kept as checkpoint: sessionId=" + sid + " err=" + f.error(),
                     LogLevel.WARN);
+            // 失败轮此前只留 SessionManager 断点、不写 aiContext：用户不走恢复而是直接发新消息时，
+            // 本轮已执行工具（可能已写文件/发请求）的 assistant(tool_calls)+tool 结果不在上下文里，
+            // 模型会重复执行。保留已完成的往返消息进上下文（sanitize 清残缺配对），断点机制不变。
+            if (!r.noHistory && r.history != null)
+                saveContextHistory(sid, r.history);
             traceStage(sid, r.id.rootSessionId(), rid, "roundEnd", "error", 0);
             TLMsg ret = createMsg().setParam(RESULT, false)
                     .setParam(AI_P_RESPONSE, f.error());
@@ -2651,9 +2685,16 @@ public class TLAiAgent extends TLBaseModule
      */
     protected TLMsg chatStream(Object fromWho, TLMsg msg) {
         String sessionId = resolveSessionId(msg, "default");
-        // 与 doChat 同语义：复位取消标志，避免上次 /stop 的残留 true 影响本轮
-        cancelFlags.computeIfAbsent(sessionId,
-                k -> new java.util.concurrent.atomic.AtomicBoolean()).set(false);
+        // 仅空闲会话可复位取消标志：同会话已有在跑轮次时，并发到达的 chatStream（稍后会被
+        // 忙拒绝）不能清掉运行轮的 /stop 信号；保持入口复位以守住 stop-before-start 窗口
+        // （worker 的 preBegan 不再二次复位）。
+        synchronized (sessionLock(sessionId)) {
+            if (getSessionRunCount(sessionId) == 0 && !hasActiveChatThread(sessionId)
+                    && !chatThreads.containsKey(sessionId)) {
+                cancelFlags.computeIfAbsent(sessionId,
+                        k -> new java.util.concurrent.atomic.AtomicBoolean()).set(false);
+            }
+        }
 
         // 兜底目标 "caller"：同名模块不存在时由 ForwardStreamSink.forward 的
         // IGNOREMODULEISNULL 静默丢弃事件（调用方配置错误，不应关停应用）
@@ -2966,25 +3007,37 @@ public class TLAiAgent extends TLBaseModule
                     .setParam("stillRunning", running);
         }
         int cleared = 0;
+        java.util.List<String> reappeared = new ArrayList<>();
         for (String sid : targets) {
             boolean any = false;
+            boolean stillActive = false;
             // 与 sessionRoundBegin/End、clearSessionRuntime 同锁：计数与状态删除原子完成
             // （摘登记/清 map 与并发 begin 不再交错，锁对象可随空闲清理，见方法尾部）。
             synchronized (sessionLock(sid)) {
-                if (cancelFlags.remove(sid) != null) any = true;
-                if (sessionTokenUsage.remove(sid) != null) any = true;
-                if (pendingTaskInjections.remove(sid) != null) any = true;
-                if (pendingSteering.remove(sid) != null) any = true;
-                if (streamHandles.remove(sid) != null) any = true;
-                Thread th = chatThreads.get(sid);
-                if (th != null && !th.isAlive()) {
-                    chatThreads.remove(sid);
-                    any = true;
+                // 等待期间可能已有新一轮开始（sessionRoundBegin 抢到锁先于 purge）：锁内复查，
+                // 不能删掉新轮的计数/锁/运行态（否则同会话出现两把锁且任务注入覆盖）
+                if (getSessionRunCount(sid) > 0 || hasActiveChatThread(sid)) {
+                    stillActive = true;
+                } else {
+                    if (cancelFlags.remove(sid) != null) any = true;
+                    if (sessionTokenUsage.remove(sid) != null) any = true;
+                    if (pendingTaskInjections.remove(sid) != null) any = true;
+                    if (pendingSteering.remove(sid) != null) any = true;
+                    if (streamHandles.remove(sid) != null) any = true;
+                    Thread th = chatThreads.get(sid);
+                    if (th != null && !th.isAlive()) {
+                        chatThreads.remove(sid);
+                        any = true;
+                    }
+                    if (sessionRunCounts.remove(sid) != null) any = true;
+                    // 判空闲+清理在同一把锁内（见 clearSessionRuntime）：锁对象在持锁确认
+                    // 空闲后清理，不会与并发 sessionRoundBegin 形成两把锁（不计入 any）。
+                    sessionRoundLocks.remove(sid);
                 }
-                if (sessionRunCounts.remove(sid) != null) any = true;
-                // 判空闲+清理在同一把锁内（见 clearSessionRuntime）：锁对象在持锁确认
-                // 空闲后清理，不会与并发 sessionRoundBegin 形成两把锁（不计入 any）。
-                sessionRoundLocks.remove(sid);
+            }
+            if (stillActive) {
+                reappeared.add(sid);
+                continue;
             }
             if (llmProvider != null) {
                 try { llmProvider.clearSessionCacheStats(sid); } catch (Exception ignored) { }
@@ -2992,6 +3045,11 @@ public class TLAiAgent extends TLBaseModule
             putMsg(contextModuleName, createMsg().setAction(CONTEXT_CLEAR)
                     .setParam(AI_P_SESSIONID, sid));
             if (any) cleared++;
+        }
+        if (!reappeared.isEmpty()) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "still_running")
+                    .setParam("stillRunning", reappeared);
         }
         putLog("Agent runtime purged: user=" + userId + " sessions=" + cleared, LogLevel.INFO, "purge");
         return createMsg().setParam(RESULT, true)

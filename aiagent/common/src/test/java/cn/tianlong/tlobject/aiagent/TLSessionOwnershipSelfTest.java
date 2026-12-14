@@ -24,11 +24,39 @@ public class TLSessionOwnershipSelfTest implements TLAiAgentParamString {
     public static void main(String[] args) {
         FakeSessionManager sm = new FakeSessionManager("ownerTest");
         sm.owners.put("bob-session", "bob");
+        sm.owners.put("owned-empty", "");
 
         checkDenied(sm, "loadSession", "loadSession 拒绝他人会话");
         checkDenied(sm, "continueSession", "continueSession 拒绝他人会话");
         checkDenied(sm, "loadRound", "loadRound 拒绝他人会话");
         checkDenied(sm, "discardPendingRound", "discardPendingRound 拒绝他人会话");
+        // 只读历史检索/读取同样受归属守卫
+        TLMsg searchDenied = sm.checkMsgAction(null, new TLMsg().setAction("searchHistory")
+                .setParam("sessionId", "bob-session").setParam("query", "x")
+                .setParam("userId", "alice"));
+        check("searchHistory 拒绝他人会话", searchDenied != null
+                && !searchDenied.parseBoolean(RESULT, true)
+                && String.valueOf(searchDenied.getParam("error")).contains("无权访问该会话"));
+        TLMsg readDenied = sm.checkMsgAction(null, new TLMsg().setAction("readHistoryRound")
+                .setParam("sessionId", "bob-session").setParam("roundId", "r1")
+                .setParam("userId", "alice"));
+        check("readHistoryRound 拒绝他人会话", readDenied != null
+                && !readDenied.parseBoolean(RESULT, true)
+                && String.valueOf(readDenied.getParam("error")).contains("无权访问该会话"));
+
+        // 无主会话（行存在但 user_id 为空，DB 实现返回 ""）→ fail-closed
+        TLMsg ownerless = sm.checkMsgAction(null, msg("loadSession", "owned-empty", "alice"));
+        check("无主会话被拒绝", ownerless != null
+                && !ownerless.parseBoolean(RESULT, true)
+                && String.valueOf(ownerless.getParam("error")).contains("无有效属主"));
+
+        // 属主查询故障 → fail-closed（不能当无属主放行）
+        sm.failLookup = true;
+        TLMsg lookupErr = sm.checkMsgAction(null, msg("loadSession", "any", "alice"));
+        sm.failLookup = false;
+        check("属主查询失败 fail-closed", lookupErr != null
+                && !lookupErr.parseBoolean(RESULT, true)
+                && String.valueOf(lookupErr.getParam("error")).contains("查询失败"));
 
         // 自己的会话/无身份：不因归属被拒（可能因无数据返回其它错误）
         checkNotDenied(sm, "loadSession", "alice", "自己的会话不因归属被拒");
@@ -74,6 +102,8 @@ public class TLSessionOwnershipSelfTest implements TLAiAgentParamString {
 
     static class FakeSessionManager extends TLBaseSessionManager {
         final Map<String, String> owners = new HashMap<>();
+        boolean failLookup = false;
+        boolean lookupError = false;
 
         FakeSessionManager(String name) {
             super(name);
@@ -82,7 +112,15 @@ public class TLSessionOwnershipSelfTest implements TLAiAgentParamString {
 
         @Override public void putLog(String content, LogLevel logLevel) { }
         @Override public void putLog(Exception e, LogLevel logLevel, String tag) { }
-        @Override protected String sessionOwnerOf(String sessionId) { return owners.get(sessionId); }
+        @Override protected void clearSessionOwnerLookupError() { lookupError = false; }
+        @Override protected boolean sessionOwnerLookupError() { return lookupError; }
+        @Override protected String sessionOwnerOf(String sessionId) {
+            if (failLookup) {
+                lookupError = true;
+                return null;
+            }
+            return owners.get(sessionId);
+        }
         @Override protected void storeRound(Map<String, Object> roundData) { }
         @Override protected List<Map<String, Object>> loadRoundData(String sessionId, String userId) {
             return new ArrayList<>();

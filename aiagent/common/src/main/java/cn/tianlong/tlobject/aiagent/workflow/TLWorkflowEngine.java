@@ -95,8 +95,8 @@ public class TLWorkflowEngine implements TLParamString {
     /** 节点重试计数（onFailure="retry" 时按节点累积） */
     private final Map<String, Integer> retryCounts = new ConcurrentHashMap<>();
 
-    /** 运行期告警（如字段类型不一致），由宿主模块经 drainWarnings 取走输出 */
-    private final List<String> warnings = new ArrayList<>();
+    /** 运行期告警（如字段类型不一致），由宿主模块经 drainWarnings 取走输出（并发安全容器） */
+    private final List<String> warnings = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     /**
      * 节点"活"入边激活计数（上游真实完成 / CONDITION 命中边）。
@@ -314,6 +314,12 @@ public class TLWorkflowEngine implements TLParamString {
                 // 图级 HITL 暂停：不再提交新节点，等已进入执行的节点全部落定（策略 B）
                 if (pausedAt != null) {
                     if (!running.isEmpty()) {
+                        // 暂停排空同样受 workflowTimeout 约束：在跑节点卡死且无节点级 timeout 时
+                        // 不能无限 poll（旧实现错过顶部的 deadline 检查）
+                        if (System.currentTimeMillis() >= deadline) {
+                            timeoutRemaining("WORKFLOW_TIMEOUT");
+                            break;
+                        }
                         pollRunningTasks(100);
                         expireNodeTimeouts();
                         continue;

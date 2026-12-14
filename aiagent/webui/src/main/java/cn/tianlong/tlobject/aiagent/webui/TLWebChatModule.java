@@ -2001,7 +2001,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             boolean ok = false;
             try {
                 TLMsg defer = createMsg().setAction(APPROVAL_DEFER)
-                        .setParam(AI_P_APPROVAL_ID, String.valueOf(m.get("approvalId")));
+                        .setParam(AI_P_APPROVAL_ID, String.valueOf(m.get("approvalId")))
+                        .setSystemParam("userId", userId);
                 defer.setSystemParam(IGNOREMODULEISNULL, true);   // 缺模块时静默返回（默认行为会关停整个应用）
                 TLMsg dr = putMsg("approvalGate", defer);
                 ok = dr != null && dr.parseBoolean(RESULT, false);

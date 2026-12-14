@@ -1902,6 +1902,10 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
         if (payload.isEmpty()) return null;
 
         TLMsg msg = createMsg().setAction("approve");
+        // 审批归属校验：把控制台登录用户作为 actor 带给 gate（与 webui/service 同口径）
+        if (userId != null && !userId.isEmpty()) {
+            msg.setParam("userId", userId).setSystemParam("userId", userId);
+        }
 
         // round:ID / session:ID —— 批准并把同规则免审授权扩到本轮/本会话（可带 :jsonArgs 修改参数）
         if (payload.startsWith("round:") || payload.startsWith("session:")) {

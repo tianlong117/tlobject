@@ -546,16 +546,26 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
         return statusCode == 429 || statusCode == 502 || statusCode == 503 || statusCode == 504;
     }
 
+    /** Retry-After 上限：服务端返回超大值时不再原地睡几十分钟（/stop 仍可中断退避） */
+    private static final long MAX_RETRY_AFTER_MS = 60_000L;
+
     /**
-     * 计算重试延迟，优先使用Retry-After头
+     * 计算重试延迟，优先使用Retry-After头（正秒数、上限 60 秒；非法/非正/溢出回落线性退避）
      */
     private long getRetryDelay(Response response, int attempt) {
         String retryAfter = response.header("Retry-After");
         if (retryAfter != null) {
-            try { return Long.parseLong(retryAfter) * 1000; }
-            catch (NumberFormatException ignored) {}
+            try {
+                long seconds = Long.parseLong(retryAfter.trim());
+                if (seconds > 0) {
+                    if (seconds > MAX_RETRY_AFTER_MS / 1000L)
+                        return MAX_RETRY_AFTER_MS;
+                    return seconds * 1000L;
+                }
+            } catch (NumberFormatException ignored) {}
         }
-        return retryDelayMs * attempt; // 线性退避
+        long base = Math.max(0L, retryDelayMs);
+        return base * Math.max(1, attempt); // 线性退避
     }
 
     /**

@@ -64,9 +64,22 @@ public class TLAgentGroupVoteSelfTest implements TLAiAgentParamString {
         invalidJudgeFallsBackToMajority();
         missingJudgeFallsBackToMajority();
         parseBestTolerant();
+        voteNormalizationMergesSurfaceVariants();
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
+    }
+
+    private static void voteNormalizationMergesSurfaceVariants() {
+        VoteGroup g = group("m1", "m2", "m3");
+        g.canned.put("m1", "A");
+        g.canned.put("m2", "  \"a.\"  ");
+        g.canned.put("m3", "A。");
+        TLMsg r = g.vote("task", ctx());
+        check("表面变体（空白/大小写/引号/句末标点）归并同票",
+                r.parseBoolean(RESULT, false)
+                        && "A".equals(r.getStringParam(AI_P_RESPONSE, ""))
+                        && "m1".equals(r.getStringParam("voteWinner", "")));
     }
 
     private static void majorityWins() {

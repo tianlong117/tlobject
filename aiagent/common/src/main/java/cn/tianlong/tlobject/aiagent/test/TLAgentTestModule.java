@@ -2817,7 +2817,7 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
                     + r1.getStringParam(AI_P_APPROVAL_STATE, ""));
         }
         // 2. 批准并授予"本会话"
-        TLMsg ap = putMsg("approvalGate", createMsg().setAction(APPROVAL_APPROVE)
+        TLMsg ap = putMsg("approvalGate", createMsg().setAction(APPROVAL_APPROVE).setSystemParam("userId", TEST_USER_ID)
                 .setParam(AI_P_APPROVAL_ID, r1.getStringParam(AI_P_APPROVAL_ID, ""))
                 .setParam(AI_P_APPROVAL_SCOPE, "session"));
         if (!ap.parseBoolean(RESULT, false)) {
@@ -2990,7 +2990,7 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
             return createMsg().setParam(RESULT, false)
                     .setParam("error", "TTL 收口 reason 应含'未处理'，实为 " + reason);
         }
-        TLMsg ap = putMsg("approvalGate", createMsg().setAction(APPROVAL_APPROVE)
+        TLMsg ap = putMsg("approvalGate", createMsg().setAction(APPROVAL_APPROVE).setSystemParam("userId", TEST_USER_ID)
                 .setParam(AI_P_APPROVAL_ID, id));
         // fail-closed：RESULT 缺失（默认 true）或响应为 null 一律判失败——
         // 用 default false 会在 wiring 断裂（无 RESULT）时"测试通过"
@@ -3023,7 +3023,7 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
             if (id.isEmpty()) {
                 return createMsg().setParam(RESULT, false).setParam("error", "阻塞请求未登记（超时）");
             }
-            TLMsg ap = putMsg("approvalGate", createMsg().setAction(APPROVAL_APPROVE)
+            TLMsg ap = putMsg("approvalGate", createMsg().setAction(APPROVAL_APPROVE).setSystemParam("userId", TEST_USER_ID)
                     .setParam(AI_P_APPROVAL_ID, id));
             if (!ap.parseBoolean(RESULT, false)) {
                 return createMsg().setParam(RESULT, false).setParam("error", "批准失败: " + ap.getStringParam("error", ""));
@@ -3152,7 +3152,7 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
                 return createMsg().setParam(RESULT, false)
                         .setParam("error", "approvalTimeoutMs=0 应一直等，却在 4 秒内返回了");
             }
-            TLMsg ap = putMsg("approvalGate", createMsg().setAction(APPROVAL_APPROVE)
+            TLMsg ap = putMsg("approvalGate", createMsg().setAction(APPROVAL_APPROVE).setSystemParam("userId", TEST_USER_ID)
                     .setParam(AI_P_APPROVAL_ID, id));
             if (!ap.parseBoolean(RESULT, false)) {
                 return createMsg().setParam(RESULT, false).setParam("error", "批准失败: " + ap.getStringParam("error", ""));
@@ -3170,7 +3170,7 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
             // 失败路径兜底：worker 若还挂在无限等待的 latch 上（如提前 return 未走到批准），
             // 拒绝该审批释放它——否则该线程与 pendingApprovals 条目会存活到进程结束
             if (!id.isEmpty() && t.isAlive()) {
-                putMsg("approvalGate", createMsg().setAction(APPROVAL_REJECT)
+                putMsg("approvalGate", createMsg().setAction(APPROVAL_REJECT).setSystemParam("userId", TEST_USER_ID)
                         .setParam(AI_P_APPROVAL_ID, id)
                         .setParam(AI_P_APPROVAL_REJECTREASON, "测试收尾"));
                 try { t.join(2000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
@@ -3238,7 +3238,7 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
             if (id.isEmpty()) {
                 return createMsg().setParam(RESULT, false).setParam("error", "阻塞请求未登记（超时）");
             }
-            TLMsg d = putMsg("approvalGate", createMsg().setAction(APPROVAL_DEFER)
+            TLMsg d = putMsg("approvalGate", createMsg().setAction(APPROVAL_DEFER).setSystemParam("userId", TEST_USER_ID)
                     .setParam(AI_P_APPROVAL_ID, id));
             if (!d.parseBoolean(RESULT, false)) {
                 return createMsg().setParam(RESULT, false).setParam("error", "defer 失败: " + d.getStringParam("error", ""));
@@ -3257,13 +3257,13 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
                         "defer 后应保持 PENDING+deferred，实为 decision=" + q.getStringParam("decision", ""));
             }
             // 迟到的批准仍有效（defer 只是释放等待线程，不是终结）
-            TLMsg ap = putMsg("approvalGate", createMsg().setAction(APPROVAL_APPROVE)
+            TLMsg ap = putMsg("approvalGate", createMsg().setAction(APPROVAL_APPROVE).setSystemParam("userId", TEST_USER_ID)
                     .setParam(AI_P_APPROVAL_ID, id));
             if (!ap.parseBoolean(RESULT, false)) {
                 return createMsg().setParam(RESULT, false).setParam("error", "defer 后批准应有效: " + ap.getStringParam("error", ""));
             }
             // 幂等：已决策后 defer 无副作用且不报错
-            TLMsg d2 = putMsg("approvalGate", createMsg().setAction(APPROVAL_DEFER)
+            TLMsg d2 = putMsg("approvalGate", createMsg().setAction(APPROVAL_DEFER).setSystemParam("userId", TEST_USER_ID)
                     .setParam(AI_P_APPROVAL_ID, id));
             if (!d2.parseBoolean(RESULT, false)) {
                 return createMsg().setParam(RESULT, false).setParam("error", "已决策后 defer 应幂等成功");
@@ -3276,7 +3276,7 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
             // 同参数再次请求应照常弹审批（pending），而不是被自动拒绝
             TLMsg r2 = requestApprovalFor("file_operation", "{\"operation\":\"delete\",\"path\":\"D:/tmp/abandon.txt\"}");
             String id2 = r2.getStringParam(AI_P_APPROVAL_ID, "");
-            TLMsg ab = putMsg("approvalGate", createMsg().setAction(APPROVAL_ABANDON)
+            TLMsg ab = putMsg("approvalGate", createMsg().setAction(APPROVAL_ABANDON).setSystemParam("userId", TEST_USER_ID)
                     .setParam(AI_P_APPROVAL_ID, id2));
             if (!ab.parseBoolean(RESULT, false)) {
                 return createMsg().setParam(RESULT, false).setParam("error", "abandon 失败: " + ab.getStringParam("error", ""));
@@ -3303,7 +3303,7 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
             // 失败路径兜底：worker 若还挂在无限等待的 latch 上（如提前 return 未走到批准），
             // 拒绝该审批释放它——否则该线程与 pendingApprovals 条目会存活到进程结束
             if (!id.isEmpty() && t.isAlive()) {
-                putMsg("approvalGate", createMsg().setAction(APPROVAL_REJECT)
+                putMsg("approvalGate", createMsg().setAction(APPROVAL_REJECT).setSystemParam("userId", TEST_USER_ID)
                         .setParam(AI_P_APPROVAL_ID, id)
                         .setParam(AI_P_APPROVAL_REJECTREASON, "测试收尾"));
                 try { t.join(2000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
@@ -3402,7 +3402,8 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
     /**
      * 断点恢复（批准）：Agent 向 gate 查回 decision=approved → 真正重执行工具（文件被删），
      * 且执行器免复批（审查人计数不增）——否则 resume → 再弹框 → 死循环。
-     * 第二遍：decision 由消息参数给出且 approvalId 门禁查不到（lost）——文件被删即证明 msg 决策优先。
+     * 第二遍：消息参数带 approvalDecision=approved 但 approvalId 门禁查不到（lost）——
+     * 决策只信审批模块，msg 决策不得压过 gate，文件不应被删（审批绕过修复）。
      */
     protected TLMsg testApprovalResumeExecute(Object fromWho, TLMsg msg) {
         Object gate = getModuleInFactory("approvalGate");
@@ -3422,13 +3423,13 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
         }
         // 1. 造真实待批请求并批准（scope=once）
         TLMsg r1 = requestApprovalFor("file_operation",
-                "{\"operation\":\"delete\",\"path\":\"" + RESUME_PROBE_FILE + "\"}");
+                "{\"operation\":\"delete\",\"path\":\"" + RESUME_PROBE_FILE + "\"}", "test_approval_resume");
         String approvalId = r1.getStringParam(AI_P_APPROVAL_ID, "");
         if (!"pending".equals(r1.getStringParam(AI_P_APPROVAL_STATE, ""))) {
             return createMsg().setParam(RESULT, false).setParam("error", "应 pending");
         }
         int countBefore = TLTestApprovalReviewer.count();
-        TLMsg ap = putMsg("approvalGate", createMsg().setAction(APPROVAL_APPROVE)
+        TLMsg ap = putMsg("approvalGate", createMsg().setAction(APPROVAL_APPROVE).setSystemParam("userId", TEST_USER_ID)
                 .setParam(AI_P_APPROVAL_ID, approvalId));
         if (!ap.parseBoolean(RESULT, false)) {
             return createMsg().setParam(RESULT, false).setParam("error", "批准失败: " + ap.getStringParam("error", ""));
@@ -3454,9 +3455,8 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
             return createMsg().setParam(RESULT, false).setParam("error",
                     "断点恢复的已批准执行不应再过门禁（审查人计数 " + countBefore + " → " + TLTestApprovalReviewer.count() + "）");
         }
-        // 3. 第二遍：decision 只由消息参数给出，且配一个 gate 查不到的 approvalId——
-        //    门禁对它的查询结果必然是 lost（不执行）；用真批过的 id 会"查回来也是 approved"，
-        //    证不了优先级。文件仍被删只可能来自 msg 参数决策（调用方判定）压过 gate 查询
+        // 3. 第二遍：消息参数带 approvalDecision=approved，但 approvalId 在 gate 查不到（lost）——
+        //    决策只信审批模块：不得执行删除（文件必须仍在），注入失效说明后继续对话
         try {
             f.getParentFile().mkdirs();
             java.nio.file.Files.write(f.toPath(), "resume-probe".getBytes("UTF-8"));
@@ -3464,7 +3464,7 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
             return createMsg().setParam(RESULT, false).setParam("error", "重写测试文件失败: " + e);
         }
         mp.clearAllResponses();
-        mp.enqueueResponse(mp.textResponse("已删除测试文件。"));
+        mp.enqueueResponse(mp.textResponse("已跳过该操作，请问还需要什么？"));
         TLToolCall tc2 = new TLToolCall("call_resume_2", "file_operation",
                 new java.util.HashMap<String, Object>() {{
                     put("operation", "delete"); put("path", RESUME_PROBE_FILE);
@@ -3473,14 +3473,15 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
                 history, tc2, "test_approval_resume"));
         if (!response2.parseBoolean(RESULT, false)) {
             return createMsg().setParam(RESULT, false)
-                    .setParam("error", "第二遍 resume（msg 决策）应成功，实为: " + response2.getStringParam(AI_P_RESPONSE, ""));
+                    .setParam("error", "第二遍 resume（msg 决策应被忽略）应继续对话，实为: "
+                            + response2.getStringParam(AI_P_RESPONSE, ""));
         }
-        if (f.exists()) {
+        if (!f.exists()) {
             return createMsg().setParam(RESULT, false).setParam("error",
-                    "msg 决策=approved 应压过 gate 查询(lost)重执行删除，文件仍存在");
+                    "msg 决策=approved 不得压过审批模块(lost)执行删除，文件已被删");
         }
         resetApprovalGrants();
-        log("[TEST]   断点恢复批准执行: 真删除 + 免复批 + msg 决策优先 通过");
+        log("[TEST]   断点恢复批准执行: 真删除 + 免复批 + msg 决策不可绕过 通过");
         return createMsg().setParam(RESULT, true);
     }
 
@@ -3512,7 +3513,7 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
 
         // A. pending：造一个真实的待批请求（不批准）→ resume 应拒绝执行并返回等待文案
         TLMsg r1 = requestApprovalFor("file_operation",
-                "{\"operation\":\"delete\",\"path\":\"" + RESUME_PROBE_FILE + "\"}");
+                "{\"operation\":\"delete\",\"path\":\"" + RESUME_PROBE_FILE + "\"}", "test_approval_lost");
         String pendingId = r1.getStringParam(AI_P_APPROVAL_ID, "");
         TLMsg respA = putMsg(M_AIAGENT, buildResumeChat(pendingId, null, history, tc, "test_approval_lost"));
         if (f.exists() == false) {
@@ -3536,7 +3537,7 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
         // 收尾：清理探针文件与遗留待批（A 部分的 pending 请求不撤销的话，TTL 到期事件会污染本套件后续场景）
         try { java.nio.file.Files.deleteIfExists(f.toPath()); } catch (Exception ignored) {}
         try {
-            putMsg("approvalGate", createMsg().setAction(APPROVAL_ABANDON)
+            putMsg("approvalGate", createMsg().setAction(APPROVAL_ABANDON).setSystemParam("userId", TEST_USER_ID)
                     .setParam(AI_P_APPROVAL_ID, pendingId));
         } catch (Exception ignored) {}
         resetApprovalGrants();
@@ -3736,7 +3737,7 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
                             + loaded2.getStringParam("state", ""));
         }
         // 4. 批准
-        TLMsg ap = putMsg("approvalGate", createMsg().setAction(APPROVAL_APPROVE)
+        TLMsg ap = putMsg("approvalGate", createMsg().setAction(APPROVAL_APPROVE).setSystemParam("userId", TEST_USER_ID)
                 .setParam(AI_P_APPROVAL_ID, approvalId));
         if (!ap.parseBoolean(RESULT, false)) {
             return createMsg().setParam(RESULT, false).setParam("error", "批准失败: " + ap.getStringParam("error", ""));
@@ -3826,11 +3827,16 @@ public class TLAgentTestModule extends TLBaseModule implements TLAiAgentParamStr
 
     /** 向 approvalGate 发一条审批请求（消息级，不经执行器/LLM；调用方须先守卫模块存在） */
     private TLMsg requestApprovalFor(String toolName, String argsJson) {
+        return requestApprovalFor(toolName, argsJson, SID_APPROVAL);
+    }
+
+    private TLMsg requestApprovalFor(String toolName, String argsJson, String sessionId) {
         java.util.Map<String, Object> args = new com.google.gson.Gson().fromJson(argsJson, java.util.Map.class);
         return putMsg("approvalGate", createMsg().setAction(APPROVAL_REQUEST)
                 .setParam("toolName", toolName)
                 .setParam("toolArgs", args)
-                .setSystemParam(AI_P_SESSIONID, SID_APPROVAL)
+                .setSystemParam(AI_P_SESSIONID, sessionId)
+                .setSystemParam("rootSessionId", sessionId)
                 .setSystemParam("userId", TEST_USER_ID)
                 .setSystemParam(AI_P_ROUNDID, "r_test_1"));
     }

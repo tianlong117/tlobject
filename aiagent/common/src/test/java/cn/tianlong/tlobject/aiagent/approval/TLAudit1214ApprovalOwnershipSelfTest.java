@@ -1,0 +1,115 @@
+package cn.tianlong.tlobject.aiagent.approval;
+
+import cn.tianlong.tlobject.aiagent.TLAiAgentParamString;
+import cn.tianlong.tlobject.aiagent.test.TLTestApprovalReviewer;
+import cn.tianlong.tlobject.base.TLMsg;
+
+import java.util.LinkedHashMap;
+
+/**
+ * 审批决策归属校验自测（1214-3 安全修复，runnable main，无 JUnit）。
+ *
+ * <p>覆盖：带 userId 的审批请求必须由同一 userId 批准/拒绝/放弃/转断点；
+ * 缺身份与错身份均拒绝且不改状态；查询响应带回 sessionId/rootSessionId/toolCallId/userId
+ * （供恢复路径校验归属）；历史无属主请求保持内部兼容。</p>
+ */
+public class TLAudit1214ApprovalOwnershipSelfTest implements TLAiAgentParamString {
+
+    private static int passed = 0, failed = 0;
+
+    public static void main(String[] args) {
+        TLTestApprovalReviewer.reset();
+        TLApprovalModuleForcedSelfTest.TestGate gate =
+                new TLApprovalModuleForcedSelfTest.TestGate().boot();
+
+        TLMsg req = new TLMsg().setAction(APPROVAL_REQUEST)
+                .setParam("toolName", "path_access")
+                .setParam("toolArgs", new LinkedHashMap<>())
+                .setParam("toolCallId", "tc-owner-1")
+                .setParam(AI_P_APPROVAL_FORCE, true)
+                .setParam(AI_P_APPROVAL_RULEID, "path_access")
+                .setParam("operation", "write")
+                .setSystemParam(AI_P_SESSIONID, "sess-owner")
+                .setSystemParam("rootSessionId", "sess-owner")
+                .setSystemParam("userId", "alice")
+                .setSystemParam(AI_P_ROUNDID, "r1");
+        TLMsg resp = gate.getMsg(null, req);
+        String aid = resp.getStringParam(AI_P_APPROVAL_ID, "");
+        check("请求 pending", TLApprovalRequest.PENDING.equals(resp.getStringParam(AI_P_APPROVAL_STATE, ""))
+                && !aid.isEmpty());
+
+        TLMsg q = gate.getMsg(null, new TLMsg().setAction(APPROVAL_QUERY)
+                .setParam(AI_P_APPROVAL_ID, aid));
+        check("查询响应带归属字段",
+                "sess-owner".equals(q.getStringParam("sessionId", ""))
+                        && "sess-owner".equals(q.getStringParam("rootSessionId", ""))
+                        && "tc-owner-1".equals(q.getStringParam("toolCallId", ""))
+                        && "alice".equals(q.getStringParam("userId", "")));
+
+        // 缺 actor：拒绝
+        TLMsg noActor = gate.getMsg(null, new TLMsg().setAction(APPROVAL_APPROVE)
+                .setParam(AI_P_APPROVAL_ID, aid));
+        check("缺 actor 批准被拒绝", !noActor.parseBoolean(RESULT, true)
+                && "approval_actor_required".equals(noActor.getStringParam("errorCode", "")));
+
+        // 错 actor：批准/拒绝/放弃/转断点全部拒绝，状态保持 pending
+        TLMsg wrongApprove = gate.getMsg(null, new TLMsg().setAction(APPROVAL_APPROVE)
+                .setParam(AI_P_APPROVAL_ID, aid)
+                .setSystemParam("userId", "bob"));
+        check("错 actor 批准被拒绝", !wrongApprove.parseBoolean(RESULT, true)
+                && "approval_forbidden".equals(wrongApprove.getStringParam("errorCode", "")));
+
+        TLMsg wrongReject = gate.getMsg(null, new TLMsg().setAction(APPROVAL_REJECT)
+                .setParam(AI_P_APPROVAL_ID, aid)
+                .setSystemParam("userId", "bob"));
+        check("错 actor 拒绝被拒绝", !wrongReject.parseBoolean(RESULT, true)
+                && "approval_forbidden".equals(wrongReject.getStringParam("errorCode", "")));
+
+        TLMsg wrongAbandon = gate.getMsg(null, new TLMsg().setAction(APPROVAL_ABANDON)
+                .setParam(AI_P_APPROVAL_ID, aid)
+                .setSystemParam("userId", "bob"));
+        check("错 actor 放弃被拒绝", !wrongAbandon.parseBoolean(RESULT, true)
+                && "approval_forbidden".equals(wrongAbandon.getStringParam("errorCode", "")));
+
+        TLMsg wrongDefer = gate.getMsg(null, new TLMsg().setAction(APPROVAL_DEFER)
+                .setParam(AI_P_APPROVAL_ID, aid)
+                .setSystemParam("userId", "bob"));
+        check("错 actor 转断点被拒绝", !wrongDefer.parseBoolean(RESULT, true)
+                && "approval_forbidden".equals(wrongDefer.getStringParam("errorCode", "")));
+
+        TLMsg stillPending = gate.getMsg(null, new TLMsg().setAction(APPROVAL_QUERY)
+                .setParam(AI_P_APPROVAL_ID, aid));
+        check("错 actor 操作后状态仍 pending",
+                TLApprovalRequest.PENDING.equals(stillPending.getStringParam(AI_P_APPROVAL_STATE, "")));
+
+        // 同 actor 批准成功
+        TLMsg ok = gate.getMsg(null, new TLMsg().setAction(APPROVAL_APPROVE)
+                .setParam(AI_P_APPROVAL_ID, aid)
+                .setSystemParam("userId", "alice"));
+        check("同 actor 批准成功",
+                TLApprovalRequest.APPROVED.equals(ok.getStringParam(AI_P_APPROVAL_STATE, "")));
+
+        // 历史无属主请求（无 userId）保持内部调用兼容
+        TLMsg legacyReq = new TLMsg().setAction(APPROVAL_REQUEST)
+                .setParam("toolName", "legacy_tool")
+                .setParam("toolArgs", new LinkedHashMap<>())
+                .setParam(AI_P_APPROVAL_FORCE, true)
+                .setParam(AI_P_APPROVAL_RULEID, "legacy_tool")
+                .setSystemParam(AI_P_SESSIONID, "sess-legacy")
+                .setSystemParam(AI_P_ROUNDID, "r1");
+        TLMsg legacyResp = gate.getMsg(null, legacyReq);
+        String legacyId = legacyResp.getStringParam(AI_P_APPROVAL_ID, "");
+        TLMsg legacyOk = gate.getMsg(null, new TLMsg().setAction(APPROVAL_APPROVE)
+                .setParam(AI_P_APPROVAL_ID, legacyId));
+        check("无属主历史请求仍可批准",
+                TLApprovalRequest.APPROVED.equals(legacyOk.getStringParam(AI_P_APPROVAL_STATE, "")));
+
+        System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
+        if (failed > 0) System.exit(1);
+    }
+
+    private static void check(String name, boolean ok) {
+        System.out.println((ok ? "[PASS] " : "[FAIL] ") + name);
+        if (ok) passed++; else failed++;
+    }
+}
