@@ -790,6 +790,9 @@ function legacyCopyText(text) {
 const TURN_FILES = {};
 /** 本轮被“看图”的输入文件（sid → Set<规范化路径>）：view_image 的图片是输入，不进下载框。 */
 const TURN_INPUT_FILES = {};
+/** 本轮删除成功的文件（sid → Set<规范化路径>）：删除输出里的路径不是“生成文件”，
+ *  同一轮里之前收集过、随后被删的文件也要剔除（下载框与行内下载链接都不能再出现）。 */
+const TURN_DELETED_FILES = {};
 
 /** 只收用户 workspace 内的路径：/api/download 的边界也是 workspace；
  *  工具输出里常出现“检查了某个根目录路径，不存在”的完整路径，不能当生成文件。 */
@@ -813,6 +816,34 @@ function normPathKey(p) {
   return String(p || '').replace(/\\/g, '/').toLowerCase();
 }
 
+/** 文本中“删除成功”的路径：只认同一行既有删除成功措辞又有 workspace 完整路径的行。
+ *  覆盖 file_operation 的 `File deleted: <path>`、子 agent 汇报的 `…已成功删除` 等；
+ *  普通读取/写入输出（不含删除成功措辞）不会误判。 */
+const DELETED_LINE_RE = /(?:已删除|删除成功|已成功删除|成功删除|删除完成|已移除|移除成功|File deleted|Deleted file|Successfully deleted|successfully deleted|deleted successfully|has been deleted|was deleted)/i;
+function deletedFilePaths(text) {
+  if (!text) return [];
+  const out = [];
+  String(text).split(/\r?\n/).forEach(line => {
+    if (!DELETED_LINE_RE.test(line)) return;
+    extractFilePaths(line).forEach(p => out.push(p));
+  });
+  return out;
+}
+
+function markDeletedFile(sid, path) {
+  if (!sid || !path) return;
+  const key = normPathKey(path);
+  if (!TURN_DELETED_FILES[sid]) TURN_DELETED_FILES[sid] = new Set();
+  TURN_DELETED_FILES[sid].add(key);
+  const list = TURN_FILES[sid];
+  if (list && list.length) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (normPathKey(list[i]) === key) list.splice(i, 1);
+    }
+  }
+  if (TURN_INPUT_FILES[sid]) TURN_INPUT_FILES[sid].delete(key);
+}
+
 /** 从工具输出里识别“给模型看的图片”声明（与后端 image_for_model 契约一致），返回 image_path。 */
 function declaredImagePath(text) {
   if (!text || text.charAt(0) !== '{' || text.indexOf('image_for_model') < 0) return null;
@@ -829,7 +860,8 @@ function markInputFile(sid, path) {
   TURN_INPUT_FILES[sid].add(normPathKey(path));
 }
 
-/** 工具输出收集：view_image（或声明 image_for_model）的路径是“输入图片”，不进下载框。 */
+/** 工具输出收集：view_image（或声明 image_for_model）的路径是“输入图片”，不进下载框；
+ *  删除成功的输出路径标记为已删除——不加入候选，并从本轮已收集候选里移除。 */
 function collectTurnFiles(sid, text, toolName) {
   if (!sid || !text) return;
   if (toolName === 'view_image') {
@@ -839,13 +871,16 @@ function collectTurnFiles(sid, text, toolName) {
     extractFilePaths(text).forEach(x => markInputFile(sid, x));
     return;
   }
+  deletedFilePaths(text).forEach(p => markDeletedFile(sid, p));
+  const deleted = TURN_DELETED_FILES[sid];
   const declared = declaredImagePath(text);
   if (declared) { markInputFile(sid, declared); return; }
   const list = TURN_FILES[sid] || (TURN_FILES[sid] = []);
   const keys = new Set(list.map(normPathKey));
   extractFilePaths(text).forEach(p => {
     const k = normPathKey(p);
-    if (!keys.has(k)) { keys.add(k); list.push(p); }
+    if ((deleted && deleted.has(k)) || keys.has(k)) return;
+    keys.add(k); list.push(p);
   });
 }
 
@@ -1346,14 +1381,20 @@ function finishAssistantMsg(holder, evt) {
   }
   // 用终答原文匹配生成文件：过程旁白/工具文本不再混进“最终答复点名了哪些文件”
   const answerText = holder.raw != null ? holder.raw : holder.el.textContent;
-  const files = pickDeliverableFiles(TURN_FILES[holder.sid] || [], answerText,
-      TURN_INPUT_FILES[holder.sid]);
+  const deleted = TURN_DELETED_FILES[holder.sid] || new Set();
+  deletedFilePaths(answerText).forEach(p => deleted.add(normPathKey(p)));
+  const candidates = (TURN_FILES[holder.sid] || [])
+      .filter(p => !deleted.has(normPathKey(p)));
+  const files = pickDeliverableFiles(candidates, answerText, TURN_INPUT_FILES[holder.sid]);
   if (holder.sid) {
     TURN_FILES[holder.sid] = [];
     TURN_INPUT_FILES[holder.sid] = new Set();
+    TURN_DELETED_FILES[holder.sid] = new Set();
   }
-  // 进下载框的文件不再链行内“下载”，避免同一文件两个下载入口
-  linkifyDownloads(holder.el, new Set(files.map(normPathKey)));
+  // 进下载框的文件与已删除文件都不链行内“下载”（避免重复入口/失效死链）
+  const skipKeys = new Set(files.map(normPathKey));
+  deleted.forEach(k => skipKeys.add(k));
+  linkifyDownloads(holder.el, skipKeys);
   if (evt.reasoning) appendReasoning(holder.el, evt.reasoning);
   const meta = document.createElement('div');
   meta.className = 'meta';
@@ -1402,6 +1443,7 @@ async function sendMessage() {
   input.value = '';   // 发送即清空输入框（放在守卫之后：被 busy/kicked 拒绝时不丢草稿）
   TURN_FILES[sid] = [];         // 新任务：清空上一轮收集的生成文件
   TURN_INPUT_FILES[sid] = new Set();   // 以及上一轮的输入图片
+  TURN_DELETED_FILES[sid] = new Set(); // 以及上一轮删除过的文件
   const userBubble = appendMsg('user', msg);
   // 本地即时缩略图：url 与服务端 toJsonable 生成同构（doImage 把相对路径解析到 data/{userId}/）
   if (view.uploads.length) {
@@ -1489,8 +1531,13 @@ async function plainChat(msg) {
       if (r.reasoning) appendReasoning(holder.el, r.reasoning);
       holder.raw = r.response || '';
       renderAnswerNow(holder);   // 非流式终答同样按 Markdown 渲染
-      const answerFiles = pickDeliverableFiles(extractFilePaths(holder.raw), holder.raw);
-      linkifyDownloads(holder.el, new Set(answerFiles.map(normPathKey)));
+      const deletedKeys = new Set(deletedFilePaths(holder.raw).map(normPathKey));
+      const answerPaths = extractFilePaths(holder.raw)
+          .filter(p => !deletedKeys.has(normPathKey(p)));
+      const answerFiles = pickDeliverableFiles(answerPaths, holder.raw);
+      const skipKeys = new Set(answerFiles.map(normPathKey));
+      deletedKeys.forEach(k => skipKeys.add(k));
+      linkifyDownloads(holder.el, skipKeys);
       if (answerFiles.length) renderDownloadBox(holder.el, answerFiles);
       if (r.tokens && r.tokens.total) {
         const meta = document.createElement('div');
@@ -3398,15 +3445,29 @@ function renderHistoryInto(sid, history, opts) {
   // 历史回放：工具结果里的文件路径按轮收集，下载框落在该轮最后一条 assistant 下面
   let replayFiles = [];
   let replayInputs = new Set();
+  let replayDeleted = new Set();
   let lastAiEl = null;
+  const noteReplayDeleted = text => {
+    deletedFilePaths(text).forEach(p => {
+      const k = normPathKey(p);
+      replayDeleted.add(k);
+      replayInputs.delete(k);
+      for (let i = replayFiles.length - 1; i >= 0; i--)
+        if (normPathKey(replayFiles[i]) === k) replayFiles.splice(i, 1);
+    });
+  };
   const flushReplayFiles = () => {
-    const files = pickDeliverableFiles(replayFiles, lastAiEl ? lastAiEl.textContent : '',
+    const candidates = replayFiles.filter(p => !replayDeleted.has(normPathKey(p)));
+    const files = pickDeliverableFiles(candidates, lastAiEl ? lastAiEl.textContent : '',
         replayInputs);
+    const skipKeys = new Set(files.map(normPathKey));
+    replayDeleted.forEach(k => skipKeys.add(k));
     replayFiles = [];
     replayInputs = new Set();   // 输入图片也按轮清空
+    replayDeleted = new Set();
     // 与实时一致：行内下载链接只加在每轮终答上；中间过程气泡不链，
-    // 且已进下载框的文件不再链行内链接（避免同一文件两个下载入口）
-    if (lastAiEl) linkifyDownloads(lastAiEl, new Set(files.map(normPathKey)));
+    // 且已进下载框的文件/已删除文件不再链行内链接（避免重复入口/失效死链）
+    if (lastAiEl) linkifyDownloads(lastAiEl, skipKeys);
     if (files.length && lastAiEl) renderDownloadBox(lastAiEl, files);
   };
   list.forEach(h => {
@@ -3420,6 +3481,7 @@ function renderHistoryInto(sid, history, opts) {
     }
     if (!h.content && !hasAtts) return;
     if (h.role === 'tool') {   // 工具结果消息（截图不渲染）；文件路径参与下载框
+      noteReplayDeleted(h.content);
       if (h.name === 'view_image') {   // 看图是输入：路径不进下载框
         const p = declaredImagePath(h.content);
         if (p) replayInputs.add(normPathKey(p));
@@ -3427,7 +3489,9 @@ function renderHistoryInto(sid, history, opts) {
       } else {
         const declared = declaredImagePath(h.content);
         if (declared) replayInputs.add(normPathKey(declared));
-        else replayFiles.push(...extractFilePaths(h.content));
+        else extractFilePaths(h.content).forEach(p => {
+          if (!replayDeleted.has(normPathKey(p))) replayFiles.push(p);
+        });
       }
       renderToolResult(h.name || 'tool', h.content);   // 回放也显示工具名（toJsonable 已带 name）
       return;
@@ -3444,7 +3508,10 @@ function renderHistoryInto(sid, history, opts) {
         h.role !== 'user');
     if (h.role === 'user') appendAttachmentThumbs(el, h.attachments);   // 历史回放：附件缩略图
     else {
-      replayFiles.push(...extractFilePaths(h.content));
+      noteReplayDeleted(h.content);
+      extractFilePaths(h.content).forEach(p => {
+        if (!replayDeleted.has(normPathKey(p))) replayFiles.push(p);
+      });
       lastAiEl = el;
     }
   });
