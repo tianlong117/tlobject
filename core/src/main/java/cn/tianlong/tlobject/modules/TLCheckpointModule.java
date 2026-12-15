@@ -168,10 +168,10 @@ public class TLCheckpointModule extends TLBaseModule {
         }
         TLMsg originalMsg = (TLMsg) msg.getSystemParam(DOWITHMSG);
         if (originalMsg != null) {
-            // 保存断点文件（覆盖写），标记不可关闭
+            // 保存断点文件（覆盖写）。关闭等待由 destroy() 按 pendingCheckpoints 判定，
+            // 不再维护 shutdownable 标志（与计数分开写会在并发交错下把标志卡在 false）
             saveToFile(moduleName, originalMsg);
             pendingCheckpoints.incrementAndGet();
-            shutdownable = false;
             // 如果配置了 ifHistory=true，追加历史记录
             if ("true".equals(msg.getStringParam(CHECKPOINT_P_IFHISTORY, "false"))) {
                 appendToHistory(moduleName, originalMsg);
@@ -202,8 +202,7 @@ public class TLCheckpointModule extends TLBaseModule {
             } else {
                 deleteFile(moduleName);
             }
-            int left = pendingCheckpoints.updateAndGet(v -> v > 0 ? v - 1 : 0);
-            shutdownable = left == 0;
+            pendingCheckpoints.updateAndGet(v -> v > 0 ? v - 1 : 0);
         }
         return createMsg();
     }

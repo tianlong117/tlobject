@@ -54,6 +54,13 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
     /** MCP server 的根目录（与 server-filesystem 的 args 根一致；空 = tlobject.workspaceRoot） */
     private String pathRoot;
 
+    /**
+     * 是否惰性连接（默认 true）：init() 只创建 transport 不启动子进程/不握手，
+     * 首次需要工具（AGENT_GETTOOLDEFS / listTools / callTool）时再由 ensureInitialized() 连接。
+     * 避免启动时同步 spawn npx 等子进程拖慢应用启动；配 lazyConnect="false" 可恢复启动即连接。
+     */
+    private boolean lazyConnect = true;
+
     // ======================== 运行时字段 ========================
 
     /** Transport 实例 */
@@ -127,6 +134,8 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
                 userWorkspaceScoped = Boolean.parseBoolean(params.get("userWorkspaceScoped"));
             if (params.get("pathRoot") != null)
                 pathRoot = params.get("pathRoot");
+            if (params.get("lazyConnect") != null)
+                lazyConnect = Boolean.parseBoolean(params.get("lazyConnect"));
             if (params.get("retryIntervalMs") != null) {
                 try { retryIntervalMs = Long.parseLong(params.get("retryIntervalMs")); }
                 catch (NumberFormatException ignored) {}
@@ -186,9 +195,14 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
                     readTimeoutMs >= 0 ? readTimeoutMs : 0L, (msg, level) -> putLog(msg, level));
         }
 
-        // 连接并发现工具
+        // 连接并发现工具（惰性模式推迟到首次需要工具时，由 ensureInitialized() 触发）
         this.clientName = "tlobject-mcp-agent/" + agentName;
         this.clientVersion = "1.0";
+        if (lazyConnect) {
+            putLog("MCP Agent [" + agentName + "]: lazy connect enabled, will connect on first use",
+                    LogLevel.DEBUG);
+            return this;
+        }
         try {
             connectInternal();
         } catch (Exception e) {
@@ -253,6 +267,9 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
         if (initialized) {
             putLog("MCP Agent [" + agentName + "]: " + tools.size()
                     + " tools ready via " + transportType, LogLevel.INFO);
+        } else if (lazyConnect && lastConnectAttempt == 0) {
+            putLog("MCP Agent [" + agentName + "]: lazy connect enabled ("
+                    + transportType + "), will connect on first use", LogLevel.INFO);
         } else {
             putLog("MCP Agent [" + agentName + "]: NOT initialized, tools unavailable", LogLevel.WARN);
         }
@@ -276,6 +293,13 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
             case AGENT_GETTOOLDEFS:
                 // 向 master 贡献工具定义（统一子 agent 协议）：defs + functionName→toolName 路由映射
                 ensureInitialized();
+                if (!initialized || transport == null || !transport.isConnected()) {
+                    // 未连上必须报失败：TLToolManager 据 RESULT=false 保持 toolDefsDirty，
+                    // 下次构建工具定义时重试（惰性模式首次连接失败也能在后续轮次恢复）
+                    returnMsg = createMsg().setParam(RESULT, false)
+                            .setParam("error", "MCP Agent [" + agentName + "] not initialized");
+                    break;
+                }
                 returnMsg = createMsg().setParam(RESULT, true)
                         .setParam(AI_P_FUNCTIONDEFS, getToolDefinitions())
                         .setParam(AI_P_TOOLROUTES, new LinkedHashMap<>(functionNameToTool));
@@ -598,6 +622,7 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
     }
 
     private TLMsg handleListTools(Object fromWho, TLMsg msg) {
+        ensureInitialized();
         List<Map<String, Object>> toolInfos = new ArrayList<>();
         for (McpTool tool : tools.values()) {
             Map<String, Object> info = new LinkedHashMap<>();

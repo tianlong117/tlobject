@@ -73,9 +73,6 @@ public class TLThreadPool extends TLBaseModule {
             case THREADPOOL_SHUTDOWN:
                 shutdownAndAwait();
                 break;
-            case MODULE_DESTROY:
-                shutdownAndAwait();
-                break;
             default:              ;
         }
         return returnMsg;
@@ -122,7 +119,10 @@ public class TLThreadPool extends TLBaseModule {
     }
 
     protected TLMsg destroy(Object fromWho, TLMsg msg) {
-        threadPool.shutdown();
-       return  super.destroy(fromWho,msg);
+        // runAction 会先拦截 MODULE_DESTROY 并调用本方法（checkMsgAction 里的同名 case 永远走不到），
+        // 所以等待在途任务必须在这里做，不能只 shutdown()
+        if (threadPool != null)
+            shutdownAndAwait();
+        return super.destroy(fromWho,msg);
     }
 }

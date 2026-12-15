@@ -348,7 +348,7 @@ public class TLSocketClientAgentPool extends TLBaseModule {
         if(serverMsg ==null)
         {
             String content = (String) msg.getParam(WEBRESPONSE);
-            if(content.equals("otherlogin"))
+            if("otherlogin".equals(content))
                 return createMsg().setParam("reConnect",false);
             serverMsg =  TLMsgUtils.websocketJsonStrToMsg(content);
             if(serverMsg ==null)
@@ -435,13 +435,13 @@ public class TLSocketClientAgentPool extends TLBaseModule {
     protected TLMsg fromAgent(Object fromWho, TLMsg msg) {
         String serverName = (String) msg.getParam(WEBSOCKET_R_CLIENTAGENT);
         String status = (String) msg.getParam(WEBSOCKET_P_STATUS);
-        if (status.equals(WEBSOCKET_R_OPEN)) {
+        if (WEBSOCKET_R_OPEN.equals(status)) {
             sucessServers.put(serverName, serversModule.get(serverName));
             CountDownLatch latch = connectLatches.get(serverName);
             if (latch != null) latch.countDown();
-        } else if(status.equals(WEBSOCKET_R_FAILURE)
-                || status.equals(WEBSOCKET_R_CLOSED)
-                || status.equals(WEBSOCKET_R_CLOSEING)) {
+        } else if(WEBSOCKET_R_FAILURE.equals(status)
+                || WEBSOCKET_R_CLOSED.equals(status)
+                || WEBSOCKET_R_CLOSEING.equals(status)) {
              // 服务端正常关闭（closing/closed）也要移除，否则业务会继续把已断开的服务器当在线
              sucessServers.remove(serverName);
              CountDownLatch latch = connectLatches.get(serverName);

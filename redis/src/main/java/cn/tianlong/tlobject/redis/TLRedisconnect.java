@@ -84,6 +84,7 @@ public class TLRedisconnect extends TLBaseModule implements TLBaseConnectorInter
         //访问密码
         String AUTH = params.get("password");
 
+        JedisPool newPool = null;
         try {
             JedisPoolConfig config = new JedisPoolConfig();
             //最大连接数，如果赋值为-1，则表示不限制；如果pool已经分配了maxActive个jedis实例，则此时pool的状态为exhausted(耗尽)。
@@ -109,17 +110,26 @@ public class TLRedisconnect extends TLBaseModule implements TLBaseConnectorInter
             config.setMaxWaitMillis(MAX_WAIT);
 
             if (StringUtils.isNotBlank(AUTH)) {
-                jedisPool = new JedisPool(config, HOST, PORT, TIMEOUT, AUTH);
+                newPool = new JedisPool(config, HOST, PORT, TIMEOUT, AUTH);
             } else {
-                jedisPool = new JedisPool(config, HOST, PORT, TIMEOUT);
+                newPool = new JedisPool(config, HOST, PORT, TIMEOUT);
             }
         } catch (Exception e) {
-            if(jedisPool != null){
-                try { jedisPool.close(); } catch (Exception ignored) { }
-                jedisPool = null;
+            if (newPool != null) {
+                try { newPool.close(); } catch (Exception ignored) { }
             }
-            // Redis 是可选依赖：本地记录即可，不能走全局 exception 链（可能触发 shutdown(-1)）
+            // Redis 是可选依赖：本地记录即可，不能走全局 exception 链（可能触发 shutdown(-1)）；
+            // 失败时保留已有旧池（与 HikariCP/c3p0 同款：先建新池，成功才替换）
             putLog("Redis 连接池初始化失败: " + e, LogLevel.ERROR, "initialPool");
+            return;
+        }
+        // 先建新池再替换：重复 init 时旧池必须 close，否则旧池连接与后台线程一直留着
+        JedisPool old = jedisPool;
+        jedisPool = newPool;
+        if (old != null) {
+            try { old.close(); } catch (Exception e) {
+                putLog("关闭旧 Redis 连接池失败: " + e, LogLevel.WARN, "initialPool");
+            }
         }
     }
     private TLMsg getConnection(Object fromWho, TLMsg msg) {

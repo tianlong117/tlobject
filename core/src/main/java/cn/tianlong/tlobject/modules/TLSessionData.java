@@ -134,6 +134,10 @@ public class TLSessionData extends TLBaseSessionData {
         Long nowTime =System.currentTimeMillis();
         for(String key :sessionTimer.keySet()){
             Long stime =sessionTimer.get(key);
+            // ConcurrentHashMap 遍历期间请求线程可能已删除该 key：get 返回 null 时跳过，
+            // 避免 (nowTime - stime) 拆箱 NPE（会触发 restart 重投清理线程）
+            if(stime ==null)
+                continue;
             if((nowTime - stime) >expire )
             {
                 sessionDatas.remove(key);

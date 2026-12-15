@@ -15,8 +15,9 @@ import java.util.Map;
 public class TLWebSocketClientAgent extends TLBaseModule {
     protected boolean autoConnect =true ;
     protected TLWebSocketClient mclient ;
-    protected Boolean connected= false ;
-    protected Boolean authState= false ;
+    // 回调线程写、业务线程读（getLoginState/postToSocket），必须 volatile 保证可见性
+    protected volatile Boolean connected= false ;
+    protected volatile Boolean authState= false ;
     protected String userType="token";
     protected String cerFile ;
     protected String url ;
@@ -173,10 +174,12 @@ public class TLWebSocketClientAgent extends TLBaseModule {
     protected TLMsg connect(Object fromWho, TLMsg msg) {
         HashMap<String,Object> msgParams =msg.getArgs() ;
         HashMap<String,String> cparams =new HashMap<>() ;
-        for(String key :msgParams.keySet()){
-            Object value =msgParams.get(key) ;
-            if(value instanceof  String)
-                cparams.put(key, (String) value);
+        if(msgParams !=null) {
+            for(String key :msgParams.keySet()){
+                Object value =msgParams.get(key) ;
+                if(value instanceof  String)
+                    cparams.put(key, (String) value);
+            }
         }
         parseParams(cparams);
         if(!msg.isNull(WEBSOCKET_P_CONNNECTNOTIFYMSG))

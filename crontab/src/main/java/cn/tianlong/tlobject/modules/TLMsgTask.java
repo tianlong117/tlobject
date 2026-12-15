@@ -151,6 +151,8 @@ public class TLMsgTask extends TLBaseModule {
 
     @Override
     protected TLBaseModule init() {
+        // destroy 后若同一实例再次 init（重载/复用路径），必须复位销毁标志，否则 startTask 全部拒绝
+        destroyed.set(false);
         if (executor == null) {
             executor = Executors.newScheduledThreadPool(poolSize);
             putLog("任务调度器初始化，线程池大小: " + poolSize, LogLevel.INFO);

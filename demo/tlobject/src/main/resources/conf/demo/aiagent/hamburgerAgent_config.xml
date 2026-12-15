@@ -45,6 +45,7 @@
                pathRoot="workspace"
                sameClassAs="mcpAgent"
                transport="stdio"
+               lazyConnect="true"
                command="C:/Program Files/nodejs/npx.cmd"
                args="-y @modelcontextprotocol/server-filesystem workspace"
                description="MCP文件系统工具集"/>

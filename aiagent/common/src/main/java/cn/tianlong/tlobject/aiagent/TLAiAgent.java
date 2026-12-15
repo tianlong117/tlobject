@@ -1887,8 +1887,10 @@ public class TLAiAgent extends TLBaseModule
             msgStartIdx = history.size();
         } else {
             // 正常流程：从 context 构建历史（全量，摘要模式不 trim）。
-            // noHistory 模式：不载入历史（每次白纸）
-            history = ctx.noHistory ? new ArrayList<>() : getContextHistory(sessionId);
+            // noHistory 模式：不载入会话历史（每次白纸），但 context 的默认 system 提示词
+            // （systemMessage / agent md 注入的 defaultSystemMessage）仍须带上——
+            // 旧实现直接给空列表，工作流节点（poemWorkflow 等）的 systemMessage 从未发给模型
+            history = ctx.noHistory ? withContextSystem(new ArrayList<>()) : getContextHistory(sessionId);
             msgStartIdx = history.size();
             // 附件归一化只在此处做：只有本分支才真正构建用户条目
             List<TLAttachmentRef> roundAttachments = attachments.normalize(msg, sessionId, ctx.userId);

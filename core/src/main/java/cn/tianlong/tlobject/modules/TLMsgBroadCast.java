@@ -39,8 +39,11 @@ public class TLMsgBroadCast extends TLBaseModule {
     @Override
     protected TLBaseModule init() {
         if(msgTable !=null && !msgTable.isEmpty()) {
-            for (java.util.Map.Entry<String, HashMap<String, Object>> e : msgTable.entrySet())
-                receivers.put(e.getKey(), (ArrayList<TLMsg>) e.getValue().get("msglist"));
+            for (java.util.Map.Entry<String, HashMap<String, Object>> e : msgTable.entrySet()) {
+                ArrayList<TLMsg> msglist = (ArrayList<TLMsg>) e.getValue().get("msglist");
+                // 复制一份：regist/unregist 会原地增删，不能改动 msgTable 里的配置列表
+                receivers.put(e.getKey(), msglist == null ? new ArrayList<>() : new ArrayList<>(msglist));
+            }
         }
         return  this ;
     }

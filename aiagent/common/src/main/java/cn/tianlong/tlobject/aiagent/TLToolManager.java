@@ -92,6 +92,9 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
     /** 工具定义缓存是否需要重建；初始 true，任何工具集变更置 true */
     private volatile boolean toolDefsDirty = true;
 
+    /** 最近一次重建是否有 MCP 工具探活失败（是 → 保持 dirty，下次调用重试连接） */
+    private boolean mcpProbeFailed;
+
     // ======================== 构造 ========================
 
     public TLToolManager() { super(); }
@@ -1036,7 +1039,9 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
         try {
             if (toolDefsDirty || cachedToolDefs == null) {
                 cachedToolDefs = Collections.unmodifiableList(rebuildFunctionDefinitions());
-                toolDefsDirty = false;
+                // MCP 探活失败时保持 dirty（下次调用重试连接；ensureInitialized 自带退避）；
+                // 惰性连接的 MCP agent 首次未连上不会把空工具集永久固化进缓存
+                toolDefsDirty = mcpProbeFailed;
             }
             return cachedToolDefs;
         } finally {
@@ -1051,6 +1056,7 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
     @SuppressWarnings("unchecked")
     private List<TLFunctionDefinition> rebuildFunctionDefinitions() {
         List<TLFunctionDefinition> defs = new ArrayList<>();
+        boolean mcpProbeFailed = false;
 
         // 内建工具 request_clarification
         defs.add(TLFunctionDefinition.fromSkill(
@@ -1072,6 +1078,9 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
         for (FunctionEntry fe : new ArrayList<>(functions.values())) {
             if ("mcp".equals(fe.type)) continue;   // 旧 MCP 条目：最后统一按探活结果替换
             if (!fe.enabled) continue;
+
+            boolean isMcpAgent =
+                    fe.module instanceof cn.tianlong.tlobject.aiagent.mcp.TLMcpAgent;
 
             // agent 类型先探 AGENT_GETTOOLDEFS——MCP agent 贡献多个工具
             if ("agent".equals(fe.type) && fe.module != null) {
@@ -1102,11 +1111,15 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
                         }
                         // 探活成功（含"现在不贡献任何工具"）：可以替换该 agent 的旧贡献
                         probedAgents.add(fe.module);
-                    } else if (defsMsg != null) {
-                        putLog("AGENT_GETTOOLDEFS failed for " + fe.name + ": "
-                                + defsMsg.getStringParam("error", "unknown"), LogLevel.WARN);
+                    } else {
+                        if (isMcpAgent) mcpProbeFailed = true;
+                        if (defsMsg != null) {
+                            putLog("AGENT_GETTOOLDEFS failed for " + fe.name + ": "
+                                    + defsMsg.getStringParam("error", "unknown"), LogLevel.WARN);
+                        }
                     }
                 } catch (Exception e) {
+                    if (isMcpAgent) mcpProbeFailed = true;
                     putLog("AGENT_GETTOOLDEFS failed for " + fe.name + ": " + e, LogLevel.DEBUG);
                 }
             }
@@ -1114,8 +1127,6 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
             // agent 自身也作为一个 function（单任务委托）。MCP Agent 例外：它没有 LLM，
             // 只实现 callTool/listTools，不处理 chat/task；把它暴露出去会让模型误以为
             // 能传 task 让它执行（实测 filesystemMcp 返回 [无响应]，空耗迭代）。
-            boolean isMcpAgent =
-                    fe.module instanceof cn.tianlong.tlobject.aiagent.mcp.TLMcpAgent;
             if (!isMcpAgent && !added.contains(fe.name)) {
                 added.add(fe.name);
                 TLFunctionDefinition def;
@@ -1137,6 +1148,7 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
                 && (probedAgents.contains(e.getValue().module)
                     || !currentAgents.contains(e.getValue().module)));
         for (FunctionEntry fe : newMcpEntries) functions.put(fe.name, fe);
+        this.mcpProbeFailed = mcpProbeFailed;
 
         return defs;
     }

@@ -53,6 +53,7 @@
                description="MCP文件系统工具集（仅暴露3个常用操作）"
                sameClassAs="mcpAgent"
                transport="stdio"
+               lazyConnect="true"
                command="C:/Program Files/nodejs/npx.cmd"
                args="-y @modelcontextprotocol/server-filesystem workspace"/>
 

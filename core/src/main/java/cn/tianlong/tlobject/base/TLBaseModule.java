@@ -233,8 +233,15 @@ public abstract class TLBaseModule extends TLBaseObject {
             if (logWaitStr != null && !logWaitStr.isEmpty())
                 logWait = Boolean.parseBoolean(logWaitStr);
             String loglevelstr = params.get("loglevel");
-            if (loglevelstr != null && !loglevelstr.isEmpty())
-                defaultLoglevel = LogLevel.valueOf(params.get("loglevel").toUpperCase());
+            if (loglevelstr != null && !loglevelstr.trim().isEmpty()) {
+                try {
+                    defaultLoglevel = LogLevel.valueOf(loglevelstr.trim().toUpperCase());
+                } catch (IllegalArgumentException e) {
+                    // 配置拼错/带非法值时回落 INFO 并记录，不再让 configure() 抛异常打崩启动
+                    putLog("非法 loglevel 配置: " + loglevelstr + "，回落 INFO", LogLevel.ERROR);
+                    defaultLoglevel = LogLevel.INFO;
+                }
+            }
             String logTagsStr = params.get("logtags");
             logTags =TLDataUtils.splitStrToList(logTagsStr,FENHAO) ;
             String nologTagsStr = params.get("nologtags");
