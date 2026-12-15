@@ -31,6 +31,8 @@ final class TurnRecord {
     final int toolErrorCount;
     /** 本轮实际执行的工具结果条数（成功率分母） */
     final int toolCallCount;
+    /** 本轮结构化文件变更归集器（工具写/删/输入） */
+    final TLTurnFileTracker fileTracker;
 
     TurnRecord(TurnIdentity id, TurnPlan plan, String userMessage,
                List<TLConversationHistory> history, int msgStartIdx,
@@ -39,7 +41,7 @@ final class TurnRecord {
                String reasoningMode, boolean reasoningVisible,
                int iterations, TurnOutcome.Tokens tokens, int finalAssistantIdx,
                String reasoning, long durationMs, int toolErrorCount,
-               int toolCallCount) {
+               int toolCallCount, TLTurnFileTracker fileTracker) {
         this.id = id;
         this.plan = plan;
         this.userMessage = userMessage;
@@ -60,6 +62,7 @@ final class TurnRecord {
         this.durationMs = durationMs;
         this.toolErrorCount = toolErrorCount;
         this.toolCallCount = toolCallCount;
+        this.fileTracker = fileTracker;
     }
 
     /** 本轮落盘消息 = 恢复轮原消息前缀 + 本轮增量；同一 roundId last-wins。 */

@@ -75,6 +75,8 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
     private boolean schemaFailureGateEnabled = true;
     private int schemaFailureWarnThreshold = 2;
     private int schemaFailureMax = 3;
+    /** 本轮结构化文件变更归集（后端权威判定，前端只消费结构化字段） */
+    private final TLTurnFileTracker fileTracker = new TLTurnFileTracker();
     private final Map<String, Integer> schemaFailureCounts = new HashMap<>();
     private final Set<String> schemaWarnedTools = new HashSet<>();
     /** 本轮瞬态 system 提醒（todo 收尾门禁）；只进发送视图，不落 history/会话存储 */
@@ -686,6 +688,7 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                                    List<TLToolExecutor.ToolResult> results) {
         // 模型更新过清单后，上一轮的"清单未完成"瞬态提醒立即失效，避免它继续误导本轮
         if (hasTodoTask(tasks)) transientSystems.clear();
+        fileTracker.recordBatch(tasks, results, seed.userId);
         deps.appender.appendAll(history, tasks, results, seed.sessionId, seed.userId,
                 seed.sink == null ? null : seed.sink::onToolEvent);
     }
@@ -922,12 +925,12 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
     private TLMsg finish(TurnOutcome outcome) {
         phase = Phase.COMMITTED;
         CommitResult cr = deps.committer.commit(record(), outcome);
-        sendFinalFrame(outcome, cr.finalText);
+        sendFinalFrame(outcome, cr);
         phase = Phase.CLOSED;
         return cr.returnMsg;
     }
 
-    private void sendFinalFrame(TurnOutcome outcome, String finalText) {
+    private void sendFinalFrame(TurnOutcome outcome, CommitResult cr) {
         if (seed.sink == null || streamFinished) return;
         if (outcome instanceof TurnOutcome.Failed f) {
             streamFinished = true;
@@ -937,7 +940,8 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
         if (outcome instanceof TurnOutcome.EarlyReturn) return;
         streamFinished = true;
         try {
-            seed.sink.onFinalText(finalText, finalAnswerStreamed);
+            seed.sink.onTurnFiles(cr.files, cr.deletedFiles);
+            seed.sink.onFinalText(cr.finalText, finalAnswerStreamed);
         } finally {
             seed.sink.onDone();
         }
@@ -948,7 +952,8 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 seed.resumeRoundMessages, seed.noHistory, seed.model, seed.temperature,
                 seed.maxTokens, seed.reasoningMode, seed.reasoningVisible,
                 iteration, tokens(), finalAssistantIdx, reasoningOut(),
-                System.currentTimeMillis() - turnStartTs, toolErrorCount, toolCallCount);
+                System.currentTimeMillis() - turnStartTs, toolErrorCount, toolCallCount,
+                fileTracker);
     }
 
     /**

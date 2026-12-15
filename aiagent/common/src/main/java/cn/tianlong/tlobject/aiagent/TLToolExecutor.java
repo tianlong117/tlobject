@@ -112,6 +112,9 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         /** 图级 HITL：工作流暂停在节点 X 等待人工批准（非失败；Agent 本轮据此立即收口） */
         public String pausedNode;
         public String pauseReason;
+        /** 子 agent 工具透传的结构化文件报告（TLAiAgent.executeAsTool 返回的 files/deletedFiles） */
+        public List<String> files;
+        public List<String> deletedFiles;
 
         public ToolResult() {}
         public ToolResult(String toolCallId, String output) {
@@ -1114,15 +1117,16 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
 
             if (finalResult) {
                 putLog("<<< [Function] " + functionName + " 返回: FINAL(直出)", LogLevel.DEBUG);
-                finishTask(state, task, idx,
-                        new ToolResult(task.toolCallId, output, "final", null),
-                        TOOL_STATUS_DONE, elapsed, "");
+                ToolResult finalTr = new ToolResult(task.toolCallId, output, "final", null);
+                copyStructuredFileReport(result, finalTr);
+                finishTask(state, task, idx, finalTr, TOOL_STATUS_DONE, elapsed, "");
                 return null;
             }
 
             putLog("<<< [Function] " + functionName + " 返回 (前200字): "
                     + (output.length() > 200 ? output.substring(0, 200) : output), LogLevel.DEBUG);
             ToolResult okResult = new ToolResult(task.toolCallId, output);
+            copyStructuredFileReport(result, okResult);
             // 图级 HITL：工作流暂停等待人工批准——保留标记，Agent 本轮立即收口，禁止模型重试
             String pausedNode = result.getStringParam("pausedNode", null);
             if (pausedNode != null && !pausedNode.isEmpty()) {
@@ -1245,6 +1249,24 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         } catch (Exception e) {
             putLog("checkApprovalGate error: " + e.toString() + " → 拒绝执行（安全默认）", LogLevel.ERROR);
             return buildApprovalUnavailable("审批门禁异常（非用户拒绝，可稍后重试）");
+        }
+    }
+
+    /** 复制子 agent/工具返回的结构化文件报告（files/deletedFiles）到 ToolResult */
+    @SuppressWarnings("unchecked")
+    private static void copyStructuredFileReport(TLMsg result, ToolResult tr) {
+        if (result == null || tr == null) return;
+        Object f = result.getParam(AI_P_TURN_FILES);
+        if (f instanceof List) {
+            List<String> out = new ArrayList<>();
+            for (Object o : (List<?>) f) if (o != null) out.add(String.valueOf(o));
+            tr.files = out;
+        }
+        Object d = result.getParam(AI_P_TURN_DELETED_FILES);
+        if (d instanceof List) {
+            List<String> out = new ArrayList<>();
+            for (Object o : (List<?>) d) if (o != null) out.add(String.valueOf(o));
+            tr.deletedFiles = out;
         }
     }
 

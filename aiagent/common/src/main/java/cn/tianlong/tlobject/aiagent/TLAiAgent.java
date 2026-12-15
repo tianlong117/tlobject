@@ -494,6 +494,9 @@ public class TLAiAgent extends TLBaseModule
          * 若未来 Provider 改成并发回调，需把 forward + append 包进 synchronized(this)。
          */
         private final StringBuffer streamedBuffer = new StringBuffer();
+        /** 本轮结构化文件报告（由 ChatTurn 在收尾时提供，随 done 帧带给前端） */
+        private java.util.List<String> turnFiles;
+        private java.util.List<String> turnDeletedFiles;
 
         ForwardStreamSink(IObject forwardInstance, String resultFor,
                           String resultAction, String sessionId, String userId) {
@@ -586,9 +589,18 @@ public class TLAiAgent extends TLBaseModule
                     .setParam(AI_P_SESSIONID, sessionId));
         }
 
+        @Override
+        public void onTurnFiles(java.util.List<String> files, java.util.List<String> deletedFiles) {
+            this.turnFiles = files;
+            this.turnDeletedFiles = deletedFiles;
+        }
+
         public void onDone() {
-            forward(createMsg().setParam(AI_P_STREAMDONE, true)
-                    .setParam(AI_P_SESSIONID, sessionId));
+            TLMsg doneMsg = createMsg().setParam(AI_P_STREAMDONE, true)
+                    .setParam(AI_P_SESSIONID, sessionId);
+            if (turnFiles != null) doneMsg.setParam(AI_P_TURN_FILES, turnFiles);
+            if (turnDeletedFiles != null) doneMsg.setParam(AI_P_TURN_DELETED_FILES, turnDeletedFiles);
+            forward(doneMsg);
         }
 
         public void onError(String message) {
@@ -1271,6 +1283,13 @@ public class TLAiAgent extends TLBaseModule
         // 结构化结果契约：子 agent 失败不能只表现为一段文本——把 RESULT/errorCode
         // 带回工具边界，执行器才能标记错误供编排/排障使用（输出文本保持不变）。
         TLResultContract.apply(result, ret, ERRORCODE_AGENT);
+        // 子 agent 的结构化文件报告透传给父级工具结果（父级据此归集下载框/删除排除，不再靠文本猜）
+        if (result != null) {
+            if (result.containsParam(AI_P_TURN_FILES))
+                ret.setParam(AI_P_TURN_FILES, result.getParam(AI_P_TURN_FILES));
+            if (result.containsParam(AI_P_TURN_DELETED_FILES))
+                ret.setParam(AI_P_TURN_DELETED_FILES, result.getParam(AI_P_TURN_DELETED_FILES));
+        }
         // 直出标志：自身配置 directOutput，或下游已传 finalAnswer（链式传播——a→b→c 委托链中 c 的直出意图逐层上递）
         if (directOutput || (result != null && result.parseBoolean(AI_P_FINALANSWER, false))) {
             ret.setParam(AI_P_FINALANSWER, true);
@@ -2513,6 +2532,13 @@ public class TLAiAgent extends TLBaseModule
             appendTruncatedFinalToHistory(r.history, guarded);
         }
 
+        // 结构化文件报告（后端权威判定）：生成文件下载列表 + 已删除文件。
+        // 写入终答 assistant 的 metadata（随会话持久化/历史回放），并放进返回消息与 done 帧。
+        TLTurnFileTracker.Report fileReport = r.fileTracker == null
+                ? TLTurnFileTracker.Report.empty()
+                : r.fileTracker.report(guarded, r.id.userId());
+        attachTurnFileReport(r, fileReport);
+
         if (!r.noHistory) saveContextHistory(sid, r.history);
 
         boolean pending = outcome instanceof TurnOutcome.PendingApproval;
@@ -2587,6 +2613,8 @@ public class TLAiAgent extends TLBaseModule
         if (outcome instanceof TurnOutcome.DirectAnswer) ret.setParam(AI_P_FINALANSWER, true);
         if (r.reasoning != null && !r.reasoning.isEmpty())
             ret.setParam(AI_P_REASONING, r.reasoning);
+        ret.setParam(AI_P_TURN_FILES, fileReport.files);
+        ret.setParam(AI_P_TURN_DELETED_FILES, fileReport.deletedFiles);
 
         // 统一输出契约：不改用户可见正文，只给 API/评测/UI 一个稳定的结构化结果。
         ret.setParam("turnResult", TLTurnResult.build(outcome, rid, r.iterations,
@@ -2594,7 +2622,29 @@ public class TLAiAgent extends TLBaseModule
 
         maybeGenerateSessionTitle(sid, r.id.userId(), r.userMessage,
                 !r.noHistory && r.plan == TurnPlan.NORMAL && r.msgStartIdx <= 1);
-        return new CommitResult(ret, guarded);
+        return new CommitResult(ret, guarded, fileReport.files, fileReport.deletedFiles);
+    }
+
+    /** 把结构化文件报告写到本轮终答 assistant 的 metadata（持久化 + 历史回放用） */
+    private void attachTurnFileReport(TurnRecord r, TLTurnFileTracker.Report rep) {
+        if (r == null || r.history == null || r.history.isEmpty()) return;
+        int idx = -1;
+        if (r.finalAssistantIdx >= 0 && r.finalAssistantIdx < r.history.size()) {
+            TLConversationHistory m = r.history.get(r.finalAssistantIdx);
+            if (m.getRole() == TLConversationHistory.Role.assistant && !m.isAssistantWithToolCalls())
+                idx = r.finalAssistantIdx;
+        }
+        if (idx < 0) {
+            for (int i = r.history.size() - 1; i >= 0; i--) {
+                TLConversationHistory m = r.history.get(i);
+                if (m.getRole() == TLConversationHistory.Role.assistant && !m.isAssistantWithToolCalls()) {
+                    idx = i;
+                    break;
+                }
+            }
+        }
+        if (idx < 0) return;
+        TLTurnFileTracker.attachReportMetadata(r.history.get(idx), rep);
     }
 
     private static long[] tokensToLong(TurnOutcome.Tokens t) {

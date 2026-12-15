@@ -654,6 +654,9 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         out.put("sessionId", result.getStringParam(AI_P_SESSIONID, sessionId));
         out.put("cancelled", result.parseBoolean(AI_P_CANCELLED, false));
         if (result.containsParam(AI_P_REASONING)) out.put("reasoning", result.getStringParam(AI_P_REASONING, ""));
+        // 结构化文件报告（非流式与流式 done 帧字段同名）
+        if (result.containsParam(AI_P_TURN_FILES)) out.put("files", result.getParam(AI_P_TURN_FILES));
+        if (result.containsParam(AI_P_TURN_DELETED_FILES)) out.put("deletedFiles", result.getParam(AI_P_TURN_DELETED_FILES));
         Map<String, Object> tokens = new LinkedHashMap<>();
         tokens.put("prompt", result.getIntParam(AI_P_PROMPTTOKENS, 0));
         tokens.put("completion", result.getIntParam(AI_P_COMPLETIONTOKENS, 0));
@@ -2319,6 +2322,9 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             tokens.put("sessionTotal", querySessionTokenTotal(sessionId));
             tokens.put("processTotal", queryProcessTokenTotal());
             evt.put("tokens", tokens);
+            // 结构化文件报告（后端判定）：生成文件下载列表 + 已删除文件
+            if (msg.containsParam(AI_P_TURN_FILES)) evt.put("files", msg.getParam(AI_P_TURN_FILES));
+            if (msg.containsParam(AI_P_TURN_DELETED_FILES)) evt.put("deletedFiles", msg.getParam(AI_P_TURN_DELETED_FILES));
             hub.publish(evt);   // done：广播收尾帧 → 关闭 primary/attaches → onClosed 摘除
             return;
         }
@@ -3032,6 +3038,14 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             if (ch.getName() != null && !ch.getName().isEmpty()) m.put("name", ch.getName());
             if (ch.hasAttachments()) m.put("attachments", toJsonable(ch.getAttachments()));
             if (ch.hasImages()) m.put("images", toJsonable(ch.getImages()));
+            // 结构化文件报告（后端判定，随终答 metadata 持久化）：历史回放直接消费
+            Map<String, Object> meta = ch.getMetadata();
+            if (meta != null) {
+                if (meta.containsKey("files"))
+                    m.put("files", toJsonable(meta.get("files")));
+                if (meta.containsKey("deletedFiles"))
+                    m.put("deletedFiles", toJsonable(meta.get("deletedFiles")));
+            }
             if (ch.isAssistantWithToolCalls()) {
                 // 工具轮中间说明：前端渲染为过程旁白，不参与终答/下载框路径归集。
                 // 老会话无额外标注，content 空时按 toolCalls 现场合成，无需数据迁移。

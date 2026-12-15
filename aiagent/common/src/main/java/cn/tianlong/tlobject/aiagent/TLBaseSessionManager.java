@@ -1007,6 +1007,13 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         }
         if (openPending != null) stateRound = openPending;
 
+        // 老会话历史没有落盘结构化文件字段：服务端按工具消息/终答补齐 metadata（新轮次已有则跳过），
+        // 前端只消费结构化 files/deletedFiles，不再自己猜文本
+        Object roundUid = stateRound.get("userId");
+        String enrichUid = roundUid != null && !String.valueOf(roundUid).isEmpty()
+                ? String.valueOf(roundUid) : (userId != null ? userId : "");
+        TLTurnFileTracker.enrichLegacyHistory(history, enrichUid);
+
         TLMsg result = new TLMsg();
         result.setParam(RESULT, true);
         result.setParam("sessionId", stateRound.getOrDefault("sessionId", ""));

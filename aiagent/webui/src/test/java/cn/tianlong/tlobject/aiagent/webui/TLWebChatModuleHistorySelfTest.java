@@ -63,6 +63,21 @@ public class TLWebChatModuleHistorySelfTest {
         Map<?, ?> plainJson = (Map<?, ?>) toJsonable.invoke(module, plain);
         check("8 普通 assistant 无 toolRound", !plainJson.containsKey("toolRound"));
 
+        // 9-10) 后端结构化文件报告随终答 metadata 下发（历史回放直接消费，前端不猜文本）
+        TLConversationHistory withFiles = new TLConversationHistory(
+                TLConversationHistory.Role.assistant, "文件已生成");
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("files", new ArrayList<>(List.of("D:/wf/workspace/u/out.docx")));
+        meta.put("deletedFiles", new ArrayList<>(List.of("D:/wf/workspace/u/old.txt")));
+        withFiles.setMetadata(meta);
+        Map<?, ?> fjson = (Map<?, ?>) toJsonable.invoke(module, withFiles);
+        check("9 assistant metadata files → JSON files 数组",
+                fjson.get("files") instanceof List
+                        && ((List<?>) fjson.get("files")).size() == 1);
+        check("10 assistant metadata deletedFiles → JSON deletedFiles 数组",
+                fjson.get("deletedFiles") instanceof List
+                        && ((List<?>) fjson.get("deletedFiles")).size() == 1);
+
         System.out.println("[TLWebChatModuleHistorySelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

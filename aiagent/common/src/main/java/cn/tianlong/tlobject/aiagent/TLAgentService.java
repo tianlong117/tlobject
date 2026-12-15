@@ -450,6 +450,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         if (result.containsParam(AI_P_CACHECREATIONTOKENS)) response.setParam(AI_P_CACHECREATIONTOKENS, result.getIntParam(AI_P_CACHECREATIONTOKENS, 0));
         // 推理
         if (result.containsParam(AI_P_REASONING)) response.setParam(AI_P_REASONING, result.getStringParam(AI_P_REASONING, ""));
+        // 结构化文件报告（生成文件下载列表 + 已删除文件）
+        if (result.containsParam(AI_P_TURN_FILES)) response.setParam(AI_P_TURN_FILES, result.getParam(AI_P_TURN_FILES));
+        if (result.containsParam(AI_P_TURN_DELETED_FILES)) response.setParam(AI_P_TURN_DELETED_FILES, result.getParam(AI_P_TURN_DELETED_FILES));
 
         return response;
     }

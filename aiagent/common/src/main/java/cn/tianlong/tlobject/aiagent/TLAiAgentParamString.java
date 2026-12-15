@@ -413,6 +413,10 @@ public interface TLAiAgentParamString extends TLParamString {
     String AI_P_AGENTCONFIG = "agentConfig";
     /** 工具路由映射：functionName → 原生 toolName（AGENT_GETTOOLDEFS 返回参数，master 据此登记调用路由；defs 列表复用 AI_P_FUNCTIONDEFS） */
     String AI_P_TOOLROUTES = "toolRoutes";
+    /** 结构化文件报告：本轮可下载的生成文件（后端判定；终态返回/流式 done/历史 metadata 共用） */
+    String AI_P_TURN_FILES = "files";
+    /** 结构化文件报告：本轮已删除的文件（前端跳过下载框与行内下载链接） */
+    String AI_P_TURN_DELETED_FILES = "deletedFiles";
     String AI_P_AGENTINPUT = "agentInput";
     String AI_P_AGENTOUTPUT = "agentOutput";
     String AI_P_AGENTERROR = "agentError";

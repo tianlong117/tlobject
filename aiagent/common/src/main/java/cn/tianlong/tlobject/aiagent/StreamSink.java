@@ -31,6 +31,12 @@ interface StreamSink {
 
     void onFinalText(String answer, boolean alreadyStreamed);
 
+    /**
+     * 本轮结构化文件报告（下载框文件 + 已删除文件）。在 onFinalText/onDone 之前调用；
+     * default no-op，兼容既有测试 sink。
+     */
+    default void onTurnFiles(java.util.List<String> files, java.util.List<String> deletedFiles) { }
+
     void onDone();
 
     void onError(String message);
