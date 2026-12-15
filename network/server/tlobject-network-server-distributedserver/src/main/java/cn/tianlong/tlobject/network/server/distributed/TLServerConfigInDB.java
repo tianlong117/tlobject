@@ -159,7 +159,7 @@ public class TLServerConfigInDB extends TLBaseTableModel {
      * 这里沿用本类其他 SQL 用到的 servers 列；如实际表还有 NOT NULL 列，请按 DDL 补全。
      */
     protected TLMsg insert(Object fromWho, TLMsg msg) {
-        String sql = "insert into  [table]  (server,ip,url,servertype,group_name,status) values(?,?,?,?,?,?)  ";
+        String sql = "insert into  [table]  (server,ip,url,servertype,group_name,status,password,routerserver) values(?,?,?,?,?,?,?,?)  ";
         LinkedHashMap<String, Object> sqlparams = new LinkedHashMap<>();
         sqlparams.put("server", msg.getParam("server"));
         sqlparams.put("ip", msg.getParam("ip"));
@@ -167,6 +167,9 @@ public class TLServerConfigInDB extends TLBaseTableModel {
         sqlparams.put("servertype", msg.getParam("servertype"));
         sqlparams.put("group_name", msg.getParam("group_name"));
         sqlparams.put("status", msg.getParam("status"));
+        // 认证与路由依赖这两列：新增节点缺列会在 authServer/getOnLineServer 时连不上
+        sqlparams.put("password", msg.getParam("password"));
+        sqlparams.put("routerserver", msg.getParam("routerserver"));
         TLMsg insertmsg = createMsg().setAction(DB_INSERT)
                     .setParam(DB_P_SQL, sql)
                     .setParam(DB_P_PARAMS, sqlparams);

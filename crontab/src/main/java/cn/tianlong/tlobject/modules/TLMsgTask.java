@@ -315,7 +315,10 @@ public class TLMsgTask extends TLBaseModule {
             if (config == null) {
                 return createMsg().setParam(RESULT, false).setParam("error", "任务不存在");
             }
-            TLMsg result = createMsg().copyFrom(config);
+            TLMsg result;
+            synchronized (config) {
+                result = createMsg().copyFrom(config);
+            }
             TaskRuntime rt = taskRuntimes.get(taskId);
             if (rt != null) {
                 result.setParam("runtimeStatus", rt.status);
@@ -337,7 +340,10 @@ public class TLMsgTask extends TLBaseModule {
             TaskRuntime rt = taskRuntimes.get(e.getKey());
             info.put("status", rt != null ? rt.status : STATUS_STOPPED);
             // 下次执行时间：cron 与固定间隔任务都在每次执行后刷新（见 scheduleCronTask / createTaskRunnable）
-            Object nextDt = e.getValue().getParam("nextDatetime");
+            Object nextDt;
+            synchronized (e.getValue()) {
+                nextDt = e.getValue().getParam("nextDatetime");
+            }
             if (nextDt != null) info.put("nextDatetime", nextDt);
             info.put("executedCount", rt != null ? rt.executedCount.get() : 0);
             all.put(e.getKey(), info);
@@ -360,7 +366,7 @@ public class TLMsgTask extends TLBaseModule {
     /**
      * 启动任务（核心入口）
      */
-    private void startTask(String taskId) {
+    private synchronized void startTask(String taskId) {
         if (destroyed.get()) {
             putLog("模块已销毁，无法启动任务: " + taskId, LogLevel.WARN);
             return;
@@ -401,7 +407,12 @@ public class TLMsgTask extends TLBaseModule {
         // 下次执行时间（对外可见：getTask 摘要/详情都读 config 的 nextDatetime）
         long nextFire;
 
-        ScheduledFuture<?> future;
+        ScheduledFuture<?> future = null;
+
+        // 先登记运行时状态再调度：零延迟任务可能在 schedule 返回前就执行，
+        // 旧实现先 schedule 后 put，runnable 看不到 runtime 直接 return（cron 因此不再续排）
+        TaskRuntime rt = new TaskRuntime(taskId, config, null, STATUS_RUNNING);
+        taskRuntimes.put(taskId, rt);
 
         if (cronExp != null && !cronExp.isEmpty()) {
             // Cron 模式：动态调度。
@@ -412,10 +423,12 @@ public class TLMsgTask extends TLBaseModule {
             boolean explicitFirst = config.getStringParam(TASK_P_DELAYTIME, null) != null
                     || config.getStringParam(TASK_P_BEGINTIME, null) != null;
             long cronInitialDelayMs = explicitFirst ? initialDelayMs : 0;
-            future = scheduleCronTask(taskId, config, cronExp, cronInitialDelayMs, maxTimes);
+            future = scheduleCronTask(taskId, config, cronExp, cronInitialDelayMs, maxTimes, rt);
             if (future == null) {
                 // 解析失败/永不触发：scheduleCronTask 已把 config 置 ERROR。
                 // 不能继续登记 RUNNING（否则任务实际未调度、状态却显示运行中）
+                if (taskRuntimes.get(taskId) == rt)
+                    taskRuntimes.remove(taskId);
                 return;
             }
             nextFire = nextCronFire(cronExp, config);
@@ -424,26 +437,33 @@ public class TLMsgTask extends TLBaseModule {
             if (period <= 0) period = 60;
             long fixedInitial = ceilToUnit(initialDelayMs, timeUnit);
             future = executor.scheduleAtFixedRate(
-                    createTaskRunnable(taskId, config, maxTimes),
+                    createTaskRunnable(taskId, config, maxTimes, rt),
                     fixedInitial, period, timeUnit
             );
             nextFire = System.currentTimeMillis() + initialDelayMs;
         }
+        rt.future = future;
 
-        // 保存运行时状态
-        TaskRuntime rt = new TaskRuntime(taskId, config, future, STATUS_RUNNING);
-        taskRuntimes.put(taskId, rt);
-
-        config.setParam(TASK_P_STATUS, STATUS_RUNNING);
+        // 若 runnable 抢先执行达到 maxTimes 已 stop/移除，这里不能把状态写回 RUNNING
+        synchronized (config) {
+            if (taskRuntimes.get(taskId) != rt) {
+                config.setParam(TASK_P_STATUS, STATUS_STOPPED);
+                config.removeParam("nextDatetime");
+                return;
+            }
+            config.setParam(TASK_P_STATUS, STATUS_RUNNING);
+        }
         putLog("任务 [" + taskId + "] 已启动" +
                 (cronExp != null ? "，Cron: " + cronExp : "，周期: " + period + " " + timeUnit) +
                 (maxTimes > 0 ? "，最多执行 " + maxTimes + " 次" : ""), LogLevel.INFO);
 
         // 仅在实际调度成功、且算出的是未来时间时对外暴露（cron 解析失败/永不触发时不留误导时间）
-        if (future != null && nextFire > System.currentTimeMillis()) {
-            config.setParam("nextDatetime", new Date(nextFire));
-        } else {
-            config.removeParam("nextDatetime");
+        synchronized (config) {
+            if (future != null && nextFire > System.currentTimeMillis()) {
+                config.setParam("nextDatetime", new Date(nextFire));
+            } else {
+                config.removeParam("nextDatetime");
+            }
         }
     }
 
@@ -460,7 +480,10 @@ public class TLMsgTask extends TLBaseModule {
             if (next != null) return next.getTime();
         } catch (ParseException ignored) {
         }
-        Object nd = config.getParam("nextDatetime");
+        Object nd;
+        synchronized (config) {
+            nd = config.getParam("nextDatetime");
+        }
         if (nd instanceof Date) return ((Date) nd).getTime();
         return fallback;
     }
@@ -479,7 +502,7 @@ public class TLMsgTask extends TLBaseModule {
      */
     private ScheduledFuture<?> scheduleCronTask(String taskId, TLMsg config,
                                                 String cronExp, long initialDelayMs,
-                                                int maxTimes) {
+                                                int maxTimes, TaskRuntime rt) {
         CronExpression cron;
         try {
             cron = new CronExpression(cronExp);
@@ -502,7 +525,7 @@ public class TLMsgTask extends TLBaseModule {
         if (initialDelayMs > 0 && initialDelayMs < firstDelayMs) {
             firstDelayMs = initialDelayMs;
         }
-        return scheduleCronRunnable(taskId, config, cron, firstDelayMs, maxTimes);
+        return scheduleCronRunnable(taskId, config, cron, firstDelayMs, maxTimes, rt);
     }
 
     /**
@@ -510,48 +533,54 @@ public class TLMsgTask extends TLBaseModule {
      * 相比旧 runCronCycle "遍历取第一个 cron 任务"，多 cron 任务各自续跑、不会互相覆盖/重复。
      */
     private ScheduledFuture<?> scheduleCronRunnable(String taskId, TLMsg config, CronExpression cron,
-                                                    long delayMs, int maxTimes) {
+                                                    long delayMs, int maxTimes, TaskRuntime expectedRt) {
         return executor.schedule(() -> {
-            // 检查是否应该停止
-            if (!isTaskRunning(taskId)) return;
-            if (maxTimes > 0 && getExecutedCount(taskId) >= maxTimes) {
+            // 只认创建这条调度链时的 runtime：stop 后立即 start 会换新 runtime，
+            // 旧链执行时不能操作新 runtime（否则重复执行/错误增计数）
+            if (expectedRt == null || taskRuntimes.get(taskId) != expectedRt
+                    || !STATUS_RUNNING.equals(expectedRt.status))
+                return;
+            if (maxTimes > 0 && expectedRt.executedCount.get() >= maxTimes) {
                 stopTask(taskId);
                 return;
             }
 
-            // 执行任务
-            TaskRuntime rt = taskRuntimes.get(taskId);
-            if (rt == null) return;
-
             try {
-                executeTask(taskId, config);
-                int executed = rt.executedCount.incrementAndGet();
-                rt.lastExecuteTime = new Date();
-                if (maxTimes > 0 && executed >= maxTimes) {
-                    // 达到次数上限：立即收口，不再计算/公开下一次时间，也不再续排（旧实现要等下一次 cron 触发才停）
-                    putLog("任务 [" + taskId + "] 达到执行次数上限 " + maxTimes + "，自动停止", LogLevel.INFO);
-                    stopTask(taskId);
-                    return;
+                boolean delivered = executeTask(taskId, config);
+                Date execTime = new Date();
+                if (delivered) {
+                    int executed = expectedRt.executedCount.incrementAndGet();
+                    expectedRt.lastExecuteTime = execTime;
+                    if (maxTimes > 0 && executed >= maxTimes) {
+                        // 达到次数上限：立即收口，不再计算/公开下一次时间，也不再续排（旧实现要等下一次 cron 触发才停）
+                        putLog("任务 [" + taskId + "] 达到执行次数上限 " + maxTimes + "，自动停止", LogLevel.INFO);
+                        stopTask(taskId);
+                        return;
+                    }
+                } else {
+                    // 未投递成功不计执行次数，但周期任务仍应继续安排下一次（修复 destination 后能继续）
+                    putLog("任务 [" + taskId + "] 本次未投递成功（缺少 destination），不计执行次数",
+                            LogLevel.WARN, "scheduleCronRunnable");
                 }
 
                 // 计算下一次执行时间
-                Date next = cron.getTimeAfter(rt.lastExecuteTime);
+                Date next = cron.getTimeAfter(delivered ? expectedRt.lastExecuteTime : execTime);
                 if (next == null) {
                     putLog("任务 [" + taskId + "] 已完成所有调度", LogLevel.INFO);
                     stopTask(taskId);
                     return;
                 }
-                rt.nextExecuteTime = next;
-                config.setParam("nextDatetime", next);
+                expectedRt.nextExecuteTime = next;
+                synchronized (config) {
+                    config.setParam("nextDatetime", next);
+                }
 
                 // 同一任务自调度下一次；future 回写到 runtime，stop/reload 时能 cancel 掉。
-                // 必须校验运行时对象仍是本次执行时的那个：stop 后立即 start 会创建新的 TaskRuntime，
-                // 旧链若只查 isTaskRunning（看的是新 runtime）会再排一条链 → 同一任务两条并行调度
-                if (taskRuntimes.get(taskId) == rt && isTaskRunning(taskId)) {
+                if (taskRuntimes.get(taskId) == expectedRt && STATUS_RUNNING.equals(expectedRt.status)) {
                     long nextDelayMs = Math.max(cronCheckInterval, next.getTime() - System.currentTimeMillis());
                     ScheduledFuture<?> nextFuture =
-                            scheduleCronRunnable(taskId, config, cron, nextDelayMs, maxTimes);
-                    rt.future = nextFuture;
+                            scheduleCronRunnable(taskId, config, cron, nextDelayMs, maxTimes, expectedRt);
+                    expectedRt.future = nextFuture;
                 }
 
             } catch (Exception e) {
@@ -565,36 +594,45 @@ public class TLMsgTask extends TLBaseModule {
     /**
      * 创建任务执行 Runnable
      */
-    private Runnable createTaskRunnable(String taskId, TLMsg config, int maxTimes) {
+    private Runnable createTaskRunnable(String taskId, TLMsg config, int maxTimes, TaskRuntime expectedRt) {
         return () -> {
-            if (!isTaskRunning(taskId)) return;
-            if (maxTimes > 0 && getExecutedCount(taskId) >= maxTimes) {
+            if (expectedRt == null || taskRuntimes.get(taskId) != expectedRt
+                    || !STATUS_RUNNING.equals(expectedRt.status))
+                return;
+            if (maxTimes > 0 && expectedRt.executedCount.get() >= maxTimes) {
                 putLog("任务 [" + taskId + "] 达到执行次数上限 " + maxTimes + "，自动停止", LogLevel.INFO);
                 stopTask(taskId);
                 return;
             }
 
             try {
-                executeTask(taskId, config);
-                TaskRuntime rt = taskRuntimes.get(taskId);
-                if (rt != null) {
-                    int executed = rt.executedCount.incrementAndGet();
-                    rt.lastExecuteTime = new Date();
+                boolean delivered = executeTask(taskId, config);
+                if (delivered) {
+                    int executed = expectedRt.executedCount.incrementAndGet();
+                    expectedRt.lastExecuteTime = new Date();
                     if (maxTimes > 0 && executed >= maxTimes) {
                         // 固定周期任务达到次数上限：立即停止并取消后续调度（不再等下一周期唤醒）
                         putLog("任务 [" + taskId + "] 达到执行次数上限 " + maxTimes + "，自动停止", LogLevel.INFO);
                         stopTask(taskId);
                         return;
                     }
+                } else {
+                    putLog("任务 [" + taskId + "] 本次未投递成功（缺少 destination），不计执行次数",
+                            LogLevel.WARN, "createTaskRunnable");
                 }
+                // 若本轮执行期间任务被 stop/restart（runtime 已换），旧调度不能再改新 runtime/config
+                if (taskRuntimes.get(taskId) != expectedRt || !STATUS_RUNNING.equals(expectedRt.status))
+                    return;
                 // 下次执行时间 = 本次执行时刻 + 周期（固定间隔任务本轮执行完才刷新）；
                 // 仅当任务还会继续执行时刷新（达到次数上限的最后一轮不刷新，避免出现幽灵下次时间）
-                if (maxTimes <= 0 || getExecutedCount(taskId) < maxTimes) {
+                if (maxTimes <= 0 || expectedRt.executedCount.get() < maxTimes) {
                     long period = getLongParam(config, "period", defaultPeriod);
                     if (period <= 0) period = 60;
                     TimeUnit unit = parseTimeUnit(config.getStringParam(TASK_P_TIMEUNIT, TASK_V_TIMEUNIT_S));
-                    config.setParam("nextDatetime", new Date(System.currentTimeMillis()
-                            + TimeUnit.MILLISECONDS.convert(period, unit)));
+                    synchronized (config) {
+                        config.setParam("nextDatetime", new Date(System.currentTimeMillis()
+                                + TimeUnit.MILLISECONDS.convert(period, unit)));
+                    }
                 }
             } catch (Exception e) {
                 handleTaskError(taskId, e);
@@ -603,9 +641,9 @@ public class TLMsgTask extends TLBaseModule {
     }
 
     /**
-     * 执行实际任务
+     * 执行实际任务；返回是否成功投递（缺少 destination 返回 false，不计执行次数）
      */
-    private void executeTask(String taskId, TLMsg config) {
+    private boolean executeTask(String taskId, TLMsg config) {
         TLMsg taskMsg = createMsg();
         taskMsg.copyFrom(config);
 
@@ -626,7 +664,7 @@ public class TLMsgTask extends TLBaseModule {
         String destination = taskMsg.getDestination();
         if (destination == null || destination.isEmpty()) {
             putLog("定时任务缺少 destination，无法投递: " + taskId, LogLevel.ERROR);
-            return;
+            return false;
         }
 
         // 发送消息执行任务（使用非阻塞方式，防止任务阻塞调度）；
@@ -635,20 +673,23 @@ public class TLMsgTask extends TLBaseModule {
 
         putLog("任务 [" + taskId + "] 执行中，第 " + (getExecutedCount(taskId) + 1) + " 次",
                 LogLevel.DEBUG);
+        return true;
     }
 
     // ======================== 任务管理 ========================
 
-    private void stopTask(String taskId) {
+    private synchronized void stopTask(String taskId) {
         TaskRuntime rt = taskRuntimes.get(taskId);
         if (rt == null) return;
 
         rt.stop(true);
         TLMsg config = taskConfigs.get(taskId);
         if (config != null) {
-            config.setParam(TASK_P_STATUS, STATUS_STOPPED);
-            config.setParam("datetime", new Date());
-            config.removeParam("nextDatetime");
+            synchronized (config) {
+                config.setParam(TASK_P_STATUS, STATUS_STOPPED);
+                config.setParam("datetime", new Date());
+                config.removeParam("nextDatetime");
+            }
         }
         taskRuntimes.remove(taskId);
         putLog("任务 [" + taskId + "] 已停止，共执行 " + rt.executedCount.get() + " 次", LogLevel.INFO);

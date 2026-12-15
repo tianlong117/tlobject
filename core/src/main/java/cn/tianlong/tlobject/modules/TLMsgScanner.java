@@ -363,6 +363,7 @@ public class TLMsgScanner extends TLBaseModule {
         }
 
         // 解析剩余参数
+        StringBuilder bareTokens = new StringBuilder();
         for (int i = 1; i < parts.length; i++) {
             String param = parts[i];
             if (param.isEmpty()) {
@@ -373,12 +374,26 @@ public class TLMsgScanner extends TLBaseModule {
                 String key = param.substring(0, eqIdx).trim();
                 String value = param.substring(eqIdx + 1).trim();
                 if (!key.isEmpty()) {
-                    cmdMsg.setParam(key, value);
+                    if ("msgId".equalsIgnoreCase(key) || "msgid".equals(key)) {
+                        cmdMsg.setMsgId(value);
+                    } else if ("m".equals(key)) {
+                        cmdMsg.setDestination(value);
+                    } else if ("a".equals(key)) {
+                        cmdMsg.setAction(value);
+                    } else {
+                        cmdMsg.setParam(key, value);
+                    }
                 }
             } else {
-                // 无等号，作为无值参数
+                // 无等号，保留位置参数原值（如 "start task1"），并汇总原始命令串
+                if (bareTokens.length() > 0) bareTokens.append(' ');
+                bareTokens.append(param);
                 cmdMsg.setParam(param.trim(), null);
             }
+        }
+        if (bareTokens.length() > 0) {
+            // 控制台类命令（TLMsgTaskConsole 等）需要完整原始命令，而不是把 task1 当无值参数丢掉
+            cmdMsg.setParam("command", input == null ? bareTokens.toString() : input.trim());
         }
 
         return cmdMsg;
@@ -390,30 +405,44 @@ public class TLMsgScanner extends TLBaseModule {
      */
     protected TLMsg parseInput(String input) {
         TLMsg msg = createMsg();
-        String[] parts = input.split("\\s+");
-
+        String trimmedInput = input == null ? "" : input.trim();
+        boolean hasKeyValue = false;
+        String[] parts = trimmedInput.isEmpty() ? new String[0] : trimmedInput.split("\\s+");
         for (String part : parts) {
-            if (part.isEmpty()) {
-                continue;
+            if (part.indexOf('=') > 0) {
+                hasKeyValue = true;
+                break;
             }
-            int eqIdx = part.indexOf('=');
-            if (eqIdx > 0) {
-                String key = part.substring(0, eqIdx).trim();
-                String value = part.substring(eqIdx + 1).trim();
-                if (key.isEmpty()) {
+        }
+        if (!hasKeyValue && !trimmedInput.isEmpty()) {
+            // 整行都是纯文本命令（"list" / "start task1"）：保留原始命令串供控制台解析
+            msg.setParam("command", trimmedInput);
+        } else {
+            for (String part : parts) {
+                if (part.isEmpty()) {
                     continue;
                 }
-                // 特殊处理 m= 和 a=
-                if ("m".equals(key)) {
-                    msg.setDestination(value);
-                } else if ("a".equals(key)) {
-                    msg.setAction(value);
+                int eqIdx = part.indexOf('=');
+                if (eqIdx > 0) {
+                    String key = part.substring(0, eqIdx).trim();
+                    String value = part.substring(eqIdx + 1).trim();
+                    if (key.isEmpty()) {
+                        continue;
+                    }
+                    // 特殊处理 m=、a= 和 msgId=
+                    if ("m".equals(key)) {
+                        msg.setDestination(value);
+                    } else if ("a".equals(key)) {
+                        msg.setAction(value);
+                    } else if ("msgId".equalsIgnoreCase(key) || "msgid".equals(key)) {
+                        msg.setMsgId(value);
+                    } else {
+                        msg.setParam(key, value);
+                    }
                 } else {
-                    msg.setParam(key, value);
+                    // 无等号：作为无值参数
+                    msg.setParam(part.trim(), null);
                 }
-            } else {
-                // 无等号：作为无值参数
-                msg.setParam(part.trim(), null);
             }
         }
 

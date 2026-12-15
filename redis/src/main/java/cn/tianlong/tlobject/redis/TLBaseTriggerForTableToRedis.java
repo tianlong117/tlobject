@@ -250,7 +250,7 @@ public abstract class TLBaseTriggerForTableToRedis extends TLDBTrigger {
         if(ids ==null || ids.size()==0)
             return  returnMsg ;
         TLRedisMap mapTable= (TLRedisMap) getTable(mapTableName);
-        String[] idsArray = (String[]) ids.toArray();
+        String[] idsArray = ids.toArray(new String[0]);
         Long result = mapTable.del(idsArray);
         if(result ==0)
         {

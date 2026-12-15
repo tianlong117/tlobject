@@ -111,28 +111,32 @@ public class TLUrlUtils {
         InputStream  inputStream =getUrlStream(url,  httpHeader,  cookie,datas);
         if (inputStream ==null)
             return null ;
-        if(filePath !=null)
-        {
-            File dir = new File(filePath);
-            if (!dir.exists()) {
-                try {
-                    FileUtils.forceMkdir(dir);
-                } catch (IOException e) {
-                    e.printStackTrace();
-                    return null ;
+        try {
+            if(filePath !=null)
+            {
+                File dir = new File(filePath);
+                if (!dir.exists()) {
+                    try {
+                        FileUtils.forceMkdir(dir);
+                    } catch (IOException e) {
+                        e.printStackTrace();
+                        return null ;
+                    }
                 }
             }
-        }
-        // filePath 不只是用来建目录：文件必须写到该目录下。fileName 为绝对路径时保持不变
-        File file = (filePath != null && !filePath.isEmpty() && !new File(fileName).isAbsolute())
-                ? new File(filePath, fileName)
-                : new File(fileName);
-        try {
-            FileUtils.copyInputStreamToFile(inputStream,file);
-            return file ;
-        } catch (IOException e) {
-            e.printStackTrace();
-            return null ;
+            // filePath 不只是用来建目录：文件必须写到该目录下。fileName 为绝对路径时保持不变
+            File file = (filePath != null && !filePath.isEmpty() && !new File(fileName).isAbsolute())
+                    ? new File(filePath, fileName)
+                    : new File(fileName);
+            try {
+                FileUtils.copyInputStreamToFile(inputStream,file);
+                return file ;
+            } catch (IOException e) {
+                e.printStackTrace();
+                return null ;
+            }
+        } finally {
+            try { inputStream.close(); } catch (IOException ignored) { }
         }
     }
     public static InputStream getUrlStream(String url, Map<String, String> httpHeader, Map<String, String> cookie, Map<String, String> datas) {
@@ -188,8 +192,8 @@ public class TLUrlUtils {
         if(datas !=null && datas.get("isFormData")!=null)
             isFormData =Boolean.parseBoolean(datas.get("isFormData"));
         Map<String, String>  httpHeader =msg.getMapParam("httpHeader",new HashMap<>());
-        if(isFormData)
-            httpHeader.put("Content-Type", "multipart/form-data") ;
+        // 不能手写不带 boundary 的 multipart/form-data：Jsoup 会在上传文件时自动生成带 boundary 的
+        // Content-Type，手工覆盖会让服务端无法解析请求体
         return postToHost(url,
                 httpHeader,
                msg.getMapParam("cookie",null),
@@ -201,6 +205,7 @@ public class TLUrlUtils {
     }
     public static Connection.Response postToHost(String url, Map<String, String> httpHeader, Map<String, String> cookie, Map<String, String> datas,String requestBody,String charset,Map<String,String>files) {
         Connection connection = Jsoup.connect(url);
+        java.util.List<InputStream> openedStreams = new java.util.ArrayList<>();
         if(files !=null && !files.isEmpty())
         {
             for(String key : files.keySet()){
@@ -208,14 +213,13 @@ public class TLUrlUtils {
                 File file =new File(path);
                 try {
                     InputStream inputStream =FileUtils.openInputStream(file);
+                    openedStreams.add(inputStream);
                     connection.data(key,files.get(key),inputStream) ;
                 } catch (IOException e) {
                     e.printStackTrace();
                 }
             }
-            if (httpHeader == null)
-                httpHeader =new HashMap<>();
-            httpHeader.put("Content-Type", "multipart/form-data") ;
+            // 交给 Jsoup 自动生成带 boundary 的 Content-Type，不手工指定
         }
         if (httpHeader != null)
             connection.headers(httpHeader);
@@ -235,6 +239,10 @@ public class TLUrlUtils {
                     .timeout(10 * 1000).execute();
         } catch (IOException e) {
             return null;
+        } finally {
+            for (InputStream inputStream : openedStreams) {
+                try { inputStream.close(); } catch (IOException ignored) { }
+            }
         }
         return response;
     }

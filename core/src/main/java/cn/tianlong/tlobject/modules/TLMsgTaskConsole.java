@@ -128,6 +128,12 @@ public class TLMsgTaskConsole extends TLMsgScanner {
      * 2. 键值对：t=taskId s=start
      */
     private boolean execMsg(TLMsg msg) {
+        // 文件/控制台输入的原始命令串（"start task1"、"list"）：parseInput/parseCommand
+        // 会把整行保存在 command 参数中，避免按空格拆成无值参数丢失任务 ID
+        String rawCommand = msg != null ? msg.getStringParam("command", null) : null;
+        if (rawCommand != null && !rawCommand.trim().isEmpty()) {
+            return execCmd(rawCommand.trim());
+        }
         HashMap<String, Object> cmds = msg.getArgs();
 
         if (cmds == null || cmds.isEmpty()) {

@@ -211,10 +211,19 @@ public class TLDBUtils {
         if (resultMsg == null)
             return 0;
         int[] result = (int[]) resultMsg.getArrayParam(DB_R_RESULT,null);
-        if(result ==null)
-            return 0 ;
-        else
-            return result.length ;
+        return countBatchSuccess(result);
+    }
+
+    /** 统计 JDBC batch 真正成功的条数（EXECUTE_FAILED 不算成功；SUCCESS_NO_INFO 算成功） */
+    private static int countBatchSuccess(int[] result) {
+        if (result == null)
+            return 0;
+        int ok = 0;
+        for (int r : result) {
+            if (r != java.sql.Statement.EXECUTE_FAILED)
+                ok++;
+        }
+        return ok;
     }
     public static int  batchInsertList(TLBaseModule fromWho, String tableName, List<HashMap<String, Object>> datas, HashMap<String ,String> dbFields) {
 
@@ -258,10 +267,7 @@ public class TLDBUtils {
         if (returnMsg == null)   // database 模块不可用/已关闭时 putMsg 返回 null
             return  0;
         int[] result = (int[]) returnMsg.getParam(DB_R_RESULT);
-        if(result==null)
-            return  0;
-        else
-            return  result.length;
+        return countBatchSuccess(result);
     }
 
     public static TLDBSqlCondition makeSqlCondition(Map<String,Object> params){

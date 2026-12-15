@@ -539,7 +539,16 @@ public class MapInDB extends TLBaseTableModel {
     }
 
     protected Map<String, Object> getMapFromCache(){
-        if(cacheMap !=null && cacheMap.containsKey("map"))
+        if (cacheMap == null)
+            return null;
+        Object timeObj = cacheMap.get("time");
+        if (!(timeObj instanceof Number))
+            return null;
+        if (System.currentTimeMillis() > ((Number) timeObj).longValue()) {
+            cacheMap.clear();
+            return null;
+        }
+        if (cacheMap.containsKey("map"))
             return (Map<String, Object>) cacheMap.get("map");
         return null ;
     }

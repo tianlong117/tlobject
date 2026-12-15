@@ -114,10 +114,13 @@ public abstract class TLRouterModule extends TLSocketClientAgentPool {
     private synchronized TLMsg setServersParam(Object fromWho, TLMsg msg) {
         String token = (String) msg.getParam("token");
         List<Map<String,Object>> serversParam = (List<Map<String, Object>>) msg.getParam("servers");
-        if(serversParam.isEmpty())
+        if(serversParam == null || serversParam.isEmpty())
             return null;
-        HashMap<String,String> manager =servers.get("managerServer");
-        String cerFile =manager.get("cerFile");
+        // 使用配置的 managerServer 名称（原来固定取 "managerServer"，自定义管理服务名时拿到 null）
+        HashMap<String,String> manager = servers.get(managerServer);
+        if (manager == null && !"managerServer".equals(managerServer))
+            manager = servers.get("managerServer");
+        String cerFile = manager != null ? manager.get("cerFile") : null;
         for(Map<String,Object> p :serversParam) {
             String server = (String) p.get("server");
             String url =(String) p.get("url");

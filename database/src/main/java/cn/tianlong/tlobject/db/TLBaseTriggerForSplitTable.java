@@ -138,6 +138,11 @@ public abstract class TLBaseTriggerForSplitTable extends TLDBTrigger {
                     failedTables++;
                     continue;
                 }
+                // 明确返回 RESULT=false 的分表失败也要计入（旧实现只看空响应）
+                if (rmsg.getParam(RESULT) != null && !rmsg.parseBoolean(RESULT, true)) {
+                    failedTables++;
+                    continue;
+                }
                 Object dbresult = rmsg.getParam(DB_R_RESULT);
                 if(dbresult !=null){
                     if (dbresult instanceof List)
@@ -150,12 +155,15 @@ public abstract class TLBaseTriggerForSplitTable extends TLDBTrigger {
         Object uncompleted = returnMsg.getParam(UNCOMPLETEDMSGLIST);
         if (uncompleted instanceof List && !((List<?>) uncompleted).isEmpty())
             failedTables = Math.max(failedTables, ((List<?>) uncompleted).size());
+        boolean incomplete = failedTables > 0;
         if (failedTables > 0) {
             // 分表是并行的：部分表超时/失败时结果不完整，必须留痕而不是静默少数据
             putLog("分表查询未完成 " + failedTables + " 张表，返回数据可能不完整", LogLevel.WARN, "doAllTable");
             if (totaldatas.isEmpty())
                 return createMsg().setParam(RESULT, false)
                         .setParam("error", "分表查询全部失败")
+                        .setParam("incomplete", true)
+                        .setParam("failedTables", failedTables)
                         .setSystemParam(MODULE_DONEXTMSG, false);
         }
         if (!totaldatas.isEmpty() && !msg.isNull(DB_P_ORDERBY)) {
@@ -164,9 +172,15 @@ public abstract class TLBaseTriggerForSplitTable extends TLDBTrigger {
                 orderDatas = TLDataUtils.listMapDataByOrder((ArrayList) totaldatas, (String) msg.getParam(DB_P_ORDERBY));
             else if (totaldatas instanceof Map)
                 orderDatas = TLDataUtils.mapDataToOrder((Map) totaldatas);
-            return createMsg().setParam(DB_R_RESULT, orderDatas).setSystemParam(MODULE_DONEXTMSG, false);
+            return createMsg().setParam(DB_R_RESULT, orderDatas)
+                    .setParam("incomplete", incomplete)
+                    .setParam("failedTables", failedTables)
+                    .setSystemParam(MODULE_DONEXTMSG, false);
         }
-        return createMsg().setParam(DB_R_RESULT, totaldatas).setSystemParam(MODULE_DONEXTMSG, false);
+        return createMsg().setParam(DB_R_RESULT, totaldatas)
+                .setParam("incomplete", incomplete)
+                .setParam("failedTables", failedTables)
+                .setSystemParam(MODULE_DONEXTMSG, false);
     }
 
 

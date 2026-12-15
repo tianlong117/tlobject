@@ -119,7 +119,8 @@ public class TLTableToRedisListTrigger extends TLBaseTriggerForTableToRedis {
 
     @Override
     protected TLMsg onUpdate(Object fromWho, TLMsg msg) {
-       return  null ;
+       // 更新后至少把新行同步进缓存（旧值若字段变化可能残留，需按主键删除/重写时由业务侧清）
+       return onInsert(fromWho, msg);
     }
 
     @Override
@@ -140,14 +141,43 @@ public class TLTableToRedisListTrigger extends TLBaseTriggerForTableToRedis {
         {
             if((( List)dbresult).size() >0)
               for (Map redisData : ( List<Map>)dbresult){
-                  lpushRedisTable(redisData,null);
+                  pushIfAbsent(redisData);
               }
         }
         else  if(dbresult instanceof Map){
-            lpushRedisTable((Map<String, Object>) dbresult,null);
+            pushIfAbsent((Map<String, Object>) dbresult);
         }
         return preResultMsg ;
     }
+    /** 自动回源写缓存：先移除同值再 lpush，重复查询不会把同一行不断插入 List */
+    @SuppressWarnings("unchecked")
+    protected void pushIfAbsent(Map<String, Object> row) {
+        if (row == null)
+            return;
+        String rediskey = getRedisKey(row);
+        if (rediskey == null)
+            return;
+        String valueStr = null;
+        if (fields != null) {
+            if (fields.size() == 1) {
+                String key = fields.keySet().iterator().next();
+                Object v = row.get(key);
+                if (v == null) return;
+                valueStr = v.toString();
+            } else {
+                HashMap<String, Object> redisMap = new HashMap<>();
+                for (String field : fields.keySet())
+                    redisMap.put(field, row.get(field));
+                valueStr = new Gson().toJson(redisMap);
+            }
+        } else {
+            valueStr = new Gson().toJson(row);
+        }
+        if (valueStr != null)
+            ((TLRedisList) redisTable).lrem(rediskey, 0, valueStr);
+        lpushRedisTable(row, null);
+    }
+
     protected String getLast(String rediskey){
 
         if(rediskey ==null)

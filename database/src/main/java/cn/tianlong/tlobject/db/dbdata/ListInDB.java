@@ -28,9 +28,9 @@ public class ListInDB extends MapInDB {
         super( name , moduleFactory,cacheExptime,tableName);
 
     }
-    public boolean  add(Object value){
+    public synchronized boolean  add(Object value){
         // 不能拿 size() 当 key：remove(index) 后 size 会回退，新 key 会覆盖既有元素（数据丢失）。
-        // 取现有数字 key 的最大值 + 1。
+        // 取现有数字 key 的最大值 + 1。整个 read-max-write 需串行，否则并发 add 会算到同一下标互相覆盖。
         int next = 0;
         Map<String, Object> dbmap = super.getAll();
         if (dbmap != null) {
@@ -44,7 +44,7 @@ public class ListInDB extends MapInDB {
         String key =String.valueOf(next);
         return super.put(key,value);
     }
-    public boolean  addAll(int index ,List list){
+    public synchronized boolean  addAll(int index ,List list){
         int size =list.size();
         for(int i=0;i < size;i ++){
             Object value =list.get(i);
@@ -60,9 +60,29 @@ public class ListInDB extends MapInDB {
         return super.get(key);
     }
 
-    public Boolean remove(int index){
+    public synchronized Boolean remove(int index){
         String key =String.valueOf(index);
-        return super.remove(key) ;
+        Boolean removed = super.remove(key) ;
+        if (removed == null || !removed)
+            return removed;
+        // 删除后把更高下标依次前移，保持 getList() 与 get(i) 都是紧凑 List 语义
+        Map<String, Object> all = super.getAll();
+        if (all != null) {
+            List<Integer> higher = new ArrayList<>();
+            for (String k : all.keySet()) {
+                try {
+                    int v = Integer.parseInt(k);
+                    if (v > index) higher.add(v);
+                } catch (NumberFormatException ignored) { }
+            }
+            higher.sort(Integer::compareTo);
+            for (Integer k : higher) {
+                Object val = all.get(String.valueOf(k));
+                super.put(String.valueOf(k - 1), val);
+                super.remove(String.valueOf(k));
+            }
+        }
+        return removed;
     }
     @Override
     public  Boolean remove(String key){

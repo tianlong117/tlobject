@@ -449,11 +449,18 @@ public class TLDataUtils {
         HashMap<String ,String> map =new HashMap<>() ;
        for(int i=0 ;i<strArray.length; i++){
            String strunit = strArray[i] ;
-           String strunitarray[] = splitStrToArray(strunit ,"=");
-           if(strunitarray.length ==2)
-             map.put(strunitarray[0],strunitarray[1]) ;
-           else
-               map.put(strunitarray[0],null) ;
+           if (strunit == null || strunit.isEmpty())
+               continue;
+           int eq = strunit.indexOf('=');
+           if (eq > 0) {
+               String key = strunit.substring(0, eq).trim();
+               String value = strunit.substring(eq + 1).trim();
+               if (!key.isEmpty())
+                   map.put(key, value);
+           } else {
+               // 无 "=" 的键：值为 null；值里包含 "="（URL 查询串/Base64）不能丢
+               map.put(strunit.trim(), null);
+           }
        }
         return map ;
     }
@@ -492,6 +499,9 @@ public class TLDataUtils {
         Object parentId = parent.get("id");
         for (Map child : treeList) {
             if (sameId(parentId, child.get("pid"))) {
+                // 自引用（id==pid）或已在递归路径上的节点不再挂到自己/祖先下，避免循环对象图
+                if (child == parent || visiting.contains(child))
+                    continue;
                 if (parent.get("child") == null) {
                     parent.put("child",new ArrayList<>());
                 }

@@ -37,20 +37,35 @@ public abstract class TLRedisTable extends TLBaseDataUnit {
             databaseIndex= Integer.parseInt(params.get("databaseIndex"));
         if(params!=null && params.get("expire")!=null)
         {
-            String expireStr = params.get("expire");
-            String numberStr = expireStr.substring(0,expireStr.length() - 1);
-            int number = Integer.parseInt(numberStr);
-            String unitStr = expireStr.substring(expireStr.length() - 1).toLowerCase();
-            if(unitStr.equals("s"))
-               expire= number;
-            else if(unitStr.equals("m"))
-                expire=number *60 ;
-            else if(unitStr.equals("h"))
-                expire=number *60 *60 ;
-            else if(unitStr.equals("d"))
-                expire=number *60 * 60 * 24;
-            else
-                expire=number ;
+            String expireStr = params.get("expire").trim();
+            if (expireStr.isEmpty()) {
+                expire = 0;
+            } else {
+                char last = Character.toLowerCase(expireStr.charAt(expireStr.length() - 1));
+                try {
+                    if (Character.isDigit(last)) {
+                        // 纯数字按秒：旧实现固定砍掉最后一位，"60" 被静默解析成 6
+                        expire = Integer.parseInt(expireStr);
+                    } else {
+                        int number = Integer.parseInt(expireStr.substring(0, expireStr.length() - 1).trim());
+                        if (last == 's')
+                            expire = number;
+                        else if (last == 'm')
+                            expire = number * 60;
+                        else if (last == 'h')
+                            expire = number * 60 * 60;
+                        else if (last == 'd')
+                            expire = number * 60 * 60 * 24;
+                        else {
+                            putLog("expire 单位无法识别，按秒处理: " + expireStr, LogLevel.WARN, "initProperty");
+                            expire = number;
+                        }
+                    }
+                } catch (NumberFormatException e) {
+                    putLog("expire 配置非法，忽略过期时间: " + expireStr, LogLevel.ERROR, "initProperty");
+                    expire = 0;
+                }
+            }
         }
         super.initProperty();
     }
@@ -137,13 +152,14 @@ public abstract class TLRedisTable extends TLBaseDataUnit {
         }
     }
     public Long del(String... key) {
+        String[] pkeys = new String[key.length];
         for(int i=0 ; i<key.length; i++)
-            key[i]=prefix+key[i];
+            pkeys[i]=prefix+key[i];
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
         try {
-            Long result =jedis.del(key);
+            Long result =jedis.del(pkeys);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
@@ -174,13 +190,14 @@ public abstract class TLRedisTable extends TLBaseDataUnit {
         }
     }
     public Long exists(String... key) {
+        String[] pkeys = new String[key.length];
         for(int i=0 ; i<key.length; i++)
-            key[i]=prefix+key[i];
+            pkeys[i]=prefix+key[i];
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
         try {
-            Long result =jedis.exists(key);
+            Long result =jedis.exists(pkeys);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
@@ -188,7 +205,14 @@ public abstract class TLRedisTable extends TLBaseDataUnit {
     }
     @Override
     protected Object getConnection(String connType){
-        Object redis =super.getConnection(connType);
+        Object redis;
+        try {
+            redis = super.getConnection(connType);
+        } catch (RuntimeException e) {
+            // 连接池未初始化/取连接失败：各 Redis 操作只判 null，不能让异常冒到框架异常链（无 handler 时会停应用）
+            putLog("Redis 获取连接失败: " + e, LogLevel.ERROR, "getConnection");
+            return null;
+        }
         if(redis instanceof Jedis) {
             Jedis jedis = (Jedis) redis;
             try {

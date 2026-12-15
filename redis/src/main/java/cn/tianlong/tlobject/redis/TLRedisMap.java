@@ -37,9 +37,9 @@ public class TLRedisMap extends TLRedisTable {
        Object values =  msg.getParam(REDIS_VALUE);
        Object result ;
         if(values instanceof  Map)
-            result =hmset(getKey(key), (Map<String, String>) values);
+            result =hmset(key, (Map<String, String>) values);
         else if(values instanceof String && msg.getParam(REDIS_FIELD)!=null)
-            result =hset(getKey(key),(String)msg.getParam(REDIS_FIELD),(String)values) ;
+            result =hset(key,(String)msg.getParam(REDIS_FIELD),(String)values) ;
         else
             return null ;
        return  createMsg().setParam(REDIS_RESULT,result)   ;
@@ -68,12 +68,12 @@ public class TLRedisMap extends TLRedisTable {
         Object result;
         if(msg.getParam(REDIS_FIELD)!=null){
             if(msg.getParam(REDIS_FIELD) instanceof  String)
-                result =hget(getKey(key), (String) msg.getParam(REDIS_FIELD)) ;
+                result =hget(key, (String) msg.getParam(REDIS_FIELD)) ;
             else
-              result = hmget(getKey(key),(String[]) msg.getParam(REDIS_FIELD));
+              result = hmget(key,(String[]) msg.getParam(REDIS_FIELD));
         }
         else
-          result = hgetall(getKey(key)) ;
+          result = hgetall(key) ;
         return createMsg().setParam(REDIS_RESULT,result);
 
     }
@@ -83,12 +83,12 @@ public class TLRedisMap extends TLRedisTable {
         Object result = null;
         if(msg.getParam(REDIS_FIELD)!=null){
             if(msg.getParam(REDIS_FIELD) instanceof  String)
-                result =hdel(getKey(key), (String) msg.getParam(REDIS_FIELD)) ;
+                result =hdel(key, (String) msg.getParam(REDIS_FIELD)) ;
             else
-                result = hdel(getKey(key),(String[]) msg.getParam(REDIS_FIELD));
+                result = hdel(key,(String[]) msg.getParam(REDIS_FIELD));
         }
         else
-            result =del(getKey(key));
+            result =del(key);
         return createMsg().setParam(REDIS_RESULT,result);
     }
 

@@ -21,6 +21,15 @@ public class TLCaffeine extends TLBaseCache {
      * 用这张表对齐其他缓存实现的"每次 writeCache 的 exptime 生效"语义。
      */
     protected final ConcurrentHashMap<String, ConcurrentHashMap<String, Long>> keyExpiries = new ConcurrentHashMap<>();
+    /** 按 cacheName+key 分片加锁：值写入与逐条过期时间更新必须原子，过期判断与删除也不能拆开 */
+    private final Object[] keyLocks = new Object[64];
+    {
+        for (int i = 0; i < keyLocks.length; i++) keyLocks[i] = new Object();
+    }
+    private Object keyLock(String cacheName, String cacheKey) {
+        int h = (String.valueOf(cacheName) + "\u0000" + String.valueOf(cacheKey)).hashCode();
+        return keyLocks[(h & Integer.MAX_VALUE) % keyLocks.length];
+    }
     public TLCaffeine(){
         super();
     }
@@ -69,21 +78,24 @@ public class TLCaffeine extends TLBaseCache {
         if ( caffeine ==null )
             return this ;
         ConcurrentHashMap<String, Long> expiries = keyExpiries.get(cacheName);
-        if (expiries != null) {
-            Long expireAt = expiries.get(cacheKey);
-            if (expireAt != null && System.currentTimeMillis() >= expireAt) {
-                caffeine.invalidate(cacheKey);
-                expiries.remove(cacheKey, expireAt);
-                return this;
+        synchronized (keyLock(cacheName, cacheKey)) {
+            if (expiries != null) {
+                Long expireAt = expiries.get(cacheKey);
+                if (expireAt != null && System.currentTimeMillis() >= expireAt) {
+                    // 与 writeCache 共用同一把 key 锁：不会误删刚写入的新值/新过期时间
+                    caffeine.invalidate(cacheKey);
+                    expiries.remove(cacheKey, expireAt);
+                    return this;
+                }
             }
+            Object value = caffeine.getIfPresent(cacheKey) ;
+            if (value ==null) {
+                if (expiries != null)
+                    expiries.remove(cacheKey);      // Caffeine 已淘汰：同步清理过期表
+                return this ;
+            }
+            return value ;
         }
-        Object value = caffeine.getIfPresent(cacheKey) ;
-        if (value ==null) {
-            if (expiries != null)
-                expiries.remove(cacheKey);      // Caffeine 已淘汰：同步清理过期表
-            return this ;
-        }
-        return value ;
     }
 
     @Override
@@ -91,11 +103,13 @@ public class TLCaffeine extends TLBaseCache {
         Cache<Object, Object>  caffeine =caches.get(cacheName) ;
         if ( caffeine ==null )
             return false ;
-         caffeine.invalidate(cacheKey);
-         ConcurrentHashMap<String, Long> expiries = keyExpiries.get(cacheName);
-         if (expiries != null)
-             expiries.remove(cacheKey);
-         return true ;
+        synchronized (keyLock(cacheName, cacheKey)) {
+            caffeine.invalidate(cacheKey);
+            ConcurrentHashMap<String, Long> expiries = keyExpiries.get(cacheName);
+            if (expiries != null)
+                expiries.remove(cacheKey);
+        }
+        return true ;
     }
 
     @Override
@@ -103,23 +117,33 @@ public class TLCaffeine extends TLBaseCache {
         // 与 TLMemoryCache 对齐：null 用哨兵存，读取时按未命中处理（Caffeine 的 put 不接受 null）
         if (cacheValue == null)
             cacheValue = this;
+        // 先解析本条过期时间：负值按配置回退，未配置缓存名一律失败（动态缓存已存在时也必须同口径，
+        // 旧实现只在首次创建时检查 exptime<0，之后 exptime=-1 写入成功且旧过期时间残留）
+        long expireAt;
+        if (exptime > 0) {
+            expireAt = System.currentTimeMillis() + exptime * 60L * 1000L;
+        } else if (exptime == 0) {
+            expireAt = 0L;
+        } else {
+            Long configured = takeExptime(cacheName, exptime);
+            if (configured == null || configured < 0)
+                return false;
+            expireAt = configured;
+        }
         Cache<Object, Object>  caffeine =caches.get(cacheName) ;
         if ( caffeine ==null ) {
-            // 未配置的缓存名：给了过期时间（0=永久 / >0=逐条）就动态创建；
-            // 只有"未配置且未给过期时间"才失败（与其他缓存实现的 takeExptime 口径一致）
-            if (exptime < 0)
-                return false;
             caffeine = Caffeine.newBuilder().build();
-            caches.put(cacheName, caffeine);
+            Cache<Object, Object> existing = caches.putIfAbsent(cacheName, caffeine);
+            if (existing != null)
+                caffeine = existing;
         }
         sweepExpired(cacheName, caffeine);
-        caffeine.put(cacheKey,cacheValue);
-        if (exptime > 0) {
-            keyExpiries.computeIfAbsent(cacheName, k -> new ConcurrentHashMap<>())
-                    .put(cacheKey, System.currentTimeMillis() + exptime * 60L * 1000L);
-        } else if (exptime == 0) {
-            ConcurrentHashMap<String, Long> expiries = keyExpiries.get(cacheName);
-            if (expiries != null)
+        synchronized (keyLock(cacheName, cacheKey)) {
+            caffeine.put(cacheKey,cacheValue);
+            ConcurrentHashMap<String, Long> expiries = keyExpiries.computeIfAbsent(cacheName, k -> new ConcurrentHashMap<>());
+            if (expireAt > 0)
+                expiries.put(cacheKey, expireAt);
+            else
                 expiries.remove(cacheKey);
         }
         return true ;
@@ -134,8 +158,14 @@ public class TLCaffeine extends TLBaseCache {
         for (Map.Entry<String, Long> e : expiries.entrySet()) {
             Long expireAt = e.getValue();
             if (expireAt != null && expireAt <= now) {
-                caffeine.invalidate(e.getKey());
-                expiries.remove(e.getKey(), expireAt);
+                String key = e.getKey();
+                synchronized (keyLock(cacheName, key)) {
+                    Long current = expiries.get(key);
+                    if (current != null && current <= now) {
+                        caffeine.invalidate(key);
+                        expiries.remove(key, current);
+                    }
+                }
             }
         }
     }

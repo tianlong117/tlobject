@@ -179,6 +179,13 @@ public class TLDBSqlCondition {
             return (Object[]) value;
         if (value instanceof Collection)
             return ((Collection<?>) value).toArray();
+        if (value.getClass().isArray()) {
+            int len = java.lang.reflect.Array.getLength(value);
+            Object[] arr = new Object[len];
+            for (int i = 0; i < len; i++)
+                arr[i] = java.lang.reflect.Array.get(value, i);
+            return arr;
+        }
         return new Object[]{value};
     }
 

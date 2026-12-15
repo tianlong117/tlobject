@@ -76,7 +76,7 @@ public class TLTableToRedisSetTrigger extends TLBaseTriggerForTableToRedis {
 
     @Override
     protected TLMsg onUpdate(Object fromWho, TLMsg msg) {
-       return  null ;
+       return onInsert(fromWho, msg);
     }
 
     @Override
@@ -121,8 +121,30 @@ public class TLTableToRedisSetTrigger extends TLBaseTriggerForTableToRedis {
                     dbdata = redisToDbdata(members,key);
                 }
                 else {
-                    List<String> members = ((TLRedisSet)redisTable).srandmember(rediskey,(int)sqlParams.get(DB_P_LIMITNUMB)  );
-                    if(members ==null || members.size()==0)
+                    // Set 无序：按字典序排序后按 limit start/numb 切片，保证分页起点和结果可重复
+                    // （旧实现用 SRANDMEMBER，随机且忽略 offset，和数据库分页不等价）
+                    Set<String> all = ((TLRedisSet) redisTable).smembers(rediskey);
+                    List<String> members = new ArrayList<>();
+                    if (all != null) {
+                        members.addAll(all);
+                        Collections.sort(members);
+                    }
+                    int start = 0;
+                    Object startObj = sqlParams.get(DB_P_LIMITSTART);
+                    if (startObj instanceof Number) start = ((Number) startObj).intValue();
+                    else if (startObj != null) {
+                        try { start = Integer.parseInt(String.valueOf(startObj).trim()); } catch (NumberFormatException ignored) { }
+                    }
+                    Object numbObj = sqlParams.get(DB_P_LIMITNUMB);
+                    int numb = numbObj instanceof Number ? ((Number) numbObj).intValue()
+                            : Integer.parseInt(String.valueOf(numbObj).trim());
+                    if (start < 0) start = 0;
+                    if (start >= members.size()) members = new ArrayList<>();
+                    else {
+                        int end = Math.min(start + Math.max(numb, 0), members.size());
+                        members = new ArrayList<>(members.subList(start, end));
+                    }
+                    if(members.size()==0)
                     {
                         if(ifQueryDb)
                             return (TLMsg) msg.getParam(PRERESULT);

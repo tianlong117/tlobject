@@ -102,7 +102,7 @@ public class TLClientMsgHandler extends TLBaseModule {
                  threadReturn(fromWho, msg);
                 break;
             default:
-                fromClient(fromWho, msg);
+                returnMsg = fromClient(fromWho, msg);
         }
         return returnMsg;
     }
@@ -175,11 +175,13 @@ public class TLClientMsgHandler extends TLBaseModule {
             return;
         HashMap<String,Object> clientSystemArgs = (HashMap<String, Object>) clientMsg.getSystemArgs();
         String channel = (String) clientSystemArgs.get(USERMANAGER_P_USERCHANNEL);
-        TLBaseModule threadPool = (TLBaseModule) sessionPool.getModuleByIndex(channel);
-        if(threadPool ==null)
-            return  ;
+        // 每个子任务都要各自取得一次池租约：threadReturn 每次都会 useModuleOver()，
+        // 原来只取一次租约却提交 N 个任务，计数会被多扣成负数
         for(int i=0; i<msgLists.size();i++)
         {
+            TLBaseModule threadPool = (TLBaseModule) sessionPool.getModuleByIndex(channel);
+            if(threadPool ==null)
+                return  ;
             TLMsg rmsg =msgLists.get(i);
             TLMsg bmsg=createMsg().copyFrom(rmsg);
             bmsg.addArgs(clientMsg.getArgs());

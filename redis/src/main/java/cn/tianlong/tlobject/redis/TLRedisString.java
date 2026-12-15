@@ -66,9 +66,12 @@ public class TLRedisString extends TLRedisTable {
         if(jedis ==null)
             return null ;
         try {
-            String result = jedis.set(key, value);
-            if(expire > 0)
-                jedis.expire(key,expire);
+            // 用 SETEX 单条命令同时写入与设置 TTL，避免写成功但第 2 条 EXPIRE 失败留下永久数据
+            String result;
+            if (expire > 0)
+                result = jedis.setex(key, expire, value);
+            else
+                result = jedis.set(key, value);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
@@ -178,13 +181,14 @@ public class TLRedisString extends TLRedisTable {
      * @return
      */
     public List<String> mget(String... keys) {
+        String[] pkeys = new String[keys.length];
         for(int i=0 ; i<keys.length; i++)
-            keys[i]=prefix+keys[i];
+            pkeys[i]=prefix+keys[i];
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
         try {
-            List result = jedis.mget(keys);
+            List result = jedis.mget(pkeys);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
@@ -197,15 +201,18 @@ public class TLRedisString extends TLRedisTable {
      * @return
      */
     public String mset(String... keysValues) {
-        for(int i=0; i<keysValues.length; i+=2) {
-            if(i+1 < keysValues.length)
-                keysValues[i]=prefix+keysValues[i];
+        String[] pvalues = new String[keysValues.length];
+        for(int i=0; i<keysValues.length; i++) {
+            if(i%2 == 0 && i+1 < keysValues.length)
+                pvalues[i]=prefix+keysValues[i];
+            else
+                pvalues[i]=keysValues[i];
         }
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
         try {
-            String result = jedis.mset(keysValues);
+            String result = jedis.mset(pvalues);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
@@ -219,15 +226,18 @@ public class TLRedisString extends TLRedisTable {
      * @return
      */
     public Long msetnx(String... keysValues) {
-        for(int i=0; i<keysValues.length; i+=2) {
-            if(i+1 < keysValues.length)
-                keysValues[i]=prefix+keysValues[i];
+        String[] pvalues = new String[keysValues.length];
+        for(int i=0; i<keysValues.length; i++) {
+            if(i%2 == 0 && i+1 < keysValues.length)
+                pvalues[i]=prefix+keysValues[i];
+            else
+                pvalues[i]=keysValues[i];
         }
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
         try {
-            Long result = jedis.msetnx(keysValues);
+            Long result = jedis.msetnx(pvalues);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }

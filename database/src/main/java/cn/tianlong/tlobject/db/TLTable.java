@@ -54,7 +54,12 @@ public class TLTable extends TLBaseDataUnit {
 
     @Override
     protected TLBaseModule init() {
-        super.init();
+        TLBaseModule base = super.init();
+        if (base == null) {
+            putLog("父类初始化失败（dbserver/readserver 不可用），表模块启动失败: " + dbtable,
+                    LogLevel.ERROR, "init");
+            return null;
+        }
         if (params.get("existInDb") != null && Boolean.parseBoolean(params.get("existInDb")) == false)  //表是否是实表，是否在数据库里存在
             return this;
         if (ifGetStructure) {
@@ -230,6 +235,16 @@ public class TLTable extends TLBaseDataUnit {
             putLog("数据库没有连接", LogLevel.ERROR, "batch");
             return createMsg().setParam(RESULT,false);
         }
+        boolean isTransaction = msg.parseBoolean(DB_P_IFTRANSACTION, false);
+        if (isTransaction) {
+            try {
+                wconn.setAutoCommit(false);
+            } catch (SQLException e) {
+                putLog("batch setAutoCommit failed: " + e.getMessage(), LogLevel.ERROR, "batch");
+                handleWriteFailure(wconn, msg, true);
+                return createMsg().setParam(RESULT, false);
+            }
+        }
         String sql = (String) msg.getParam(DB_P_SQL);
         sql = sql.replace("[table]", dbtable);
         Object  datas =msg.getParam(DB_P_PARAMS);
@@ -242,13 +257,25 @@ public class TLTable extends TLBaseDataUnit {
         int[] result = null;
         try {
             result = runner.batch(wconn, sql, (Object[][]) datas);
-            connClose(wconn,msg);
         } catch (SQLException e) {
-            putLog("batch error", LogLevel.ERROR);
-            connClose(wconn,msg);
+            putLog("batch error: " + e.getMessage(), LogLevel.ERROR, "batch");
+            handleWriteFailure(wconn, msg, isTransaction);
             return createMsg().setParam(RESULT,false);
         }
-        return createMsg().setParam(DB_R_RESULT, result);
+        if (isTransaction) {
+            msg.setParam(DB_R_CONN, wconn);
+            if (msg.parseBoolean(DB_P_IFCLOSECONNECTION, true)) {
+                try { wconn.rollback(); } catch (SQLException ignored) {}
+                putLog("事务连接未提交即关闭，已显式回滚（事务边界应走 startTranscation）",
+                        LogLevel.WARN, "batch");
+                connClose(wconn, msg);
+                return createMsg().setParam(DB_R_RESULT, result).setParam(RESULT, false)
+                        .setParam("error", "transaction rolled back on close");
+            }
+        } else {
+            connClose(wconn,msg);
+        }
+        return createMsg().setParam(DB_R_RESULT, result).setParam(RESULT, true);
     }
 
     protected TLMsg total(Object fromWho, TLMsg msg) {
@@ -414,9 +441,11 @@ public class TLTable extends TLBaseDataUnit {
                     // 入参可能是 List / Object[] / Set / 单值：直接 (ArrayList) 强转会 CCE
                     Object inObj = sqlParamsList.get(key1);
                     ArrayList<Object> indatas = new ArrayList<>();
-                    if (inObj instanceof Object[])
-                        indatas.addAll(java.util.Arrays.asList((Object[]) inObj));
-                    else if (inObj instanceof java.util.Collection)
+                    if (inObj != null && inObj.getClass().isArray()) {
+                        int len = java.lang.reflect.Array.getLength(inObj);
+                        for (int ai = 0; ai < len; ai++)
+                            indatas.add(java.lang.reflect.Array.get(inObj, ai));
+                    } else if (inObj instanceof java.util.Collection)
                         indatas.addAll((java.util.Collection<Object>) inObj);
                     else if (inObj != null)
                         indatas.add(inObj);
@@ -512,7 +541,27 @@ public class TLTable extends TLBaseDataUnit {
         }
         Object connObj = msg.getParam(DB_P_CONNECTION);
         Connection sharedConn = connObj instanceof Connection ? (Connection) connObj : null;
-        boolean useSharedForBackup = deleteBackUpTable != null && sharedConn != null
+        // 非事务调用但配置了备份表（且备份表同库）：删除与备份必须共享同一事务，
+        // 否则删除先自动提交、备份失败时原记录已无法恢复
+        boolean localTx = deleteBackUpTable != null && sharedConn == null
+                && isSameDbserver(deleteBackUpTable);
+        Connection txConn = null;
+        if (localTx) {
+            txConn = getConnectionWithMsg(msg);
+            if (txConn == null) {
+                putLog("delete: 备份事务无可用连接", LogLevel.ERROR, "delete");
+                return createMsg().setParam(RESULT, false).setParam("error", "delete backup no connection");
+            }
+            try {
+                txConn.setAutoCommit(false);
+            } catch (SQLException e) {
+                putLog("delete: setAutoCommit failed: " + e.getMessage(), LogLevel.ERROR, "delete");
+                try { txConn.close(); } catch (SQLException ignored) { }
+                return createMsg().setParam(RESULT, false).setParam("error", "delete backup tx begin failed");
+            }
+        }
+        Connection txUseConn = localTx ? txConn : sharedConn;
+        boolean useSharedForBackup = deleteBackUpTable != null && txUseConn != null
                 && isSameDbserver(deleteBackUpTable);
         TLMsg qreturnMsg = null;
         if (msg.parseBoolean(DB_P_RETURNRECORD, false) == true || deleteBackUpTable != null) {
@@ -525,7 +574,7 @@ public class TLTable extends TLBaseDataUnit {
                     .copyParam(DB_P_PARAMS, msg);
             if (useSharedForBackup) {
                 // 事务共享连接：备份预查询走同一连接，既能看到本事务未提交的变更，也不会关闭连接
-                qmsg.setParam(DB_P_CONNECTION, sharedConn);
+                qmsg.setParam(DB_P_CONNECTION, txUseConn);
                 qmsg.setParam(DB_P_IFCLOSECONNECTION, false);
             }
             TLDatabase.RESULT_TYPE result_type;
@@ -541,15 +590,42 @@ public class TLTable extends TLBaseDataUnit {
             if (deleteBackUpTable != null && (qreturnMsg == null
                     || (qreturnMsg.getParam(RESULT) != null && !qreturnMsg.parseBoolean(RESULT, true)))) {
                 putLog("delete: 备份预查询失败，取消删除", LogLevel.ERROR, "delete");
+                if (localTx) rollbackAndClose(txConn);
                 return createMsg().setParam(RESULT, false).setParam("error", "delete backup query failed");
             }
         }
-        TLMsg returnMsg = insertAndupdateAndDelete(fromWho, msg);
-        if(returnMsg.parseBoolean(RESULT,true)==false)
+        Object origConn = msg.getParam(DB_P_CONNECTION);
+        Object origClose = msg.getParam(DB_P_IFCLOSECONNECTION);
+        if (localTx) {
+            msg.setParam(DB_P_CONNECTION, txConn);
+            msg.setParam(DB_P_IFCLOSECONNECTION, false);
+        }
+        TLMsg returnMsg;
+        try {
+            returnMsg = insertAndupdateAndDelete(fromWho, msg);
+        } catch (RuntimeException e) {
+            if (localTx) rollbackAndClose(txConn);
+            throw e;
+        } finally {
+            if (localTx) {
+                if (origConn == null) msg.removeParam(DB_P_CONNECTION);
+                else msg.setParam(DB_P_CONNECTION, origConn);
+                if (origClose == null) msg.removeParam(DB_P_IFCLOSECONNECTION);
+                else msg.setParam(DB_P_IFCLOSECONNECTION, origClose);
+            }
+        }
+        if(returnMsg.parseBoolean(RESULT,true)==false) {
+            if (localTx) rollbackAndClose(txConn);
             return returnMsg ;
+        }
         int deletedResultNumb = (int) returnMsg.getParam(DB_R_RESULT);
-        if (deletedResultNumb == 0)
+        if (deletedResultNumb == 0) {
+            if (localTx) {
+                try { txConn.commit(); } catch (SQLException ignored) { }
+                try { txConn.close(); } catch (SQLException ignored) { }
+            }
             return returnMsg;
+        }
         if (msg.parseBoolean(DB_P_RETURNRECORD, false) == true)
             returnMsg.setParam(DB_R_RECORD, qreturnMsg == null ? null : qreturnMsg.getParam(DB_R_RESULT));
         if (deleteBackUpTable != null && qreturnMsg != null) {
@@ -558,11 +634,11 @@ public class TLTable extends TLBaseDataUnit {
             if (deletedResult instanceof Map) {
                 Map<String, Object> queryResult = (Map<String, Object>) deletedResult;
                 if (queryResult != null && !queryResult.isEmpty())
-                    backupOk = writeBackupRow(queryResult, sharedConn, useSharedForBackup);
+                    backupOk = writeBackupRow(queryResult, txUseConn, useSharedForBackup);
             } else if (deletedResult instanceof List) {
                 List<Map<String, Object>> dataList = (List<Map<String, Object>>) deletedResult;
                 for (Map<String, Object> data : dataList) {
-                    if (!writeBackupRow(data, sharedConn, useSharedForBackup)) {
+                    if (!writeBackupRow(data, txUseConn, useSharedForBackup)) {
                         backupOk = false;
                         break;
                     }
@@ -570,10 +646,29 @@ public class TLTable extends TLBaseDataUnit {
             }
             if (!backupOk) {
                 putLog("delete: 备份表写入失败（删除已执行/事务内交由调用方回滚）", LogLevel.ERROR, "delete");
+                if (localTx) rollbackAndClose(txConn);
                 returnMsg.setParam(RESULT, false).setParam("error", "delete backup failed");
+                return returnMsg;
             }
         }
+        if (localTx) {
+            try {
+                txConn.commit();
+            } catch (SQLException e) {
+                putLog("delete: 备份事务提交失败: " + e.getMessage(), LogLevel.ERROR, "delete");
+                rollbackAndClose(txConn);
+                returnMsg.setParam(RESULT, false).setParam("error", "delete backup tx commit failed");
+                return returnMsg;
+            }
+            try { txConn.close(); } catch (SQLException ignored) { }
+        }
         return returnMsg;
+    }
+
+    private void rollbackAndClose(Connection c) {
+        if (c == null) return;
+        try { c.rollback(); } catch (SQLException ignored) { }
+        try { c.close(); } catch (SQLException ignored) { }
     }
 
     private boolean isSameDbserver(TLBaseDataUnit other) {

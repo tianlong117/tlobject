@@ -21,7 +21,8 @@ public class TLMonitorConfigModule extends TLBaseModule {
     protected TLMsg reloadMsg=createMsg().setAction("reloadConfig");
     protected Map<String,String> moduleConfigFiles;
     protected Map<String,Long> fileLasttime;
-    protected boolean ifStop =false;
+    protected volatile boolean ifStop =false;
+    protected volatile Thread checkThread;
     public TLMonitorConfigModule(){
         super();
     }
@@ -102,6 +103,8 @@ public class TLMonitorConfigModule extends TLBaseModule {
         if(params.get("delay")!=null)
             delay= Integer.parseInt(params.get("delay"));
         int i =0 ;
+        checkThread = Thread.currentThread();
+        try {
         while (!ifStop){
             try {
                 i++;
@@ -119,6 +122,10 @@ public class TLMonitorConfigModule extends TLBaseModule {
                 putLog("config monitor interrupted, exit",LogLevel.DEBUG,"exception1");
                 break;
             }
+        }
+        } finally {
+            if (checkThread == Thread.currentThread())
+                checkThread = null;
         }
         putLog("配置文件监听结束",LogLevel.DEBUG);
     }
@@ -205,7 +212,11 @@ public class TLMonitorConfigModule extends TLBaseModule {
     }
     protected TLMsg destroy(Object fromWho, TLMsg msg) {
         ifStop=true;
-        return msg;
+        Thread t = checkThread;
+        if (t != null && t != Thread.currentThread()) {
+            try { t.interrupt(); } catch (Exception ignored) { }
+        }
+        return super.destroy(fromWho, msg);
     }
 
 }

@@ -215,8 +215,10 @@ public class TLUserManagerModule extends TLBaseModule {
         boolean allWritten = true;
         for (Channel channel : userChannels)
         {
-            if (channel ==null)
+            if (channel ==null) {
+                allWritten = false;
                 continue;
+            }
             if(channel.isActive())
             {
                 ByteBuf byteBuf = Unpooled.directBuffer(msgbuf.length);
@@ -257,8 +259,10 @@ public class TLUserManagerModule extends TLBaseModule {
                     tws.release();
                 }
             }
-            else
+            else {
                 deadChannels.add(channel);
+                allWritten = false;   // 无效通道没写出，不能对外报成功
+            }
         }
         if(!deadChannels.isEmpty())
             userChannels.removeAll(deadChannels);
@@ -644,10 +648,18 @@ public class TLUserManagerModule extends TLBaseModule {
 
     protected void addUserChannel(String userid, String userSource, String channel, String ip) {
         HashMap<String, String> channelMap = userChannel(userSource, channel, ip);
-        // 同 userLogin：compute 原子追加，避免并发首次登录互相覆盖
+        // 同 userLogin：compute 原子追加，避免并发首次登录互相覆盖。
+        // 同一 channel 重复登录只保留一条（更新信息），否则登出只删一份会残留"已登出仍在线"
         usersInfo.compute(userid, (k, userChannels) -> {
             if (userChannels == null)
                 userChannels = new CopyOnWriteArrayList<>();
+            for (HashMap<String, String> existing : userChannels) {
+                if (existing != null && channel != null && channel.equals(existing.get("channel"))) {
+                    existing.clear();
+                    existing.putAll(channelMap);
+                    return userChannels;
+                }
+            }
             userChannels.add(channelMap);
             return userChannels;
         });
@@ -658,12 +670,8 @@ public class TLUserManagerModule extends TLBaseModule {
         CopyOnWriteArrayList<HashMap<String, String>> userChannels = usersInfo.get(userid);
         if (userChannels == null)
             return null;
-        for (HashMap<String, String> channelMap : userChannels) {
-            if (channelMap != null && channel != null && channel.equals(channelMap.get("channel"))) {
-                userChannels.remove(channelMap);
-                break;
-            }
-        }
+        if (channel != null)
+            userChannels.removeIf(m -> m != null && channel.equals(m.get("channel")));
         return userChannels;
     }
 

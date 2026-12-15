@@ -105,19 +105,30 @@ abstract public  class TLBaseWebSocketSendFile extends TLBaseModule {
             appSessionId = netSession.makeSessionId();
             msg.setParam(WEBSOCKET_P_APPSESSIONID,appSessionId);
         }
+        // 回包可能早于 wait 的线程登记到达：先把本线程登记为等待者（saveSesstiondata 才会暂存回包）
+        netSession.saveSessionId(String.valueOf(sessionId));
+        if (appSessionId != null)
+            netSession.saveSessionId(appSessionId);
         TLMsg sendResultMsg;
         if( msg.getListParam(WEBSOCKET_P_SENDFILEGROUP,null) !=null)
-            sendResultMsg= sendFiles(execModule,msg);
+            sendResultMsg= sendFiles(execModule, netSession, msg);
         else {
             String fileName = msg.getStringParam(WEBSOCKET_P_SENDFILENAME,"");
             sendResultMsg  = execModule.putMsg(sendModule,msg);
-            if(sendResultMsg.getBooleanParam(RESULT,false) ==false)
-                return sendResultMsg ;
+            if(sendResultMsg ==null || sendResultMsg.getBooleanParam(RESULT,false) ==false)
+            {
+                netSession.removeSessionId(String.valueOf(sessionId));
+                if (appSessionId != null) netSession.removeSessionId(appSessionId);
+                return sendResultMsg != null ? sendResultMsg : execModule.createMsg().setParam(RESULT,false);
+            }
             execModule.putLog(fileName+" 传输完毕，等候回应" , LogLevel.DEBUG, "sendFile");
             TLMsg  receiveEndMsg= netSession.waitServerReturnUntilTimeOut(String.valueOf(sessionId),null,null,20000,0) ;
             if(receiveEndMsg ==null)
             {
                 execModule.putLog(fileName+" 传输失败，没有收到结束回应" , LogLevel.DEBUG, "sendFile");
+                sendResultMsg.setParam(RESULT,false);
+                netSession.removeBinSessionId(sessionId);
+                if (appSessionId != null) netSession.removeSessionId(appSessionId);
                 return sendResultMsg ;
             }
             byte cmdcode = receiveEndMsg.getByteParam(WEBSOCKET_P_BINARYCMDCODE,(byte)-1);
@@ -129,18 +140,29 @@ abstract public  class TLBaseWebSocketSendFile extends TLBaseModule {
             else
                 sendResultMsg.setParam(RESULT,false);
             netSession.removeBinSessionId(sessionId);
-            if( appSessionId==null)
+            if( appSessionId==null) {
+                netSession.removeSessionId(String.valueOf(sessionId));
                 return sendResultMsg ;
+            }
+        }
+        if (appSessionId == null) {
+            netSession.removeSessionId(String.valueOf(sessionId));
+            return sendResultMsg;
         }
         int waitTime =msg.getIntParam(WEBSOCKET_P_SENDFILEAPPWAITTIMEONSEND,0) ;
         TLMsg appResultMsg = netSession.waitServerReturnUntilTimeOut(appSessionId,null,null,waitTime,0) ;
         // 对端无回应而被中断时，returnServerMsg 会返回 null（同文件上面那处 wait 就判了空），
         // 这里不判会让 addMap 直接 NPE
-        if (appResultMsg == null)
+        if (appResultMsg == null) {
+            netSession.removeSessionId(appSessionId);
             return sendResultMsg ;
+        }
         return  appResultMsg.addMap(sendResultMsg.getArgs()) ;
     }
     public static TLMsg sendFiles(TLBaseModule execModule ,TLMsg msg) {
+        return sendFiles(execModule, null, msg);
+    }
+    public static TLMsg sendFiles(TLBaseModule execModule ,TLNetSession netSession, TLMsg msg) {
         ArrayList<String> fileGroup = (ArrayList<String>) msg.getListParam(WEBSOCKET_P_SENDFILEGROUP,null);
         if(fileGroup==null || fileGroup.isEmpty())
             return new TLMsg().setParam(RESULT ,false);
@@ -152,11 +174,14 @@ abstract public  class TLBaseWebSocketSendFile extends TLBaseModule {
         HashMap<String ,Object> msgArgs= new HashMap<>();
         msgArgs.putAll(msg.getArgs());
         msgArgs.remove(WEBSOCKET_P_SENDFILEAPPWAITTIMEONSEND);
+        msgArgs.remove(WEBSOCKET_P_BINARYSESSION);   // 每个文件独立二进制 session，不能共用组 ID
         for(String fileName : fileGroup)
         {
+            int fileSessionId = netSession != null ? netSession.makeBinSessionId() : fileGroupId;
             TLMsg fmsg =new TLMsg() .setAction(USERMANAGER_SENDFILE)
                     .addArgs(msgArgs)
                     .setParam("fileGroupId",fileGroupId)
+                    .setParam(WEBSOCKET_P_BINARYSESSION, String.valueOf(fileSessionId))
                     .setSystemParam(INTHREADPOOL,true)
                     .setParam(WEBSOCKET_P_SENDFILENAME,fileName);
             msgList.add(fmsg);

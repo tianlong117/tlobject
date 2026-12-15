@@ -23,6 +23,9 @@ import java.net.URL;
 public class TLEhcache extends TLBaseCache {
 
     private CacheManager cacheManager;
+    /** 逐条过期时间（毫秒时间戳），对齐其他缓存实现的 writeCache exptime 语义 */
+    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ConcurrentHashMap<String, Long>> keyExpiries =
+            new java.util.concurrent.ConcurrentHashMap<>();
     public TLEhcache(){
         super();
     }
@@ -35,7 +38,11 @@ public class TLEhcache extends TLBaseCache {
 
     @Override
     protected TLBaseModule init() {
-        super.init();
+        TLBaseModule base = super.init();
+        if (base == null) {
+            putLog("父类初始化失败", LogLevel.ERROR, "init");
+            return null;
+        }
         //1、获取到XML文件位置的URL
         File file=new File(configFile);
         URL myUrl = null;
@@ -91,10 +98,21 @@ public class TLEhcache extends TLBaseCache {
         Cache cache = getConfiguredCache(cacheName, valueType, "getCache");
         if(cache ==null)
             return this;
-        if(cache.containsKey(cacheKey))
-            return    cache.get(cacheKey);
-        else
-            return   this ;
+        synchronized (cache) {
+            java.util.concurrent.ConcurrentHashMap<String, Long> expiries = keyExpiries.get(cacheName);
+            if (expiries != null) {
+                Long expireAt = expiries.get(cacheKey);
+                if (expireAt != null && System.currentTimeMillis() >= expireAt) {
+                    cache.remove(cacheKey);
+                    expiries.remove(cacheKey, expireAt);
+                    return this;
+                }
+            }
+            if(cache.containsKey(cacheKey))
+                return    cache.get(cacheKey);
+            else
+                return   this ;
+        }
     }
 
     @Override
@@ -107,7 +125,11 @@ public class TLEhcache extends TLBaseCache {
         if(cache ==null)
             return false;
         try {
-            cache.remove(cacheKey);
+            synchronized (cache) {
+                cache.remove(cacheKey);
+                java.util.concurrent.ConcurrentHashMap<String, Long> expiries = keyExpiries.get(cacheName);
+                if (expiries != null) expiries.remove(cacheKey);
+            }
             return true ;
         }catch ( CacheWritingException exception){
             putLog("删除缓存错误,cacheName"+cacheName+ "cacheKey:"+cacheKey,LogLevel.ERROR,"writeCache");
@@ -126,7 +148,24 @@ public class TLEhcache extends TLBaseCache {
         if(cache ==null)
             return false ;
         try {
-            cache.put( cacheKey,cacheValue);
+            long expireAt;
+            if (exptime > 0) {
+                expireAt = System.currentTimeMillis() + exptime * 60L * 1000L;
+            } else if (exptime == 0) {
+                expireAt = 0L;
+            } else {
+                Long cfg = takeExptime(cacheName, exptime);
+                expireAt = (cfg != null && cfg > 0) ? cfg : 0L;
+            }
+            synchronized (cache) {
+                cache.put( cacheKey,cacheValue);
+                java.util.concurrent.ConcurrentHashMap<String, Long> expiries =
+                        keyExpiries.computeIfAbsent(cacheName, k -> new java.util.concurrent.ConcurrentHashMap<>());
+                if (expireAt > 0)
+                    expiries.put(cacheKey, expireAt);
+                else
+                    expiries.remove(cacheKey);
+            }
             return true ;
         }catch ( CacheWritingException exception){
             putLog("写缓存错误,cacheName"+cacheName+ "cacheKey:"+cacheKey,LogLevel.ERROR,"writeCache");

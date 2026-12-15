@@ -59,7 +59,7 @@ public class TLParamValidation extends TLBaseModule {
     private static final String V_CHINESE="^[\\u4E00-\\u9FA5\\uF900-\\uFA2D]+$";
 
     /** 仅ACSII字符 */
-    private static final String V_ASCII="^[\\x00-\\xFF]+$";
+    private static final String V_ASCII="^[\\x00-\\x7F]+$";
 
     /** 邮编 */
     private static final String V_ZIPCODE="^\\d{6}$";

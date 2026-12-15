@@ -125,6 +125,14 @@ public class TLRedisSet extends TLRedisTable {
         }
     }
 
+    /** 新数组批量加前缀：不能原地修改 varargs 数组（调用方复用数组会二次加前缀） */
+    private String[] prefixedKeys(String... keys) {
+        String[] pkeys = new String[keys.length];
+        for (int i = 0; i < keys.length; i++)
+            pkeys[i] = prefix + keys[i];
+        return pkeys;
+    }
+
     /**
      * 通过key获取set中的差集
      * 以第一个set为标准
@@ -133,13 +141,12 @@ public class TLRedisSet extends TLRedisTable {
      * @return
      */
     public Set<String> sdiff(String... keys) {
-        for(int i=0 ; i<keys.length; i++)
-            keys[i]=prefix+keys[i];
+        String[] pkeys = prefixedKeys(keys);
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
         try {
-            Set result =   jedis.sdiff(keys);
+            Set result =   jedis.sdiff(pkeys);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
@@ -155,13 +162,12 @@ public class TLRedisSet extends TLRedisTable {
      * @return
      */
     public Long sdiffstore(String dstkey, String... keys) {
-        for(int i=0 ; i<keys.length; i++)
-            keys[i]=prefix+keys[i];
+        String[] pkeys = prefixedKeys(keys);
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
         try {
-            Long result =  jedis.sdiffstore(dstkey, keys);
+            Long result =  jedis.sdiffstore(prefix + dstkey, pkeys);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
@@ -175,13 +181,12 @@ public class TLRedisSet extends TLRedisTable {
      * @return
      */
     public Set<String> sinter(String... keys) {
-        for(int i=0 ; i<keys.length; i++)
-            keys[i]=prefix+keys[i];
+        String[] pkeys = prefixedKeys(keys);
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
         try {
-            Set result =  jedis.sinter(keys);
+            Set result =  jedis.sinter(pkeys);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
@@ -196,13 +201,12 @@ public class TLRedisSet extends TLRedisTable {
      * @return
      */
     public Long sinterstore(String dstkey, String... keys) {
-        for(int i=0 ; i<keys.length; i++)
-            keys[i]=prefix+keys[i];
+        String[] pkeys = prefixedKeys(keys);
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
         try {
-            Long result = jedis.sinterstore(dstkey, keys);
+            Long result = jedis.sinterstore(prefix + dstkey, pkeys);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
@@ -216,13 +220,12 @@ public class TLRedisSet extends TLRedisTable {
      * @return
      */
     public Set<String> sunion(String... keys) {
-        for(int i=0 ; i<keys.length; i++)
-            keys[i]=prefix+keys[i];
+        String[] pkeys = prefixedKeys(keys);
         Jedis jedis = (Jedis) getConnection("read");
         if(jedis ==null)
             return null ;
         try {
-            Set result =jedis.sunion(keys);
+            Set result =jedis.sunion(pkeys);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
@@ -237,13 +240,12 @@ public class TLRedisSet extends TLRedisTable {
      * @return
      */
     public Long sunionstore(String dstkey, String... keys) {
-        for(int i=0 ; i<keys.length; i++)
-            keys[i]=prefix+keys[i];
+        String[] pkeys = prefixedKeys(keys);
         Jedis jedis = (Jedis) getConnection(null);
         if(jedis ==null)
             return null ;
         try {
-            Long result =jedis.sunionstore(dstkey, keys);
+            Long result =jedis.sunionstore(prefix + dstkey, pkeys);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }

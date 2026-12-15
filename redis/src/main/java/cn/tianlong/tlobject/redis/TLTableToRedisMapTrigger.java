@@ -154,14 +154,19 @@ public class TLTableToRedisMapTrigger extends TLBaseTriggerForTableToRedis {
         return null;
     }
 
+    @SuppressWarnings("unchecked")
     protected TLMsg afterQuery(TLMsg preResultMsg) {
         if(ifAutoSaveOnQuery==false)
             return preResultMsg ;
-        List<HashMap<String,Object> > dbresult = (List) preResultMsg.getParam(DB_R_RESULT);
-        if(dbresult.size() ==0)
-            return preResultMsg ;
-        for (HashMap<String,Object> redisData : dbresult){
-            insertRedisTable(redisData,null);
+        Object dbresult = preResultMsg.getParam(DB_R_RESULT);
+        if (dbresult instanceof List) {
+            for (Object row : (List<?>) dbresult) {
+                if (row instanceof Map)
+                    insertRedisTable((HashMap<String, Object>) row, null);
+            }
+        } else if (dbresult instanceof Map) {
+            // 结果类型为 MAP（单行/主键查询）时不能直接强转 List
+            insertRedisTable((HashMap<String, Object>) dbresult, null);
         }
         return preResultMsg ;
     }

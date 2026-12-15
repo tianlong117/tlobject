@@ -66,36 +66,44 @@ public class TLServiceGateWayClientMsgHandler extends TLClientMsgHandler {
                 onLogout( fromWho,  msg);
                 break;
             default:
-                super.checkMsgAction(fromWho, msg);
+                returnMsg = super.checkMsgAction(fromWho, msg);
         }
         return returnMsg;
     }
-    private void setServiceMsgid(Object fromWho, TLMsg msg) {
+    private synchronized void setServiceMsgid(Object fromWho, TLMsg msg) {
         String channel = (String) msg.getParam(USERMANAGER_P_USERCHANNEL);
-        ArrayList<String> msgids = (ArrayList<String>) msg.getParam("msgids");
-        for(String msgid : msgids){
-            if(msgidToChannel.containsKey(msgid))
-            {
-                CopyOnWriteArrayList<String> channels = msgidToChannel.get(msgid);
+        Object idsObj = msg.getParam("msgids");
+        if (channel == null || !(idsObj instanceof Collection))
+            return;
+        Collection<?> msgids = (Collection<?>) idsObj;
+        // 同一 channel 重复上报/更新列表：先把该 channel 从所有旧 msgid 上摘掉，
+        // 再按新列表登记（避免重复追加和旧 msgid 永不撤销）
+        for (Iterator<Map.Entry<String, CopyOnWriteArrayList<String>>> it = msgidToChannel.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<String, CopyOnWriteArrayList<String>> e = it.next();
+            CopyOnWriteArrayList<String> channels = e.getValue();
+            if (channels != null) channels.removeIf(channel::equals);
+            if (channels == null || channels.isEmpty())
+                it.remove();
+        }
+        for (Object id : msgids) {
+            if (id == null) continue;
+            String msgid = String.valueOf(id);
+            CopyOnWriteArrayList<String> channels = msgidToChannel.computeIfAbsent(msgid, k -> new CopyOnWriteArrayList<>());
+            if (!channels.contains(channel))
                 channels.add(channel);
-            }
-            else{
-                CopyOnWriteArrayList<String> channels=new CopyOnWriteArrayList<>();
-                channels.add(channel);
-                msgidToChannel.put(msgid,channels);
-            }
         }
     }
 
-    private void onLogout(Object fromWho, TLMsg msg) {
+    private synchronized void onLogout(Object fromWho, TLMsg msg) {
         String serverChannel = (String) msg.getParam(USERMANAGER_P_USERCHANNEL);
-        for(String key : msgidToChannel.keySet())
-        {
-            CopyOnWriteArrayList<String> channels =msgidToChannel.get(key);
-            if(channels.contains(serverChannel))
-            {
-                channels.remove(serverChannel) ;
-            }
+        if (serverChannel == null)
+            return;
+        for (Iterator<Map.Entry<String, CopyOnWriteArrayList<String>>> it = msgidToChannel.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<String, CopyOnWriteArrayList<String>> e = it.next();
+            CopyOnWriteArrayList<String> channels = e.getValue();
+            if (channels != null) channels.removeIf(serverChannel::equals);
+            if (channels == null || channels.isEmpty())
+                it.remove();
         }
     }
 

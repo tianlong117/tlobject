@@ -9,6 +9,9 @@ import com.google.gson.reflect.TypeToken;
 import org.apache.commons.lang3.StringUtils;
 
 import java.io.*;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.lang.reflect.Type;
 import java.util.HashMap;
 import java.util.List;
@@ -34,6 +37,14 @@ public class TLWebSocketBinaryModule extends TLBaseModule {
     protected volatile boolean checkRunning = true;
     protected Type jsonType = new TypeToken<Map<String, Object>>() {
     }.getType();
+    /** 按 session 分片加锁：同一文件的分片必须串行校验序号/写流，不能并发通过检查 */
+    private final Object[] sessionLocks = new Object[64];
+    {
+        for (int i = 0; i < sessionLocks.length; i++) sessionLocks[i] = new Object();
+    }
+    private Object sessionLock(int sessionId) {
+        return sessionLocks[(sessionId & Integer.MAX_VALUE) % sessionLocks.length];
+    }
 
     public TLWebSocketBinaryModule(String name, TLObjectFactory modulefactory) {
         super(name, modulefactory);
@@ -181,11 +192,24 @@ public class TLWebSocketBinaryModule extends TLBaseModule {
     private TLMsg receiveFile( TLMsg msg) {
         if (msg.isNull(WEBSOCKET_P_BINARYSESSION))
             return createMsg().setParam(RESULT, false);
-        int sessionId = (int) msg.getParam(WEBSOCKET_P_BINARYSESSION);
+        Object sidObj = msg.getParam(WEBSOCKET_P_BINARYSESSION);
+        int sessionId;
+        try {
+            sessionId = sidObj instanceof Number ? ((Number) sidObj).intValue()
+                    : Integer.parseInt(String.valueOf(sidObj));
+        } catch (Exception e) {
+            return createMsg().setParam(RESULT, false);
+        }
         if (sessionId == 0)
             return createMsg().setParam(RESULT, false);
         if (msg.isNull(WEBSOCKET_P_BINARYDATAORDER))
             return createMsg().setParam(RESULT, false);
+        synchronized (sessionLock(sessionId)) {
+            return receiveFileLocked(msg, sessionId);
+        }
+    }
+
+    private TLMsg receiveFileLocked( TLMsg msg, int sessionId) {
         int order = (int) msg.getParam(WEBSOCKET_P_BINARYDATAORDER);
         HashMap<String, Object> channelFile = files.get(sessionId);
         if (order == -1) //发送完毕标志
@@ -430,10 +454,13 @@ public class TLWebSocketBinaryModule extends TLBaseModule {
                     cleanupFileSession(sessionId);
                     return createMsg().setParam(RESULT, false);
                 }
+                TLMsg out;
                 if(returnMsg.parseBoolean(WEBSOCKET_P_BINARYDATAIFRETURNSTREAM,false) ==true)
-                    return  returnMsg;
+                    out = returnMsg;
                 else
-                    return returnFileMsg(returnMsg.getArgs());
+                    out = returnFileMsg(returnMsg.getArgs());
+                cleanupFileSession(sessionId);   // 成功路径也回收 session 索引（原来只靠 30s 超时兜底）
+                return out;
             }
         } while (true);
     }
@@ -461,11 +488,17 @@ public class TLWebSocketBinaryModule extends TLBaseModule {
             savePath = tmpFileObj.getParent();
         String realfilePath = savePath + File.separator + realFileName;
         File realFile = new File(realfilePath);
-        if (realFile.exists())
-            realFile.delete();
-        if (!tmpFileObj.renameTo(realFile)) {
-            // 改名失败（跨盘/占用/权限）时不能返回一个不存在的路径当成功
-            putLog("rename failed: " + tmpFileObj.getPath() + " -> " + realfilePath,
+        // 用 Files.move(REPLACE_EXISTING) 原子替换：旧实现先 delete 旧文件再 renameTo，
+        // rename 失败会把旧文件和新文件一起丢掉
+        try {
+            try {
+                Files.move(tmpFileObj.toPath(), realFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmpFileObj.toPath(), realFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception e) {
+            putLog("rename failed: " + tmpFileObj.getPath() + " -> " + realfilePath + " : " + e,
                     LogLevel.ERROR, "returnFileMsg");
             return createMsg().setParam(RESULT, false);
         }

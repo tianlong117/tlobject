@@ -51,10 +51,12 @@ public class TLRedisZSet extends TLRedisTable {
     }
     protected TLMsg query(Object fromWho, TLMsg msg) {
         String key = (String) msg.getParam(REDIS_KEY);
-        String max = ( String) msg.getParam(REDIS_MAX);
-        String min = ( String) msg.getParam(REDIS_MIN);
-        Object result;
-        result = zrangebyscore(key,max,min);
+        Object maxObj = msg.getParam(REDIS_MAX);
+        Object minObj = msg.getParam(REDIS_MIN);
+        String min = minObj == null ? "-inf" : String.valueOf(minObj);
+        String max = maxObj == null ? "+inf" : String.valueOf(maxObj);
+        // zrangebyscore 形参是 (min, max)，消息层取的是 max/min 两个参数，不能颠倒
+        Object result = zrangebyscore(key, min, max);
         return createMsg().setParam(REDIS_RESULT,result);
 
     }
@@ -275,19 +277,20 @@ public class TLRedisZSet extends TLRedisTable {
         if (jedis ==null)
             return null ;
         try {
-            Set result = jedis.zrevrangeByScore(key,  min,  max);
+            // Jedis zrevrangeByScore 的参数顺序是 (max, min)
+            Set result = jedis.zrevrangeByScore(key, max, min);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
         }
     }
-    public Set<String> zrevrangeByScore(String key, double min, double max, int offset, int count) {
+    public Set<String> zrevrangeByScore(String key, double max, double min, int offset, int count) {
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection("read");
         if (jedis ==null)
             return null ;
         try {
-            Set result = jedis.zrevrangeByScore(key,  min,  max, offset,  count);
+            Set result = jedis.zrevrangeByScore(key, max, min, offset, count);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
@@ -305,13 +308,13 @@ public class TLRedisZSet extends TLRedisTable {
             try { jedis.close(); } catch (Exception ignored) { }
         }
     }
-    public Set<String> zrevrangeByScore(String key, String min, String max, int offset, int count) {
+    public Set<String> zrevrangeByScore(String key, String max, String min, int offset, int count) {
         key=prefix+key;
         Jedis jedis = (Jedis) getConnection("read");
         if (jedis ==null)
             return null ;
         try {
-            Set result = jedis.zrevrangeByScore(key,  min,  max, offset,  count);
+            Set result = jedis.zrevrangeByScore(key, max, min, offset, count);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }

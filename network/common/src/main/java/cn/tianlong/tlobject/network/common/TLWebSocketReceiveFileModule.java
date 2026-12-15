@@ -14,6 +14,9 @@ import com.google.gson.reflect.TypeToken;
 import org.apache.commons.lang3.StringUtils;
 
 import java.io.*;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -183,17 +186,24 @@ public class TLWebSocketReceiveFileModule extends TLBaseModule {
                     return createMsg().setParam(RESULT, false);
                 }
                 fileSessionData = files.get(sessionId);
-                if (fileSessionData == null)
+                if (fileSessionData == null) {
+                    cleanupGetFileSession(sessionId);
                     return createMsg().setParam(RESULT, false);
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 TLMsg returnMsg = netSession.returnServerMsg(String.valueOf(sessionId));
-                if (returnMsg == null)
+                if (returnMsg == null) {
+                    cleanupGetFileSession(sessionId);
                     return createMsg().setParam(RESULT, false);
+                }
+                TLMsg out;
                 if(returnMsg.parseBoolean(WEBSOCKET_P_BINARYDATAIFRETURNSTREAM,false) ==true)
-                    return  returnMsg;
+                    out = returnMsg;
                 else
-                    return returnFileMsg(returnMsg.getArgs());
+                    out = returnFileMsg(returnMsg.getArgs());
+                cleanupGetFileSession(sessionId);   // 成功路径立即回收 session 索引
+                return out;
             }
         } while (true);
     }
@@ -577,11 +587,16 @@ public class TLWebSocketReceiveFileModule extends TLBaseModule {
             savePath = tmpFileObj.getParent();
         String realfilePath = savePath + File.separator + realFileName;
         File realFile = new File(realfilePath);
-        if (realFile.exists())
-            realFile.delete();
-        if (!tmpFileObj.renameTo(realFile)) {
-            // 改名失败（跨盘/占用/权限）时不能返回一个不存在的路径当成功
-            putLog("rename failed: " + tmpFileObj.getPath() + " -> " + realfilePath,
+        // 原子替换目标文件，失败不丢旧文件/新文件
+        try {
+            try {
+                Files.move(tmpFileObj.toPath(), realFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmpFileObj.toPath(), realFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception e) {
+            putLog("rename failed: " + tmpFileObj.getPath() + " -> " + realfilePath + " : " + e,
                     LogLevel.ERROR, "returnFileMsg");
             return createMsg().setParam(RESULT, false);
         }

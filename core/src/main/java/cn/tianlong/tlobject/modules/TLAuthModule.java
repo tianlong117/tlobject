@@ -4,6 +4,7 @@ import cn.tianlong.tlobject.base.*;
 import cn.tianlong.tlobject.utils.TLDataUtils;
 import org.xmlpull.v1.XmlPullParser;
 
+import java.lang.reflect.Array;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -168,6 +169,141 @@ public class TLAuthModule extends TLBaseModule {
                 newMap.put(key, value);
         }
         return newMap;
+    }
+
+    /** 把消息传入的原始策略 Map 归一化成编译后的策略结构（role/user/group=HashSet，ip=String[]） */
+    @SuppressWarnings("unchecked")
+    private HashMap<String, Object> normalizePolicy(Map<?, ?> raw) {
+        HashMap<String, Object> normalized = new HashMap<>();
+        if (raw == null)
+            return normalized;
+        for (Map.Entry<?, ?> entry : raw.entrySet()) {
+            if (entry.getKey() == null)
+                continue;
+            String key = String.valueOf(entry.getKey());
+            Object value = entry.getValue();
+            if (value == null)
+                continue;
+            if (key.equals("role") || key.equals("user") || key.equals("group")) {
+                HashSet<String> set = toPolicyStringSet(value);
+                if (!set.isEmpty())
+                    normalized.put(key, set);
+            } else if (key.equals("ip")) {
+                String[] arr = toPolicyStringArray(value);
+                if (arr.length > 0)
+                    normalized.put(key, arr);
+            } else if (value instanceof String) {
+                String v = ((String) value).trim();
+                if (!v.isEmpty())
+                    normalized.put(key, v);
+            } else {
+                normalized.put(key, value);
+            }
+        }
+        return normalized;
+    }
+
+    private HashSet<String> toPolicyStringSet(Object value) {
+        HashSet<String> set = new HashSet<>();
+        if (value == null)
+            return set;
+        if (value instanceof String) {
+            String[] arr = TLDataUtils.splitStrToArray(((String) value).trim(), ";");
+            if (arr != null) {
+                for (String item : arr)
+                    if (item != null && !item.isEmpty())
+                        set.add(item);
+            }
+        } else if (value instanceof Collection) {
+            for (Object item : (Collection<?>) value) {
+                if (item == null)
+                    continue;
+                String v = String.valueOf(item).trim();
+                if (!v.isEmpty())
+                    set.add(v);
+            }
+        } else if (value.getClass().isArray()) {
+            int len = Array.getLength(value);
+            for (int i = 0; i < len; i++) {
+                Object item = Array.get(value, i);
+                if (item == null)
+                    continue;
+                String v = String.valueOf(item).trim();
+                if (!v.isEmpty())
+                    set.add(v);
+            }
+        } else {
+            String v = String.valueOf(value).trim();
+            if (!v.isEmpty())
+                set.add(v);
+        }
+        return set;
+    }
+
+    private String[] toPolicyStringArray(Object value) {
+        if (value == null)
+            return new String[0];
+        if (value instanceof String[]) {
+            return (String[]) value;
+        }
+        if (value instanceof String) {
+            String raw = ((String) value).trim();
+            if (raw.isEmpty())
+                return new String[0];
+            String[] parts = raw.split(";");
+            ArrayList<String> list = new ArrayList<>();
+            for (String p : parts) {
+                String v = p.trim();
+                if (!v.isEmpty())
+                    list.add(v);
+            }
+            return list.toArray(new String[0]);
+        }
+        if (value instanceof Collection) {
+            ArrayList<String> list = new ArrayList<>();
+            for (Object item : (Collection<?>) value) {
+                if (item == null)
+                    continue;
+                String v = String.valueOf(item).trim();
+                if (!v.isEmpty())
+                    list.add(v);
+            }
+            return list.toArray(new String[0]);
+        }
+        if (value.getClass().isArray()) {
+            int len = Array.getLength(value);
+            ArrayList<String> list = new ArrayList<>();
+            for (int i = 0; i < len; i++) {
+                Object item = Array.get(value, i);
+                if (item == null)
+                    continue;
+                String v = String.valueOf(item).trim();
+                if (!v.isEmpty())
+                    list.add(v);
+            }
+            return list.toArray(new String[0]);
+        }
+        String v = String.valueOf(value).trim();
+        return v.isEmpty() ? new String[0] : new String[]{v};
+    }
+
+    @SuppressWarnings("unchecked")
+    private HashSet<String> policyStringSet(HashMap<String, Object> policy, String key) {
+        Object value = policy == null ? null : policy.get(key);
+        if (value == null)
+            return null;
+        if (value instanceof HashSet)
+            return (HashSet<String>) value;
+        return toPolicyStringSet(value);
+    }
+
+    private String[] policyStringArray(HashMap<String, Object> policy, String key) {
+        Object value = policy == null ? null : policy.get(key);
+        if (value == null)
+            return null;
+        if (value instanceof String[])
+            return (String[]) value;
+        return toPolicyStringArray(value);
     }
 
     protected HashMap<String, String> addParentPolicy(String policyName) {
@@ -357,9 +493,10 @@ public class TLAuthModule extends TLBaseModule {
         Object policyObj = msg.getParam(AUTH_P_POLICY);
         HashMap<String, Object> policy = null;
         if (policyObj instanceof Map) {
-            // 消息传入的策略只接受 Map；字符串等类型按无效策略拒绝，不能 CCE 打停应用
-            policy = new HashMap<>();
-            policy.putAll((Map<String, Object>) policyObj);
+            // 消息传入的策略只接受 Map；字符串等类型按无效策略拒绝，不能 CCE 打停应用。
+            // 原始 Map 的值可能是 String/List，必须按 policyToSet 同一口径归一化，
+            // 否则 checkPolicy 强转 HashSet/String[] 会 ClassCastException。
+            policy = normalizePolicy((Map<?, ?>) policyObj);
         } else if (policyObj != null) {
             return createMsg()
                     .setSystemParam(MODULE_DONEXTMSG, false)
@@ -693,7 +830,7 @@ public class TLAuthModule extends TLBaseModule {
         }
 
         // 4. IP 检查
-        String[] ipPolicy = (String[]) policy.get("ip");
+        String[] ipPolicy = policyStringArray(policy, "ip");
         if (ipPolicy != null && ipPolicy.length > 0) {
             boolean ipAllPass = false;
             for (int i = 0; i < ipPolicy.length; i++) {
@@ -710,7 +847,7 @@ public class TLAuthModule extends TLBaseModule {
         }
 
         // 5. 用户检查（支持 !userid 否定）
-        HashSet<String> userPolicy = (HashSet<String>) policy.get("user");
+        HashSet<String> userPolicy = policyStringSet(policy, "user");
         if (userPolicy != null && !userPolicy.isEmpty()) {
             if (userStateMsg == null)
                 userStateMsg = resolveUserState(stateMsg);
@@ -730,7 +867,7 @@ public class TLAuthModule extends TLBaseModule {
         }
 
         // 6. 角色检查（支持 !role 否定）
-        HashSet<String> rolePolicy = (HashSet<String>) policy.get("role");
+        HashSet<String> rolePolicy = policyStringSet(policy, "role");
         if (rolePolicy != null && !rolePolicy.isEmpty()) {
             if (userStateMsg == null)
                 userStateMsg = resolveUserState(stateMsg);
@@ -762,7 +899,7 @@ public class TLAuthModule extends TLBaseModule {
         }
 
         // 7. 分组检查（支持 !group 否定）
-        HashSet<String> groupPolicy = (HashSet<String>) policy.get("group");
+        HashSet<String> groupPolicy = policyStringSet(policy, "group");
         if (groupPolicy != null && !groupPolicy.isEmpty()) {
             if (userStateMsg == null)
                 userStateMsg = resolveUserState(stateMsg);
@@ -780,7 +917,9 @@ public class TLAuthModule extends TLBaseModule {
         }
 
         // 8. 拒绝用户检查
-        String refusedUserMsg = (String) policy.get("refusedUserMsg");
+        Object refusedUserObj = policy.get("refusedUserMsg");
+        String refusedUserMsg = refusedUserObj == null ? null : String.valueOf(refusedUserObj);
+        if (refusedUserMsg != null) refusedUserMsg = refusedUserMsg.trim();
         if (refusedUserMsg != null && !refusedUserMsg.isEmpty()) {
             if (userStateMsg == null)
                 userStateMsg = resolveUserState(stateMsg);

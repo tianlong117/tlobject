@@ -157,6 +157,12 @@ public class TLWebSocketClient extends TLHttpClient {
         connected = false;
     }
 
+    @Override
+    protected TLMsg destroy(Object fromWho, TLMsg msg) {
+        release();
+        return super.destroy(fromWho, msg);
+    }
+
     protected TLMsg connect(Object fromWho, TLMsg msg) {
         release();      // 重建前先释放上一次的 client/WebSocket，否则重连会累积资源
         if (msg.parseBoolean(HTTP_P_ISHTTPS, false) == true) {
@@ -311,11 +317,18 @@ public class TLWebSocketClient extends TLHttpClient {
         private IObject resultFor;
         private String resultAction;
         protected Boolean reConnect;
+        /** 创建该监听器时的连接代际：旧连接迟到回调必须被忽略，不能覆盖新连接状态 */
+        private final long generation;
 
         public MyWebSocketListener(IObject resultFor, String resultAction, boolean reConnect) {
             this.resultFor = resultFor;
             this.resultAction = resultAction;
             this.reConnect = reConnect;
+            this.generation = connectGeneration.get();
+        }
+
+        private boolean isCurrentGeneration() {
+            return generation == connectGeneration.get();
         }
 
         public void setResultAction(String resultAction) {
@@ -340,6 +353,11 @@ public class TLWebSocketClient extends TLHttpClient {
         @Override
         public void onOpen(WebSocket webSocket, Response response) {
             putLog("webSocket open", LogLevel.DEBUG, "onOpen");
+            if (!isCurrentGeneration()) {
+                try { webSocket.close(1000, "stale"); } catch (Exception ignored) { }
+                try { webSocket.cancel(); } catch (Exception ignored) { }
+                return;
+            }
             connected = true;
             mWebSocket = webSocket;
             TLMsg responseMsg = createMsg().setAction(resultAction).setParam(WEBSOCKET_P_STATUS, WEBSOCKET_R_OPEN)
@@ -351,6 +369,7 @@ public class TLWebSocketClient extends TLHttpClient {
 
         @Override
         public void onMessage(WebSocket webSocket, String text) {
+            if (!isCurrentGeneration()) return;
             putLog("webSocket receive" + text, LogLevel.DEBUG, "onMessage");
             TLMsg responseMsg = createMsg().setAction("putMessages")
                     .setWaitFlag(false)
@@ -385,8 +404,10 @@ public class TLWebSocketClient extends TLHttpClient {
         @Override
         public void onClosing(WebSocket webSocket, int code, String reason) {
             super.onClosing(webSocket, code, reason);
+            if (!isCurrentGeneration()) return;
             putLog("webSocket close", LogLevel.DEBUG, "onCloseing");
-            connected = false;
+            if (webSocket == null || webSocket == mWebSocket)
+                connected = false;
             TLMsg responseMsg = createMsg().setAction(resultAction).setParam(WEBSOCKET_P_STATUS, WEBSOCKET_R_CLOSEING)
                     .setParam("reason", reason).setParam("code", code)
                     .setParam("socketClient", socketClient);
@@ -397,8 +418,10 @@ public class TLWebSocketClient extends TLHttpClient {
         @Override
         public void onClosed(WebSocket webSocket, int code, String reason) {
             super.onClosed(webSocket, code, reason);
+            if (!isCurrentGeneration()) return;
             putLog("webSocket close", LogLevel.DEBUG, "onClosed");
-            connected = false;
+            if (webSocket == null || webSocket == mWebSocket)
+                connected = false;
             TLMsg responseMsg = createMsg().setAction(resultAction).setParam(WEBSOCKET_P_STATUS, WEBSOCKET_R_CLOSED)
                     .setParam("reason", reason).setParam("code", code)
                     .setParam("socketClient", socketClient);
@@ -409,6 +432,7 @@ public class TLWebSocketClient extends TLHttpClient {
         @Override
         public void onFailure(WebSocket webSocket, Throwable t, Response response) {
             super.onFailure(webSocket, t, response);
+            if (!isCurrentGeneration()) return;
             putLog("webSocket failure", LogLevel.DEBUG, "onFailure");
             // 只关"这个"失败的 socket；mWebSocket 可能已被新连接替换，关共享字段会误杀新连接
             if (webSocket != null) {

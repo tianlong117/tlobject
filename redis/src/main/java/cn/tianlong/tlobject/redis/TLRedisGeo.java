@@ -76,7 +76,7 @@ public class TLRedisGeo extends TLRedisZSet {
             return null ;
         try {
             Long result =  jedis.geoadd(key, longitude,latitude,member);
-            if(expire > 0)
+            if (expire > 0)
                 jedis.expire(key,expire);
             return result ;
         } finally {
@@ -104,8 +104,6 @@ public class TLRedisGeo extends TLRedisZSet {
             return null ;
         try {
             Double result =  jedis.geodist(key,member1,member2,unit);
-            if(expire > 0)
-                jedis.expire(key,expire);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
@@ -126,8 +124,6 @@ public class TLRedisGeo extends TLRedisZSet {
             return null ;
         try {
             List<GeoCoordinate> result =  jedis.geopos(key,member);
-            if(expire > 0)
-                jedis.expire(key,expire);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
@@ -148,8 +144,6 @@ public class TLRedisGeo extends TLRedisZSet {
             return null ;
         try {
             List<String> result =  jedis.geohash(key,member);
-            if(expire > 0)
-                jedis.expire(key,expire);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
@@ -172,8 +166,6 @@ public class TLRedisGeo extends TLRedisZSet {
             return null ;
         try {
             List<GeoRadiusResponse> result =  jedis.georadius(key,longitude,latitude,radius,unit);
-            if(expire > 0)
-                jedis.expire(key,expire);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
@@ -186,8 +178,6 @@ public class TLRedisGeo extends TLRedisZSet {
             return null ;
         try {
             List<GeoRadiusResponse> result =  jedis.georadius(key,longitude,latitude,radius,unit,param);
-            if(expire > 0)
-                jedis.expire(key,expire);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }
@@ -200,8 +190,6 @@ public class TLRedisGeo extends TLRedisZSet {
             return null ;
         try {
             List<GeoRadiusResponse> result =  jedis.georadiusByMember(key,member,radius,unit,param);
-            if(expire > 0)
-                jedis.expire(key,expire);
             return result ;
         } finally {
             try { jedis.close(); } catch (Exception ignored) { }

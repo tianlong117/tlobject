@@ -156,7 +156,7 @@ public abstract class TLBaseCache extends TLBaseModule {
             return 0L ;
         if(exptime  < 0)
         {
-            HashMap<String, String> cacheParam=cacheTables.get(cacheName);
+            HashMap<String, String> cacheParam = cacheTables == null ? null : cacheTables.get(cacheName);
             if(cacheParam ==null )
                 return -1L;
             String  exptimeStr =cacheParam.get(CACHE_P_EXPTTIME);

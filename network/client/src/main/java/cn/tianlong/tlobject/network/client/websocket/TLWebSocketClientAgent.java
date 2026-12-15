@@ -239,6 +239,7 @@ public class TLWebSocketClientAgent extends TLBaseModule {
                 // 服务端正常关闭：必须回落登录态并通知连接池（否则 connected/sucessServers
                 // 一直显示在线，业务继续往已断开的服务器发消息）
                 connected = false;
+                authState = false;
                 putLog("连接关闭:" + msg.getParam("status"), LogLevel.DEBUG, "loginclose");
                 if (connectNotifyMsg != null) {
                     putMsg(this, connectNotifyMsg
@@ -252,6 +253,7 @@ public class TLWebSocketClientAgent extends TLBaseModule {
                 break;
             case "failure":
                 connected =false ;
+                authState = false;
                 putLog("连接断开",LogLevel.DEBUG,"loginfailure");
                 Response response = (Response) msg.getParam(WEBRESPONSE);
                 if(response !=null)

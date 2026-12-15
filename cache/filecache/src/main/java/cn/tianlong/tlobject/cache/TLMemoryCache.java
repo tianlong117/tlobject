@@ -61,17 +61,19 @@ public class TLMemoryCache extends TLBaseCache {
                             String cacheName = entry.getKey();
                             ConcurrentHashMap<String, ConcurrentHashMap<String, Object>> caches = entry.getValue();
                             ConcurrentLinkedDeque<String> keyDeque = cacheKeysOrder.get(cacheName);
-                            for(String key : caches.keySet()){
-                                ConcurrentHashMap<String, Object> cacheData = caches.get(key);
-                                if (cacheData == null) continue;
-                                Object timeObj = cacheData.get(CACHE_P_EXPTTIME);
-                                if (!(timeObj instanceof Number)) { caches.remove(key); if (keyDeque != null) keyDeque.remove(key); continue; }
-                                long time = ((Number) timeObj).longValue();
-                                if (time == 0L || System.currentTimeMillis() < time)
-                                    continue;
-                                else {
-                                    caches.remove(key);
-                                    if (keyDeque != null) keyDeque.remove(key);
+                            synchronized (caches) {
+                                for(String key : new java.util.ArrayList<>(caches.keySet())){
+                                    ConcurrentHashMap<String, Object> cacheData = caches.get(key);
+                                    if (cacheData == null) continue;
+                                    Object timeObj = cacheData.get(CACHE_P_EXPTTIME);
+                                    if (!(timeObj instanceof Number)) { caches.remove(key); if (keyDeque != null) keyDeque.remove(key); continue; }
+                                    long time = ((Number) timeObj).longValue();
+                                    if (time == 0L || System.currentTimeMillis() < time)
+                                        continue;
+                                    else {
+                                        caches.remove(key);
+                                        if (keyDeque != null) keyDeque.remove(key);
+                                    }
                                 }
                             }
                         }
@@ -119,39 +121,31 @@ public class TLMemoryCache extends TLBaseCache {
         ConcurrentHashMap<String, ConcurrentHashMap<String, Object>> cacheMap = cacheDatas.get(cacheName);
         if (cacheMap == null)
             return this;
-        ConcurrentHashMap<String, Object> cacheData = cacheMap.get(cacheKey);
-        if (cacheData == null || cacheData.isEmpty())
-            return this;
-        Object timeObj = cacheData.get(CACHE_P_EXPTTIME);
-        if (!(timeObj instanceof Number)) {
-            cacheMap.remove(cacheKey);
-            removeOrderKey(cacheName, cacheKey);
-            return this;
-        }
-        long time = ((Number) timeObj).longValue();
-        if (time == 0L) {
-            touchOrderKey(cacheName, cacheKey);
-            return cacheData.get(CACHE_P_VALUE);
-        }
-        if (System.currentTimeMillis() < time) {
-            touchOrderKey(cacheName, cacheKey);
-            return cacheData.get(CACHE_P_VALUE);
-        }
-        else {
-            cacheMap.remove(cacheKey);
-            // 读路径过期也必须从顺序队列移除：否则淘汰时 poll 到已失效 key，
-            // remove 空操作，该淘汰的存活条目没被淘汰
-            removeOrderKey(cacheName, cacheKey);
-            return this;
-        }
-    }
-
-    /** 读取命中时把 key 移到队尾（LRU）；否则淘汰顺序是先进先出 */
-    private void touchOrderKey(String cacheName, String cacheKey) {
         ConcurrentLinkedDeque<String> keyDeque = cacheKeysOrder.get(cacheName);
-        if (keyDeque != null) {
-            keyDeque.remove(cacheKey);
-            keyDeque.addLast(cacheKey);
+        // 与 writeCache 共用 cacheMap 锁：读到的 exptime+value 是完整的一对，
+        // 过期删除也不会与并发写入交错误删新值
+        synchronized (cacheMap) {
+            ConcurrentHashMap<String, Object> cacheData = cacheMap.get(cacheKey);
+            if (cacheData == null || cacheData.isEmpty())
+                return this;
+            Object timeObj = cacheData.get(CACHE_P_EXPTTIME);
+            if (!(timeObj instanceof Number)) {
+                cacheMap.remove(cacheKey);
+                if (keyDeque != null) keyDeque.remove(cacheKey);
+                return this;
+            }
+            long time = ((Number) timeObj).longValue();
+            if (time == 0L || System.currentTimeMillis() < time) {
+                if (keyDeque != null) {
+                    keyDeque.remove(cacheKey);
+                    keyDeque.addLast(cacheKey);
+                }
+                return cacheData.get(CACHE_P_VALUE);
+            } else {
+                cacheMap.remove(cacheKey);
+                if (keyDeque != null) keyDeque.remove(cacheKey);
+                return this;
+            }
         }
     }
 
@@ -168,10 +162,12 @@ public class TLMemoryCache extends TLBaseCache {
         ConcurrentHashMap<String, ConcurrentHashMap<String, Object>> cacheMap = cacheDatas.get(cacheName);
         if (cacheMap == null)
             return false;
-        if (cacheMap.containsKey(cacheKey)) {
-            cacheMap.remove(cacheKey);
-            ConcurrentLinkedDeque<String> keyDeque = cacheKeysOrder.get(cacheName);
-            if (keyDeque != null) keyDeque.remove(cacheKey);
+        synchronized (cacheMap) {
+            if (cacheMap.containsKey(cacheKey)) {
+                cacheMap.remove(cacheKey);
+                ConcurrentLinkedDeque<String> keyDeque = cacheKeysOrder.get(cacheName);
+                if (keyDeque != null) keyDeque.remove(cacheKey);
+            }
         }
         return true;
     }
@@ -184,41 +180,38 @@ public class TLMemoryCache extends TLBaseCache {
         long cacheExptime = takeExptime(cacheName, exptime);
         if (cacheExptime < 0L)
             return false;
-        ConcurrentHashMap<String, ConcurrentHashMap<String, Object>> cacheMap = cacheDatas.get(cacheName);
-        ConcurrentLinkedDeque<String> keyDeque = cacheKeysOrder.get(cacheName);
-        if(cacheMap ==null)
-        {
-            cacheMap = new ConcurrentHashMap<>();
-            cacheDatas.put(cacheName,cacheMap);
-            if (keyDeque == null) {
-                keyDeque = new ConcurrentLinkedDeque<>();
-                cacheKeysOrder.put(cacheName, keyDeque);
+        ConcurrentHashMap<String, ConcurrentHashMap<String, Object>> cacheMap =
+                cacheDatas.computeIfAbsent(cacheName, k -> new ConcurrentHashMap<>());
+        ConcurrentLinkedDeque<String> keyDeque =
+                cacheKeysOrder.computeIfAbsent(cacheName, k -> new ConcurrentLinkedDeque<>());
+        // 整个判空/插入/LRU 更新/淘汰在 cacheMap 锁内完成：顺序队列不会出现重复项，
+        // 值与过期时间先填好再一次性放进 map，读者不会看到半成品
+        synchronized (cacheMap) {
+            ConcurrentHashMap<String, Object> cacheData = cacheMap.get(cacheKey);
+            boolean isNew = cacheData == null;
+            if (isNew)
+                cacheData = new ConcurrentHashMap<>();
+            cacheData.put(CACHE_P_EXPTTIME, cacheExptime);
+            cacheData.put(CACHE_P_VALUE, cacheValue);
+            if (isNew) {
+                cacheMap.put(cacheKey, cacheData);
             }
-        }
-        ConcurrentHashMap<String, Object> cacheData = cacheMap.get(cacheKey);
-        if (cacheData == null) {
-            cacheData = new ConcurrentHashMap<>();
-            cacheMap.put(cacheKey, cacheData);
-            // 新 key，维护 LRU 队列
-            if (keyDeque != null) {
-                keyDeque.addLast(cacheKey);
-                // 超过上限时淘汰最旧的
-                if (maxSize > 0 && cacheMap.size() > maxSize) {
+            keyDeque.remove(cacheKey);
+            keyDeque.addLast(cacheKey);
+            if (isNew && maxSize > 0) {
+                // 超过上限时淘汰最旧（队首）；poll 到自身时放回队尾，避免误删刚写入的条目
+                while (cacheMap.size() > maxSize) {
                     String oldestKey = keyDeque.pollFirst();
-                    // 并发下 poll 到的可能正是刚插入的 key，误删会把自己淘汰
-                    if (oldestKey != null && !oldestKey.equals(cacheKey))
-                        cacheMap.remove(oldestKey);
+                    if (oldestKey == null)
+                        break;
+                    if (oldestKey.equals(cacheKey)) {
+                        keyDeque.addLast(oldestKey);
+                        break;
+                    }
+                    cacheMap.remove(oldestKey);
                 }
             }
-        } else {
-            // 已存在的 key，提到队列末尾（最近使用）
-            if (keyDeque != null) {
-                keyDeque.remove(cacheKey);
-                keyDeque.addLast(cacheKey);
-            }
         }
-        cacheData.put(CACHE_P_EXPTTIME, cacheExptime);
-        cacheData.put(CACHE_P_VALUE, cacheValue);
         return true;
     }
 

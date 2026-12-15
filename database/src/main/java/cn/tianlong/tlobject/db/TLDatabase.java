@@ -121,7 +121,8 @@ public class TLDatabase extends TLBaseModule {
 
     @Override
     public void runStartMsg() {
-        initTable();
+        if (!initTable())
+            putLog("initTable 有失败项（见上方建表/建模块日志）", LogLevel.ERROR, "runStartMsg");
         super.runStartMsg();
     }
 
@@ -143,8 +144,10 @@ public class TLDatabase extends TLBaseModule {
                 if(ifCreate.equals("create") || ifCreate.equals("reCreate") || ifCreate.equals("copy"))
                 {
                     String dbtable=tableparams.get("dbtable");
-                    if(dbtable !=null && !dbtable.isEmpty())
-                        createTable(dbtable,tableparams);
+                    if(dbtable !=null && !dbtable.isEmpty()) {
+                        if (!createTable(dbtable, tableparams))
+                            result = false;
+                    }
                 }
             }
         }
@@ -161,6 +164,11 @@ public class TLDatabase extends TLBaseModule {
         {
             String deletesql ="drop table if exists " +tableName  ;
             result=prepareCall(dbserver,deletesql);
+            if (!result) {
+                // drop 失败不能再被后续 create if not exists 的成功覆盖：旧表/旧数据仍在
+                putLog("删除旧表失败，终止 reCreate: " + tableName, LogLevel.ERROR, "createTable");
+                return false;
+            }
         }
         if( ifCreate.equals("copy")){
             String copyTable = tableparams.get(DB_P_COPYTABLE);
@@ -689,6 +697,30 @@ public class TLDatabase extends TLBaseModule {
      * @param paramsMap 参数 Map
      * @return 包含处理后的 SQL 和参数数组的 Map，或 null
      */
+    /** 把 IN 参数值（Collection / 任意数组含基本类型数组 / 单值）归一化成集合 */
+    private static List<Object> inValueToList(Object value) {
+        List<Object> list = new ArrayList<>();
+        if (value == null)
+            return list;
+        if (value instanceof Collection)
+            list.addAll((Collection<?>) value);
+        else if (value.getClass().isArray()) {
+            int len = java.lang.reflect.Array.getLength(value);
+            for (int i = 0; i < len; i++)
+                list.add(java.lang.reflect.Array.get(value, i));
+        } else {
+            list.add(value);
+        }
+        return list;
+    }
+
+    private static boolean isNotInBefore(StringBuilder sqlBuilder, int idx) {
+        if (idx <= 0)
+            return false;
+        String prefix = sqlBuilder.substring(Math.max(0, idx - 16), idx).trim().toLowerCase();
+        return prefix.endsWith("not in");
+    }
+
     private Map<String, Object> processInParams(String sql, Map<String, Object> paramsMap) {
         if (sql == null || paramsMap == null || paramsMap.isEmpty()) {
             return null;
@@ -708,37 +740,19 @@ public class TLDatabase extends TLBaseModule {
             String key = entry.getKey();
             Object value = entry.getValue();
             if (key.indexOf("[in]") >= 0) {
-                if (value instanceof Collection) {
-                    Collection<?> coll = (Collection<?>) value;
-                    if (coll.isEmpty()) {
-                        int idx = sqlBuilder.indexOf(key);
-                        if (idx != -1) sqlBuilder.replace(idx, idx + key.length(), "1=0");
-                    } else {
-                        String placeholders = String.join(",", Collections.nCopies(coll.size(), "?"));
-                        int idx = sqlBuilder.indexOf(key);
-                        if (idx != -1) {
-                            sqlBuilder.replace(idx, idx + key.length(), placeholders);
-                            paramList.addAll(coll);
-                        }
-                    }
-                } else if (value instanceof Object[]) {
-                    Object[] arr = (Object[]) value;
-                    if (arr.length == 0) {
-                        int idx = sqlBuilder.indexOf(key);
-                        if (idx != -1) sqlBuilder.replace(idx, idx + key.length(), "1=0");
-                    } else {
-                        String placeholders = String.join(",", Collections.nCopies(arr.length, "?"));
-                        int idx = sqlBuilder.indexOf(key);
-                        if (idx != -1) {
-                            sqlBuilder.replace(idx, idx + key.length(), placeholders);
-                            paramList.addAll(Arrays.asList(arr));
-                        }
+                int idx = sqlBuilder.indexOf(key);
+                List<Object> values = inValueToList(value);
+                if (values.isEmpty()) {
+                    if (idx != -1) {
+                        // 空集合：IN 恒假 (1=0)；NOT IN 恒真 (1=1)
+                        String repl = isNotInBefore(sqlBuilder, idx) ? "1=1" : "1=0";
+                        sqlBuilder.replace(idx, idx + key.length(), repl);
                     }
                 } else {
-                    int idx = sqlBuilder.indexOf(key);
+                    String placeholders = String.join(",", Collections.nCopies(values.size(), "?"));
                     if (idx != -1) {
-                        sqlBuilder.replace(idx, idx + key.length(), "?");
-                        paramList.add(value);
+                        sqlBuilder.replace(idx, idx + key.length(), placeholders);
+                        paramList.addAll(values);
                     }
                 }
             } else {
@@ -765,8 +779,9 @@ public class TLDatabase extends TLBaseModule {
                 else
                     return runner.query(conn, sql, rsh, sqlParams);
             }
-            else if(action.equals(DB_UPDATE) || action.equals(DB_INSERT))
+            else if(action.equals(DB_UPDATE) || action.equals(DB_INSERT) || action.equals(DB_DELETE))
             {
+                // DELETE 也返回受影响行数（与其他写操作一致）；runner.execute 返回的是 Boolean
                 if (sqlParams == null)
                     return  runner.update(conn,sql);
                 else
@@ -1026,7 +1041,10 @@ public class TLDatabase extends TLBaseModule {
     }
 
     private void insertTriggerMsgTable(TLBaseModule tbobj, String triggerName, String addTriggerAction, String onAction, String trigAction) {
-        Object triggerObj = dbObjs.get(prefixTrigger+triggerName);
+        // 同名触发器可同时挂在多张表上：每张表必须独立实例（tableName 在创建时写入实例配置），
+        // 缓存键必须含表名，否则第二张表会复用第一张表的实例
+        String triggerCacheKey = prefixTrigger + triggerName + "@" + tbobj.getName();
+        Object triggerObj = dbObjs.get(triggerCacheKey);
         if (triggerObj == null) {
             HashMap<String, String> triggerCfg = (triggers != null) ? triggers.get(triggerName) : null;
             if (triggerCfg == null) {          // 配置缺失：原实现直接 NPE
@@ -1045,7 +1063,7 @@ public class TLDatabase extends TLBaseModule {
                 putLog("trigger 创建失败: " + triggerName, LogLevel.ERROR, "insertTriggerMsgTable");
                 return;
             }
-            dbObjs.put(prefixTrigger+triggerName, triggerObj);
+            dbObjs.put(triggerCacheKey, triggerObj);
         }
         TLMsg trmsg = TLMsgUtils.strToMsg(trigAction).setDestination(prefixTrigger+triggerName).setSystemParam(IFLOADMODULE ,false);
         TLMsg bmsg = createMsg().setAction(addTriggerAction).setParam("action", onAction).setParam("msg", trmsg);
