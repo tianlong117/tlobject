@@ -868,7 +868,13 @@ public abstract class TLBaseModule extends TLBaseObject {
                 if (nextMsg != null && ifDoNextMsg(returnMsg))
                 {
                     usePreReturnMsg(nextMsg ,returnMsg) ;
-                    returnMsg = ((IObject) fromWho).putMsg(this, nextMsg);
+                    if (fromWho instanceof IObject) {
+                        returnMsg = ((IObject) fromWho).putMsg(this, nextMsg);
+                    } else {
+                        // 直接通过公共 getMsg(null/非IObject, msg) 调用带链消息时不能强转 fromWho
+                        if (fromWho != null) nextMsg.setPrevious(String.valueOf(fromWho));
+                        returnMsg = getMsg(fromWho, nextMsg);
+                    }
                 }
                 if (afterMsgTable !=null && !afterMsgTable.isEmpty() && TLDataUtils.parseBoolean(msg.getSystemParam(IGNOREAFTER),false)== false && ifDoNextMsg(returnMsg))
                      returnMsg = doAfterMsgTable(action, msg, returnMsg);
@@ -975,12 +981,12 @@ public abstract class TLBaseModule extends TLBaseObject {
         } catch (IllegalAccessException e) {
             putLog(e, LogLevel.ERROR, action);
         } catch (InvocationTargetException e) {
-            // method.invoke 的栈只有反射包装，业务异常的真正位置在 getCause()
+            // method.invoke 的栈只有反射包装，业务异常的真正位置在 getCause()。
+            // 解包后继续抛给外层 getMsg 的统一异常处理链（此前吞掉只打日志，EXCEPTIONHANDLER 收不到）
             Throwable cause = e.getCause() != null ? e.getCause() : e;
-            if (cause instanceof Exception)
-                putLog((Exception) cause, LogLevel.ERROR, action);
-            else
-                putLog(cause.toString(), LogLevel.ERROR, action);
+            if (cause instanceof Error) throw (Error) cause;
+            if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+            throw new RuntimeException(cause);
         }
         return result;
     }
@@ -1106,7 +1112,7 @@ public abstract class TLBaseModule extends TLBaseObject {
                 returnMsg =setField(fromWho, msg);
                 break;
             case MODULE_SETPARAM:
-                setParam(fromWho, msg);
+                returnMsg = setParam(fromWho, msg);
                 break;
             case MODULE_INITACTION:
                 init();
@@ -1541,6 +1547,34 @@ public abstract class TLBaseModule extends TLBaseObject {
             return null;
         }
 
+        // 0. 先取实例并执行可等待、可失败的销毁：只删注册会让线程池/定时任务/连接继续运行
+        Object instance = modules.get(moduleName);
+        if (instance == null && fromFactory && moduleFactory != null && moduleFactory != this) {
+            try {
+                TLMsg existing = putMsg(moduleFactory, createMsg().setAction("getModuleInFactory")
+                        .setParam(FACTORY_P_MODULENAME, moduleName));
+                if (existing != null) instance = existing.getParam(FACTORY_R_MODULEINSTANCE);
+            } catch (Exception e) {
+                putLog("查询待卸载模块失败: " + moduleName + " " + e, LogLevel.WARN, MODULE_HOTUNLOADMODULE);
+            }
+        }
+        if (instance != null && instance != this && instance instanceof IObject) {
+            try {
+                TLMsg destroyResult = putMsg((IObject) instance,
+                        createMsg().setAction(MODULE_DESTROY).setWaitFlag(true));
+                if (destroyResult != null && Boolean.FALSE.equals(destroyResult.getParam("destroy"))) {
+                    putLog("模块拒绝销毁，取消卸载: " + moduleName, LogLevel.ERROR, MODULE_HOTUNLOADMODULE);
+                    return createMsg().setParam(MODULENAME, moduleName).setParam(RESULT, false)
+                            .setParam("error", "module destroy refused");
+                }
+            } catch (Throwable t) {
+                putLog("模块销毁失败，保留注册信息: " + moduleName + " " + t,
+                        LogLevel.ERROR, MODULE_HOTUNLOADMODULE);
+                return createMsg().setParam(MODULENAME, moduleName).setParam(RESULT, false)
+                        .setParam("error", "module destroy failed: " + t);
+            }
+        }
+
         // 1. 从本地 modules 移除
         modules.remove(moduleName);
 
@@ -1948,6 +1982,7 @@ public abstract class TLBaseModule extends TLBaseObject {
             {
                 for (TLMsg rmsg : dbResultList)
                 {
+                    if (rmsg == null) continue;   // 超时/提交失败项为 null
                     Object dbresult = rmsg.getParam(resultParam);
                     if(dbresult !=null)
                       resultList.add(dbresult);

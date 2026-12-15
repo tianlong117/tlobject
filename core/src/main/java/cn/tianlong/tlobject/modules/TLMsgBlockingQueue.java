@@ -57,7 +57,9 @@ public   class TLMsgBlockingQueue extends TLBaseModule {
         // 重复 init：先收口旧 worker，避免新旧两批同时消费同一队列
         stopWorkers();
         running = true;
-        msgQueue = new LinkedBlockingQueue<TLMsg>(maxNumbs) ;
+        // 保留已入队未消费的消息：重复 init 不能静默丢弃队列内容
+        if (msgQueue == null)
+            msgQueue = new LinkedBlockingQueue<TLMsg>(maxNumbs) ;
         if (threadPoolConfigured) {
             // 显式指定线程池才走池内 worker（调用方需保证池容量 ≥ taskNumbs）
             for (int i =0 ;i < taskNumbs ;i ++)
@@ -160,16 +162,21 @@ public   class TLMsgBlockingQueue extends TLBaseModule {
                     break;
                 }
                 if (qmsg == null) continue;
-                String destination = qmsg.getDestination();
-                if (destination == null || destination.isEmpty()) {
-                    // putMsg(null,…) 会在 getModule 里 ConcurrentHashMap.get(null) NPE
-                    putLog("出队消息无 destination，丢弃",LogLevel.WARN,"task");
-                    continue;
+                // 单条消息处理边界捕获异常：一个接收方抛异常不能杀死 worker（否则后续消息永久滞留）
+                try {
+                    String destination = qmsg.getDestination();
+                    if (destination == null || destination.isEmpty()) {
+                        // putMsg(null,…) 会在 getModule 里 ConcurrentHashMap.get(null) NPE
+                        putLog("出队消息无 destination，丢弃",LogLevel.WARN,"task");
+                        continue;
+                    }
+                    putLog("take a queue",LogLevel.DEBUG,"task");
+                    // 必须走 systemArgs：TLBaseModule.getMsg 用 getSystemParam(IGNOREBEFORE) 判定，
+                    // 写成 setParam 会无效，before 钩子会把消息再次入队（无限重入）
+                    putMsg(destination,qmsg.setSystemParam(IGNOREBEFORE,true)) ;
+                } catch (Throwable t) {
+                    putLog("queue worker 消息处理异常（继续消费）: " + t, LogLevel.ERROR, "task");
                 }
-                putLog("take a queue",LogLevel.DEBUG,"task");
-                // 必须走 systemArgs：TLBaseModule.getMsg 用 getSystemParam(IGNOREBEFORE) 判定，
-                // 写成 setParam 会无效，before 钩子会把消息再次入队（无限重入）
-                putMsg(destination,qmsg.setSystemParam(IGNOREBEFORE,true)) ;
             }
         } catch (Throwable t) {
             // 自有 daemon 线程路径没有线程池的异常兜底，异常不能让 worker 静默消失
@@ -185,6 +192,10 @@ public   class TLMsgBlockingQueue extends TLBaseModule {
     }
     private TLMsg addMsgInQueue( TLMsg domsg, Boolean ifWait)
     {
+        if (!running || msgQueue == null) {
+            putLog("队列未运行，拒绝入队", LogLevel.WARN, "add");
+            return createMsg().setParam(RESULT, false);
+        }
         if(ifWait)
         {
             try {

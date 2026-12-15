@@ -534,6 +534,7 @@ public class TLMsg implements Serializable , Cloneable{
         waitFlag=msg.getWaitFlag();
         source=msg.getSource();
         previous=msg.getPrevious();
+        nowObject=msg.getNowObject();
         addSystemArgs(msg.getSystemArgs());
         return this;
     }
@@ -569,6 +570,7 @@ public class TLMsg implements Serializable , Cloneable{
         nmsg.setWaitFlag(waitFlag);
         nmsg.setNextMsg(nextMsg);
         nmsg.setPrevious(previous);
+        nmsg.setNowObject(nowObject);
         nmsg.setMsgId(msgId);
         nmsg.setDescription(description);
         // copyFrom 会拷贝 systemArgs，copyTo 此前漏了，导致 WAIT/线程池/超时等系统参数丢失

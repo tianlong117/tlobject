@@ -421,7 +421,7 @@ public  class TLModuleConfig extends TLBaseModule {
     }
 
     protected  void   include(XmlPullParser xpp, String tag) throws IOException, XmlPullParserException {
-        String[] sysunits ={"modules","params","initMsg","modulesParams","paramsModules","msgTable","beforeMsgTable","afterMsgTable"};
+        String[] sysunits ={"modules","params","initMsg","startMsg","modulesParams","paramsModules","msgTable","beforeMsgTable","afterMsgTable"};
         TLModuleConfig includeConfig = null;
         String[] units = null;
         for (int i = 0; i < xpp.getAttributeCount(); i++) {

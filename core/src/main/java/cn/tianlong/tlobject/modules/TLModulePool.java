@@ -57,11 +57,17 @@ public   class TLModulePool extends TLBaseModule {
         return this ;
     }
     protected void makePool(){
-        for(int i =0 ; i < initNumbs ;i++)
+        // 遵守 maxNumbs 上限：初始化/显式 makePool 都不能把总创建数推过配置上限
+        int max = maxNumbs > 0 ? maxNumbs : Integer.MAX_VALUE;
+        int room = Math.max(0, max - nowNumbs.get());
+        int count = Math.min(initNumbs, room);
+        for(int i =0 ; i < count ;i++)
         {
             IObject module= makeModuleInPool();
             if(module!=null)
                 poolAdd( module);
+            else
+                break;
         }
     }
     protected  void poolAdd(IObject  module){

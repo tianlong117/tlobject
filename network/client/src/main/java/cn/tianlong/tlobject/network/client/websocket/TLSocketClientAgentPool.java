@@ -92,6 +92,7 @@ public class TLSocketClientAgentPool extends TLBaseModule {
     }
     @Override
     public void runStartMsg(){
+        super.runStartMsg();
         if(ifAutoConnect ==false)
             return  ;
         if(servers ==null || servers.isEmpty())

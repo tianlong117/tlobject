@@ -191,6 +191,10 @@ public class TLMsgBroadCast extends TLBaseModule {
         {
             TLMsg bmsg=createMsg().copyFrom(receiverMsg);
             bmsg.addArgs(mmsg.getArgs());
+            // 与正常 broadcast 一致：异步投递并应用模块 threadPool 配置
+            bmsg.setWaitFlag(false);
+            if (threadPool != null)
+                bmsg.setSystemParam(INTHREADPOOL,true).setSystemParam(THREADPOOLNAME,threadPool);
             putMsg(this,bmsg);
             // 返回副本：直接返回缓存实例会让调用方的修改污染后续登记的补发消息
             return createMsg().copyFrom(mmsg);

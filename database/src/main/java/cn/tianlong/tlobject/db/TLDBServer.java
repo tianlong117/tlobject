@@ -47,6 +47,10 @@ public class TLDBServer extends TLBaseModule {
     @Override
     protected TLBaseModule init() {
         setConnector();
+        if (connector == null) {
+            putLog("数据库连接器不可用，模块启动失败", LogLevel.ERROR, "init");
+            return null;
+        }
         if (params != null) {
             if (params.get("maxConnectRetries") != null)
                 maxConnectRetries = Integer.parseInt(params.get("maxConnectRetries"));

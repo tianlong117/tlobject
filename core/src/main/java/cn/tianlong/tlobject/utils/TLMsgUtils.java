@@ -375,11 +375,10 @@ public class TLMsgUtils {
         String msgid = (String) map.get(MSG_P_MSGID);
         if (msgid != null && !msgid.isEmpty())
             msg.setMsgId(msgid);
-        else {
-            String action = (String) map.get(MSG_P_ACTION);
-            if (action != null && !action.isEmpty())
-                msg.setAction(action);
-        }
+        // action 与 msgId 独立解码：两者可同时存在，不能因有 msgId 就丢掉 action（往返语义可逆）
+        String action = (String) map.get(MSG_P_ACTION);
+        if (action != null && !action.isEmpty())
+            msg.setAction(action);
         String destination = (String) map.get(MSG_P_DESTINATION);
         if(destination ==null)
                destination = (String) map.get(MSG_P_MODULE);

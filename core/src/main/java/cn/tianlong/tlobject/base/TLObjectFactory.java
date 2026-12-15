@@ -10,8 +10,11 @@ import java.lang.reflect.InvocationTargetException;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -40,6 +43,13 @@ public class TLObjectFactory extends TLBaseModule {
     protected  String  classPath ;
     protected ClassLoader classLoader;
     protected final ConcurrentHashMap<String, Object> moduleLocks = new ConcurrentHashMap<>();
+    /** 已完成 runStartMsg 的单例实例（对象身份）：保证单例只启动一次且启动完成前不对外可见 */
+    private final Set<Object> startedSingletons = Collections.synchronizedSet(
+            Collections.newSetFromMap(new IdentityHashMap<>()));
+    /** 正在执行 runStartMsg 的单例名 → 线程：同线程重入时允许拿回半成品实例（与旧行为兼容） */
+    private final ConcurrentHashMap<String, Thread> startingSingletons = new ConcurrentHashMap<>();
+    /** myClassforName 失败日志递归保护：日志模块自身类加载失败时避免 putLog → getModule → myClassforName 递归 */
+    private final ThreadLocal<Boolean> classLoadLogGuard = ThreadLocal.withInitial(() -> Boolean.FALSE);
     /** toModule 重定向链（消息参数）：防 A↔B/自指无限递归 */
     private static final String TO_MODULE_CHAIN = "_toModuleChain";
     public TLObjectFactory(String name, String factoryConfigFile) {
@@ -381,8 +391,10 @@ public class TLObjectFactory extends TLBaseModule {
                 returnMsg = registInFactory(fromWho, msg);
                 break;
             case FACTORY_REMOVEFROMFACTORY:
-                if (modules != null)
-                    modules.remove(msg.getParam(FACTORY_P_MODULENAME));
+                if (modules != null) {
+                    Object removedFactoryModule = modules.remove(msg.getParam(FACTORY_P_MODULENAME));
+                    if (removedFactoryModule != null) startedSingletons.remove(removedFactoryModule);
+                }
                 break;
             case FACTORY_GETRUNMODULES:
                 returnMsg = getRunModulesInFactory(fromWho, msg);
@@ -523,6 +535,7 @@ public class TLObjectFactory extends TLBaseModule {
         if(object ==null)
             return createMsg().setParam(RESULT, false);
         modules.put(moduleName, object);
+        startedSingletons.add(object);
         return createMsg().setParam(RESULT, true);
     }
 
@@ -566,6 +579,8 @@ public class TLObjectFactory extends TLBaseModule {
         if (module != null) {
             Object oldModule = modules.get(moduleName);
             modules.put(moduleName, module);
+            startedSingletons.add(module);
+            if (oldModule != null && oldModule != module) startedSingletons.remove(oldModule);
             // 旧实例销毁放在新实例创建成功之后（创建失败则保留旧实例继续服务）。
             // 不销毁会泄漏旧模块的后台线程/连接/线程池。
             if (oldModule != null && oldModule != module && oldModule instanceof IObject
@@ -592,6 +607,17 @@ public class TLObjectFactory extends TLBaseModule {
     private TLMsg getModuleInFactory(Object fromWho, TLMsg msg) {
         String moduleName = (String) msg.getParam(FACTORY_P_MODULENAME);
         Object module = modules.get(moduleName);
+        // 启动中的单例不能提前暴露给其他线程：等创建锁跑完再取
+        if (module != null && !startedSingletons.contains(module)
+                && startingSingletons.get(moduleName) != Thread.currentThread()) {
+            Object lock = moduleLocks.get(moduleName);
+            if (lock != null) {
+                synchronized (lock) { module = modules.get(moduleName); }
+            }
+            if (module != null && !startedSingletons.contains(module)
+                    && startingSingletons.get(moduleName) != Thread.currentThread())
+                module = null;
+        }
         if(module ==null && defaultUseParentFactory ==true && parentFactory !=null)
             return putMsg(parentFactory,msg);
         else
@@ -617,14 +643,18 @@ public class TLObjectFactory extends TLBaseModule {
      **/
     @Override
     public Object getModule(String moduleName) {
-        if (modules.get(moduleName) != null)
-            return modules.get(moduleName);
-        else {
-            TLMsg msg = createMsg().setAction(FACTORY_GETMODULE).setParam(FACTORY_P_MODULENAME, moduleName);
-            TLMsg returnMsg = getModule(moduleFactory, msg);
-            Object module = returnMsg.getParam(FACTORY_R_MODULEINSTANCE);
-            return module;
-        }
+        Object cached = modules.get(moduleName);
+        if (cached != null && (cached == this || startedSingletons.contains(cached)
+                || startingSingletons.get(moduleName) == Thread.currentThread()))
+            return cached;
+        // 未设置 moduleFactory 的工厂（直接 new 出来/单元测试）本地没有就是没有：
+        // 否则 getModule(null,msg) 会走建模块 → 类加载失败 → putLog → 再 getModule("log") 无限递归
+        if (moduleFactory == null)
+            return null;
+        TLMsg msg = createMsg().setAction(FACTORY_GETMODULE).setParam(FACTORY_P_MODULENAME, moduleName);
+        TLMsg returnMsg = getModule(moduleFactory, msg);
+        Object module = returnMsg.getParam(FACTORY_R_MODULEINSTANCE);
+        return module;
     }
 
     /** 模块表是否已注册（仅查实例表，不触发 getModule 未命中时的类加载尝试与错误日志） */
@@ -799,7 +829,8 @@ public class TLObjectFactory extends TLBaseModule {
         }
         if (singleton == true) {
             Object module = modules.get(newModuleName);
-            if (module != null)
+            if (module != null && (startedSingletons.contains(module)
+                    || startingSingletons.get(newModuleName) == Thread.currentThread()))
                 return createMsg().setParam(FACTORY_R_MODULEINSTANCE, module).setParam(FACTORY_P_MODULENAME, newModuleName);
         }
         if (moduleConfig != null)
@@ -921,19 +952,38 @@ public class TLObjectFactory extends TLBaseModule {
         else {
             if (myClassforName(classFilename) == null)
                 return createMsg().setParam(FACTORY_R_MODULEINSTANCE, null).setParam(FACTORY_P_MODULENAME, newModuleName);
-            module = modules.get(newModuleName);
-            if (module == null) {
-                Object lock = moduleLocks.computeIfAbsent(newModuleName, k -> new Object());
-                synchronized (lock)
-                {
+            // 锁覆盖 创建→放入 modules→runStartMsg→标记完成：并发首次获取只启动一次，
+            // 且其他线程只会在启动完成后才拿得到单例；同线程重入由 startingSingletons 放行。
+            Object lock = moduleLocks.computeIfAbsent(newModuleName, k -> new Object());
+            try {
+                synchronized (lock) {
                     module = modules.get(newModuleName);
                     if (module == null) {
                         module = createModule(newModuleName, classFilename, moduleConfigFile, cparams);
                         if (module != null) {
                             modules.put(newModuleName, module);
+                            if (module instanceof TLBaseModule) {
+                                startingSingletons.put(newModuleName, Thread.currentThread());
+                                try {
+                                    ((TLBaseModule) module).runStartMsg();
+                                } catch (RuntimeException | Error ex) {
+                                    // 启动失败：撤回半成品，不能把未启动完成的实例留在工厂
+                                    modules.remove(newModuleName, module);
+                                    throw ex;
+                                } finally {
+                                    startingSingletons.remove(newModuleName, Thread.currentThread());
+                                }
+                            }
+                            startedSingletons.add(module);
                         }
+                    } else if (module instanceof TLBaseModule && !startedSingletons.contains(module)
+                            && startingSingletons.get(newModuleName) != Thread.currentThread()) {
+                        // 兜底：已有实例但未记录启动完成（例如外部直接放进 modules）
+                        ((TLBaseModule) module).runStartMsg();
+                        startedSingletons.add(module);
                     }
                 }
+            } finally {
                 // 锁对象用完即弃：按模块名持有的锁表不再随动态模块名无限增长
                 moduleLocks.remove(newModuleName, lock);
             }
@@ -952,7 +1002,8 @@ public class TLObjectFactory extends TLBaseModule {
                 return null ;
             }
         }
-        if (module != null && module instanceof TLBaseModule)
+        // 单例的 runStartMsg 已在锁内启动完成并标记；非单例每创建一次启动一次
+        if (singleton == false && module != null && module instanceof TLBaseModule)
             ((TLBaseModule) module).runStartMsg();
         return createMsg().setParam(FACTORY_R_MODULEINSTANCE, module).setParam(FACTORY_P_MODULENAME, newModuleName);
     }
@@ -1038,9 +1089,14 @@ public class TLObjectFactory extends TLBaseModule {
             try {
                 cons = cls.getConstructor(String.class);
             } catch (NoSuchMethodException e2) {
-                Object obj = null;
+                Object obj;
                 try {
-                    obj = cls.newInstance();
+                    Constructor<?> noArg = cls.getConstructor();
+                    obj = noArg.newInstance();
+                } catch (NoSuchMethodException e3) {
+                    putLog(className + " 实例化异常 e3（缺少可用构造器）", LogLevel.ERROR, "createObject");
+                    e3.printStackTrace();
+                    return null ;
                 } catch (InstantiationException e3) {
                     putLog(className + " 实例化异常 e3", LogLevel.ERROR, "createObject");
                     e3.printStackTrace();
@@ -1049,6 +1105,19 @@ public class TLObjectFactory extends TLBaseModule {
                     putLog(className + " 非法访问 e4", LogLevel.ERROR, "createObject");
                     e4.printStackTrace();
                     return null ;
+                } catch (InvocationTargetException e4) {
+                    Throwable cause = e4.getCause() != null ? e4.getCause() : e4;
+                    putLog(className + " 构造异常 e4: " + cause, LogLevel.ERROR, "createObject");
+                    cause.printStackTrace();
+                    return null ;
+                }
+                // 无参构造路径必须补齐模块身份与工厂引用（否则 name 是类简单名、无法查找其它模块）
+                if (obj instanceof TLBaseModule) {
+                    TLBaseModule m = (TLBaseModule) obj;
+                    m.name = moduleName;
+                    m.familyName = moduleName;
+                    m.modules.put(moduleName, m);
+                    m.setFactory(this);
                 }
                 return obj;
             }
@@ -1110,11 +1179,26 @@ public class TLObjectFactory extends TLBaseModule {
                     // 落到末尾统一输出
                 }
             }
-            // classLoader 恰为系统加载器时此前整个失败分支不打日志，类找不到毫无线索
+            // classLoader 恰为系统加载器时此前整个失败分支不打日志，类找不到毫无线索。
+            // 日志模块自身类加载失败时 putLog 可能再次进入 myClassforName：用线程局部守卫兜底 stderr，
+            // 且未设置 moduleFactory 的工厂直接走 stderr，不依赖模块系统
             if (cls == null) {
-                String log= "classPath:"+classPath +"\n"+className + ": 没有找到类文件\n" ;
-                putLog(log, LogLevel.ERROR, "myClassforName");
-                putLog(e,LogLevel.ERROR, "myClassforName");
+                String log = "classPath:" + classPath + "\n" + className + ": 没有找到类文件\n";
+                if (moduleFactory == null || Boolean.TRUE.equals(classLoadLogGuard.get())) {
+                    System.err.println("[myClassforName] " + log);
+                    e.printStackTrace();
+                } else {
+                    classLoadLogGuard.set(Boolean.TRUE);
+                    try {
+                        putLog(log, LogLevel.ERROR, "myClassforName");
+                        putLog(e, LogLevel.ERROR, "myClassforName");
+                    } catch (Throwable t) {
+                        System.err.println("[myClassforName] " + log);
+                        e.printStackTrace();
+                    } finally {
+                        classLoadLogGuard.set(Boolean.FALSE);
+                    }
+                }
             }
         }
         return  cls;

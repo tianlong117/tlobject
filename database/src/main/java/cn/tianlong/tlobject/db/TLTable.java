@@ -716,6 +716,7 @@ public class TLTable extends TLBaseDataUnit {
                 wconn.setAutoCommit(false);
             } catch (SQLException e) {
                 e.printStackTrace();
+                handleWriteFailure(wconn, msg, isTransaction);
                 return createMsg().setParam(RESULT, false);
             }
         }
@@ -794,6 +795,7 @@ public class TLTable extends TLBaseDataUnit {
             putLog("insert: 参数类型不支持 "
                     + (data == null ? "null" : data.getClass().getName())
                     + "（需要 Map/List<Map>）", LogLevel.ERROR, "insert");
+            handleWriteFailure(wconn, msg, isTransaction);
             return createMsg().setParam(DB_R_RESULT, 0).setParam(RESULT, false);
         }
         if (isTransaction) {

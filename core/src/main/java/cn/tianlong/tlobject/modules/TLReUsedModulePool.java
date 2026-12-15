@@ -112,34 +112,47 @@ public   class TLReUsedModulePool extends TLBaseModule {
         return returnMsg;
     }
     public  void shutdownModuleByName(String name ){
-        for(String  key: useingModules.keySet())
-        {
-            Object  module =useingModules.get( key);
-            String moduleName =((IObject)module).getName();
-            if(moduleName.equals(name))
-                useingModules.remove(key);
-        }
+        Object target = null;
         for (Object module : modulePool){
-            String moduleName =((IObject)module).getName();
-            if(moduleName.equals(name))
-            {
-                shutdownModule(module) ;
+            if (module instanceof IObject && name.equals(((IObject)module).getName())) {
+                target = module;
                 break;
             }
         }
+        if (target != null) {
+            shutdownModule(target);
+            return;
+        }
+        // 模块已不在池中（或池为空）：清理仍指向该名字模块的用户映射并回减持有计数
+        int removed = 0;
+        for (java.util.Map.Entry<String, Object> e : new java.util.ArrayList<>(useingModules.entrySet())) {
+            Object module = e.getValue();
+            if (module instanceof IObject && name.equals(((IObject)module).getName())
+                    && useingModules.remove(e.getKey(), module))
+                removed++;
+        }
+        adjustUserCount(-removed);
     }
     public  void shutdownModuleByUser(String user ){
         Object  module =useingModules.get(user);
         if(module !=null)
-        {
-            useingModules.remove(user);
-            shutdownModule(module) ;
-        }
+            shutdownModule(module);
     }
     protected  void shutdownModule(Object module){
+        // 同一个模块可能被回绕复用分给多个用户：销毁后一并清理所有持有者并同步计数
+        int removed = 0;
+        for (java.util.Map.Entry<String, Object> e : new java.util.ArrayList<>(useingModules.entrySet())) {
+            if (e.getValue() == module && useingModules.remove(e.getKey(), module))
+                removed++;
+        }
+        adjustUserCount(-removed);
         putMsg((IObject)module,createMsg().setAction(MODULE_DESTROY));
         modulePool.remove(module);
-
+    }
+    private void adjustUserCount(int delta) {
+        if (delta == 0) return;
+        int left = nowUseingModulesSize.updateAndGet(x -> Math.max(0, x + delta));
+        nowUserNumber = left;
     }
     public boolean removeUser(String user){
         // 用户放弃使用 = 释放持有：移除映射的同时回减持有计数，否则计数只增不减，
@@ -213,6 +226,9 @@ public   class TLReUsedModulePool extends TLBaseModule {
                 module =useingModules.get(user);
                 if(module ==null)
                 {
+                    // 锁内复查用户上限：锁外检查与加锁之间可能有并发新用户突破 maxUserNumber
+                    if (maxUserNumber > 0 && nowUseingModulesSize.get() >= maxUserNumber)
+                        return null;
                     int index  =  nowModulePoolIndex.getAndIncrement();
                     int modulePoolSize =modulePool.size();
                     if(index >= modulePoolSize)
@@ -226,7 +242,8 @@ public   class TLReUsedModulePool extends TLBaseModule {
                             // 池满回绕：模块按既有语义复用（锁池/线程池组都依赖共享），但要留痕
                             putLog("模块池已满，回绕复用 index:0, user:"+user,LogLevel.WARN,"getModuleInPool");
                             index =0;
-                            nowModulePoolIndex.set(0);
+                            // 分配了 0 后下一索引应为 1：set(0) 会让下一个请求又拿到 0（连续同一模块）
+                            nowModulePoolIndex.set(1);
                         }
                     }
                     // 新建可能部分失败（getNewModule 返回 null 时 makePool 提前返回），
@@ -251,9 +268,7 @@ public   class TLReUsedModulePool extends TLBaseModule {
         return useingModules.containsKey(user);
     }
     public Object  getExistUserModuleInPool(String user){
-        if(ifReachMaxUser())
-            return null;
-        // 纯查询：用户已有模块就直接返回，不改变持有计数
+        // 纯查询：用户已有模块就直接返回，不改变持有计数；满员只限制新用户，不能挡住已有用户查询
         return useingModules.get(user);
     }
     private boolean ifReachMaxUser() {

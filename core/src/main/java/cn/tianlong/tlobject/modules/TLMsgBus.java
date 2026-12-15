@@ -59,16 +59,28 @@ public class TLMsgBus extends TLBaseModule {
         String destination = (String) msg.getParam("destination");
         Object object = msg.getParam("object");
         if (destination == null) return createMsg().setParam(RESULT, false);   // ConcurrentHashMap 禁 null key
-        CopyOnWriteArrayList<Object> list = receivers.get(destination);
-        if (list == null) return createMsg().setParam(RESULT, false);
-        if (object == null) {
-            // 旧调用方式：未指定 object，移除该 destination 全部订阅
-            receivers.remove(destination);
-        } else {
-            list.remove(object);
-            if (list.isEmpty()) receivers.remove(destination);
+        synchronized (receivers) {
+            CopyOnWriteArrayList<Object> list = receivers.get(destination);
+            if (list == null) return createMsg().setParam(RESULT, false);
+            if (object == null) {
+                // 旧调用方式：未指定 object，移除该 destination 全部订阅
+                receivers.remove(destination);
+            } else {
+                for (int i = 0; i < list.size(); i++) {
+                    if (sameSubscriber(list.get(i), object)) {
+                        list.remove(i);
+                        break;
+                    }
+                }
+                if (list.isEmpty()) receivers.remove(destination);
+            }
         }
         return createMsg().setParam(RESULT, true);
+    }
+
+    /** 订阅者同一性：对象按身份；String 订阅者按内容（与注销语义一致，避免 == / equals 混用） */
+    private static boolean sameSubscriber(Object a, Object b) {
+        return a == b || (a instanceof String && a.equals(b));
     }
 
     @Override
@@ -102,13 +114,16 @@ public class TLMsgBus extends TLBaseModule {
         String destination = (String) msg.getParam("destination");
         Object object=msg.getParam("object");
         if (object == null || destination == null) return createMsg().setParam(RESULT, false);   // ConcurrentHashMap 禁 null key
-        CopyOnWriteArrayList<Object> list = receivers.computeIfAbsent(destination, k -> new CopyOnWriteArrayList<>());
         // 幂等：同一订阅者重复注册不再重复投递。startMsg 重跑（如模块重载）会再发一次 registBus，
-        // 不去重的话同一实例在列表里出现两次，事件会被投递两遍（审批框弹两次）
-        for (Object exist : list)
-            if (exist == object)
-                return createMsg().setParam(RESULT, true);
-        list.add(object);
+        // 不去重的话同一实例在列表里出现两次，事件会被投递两遍（审批框弹两次）。
+        // regist/unregist 共用 receivers 锁：检查-添加与清空-删除必须原子，避免并发重复订阅/误删新订阅
+        synchronized (receivers) {
+            CopyOnWriteArrayList<Object> list = receivers.computeIfAbsent(destination, k -> new CopyOnWriteArrayList<>());
+            for (Object exist : list)
+                if (sameSubscriber(exist, object))
+                    return createMsg().setParam(RESULT, true);
+            list.add(object);
+        }
         return createMsg().setParam(RESULT, true);
     }
 }

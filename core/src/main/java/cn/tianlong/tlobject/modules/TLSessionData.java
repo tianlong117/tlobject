@@ -75,8 +75,10 @@ public class TLSessionData extends TLBaseSessionData {
         String key = (String) msg.getParam("sid");
         if(key !=null)
         {
-            sessionDatas.remove(key);
-            sessionTimer.remove(key);
+            synchronized (sessionDatas) {
+                sessionDatas.remove(key);
+                sessionTimer.remove(key);
+            }
         }
         return null;
     }
@@ -89,12 +91,14 @@ public class TLSessionData extends TLBaseSessionData {
             Object value = msg.getParam("value");
             // ConcurrentHashMap 禁 null：put(key, null) 会 NPE。null 视为删除
             // （与 deleteSessionData / Map "清空 key" 语义一致），避免调用方踩坑。
-            if (value == null) {
-                sessionDatas.remove(key);
-                sessionTimer.remove(key);
-            } else {
-                sessionDatas.put(key, value);
-                sessionTimer.put(key, System.currentTimeMillis());
+            synchronized (sessionDatas) {
+                if (value == null) {
+                    sessionDatas.remove(key);
+                    sessionTimer.remove(key);
+                } else {
+                    sessionDatas.put(key, value);
+                    sessionTimer.put(key, System.currentTimeMillis());
+                }
             }
         }
         return null;
@@ -105,9 +109,13 @@ public class TLSessionData extends TLBaseSessionData {
         String key = (String) msg.getParam("sid");
         if(key !=null)
         {
-            Object value =sessionDatas.get(key );
-            sessionTimer.put(key,System.currentTimeMillis());
-            return createMsg().setParam("value",value);
+            synchronized (sessionDatas) {
+                Object value = sessionDatas.get(key);
+                // 只有存在的 key 才刷新计时；读不存在的 key 不能制造幽灵计时项
+                if (value != null)
+                    sessionTimer.put(key, System.currentTimeMillis());
+                return createMsg().setParam("value", value);
+            }
         }
         return null;
     }
@@ -132,17 +140,20 @@ public class TLSessionData extends TLBaseSessionData {
     protected void checkSessionTime(){
         putLog("开始sessiondata过期清理:",LogLevel.DEBUG);
         Long nowTime =System.currentTimeMillis();
-        for(String key :sessionTimer.keySet()){
-            Long stime =sessionTimer.get(key);
-            // ConcurrentHashMap 遍历期间请求线程可能已删除该 key：get 返回 null 时跳过，
-            // 避免 (nowTime - stime) 拆箱 NPE（会触发 restart 重投清理线程）
-            if(stime ==null)
-                continue;
-            if((nowTime - stime) >expire )
-            {
-                sessionDatas.remove(key);
-                sessionTimer.remove(key);
-                putLog("key过期:"+key,LogLevel.DEBUG);
+        // 先快照 key 再逐个加锁复查：避免遍历期间请求线程删除 key 后 get 返回 null 拆箱 NPE，
+        // 也避免“读旧时间戳→并发刷新→无条件删除”把刚刷新/刚重建的会话误删
+        java.util.List<String> keys = new java.util.ArrayList<>(sessionTimer.keySet());
+        for(String key :keys){
+            synchronized (sessionDatas) {
+                Long stime =sessionTimer.get(key);
+                if(stime ==null)
+                    continue;
+                if((nowTime - stime) >expire )
+                {
+                    sessionDatas.remove(key);
+                    sessionTimer.remove(key);
+                    putLog("key过期:"+key,LogLevel.DEBUG);
+                }
             }
         }
     }
