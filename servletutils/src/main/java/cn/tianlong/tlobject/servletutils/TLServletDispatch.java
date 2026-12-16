@@ -63,24 +63,10 @@ public class TLServletDispatch extends GenericServlet {
         // 后启动的实例复用已注册的 Map，避免覆盖注册导致 getRequest()/getResponse()
         // 取到另一实例的空 Map（线程名隔离，共享安全）。
         // 用 containsModule 探测（getModule 未命中会尝试按类名加载并打 ERROR 日志）
-        if (moduleFactory.containsModule("servletRequest")) {
-            requestMap = (Map<String, HttpServletRequest>) moduleFactory.getModule("servletRequest");
-        } else {
-            requestMap = new ConcurrentHashMap<>(initialCapacity);
-            registInfactory(moduleFactory, "servletRequest", requestMap);
-        }
-        if (moduleFactory.containsModule("servletResponse")) {
-            responseMap = (Map<String, HttpServletResponse>) moduleFactory.getModule("servletResponse");
-        } else {
-            responseMap = new ConcurrentHashMap<>(initialCapacity);
-            registInfactory(moduleFactory, "servletResponse", responseMap);
-        }
-        if (moduleFactory.containsModule("threadDatas")) {
-            threadDatas = (Map<String, HashMap<String, Object>>) moduleFactory.getModule("threadDatas");
-        } else {
-            threadDatas = new ConcurrentHashMap<>(initialCapacity);
-            registInfactory(moduleFactory, "threadDatas", threadDatas);
-        }
+        // 多实例并发 init 同一 factory：查已有/注册新表必须原子（synchronized(factory) 内完成）
+        requestMap = TLServletSharedMaps.getOrRegister(moduleFactory, "servletRequest", initialCapacity, name);
+        responseMap = TLServletSharedMaps.getOrRegister(moduleFactory, "servletResponse", initialCapacity, name);
+        threadDatas = TLServletSharedMaps.getOrRegister(moduleFactory, "threadDatas", initialCapacity, name);
         registInfactory(moduleFactory, "servletContext", context);
         moduleFactory.putLog(name + " is startup", LogLevel.INFO, "servletDispatch");
 
@@ -137,8 +123,7 @@ public class TLServletDispatch extends GenericServlet {
                 appCenter.getMsg(moduleFactory, msg);
             }
         } catch (Exception e) {
-            moduleFactory.putLog("请求处理异常: " + e.getMessage(), LogLevel.ERROR);
-            e.printStackTrace();
+            moduleFactory.putLog(e, LogLevel.ERROR, "servletDispatch");
             // 业务可能已调用 getOutputStream()/已提交响应：getWriter() 会抛 IllegalStateException，
             // 必须独立 try/catch（catch Exception）且先判 committed，避免异常逃出 service 或吞错
             try {

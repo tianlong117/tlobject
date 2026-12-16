@@ -29,6 +29,8 @@ public class TLFilterWithSingleFactory implements Filter{
     protected TLBaseModule appCenter;
     /** destroy 置 false、请求线程读：需 volatile 保证关闭瞬间能立刻看到 */
     protected volatile boolean isStartup =true ;
+    /** destroy 最多等待在途请求秒数（默认 10，小于 Tomcat 默认 20s 卸载超时） */
+    protected int destroyWaitSeconds = 10;
     public  void setIsStartup (boolean isStartup){
         this.isStartup =isStartup ;
     }
@@ -48,6 +50,11 @@ public class TLFilterWithSingleFactory implements Filter{
         String  initialCapacityOfConf=config.getInitParameter("initialCapacity");
         if(initialCapacityOfConf !=null && !initialCapacityOfConf.isEmpty() )
             initialCapacity= Integer.parseInt(initialCapacityOfConf);
+        String destroyWaitConf = config.getInitParameter("destroyWaitSeconds");
+        if (destroyWaitConf != null && !destroyWaitConf.trim().isEmpty()) {
+            try { destroyWaitSeconds = Math.max(0, Integer.parseInt(destroyWaitConf.trim())); }
+            catch (NumberFormatException ignored) {}
+        }
         String  initConfigPath=config.getInitParameter("configPath");
         if(initConfigPath==null || initConfigPath.isEmpty())
             initConfigPath="conf";
@@ -79,26 +86,10 @@ public class TLFilterWithSingleFactory implements Filter{
         moduleFactory.startFactory(null,null);
         context.setAttribute( filterName, moduleFactory);
         registInfactory(moduleFactory, "servletContext", context);
-        // 与 TLServletDispatch 同款：工厂里已有这三张表就复用，别覆盖注册
-        //（多入口共用一个工厂时，后启动者覆盖会让先启动者的请求上下文失效）
-        if (moduleFactory.containsModule("servletRequest")) {
-            requestMap = (Map<String, HttpServletRequest>) moduleFactory.getModule("servletRequest");
-        } else {
-            requestMap = new ConcurrentHashMap<>(initialCapacity);
-            registInfactory(moduleFactory, "servletRequest", requestMap);
-        }
-        if (moduleFactory.containsModule("servletResponse")) {
-            responseMap = (Map<String, HttpServletResponse>) moduleFactory.getModule("servletResponse");
-        } else {
-            responseMap = new ConcurrentHashMap<>(initialCapacity);
-            registInfactory(moduleFactory, "servletResponse", responseMap);
-        }
-        if (moduleFactory.containsModule("threadDatas")) {
-            threadDatas = (Map<String, HashMap<String, Object>>) moduleFactory.getModule("threadDatas");
-        } else {
-            threadDatas = new ConcurrentHashMap<>(initialCapacity);
-            registInfactory(moduleFactory, "threadDatas", threadDatas);
-        }
+        // 与 TLServletDispatch 同款：工厂里已有这三张表就复用，别覆盖注册（原子互斥）
+        requestMap = TLServletSharedMaps.getOrRegister(moduleFactory, "servletRequest", initialCapacity, filterName);
+        responseMap = TLServletSharedMaps.getOrRegister(moduleFactory, "servletResponse", initialCapacity, filterName);
+        threadDatas = TLServletSharedMaps.getOrRegister(moduleFactory, "threadDatas", initialCapacity, filterName);
         moduleFactory.putLog(filterName+" is statup,configPath:"+configDir,LogLevel.INFO,"filterInit");
         moduleFactory.boot();
         appCenter = (TLBaseModule) moduleFactory.getModule(M_APPCENTER);
@@ -150,10 +141,14 @@ public class TLFilterWithSingleFactory implements Filter{
             appCenter.getMsg(moduleFactory, new TLMsg().setAction("start").setParam("uri",uri));
         } catch (Exception e) {
             // 与三个 Servlet 入口一致：业务异常转 500，不把栈甩给容器
-            moduleFactory.putLog("请求处理异常: " + e.getMessage(), LogLevel.ERROR, "doFilter");
+            moduleFactory.putLog(e, LogLevel.ERROR, "doFilter");
             try {
-                response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
-                response.getWriter().println("<h1>服务器内部错误</h1>");
+                if (!response.isCommitted())
+                    response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+            } catch (Exception ignored) {}
+            try {
+                if (!response.isCommitted())
+                    response.getWriter().println("<h1>服务器内部错误</h1>");
             } catch (Exception ignored) {}
         } finally {
             TLRequestContext.exit(requestScope);
@@ -168,7 +163,7 @@ public class TLFilterWithSingleFactory implements Filter{
         }
         isStartup=false ;
         int sessionNumb =responseMap == null ? 0 : responseMap.size();
-        int maxWaitSeconds = 30;
+        int maxWaitSeconds = destroyWaitSeconds;
         int waited = 0;
         while (sessionNumb !=0 && waited < maxWaitSeconds)
         {

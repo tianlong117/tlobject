@@ -39,7 +39,8 @@ public class TLWError extends TLWServModule {
     }
 
     protected void setError(Object fromWho, TLMsg msg) {
-        String content = (String) msg.getParam("content");
+        Object contentObj = msg.getParam("content");
+        String content = contentObj == null ? "" : String.valueOf(contentObj);
         TLMsg  emsg =createMsg().setAction(OUTINTERFACE_PUTCONTENTTOUSER).setParam(CLIENT_P_CONTENT,content);
         // 错误输出接口是可选模块：缺失时只打 WARN，不能因一次错误提示让整个应用 shutdown(-1)
         putMsgIfMissingOk(M_DIRECTOUTNTERFACE, emsg);

@@ -111,6 +111,12 @@ public interface TLParamString {
     final String UPLOADFILE_P_FILECOUNTMAX = "fileCountMax";
     final String UPLOADFILE_P_FILETYPES = "fileTypes";
     final String UPLOADFILE_P_FILEPATH = "filePath";
+    /** 可选上传根目录：配置后 filepath 必须落在该根目录内（相对 filepath 相对它解析）；不配保持旧行为 */
+    final String UPLOADFILE_P_UPLOADROOT = "uploadRoot";
+    /** 覆盖旧文件的备份目录（默认系统临时目录下 tlobject_upload_backups，不放上传/静态目录） */
+    final String UPLOADFILE_P_BACKUPDIR = "backupDir";
+    /** 显式允许危险扩展名（默认 false：危险扩展名强制拒绝，白名单不能放行） */
+    final String UPLOADFILE_P_ALLOWDANGEROUS = "allowDangerousExtensions";
     final String UPLOADFILE_P_NEWFILENAME = "newFileName";
     final String UPLOADFILE_P_NOCHANGENAME = "noChangeName";
     final String UPLOADFILE_R_FILENAME = "fileName";
@@ -121,6 +127,10 @@ public interface TLParamString {
     final String UPLOADFILE_R_FILETYPE = "fileType";
     final String UPLOADFILE_R_SAVEFILES = "saveFiles";
     final String UPLOADFILE_R_FILENAMES = "filenames";
+    /** 回滚失败时保留的旧文件备份路径列表（供运维手工恢复） */
+    final String UPLOADFILE_R_BACKUPPATHS = "backupPaths";
+    /** 仅一个保留备份时的单值路径（兼容简单调用方） */
+    final String UPLOADFILE_R_BACKUPPATH = "backupPath";
     final String UPLOADFILE_R_ERROR ="error";
     /** 错误文案（与布尔标志 UPLOADFILE_R_ERROR 同名会覆盖它，因此文案用独立键） */
     final String UPLOADFILE_R_ERRORMESSAGE ="errorMessage";

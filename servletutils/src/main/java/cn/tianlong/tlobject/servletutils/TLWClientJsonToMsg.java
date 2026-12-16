@@ -70,7 +70,7 @@ public class TLWClientJsonToMsg extends TLWServModule {
         if (!(contentObj instanceof String))
             return null;
         String jstr = (String) contentObj;
-        LinkedTreeMap<String, Object> contentmap;
+        Map<String, Object> contentmap;
         try {
             contentmap = gson.fromJson(jstr, jsonType);
         }catch (JsonSyntaxException e){
@@ -86,10 +86,11 @@ public class TLWClientJsonToMsg extends TLWServModule {
         Object datasObj = contentmap.get("datas");
         if(datasObj instanceof Map)
         {
-            // JSON 里 datas 写成数组/标量时，强转 LinkedTreeMap 会 CCE（且不是 JsonSyntaxException，接不住）
-            LinkedTreeMap<String, Object> datas = (LinkedTreeMap<String, Object>) datasObj;
-            datas = (LinkedTreeMap<String, Object>) TLDataUtils.jsonDoubleToInt(datas);
-           clientMsg.addArgs(datas);
+            // 按 Map 接口处理，不依赖 Gson 内部 LinkedTreeMap 具体实现
+            @SuppressWarnings("unchecked")
+            Map<String, Object> datas = (Map<String, Object>) datasObj;
+            datas = (Map<String, Object>) TLDataUtils.jsonDoubleToInt(datas);
+            clientMsg.addArgs(datas);
         }
         HttpServletRequest request =getRequest() ;
         String token = request != null ? request.getHeader("Access-User-Token") : null;

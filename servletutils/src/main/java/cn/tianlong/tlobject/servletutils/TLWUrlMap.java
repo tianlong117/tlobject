@@ -10,14 +10,15 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 
+import static cn.tianlong.tlobject.base.TLParamString.RESULT;
 import static cn.tianlong.tlobject.servletutils.TLParamString.*;
 
 public class TLWUrlMap extends TLWServModule {
 
     /** reload 会整体替换引用，请求线程并发读：volatile 保证可见性（旧表只读不写） */
     protected volatile HashMap<String, ArrayList<TLMsg>> urlMapTable;
-    protected String prefixUrl;
-    protected String defaultClientUser ="webUser";
+    protected volatile String prefixUrl;
+    protected volatile String defaultClientUser ="webUser";
     public TLWUrlMap(){
         super();
     }
@@ -35,9 +36,11 @@ public class TLWUrlMap extends TLWServModule {
     @Override
     protected void initProperty(){
         super.initProperty();
-        if (params != null && params.get("prefixUrl") != null)
+        if (params != null && params.get("prefixUrl") != null
+                && !params.get("prefixUrl").trim().isEmpty())
             prefixUrl = params.get("prefixUrl");
-        if (params != null && params.get("defaultClientUser") != null)
+        if (params != null && params.get("defaultClientUser") != null
+                && !params.get("defaultClientUser").trim().isEmpty())
             defaultClientUser = params.get("defaultClientUser");
         setClientVarToArray() ;
     }
@@ -137,27 +140,68 @@ public class TLWUrlMap extends TLWServModule {
     private TLMsg getUrlMapTable(Object fromWho, TLMsg msg) {
         // 重新解析配置后必须把结果写回模块字段，否则"热刷新"只返回新表、路由仍用旧表
         synchronized (this) {
-            mconfig.parse(configFile);
+            if (mconfig == null) {
+                putLog("getUrlMapTable: mconfig 未初始化，无法重新解析配置", LogLevel.ERROR, "getUrlMapTable");
+                return createMsg().setParam(RESULT, false).setParam("error", "mconfig not initialized");
+            }
+            if (!(mconfig instanceof myConfig)) {
+                putLog("getUrlMapTable: mconfig 类型不是 TLWUrlMap.myConfig: "
+                        + mconfig.getClass().getName(), LogLevel.ERROR, "getUrlMapTable");
+                return createMsg().setParam(RESULT, false).setParam("error", "invalid config type");
+            }
+            TLModuleConfig parsed;
+            try {
+                parsed = mconfig.parse(configFile);
+            } catch (Throwable t) {
+                putLog("getUrlMapTable: 解析配置异常: " + t, LogLevel.ERROR, "getUrlMapTable");
+                return createMsg().setParam(RESULT, false).setParam("error", "parse error");
+            }
+            if (parsed == null || !mconfig.isParseOk()) {
+                putLog("getUrlMapTable: 解析配置失败: " + configFile
+                        + (mconfig.getParseError() != null ? " (" + mconfig.getParseError() + ")" : ""),
+                        LogLevel.ERROR, "getUrlMapTable");
+                return createMsg().setParam(RESULT, false)
+                        .setParam("error", mconfig.getParseError() != null ? mconfig.getParseError() : "parse error");
+            }
             myConfig cfg = (myConfig) mconfig;
             HashMap<String, ArrayList<TLMsg>> urlMap = cfg.getUrlMapTable();
-            if (urlMap != null) {
-                // 新表来自 XML：varType/clientVars 还是原始字符串，必须重跑归一化，
-                // 否则 varType=json 的转换和 clientVars="*" 默认值丢失（JSON 路由刷新后读不到请求体）
-                setClientVarToArray(urlMap);
-                urlMapTable = urlMap;
-            }
+            // 新表来自 XML：varType/clientVars 还是原始字符串，必须重跑归一化，
+            // 否则 varType=json 的转换和 clientVars="*" 默认值丢失（JSON 路由刷新后读不到请求体）
+            setClientVarToArray(urlMap);
+            urlMapTable = urlMap;
             // 配置里的模块参数同步刷新（与 initProperty 同口径：空值不覆盖默认）
             HashMap cfgParams = cfg.getParams();
             if (cfgParams != null) {
                 Object p = cfgParams.get("prefixUrl");
-                if (p != null && !String.valueOf(p).isEmpty())
+                if (p != null && !String.valueOf(p).trim().isEmpty())
                     prefixUrl = String.valueOf(p);
                 p = cfgParams.get("defaultClientUser");
-                if (p != null && !String.valueOf(p).isEmpty())
+                if (p != null && !String.valueOf(p).trim().isEmpty())
                     defaultClientUser = String.valueOf(p);
             }
-            return createMsg().setArgs(urlMap);
+            // 返回快照，避免调用方修改返回消息的 args/表内 TLMsg 影响正在使用的路由表
+            return createMsg().setArgs(copyUrlMapTable(urlMap));
         }
+    }
+
+    /** 深拷贝路由表（表、列表、TLMsg 副本）供 getUrlMapTable 响应使用 */
+    private static HashMap<String, ArrayList<TLMsg>> copyUrlMapTable(HashMap<String, ArrayList<TLMsg>> table) {
+        if (table == null)
+            return new HashMap<>();
+        HashMap<String, ArrayList<TLMsg>> copy = new HashMap<>();
+        for (String key : table.keySet()) {
+            ArrayList<TLMsg> list = table.get(key);
+            if (list == null) {
+                copy.put(key, null);
+                continue;
+            }
+            ArrayList<TLMsg> listCopy = new ArrayList<>(list.size());
+            for (TLMsg item : list) {
+                listCopy.add(item == null ? null : new TLMsg().copyFromWithChain(item));
+            }
+            copy.put(key, listCopy);
+        }
+        return copy;
     }
 
     private TLMsg getPrefixUrl(Object fromWho, TLMsg msg) {
@@ -166,7 +210,9 @@ public class TLWUrlMap extends TLWServModule {
 
     protected TLMsg doWithUrl(Object fromWho, TLMsg msg) {
 
-        if(urlMapTable ==null || urlMapTable.isEmpty())
+        // 一次请求使用同一张表快照：避免重载替换 urlMapTable 时两次读取落到不同表
+        HashMap<String, ArrayList<TLMsg>> table = urlMapTable;
+        if(table ==null || table.isEmpty())
            return putError("no urlMap, Configure urlMap");
         String url=(String) msg.getParam("url");
         putLog("user url"+url,LogLevel.DEBUG,"doWithUrl");
@@ -183,7 +229,7 @@ public class TLWUrlMap extends TLWServModule {
                 && url.startsWith(prefixUrl)
                 && (url.length() == prefixUrl.length() || url.charAt(prefixUrl.length()) == '/'))
           url=url.substring(prefixUrl.length());
-        ArrayList msgList = urlMapTable.get(url);
+        ArrayList msgList = table.get(url);
         if (msgList == null || msgList.isEmpty())
         {
             int lastSlashIdx = url.lastIndexOf("/");
@@ -191,7 +237,7 @@ public class TLWUrlMap extends TLWServModule {
                 return putError("no urlmap");
             }
             String  mappath =url.substring(0,lastSlashIdx+1)+"*";
-            msgList = urlMapTable.get(mappath);
+            msgList = table.get(mappath);
             if (msgList == null || msgList.isEmpty())
             {
                 int firstSlashIdx = url.indexOf("/");
@@ -199,13 +245,13 @@ public class TLWUrlMap extends TLWServModule {
                     return putError("no urlmap");
                 }
                 mappath =url.substring(0,firstSlashIdx+1)+"*";
-                msgList = urlMapTable.get(mappath);
+                msgList = table.get(mappath);
                 if (msgList == null || msgList.isEmpty()) {
                    return   putError("no urlmap");
                 }
             }
             String  action =url.substring(lastSlashIdx+1);
-            if(action==null || action.isEmpty())
+            if(action.isEmpty())
                 action="default";
             TLMsg smsg=(TLMsg) msgList.get(0);
             TLMsg dmsg=createWildcardMsg(smsg, action);
@@ -243,6 +289,26 @@ public class TLWUrlMap extends TLWServModule {
             "beforeAction", "beforeMsgId", "outInterface"
     };
 
+    private static boolean isControlParam(String key) {
+        if (key == null)
+            return false;
+        for (String control : URLMAP_CONTROL_PARAMS) {
+            if (control.equals(key))
+                return true;
+        }
+        return false;
+    }
+
+    private boolean hasMsgIdRoute(String msgId) {
+        if (msgTable == null || msgId == null || msgId.isEmpty())
+            return false;
+        HashMap<String, Object> entry = msgTable.get(msgId);
+        if (entry == null)
+            return false;
+        Object list = entry.get("msglist");
+        return list instanceof ArrayList && !((ArrayList<?>) list).isEmpty();
+    }
+
     /**
      * 通配映射（/{prefix}/*）构造实际请求消息。
      * <p>原实现只复制 destination/waitFlag，配置里的 action/clientUser/clientType/clientVars/
@@ -261,8 +327,8 @@ public class TLWUrlMap extends TLWServModule {
         if (smsg.getAction() != null && !smsg.getAction().isEmpty()) {
             dmsg.setAction(smsg.getAction());
         } else if (smsg.getMsgId() == null) {
-            String maction = (String) smsg.getParam(urlAction);
-            if (maction == null || maction.isEmpty() || urlAction.equals("clientUser")) {
+            String maction = isControlParam(urlAction) ? null : (String) smsg.getParam(urlAction);
+            if (maction == null || maction.isEmpty()) {
                 maction = (String) smsg.getParam("default");
                 if (maction == null || maction.isEmpty())
                     return null;
@@ -314,6 +380,12 @@ public class TLWUrlMap extends TLWServModule {
         }
         else
         {
+            if (!hasMsgIdRoute(beforeMsgId)) {
+                // 前置钩子配置丢失/写错时不能静默跳过继续转发（可能绕过登录/鉴权前置处理）
+                putLog("urlmap beforeMsgId 未匹配到 msgTable 条目，拒绝转发: " + beforeMsgId
+                        + ", action:" + dmsg.getAction(), LogLevel.ERROR, "doWithUrl");
+                return putError("beforeMsgId not found");
+            }
             dmsg.addArgs(getInputVar(dmsg));
             TLMsg returnMsg=putMsg(this,createMsg().setMsgId(beforeMsgId).setParam("domsg",dmsg));
             if( ifDoNextMsg(returnMsg)) {
@@ -331,6 +403,10 @@ public class TLWUrlMap extends TLWServModule {
 
     private TLMsg toServlet(Object fromWho, TLMsg msg) {
         TLMsg dmsg =(TLMsg) msg.getParam("domsg");
+        if (dmsg == null) {
+            putLog("toServlet 缺少 domsg", LogLevel.WARN, "toServlet");
+            return putError("toServlet missing domsg");
+        }
         dmsg.addArgs(getInputVar(dmsg));
         String destionation =dmsg.getDestination();
         if(destionation!=null && !destionation.isEmpty())
@@ -393,6 +469,12 @@ public class TLWUrlMap extends TLWServModule {
             return urlMapTable;
         }
 
+        @Override
+        protected void resetParseState() {
+            super.resetParseState();
+            urlMapTable = null;
+        }
+
         protected void myConfig(XmlPullParser xpp) {
             super.myConfig(xpp);
             try {
@@ -405,7 +487,10 @@ public class TLWUrlMap extends TLWServModule {
                 }
 
             } catch (Throwable t) {
-
+                putLog("url-mapping 配置解析失败: " + t, LogLevel.ERROR, "myConfig");
+                parseOk = false;
+                parseError = "url-mapping 解析失败: " + t;
+                throw new RuntimeException("url-mapping parse error", t);
             }
         }
 

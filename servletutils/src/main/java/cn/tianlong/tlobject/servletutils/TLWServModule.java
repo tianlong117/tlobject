@@ -40,7 +40,7 @@ public abstract class TLWServModule extends TLBaseModule {
 
     protected HashMap<String ,String > getAppParams(){
         TLMsg moduleMsg =createMsg().setAction(MODULE_GETPARAM);
-        TLMsg paramsMsg= putMsg(M_APPCENTER, moduleMsg);
+        TLMsg paramsMsg= putMsgIfMissingOk(M_APPCENTER, moduleMsg);
         if (paramsMsg == null)
             return new HashMap<>();
         HashMap<String,String> appParams=paramsMsg.getArgs();
@@ -52,7 +52,7 @@ public abstract class TLWServModule extends TLBaseModule {
         String userObj = (String) getThreadData("userObj");
         if(userObj ==null)
         {
-            TLMsg returnMsg =putMsg(M_APPCENTER,createMsg().setAction("getDefaultUser"));
+            TLMsg returnMsg =putMsgIfMissingOk(M_APPCENTER,createMsg().setAction("getDefaultUser"));
             if(returnMsg ==null)
                 return null ;
             userObj= (String) returnMsg.getParam("userObj");
@@ -156,10 +156,7 @@ public abstract class TLWServModule extends TLBaseModule {
         ArrayList rolesList =getUserRole();
         if(rolesList==null)
         {
-            if( role.equals(USER_V_ROLE_GUEST))
-                return true ;
-            else
-                return false ;
+            return USER_V_ROLE_GUEST.equals(role);
         }
        return rolesList.contains(role) ;
     }
@@ -351,16 +348,20 @@ public abstract class TLWServModule extends TLBaseModule {
             out.flush();
         }catch (Exception e){
             ifDo =false ;
+            putLog("putStream: 写出响应失败, file:" + fileName + " err=" + e,
+                    LogLevel.WARN, "putStream");
         }
         try {
             out.close();
         } catch (IOException e) {
-            putLog("putStream: 关闭输出流失败, file:" + fileName, LogLevel.DEBUG, "putStream");
+            putLog("putStream: 关闭输出流失败, file:" + fileName + " err=" + e,
+                    LogLevel.WARN, "putStream");
         }
         try {
             inputStream.close();
         } catch (IOException e) {
-            e.printStackTrace();
+            putLog("putStream: 关闭输入流失败, file:" + fileName + " err=" + e,
+                    LogLevel.WARN, "putStream");
         }
         return ifDo ;
     }
@@ -473,7 +474,13 @@ public abstract class TLWServModule extends TLBaseModule {
     }
     protected   TLObjectFactory getAppFactory(String filterName){
         ServletContext servletContext =getContext();
-         return (TLObjectFactory) servletContext.getAttribute(filterName);
+        if (servletContext == null) {
+            putLog("getAppFactory: servletContext 未注册, filterName:" + filterName,
+                    LogLevel.WARN, "getAppFactory");
+            return null;
+        }
+        Object app = servletContext.getAttribute(filterName);
+        return app instanceof TLObjectFactory ? (TLObjectFactory) app : null;
     }
     protected   TLBaseModule getAppModule(String module,String filterName){
          TLObjectFactory factory = getAppFactory(filterName);
@@ -500,10 +507,13 @@ public abstract class TLWServModule extends TLBaseModule {
     protected TLMsg putMsgIfMissingOk(String moduleName, TLMsg msg){
         if (moduleName == null || moduleName.isEmpty() || msg == null)
             return null;
-        TLMsg returnMsg = putMsg(moduleName, msg.setSystemParam(IGNOREMODULEISNULL, true));
+        // 不污染调用方 msg：systemArgs 标记放在副本上，调用方可安全复用原消息
+        TLMsg sendMsg = createMsg().copyFrom(msg);
+        sendMsg.setSystemParam(IGNOREMODULEISNULL, true);
+        TLMsg returnMsg = putMsg(moduleName, sendMsg);
         if (returnMsg != null && Boolean.FALSE.equals(returnMsg.getParam(IGNOREMODULEISNULL))) {
             putLog("模块未配置或创建失败（消息已丢弃）: " + moduleName
-                    + ", action:" + msg.getAction(), LogLevel.WARN, "putMsgIfMissingOk");
+                    + ", action:" + sendMsg.getAction(), LogLevel.WARN, "putMsgIfMissingOk");
             return null;
         }
         return returnMsg;

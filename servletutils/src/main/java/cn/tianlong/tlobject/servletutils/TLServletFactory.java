@@ -25,9 +25,14 @@ public class TLServletFactory extends GenericServlet {
     protected Map<String,HttpServletResponse>responseMap ;
     protected Map<String,HashMap<String ,Object>>threadDatas ;
     protected TLObjectFactory moduleFactory;
+    /** usefactory 关联的外部共享 factory：只在本地登记，destroy 时解除关联而不销毁对方 */
+    protected TLObjectFactory borrowedFactory;
+    protected String borrowedFactoryName;
     protected TLBaseModule appCenter;
     protected volatile boolean isStartup =true ;
     protected int initialCapacity=256;
+    /** destroy 最多等待在途请求秒数（默认 10，小于 Tomcat 默认 20s 卸载超时） */
+    protected int destroyWaitSeconds = 10;
     public  void setIsStartup (boolean isStartup){
         this.isStartup =isStartup ;
     }
@@ -48,6 +53,11 @@ public class TLServletFactory extends GenericServlet {
         String  initialCapacityOfConf=config.getInitParameter("initialCapacity");
         if(initialCapacityOfConf !=null && !initialCapacityOfConf.isEmpty() )
             initialCapacity= Integer.parseInt(initialCapacityOfConf);
+        String destroyWaitConf = config.getInitParameter("destroyWaitSeconds");
+        if (destroyWaitConf != null && !destroyWaitConf.trim().isEmpty()) {
+            try { destroyWaitSeconds = Math.max(0, Integer.parseInt(destroyWaitConf.trim())); }
+            catch (NumberFormatException ignored) {}
+        }
         String  initConfigPath=config.getInitParameter("configPath");
         if(initConfigPath==null || initConfigPath.isEmpty())
             initConfigPath="conf";
@@ -77,25 +87,10 @@ public class TLServletFactory extends GenericServlet {
         moduleFactory.startFactory(null,null);
         context.setAttribute( servletName, moduleFactory);
         registInfactory(moduleFactory, "servletContext", context);
-        // 与 TLServletDispatch / TLFilterWithSingleFactory 同款：已有则复用，不覆盖注册
-        if (moduleFactory.containsModule("servletRequest")) {
-            requestMap = (Map<String, HttpServletRequest>) moduleFactory.getModule("servletRequest");
-        } else {
-            requestMap = new ConcurrentHashMap<>(initialCapacity);
-            registInfactory(moduleFactory, "servletRequest", requestMap);
-        }
-        if (moduleFactory.containsModule("servletResponse")) {
-            responseMap = (Map<String, HttpServletResponse>) moduleFactory.getModule("servletResponse");
-        } else {
-            responseMap = new ConcurrentHashMap<>(initialCapacity);
-            registInfactory(moduleFactory, "servletResponse", responseMap);
-        }
-        if (moduleFactory.containsModule("threadDatas")) {
-            threadDatas = (Map<String, HashMap<String, Object>>) moduleFactory.getModule("threadDatas");
-        } else {
-            threadDatas = new ConcurrentHashMap<>(initialCapacity);
-            registInfactory(moduleFactory, "threadDatas", threadDatas);
-        }
+        // 与 TLServletDispatch / TLFilterWithSingleFactory 同款：已有则复用，不覆盖注册（原子互斥）
+        requestMap = TLServletSharedMaps.getOrRegister(moduleFactory, "servletRequest", initialCapacity, servletName);
+        responseMap = TLServletSharedMaps.getOrRegister(moduleFactory, "servletResponse", initialCapacity, servletName);
+        threadDatas = TLServletSharedMaps.getOrRegister(moduleFactory, "threadDatas", initialCapacity, servletName);
         moduleFactory.putLog(servletName+" is statup,configPath:"+configDir,LogLevel.INFO,"filterInit");
         String usefactory=config.getInitParameter("usefactory");
         if( usefactory ==null || usefactory.isEmpty())
@@ -105,8 +100,14 @@ public class TLServletFactory extends GenericServlet {
             TLObjectFactory factory= (TLObjectFactory) context.getAttribute(usefactory);
             if(factory !=null)
             {
+                borrowedFactory = factory;
+                borrowedFactoryName = usefactory;
                 registInfactory(moduleFactory, usefactory, factory);
                 registInfactory(factory, servletName, moduleFactory);
+            }
+            else {
+                moduleFactory.putLog(servletName + " usefactory='" + usefactory
+                        + "' 在 ServletContext 中未找到对应 factory，忽略关联", LogLevel.WARN, "servletInit");
             }
         }
         moduleFactory.boot();
@@ -157,10 +158,14 @@ public class TLServletFactory extends GenericServlet {
             appCenter.getMsg(moduleFactory, new TLMsg().setAction("start").setParam("uri",uri));
         } catch (Exception e) {
             // 与 TLServletDispatch 一致：业务异常转 500，不把栈甩给容器
-            moduleFactory.putLog("请求处理异常: " + e.getMessage(), LogLevel.ERROR, "servletService");
+            moduleFactory.putLog(e, LogLevel.ERROR, "servletService");
             try {
-                response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
-                response.getWriter().println("<h1>服务器内部错误</h1>");
+                if (!response.isCommitted())
+                    response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+            } catch (Exception ignored) {}
+            try {
+                if (!response.isCommitted())
+                    response.getWriter().println("<h1>服务器内部错误</h1>");
             } catch (Exception ignored) {}
         } finally {
             TLRequestContext.exit(requestScope);
@@ -176,7 +181,7 @@ public class TLServletFactory extends GenericServlet {
         isStartup = false;
         int sessionNumb = responseMap == null ? 0 : responseMap.size();
         int waited = 0;
-        while (sessionNumb != 0 && waited < 30) {
+        while (sessionNumb != 0 && waited < destroyWaitSeconds) {
             try {
                 Thread.sleep(1000);
                 waited++;
@@ -186,15 +191,40 @@ public class TLServletFactory extends GenericServlet {
                 break;
             }
         }
+        unlinkBorrowedFactory();
         if (moduleFactory != null) {
             try {
                 moduleFactory.destroyModule();
             } catch (Exception e) {
-                try { moduleFactory.putLog("servlet destroyModule error: " + e.getMessage(), LogLevel.WARN, "destroy"); }
+                try { moduleFactory.putLog(e, LogLevel.WARN, "destroy"); }
                 catch (Throwable ignored) {}
             }
         }
         super.destroy();
+    }
+
+    /** 解除与外部 usefactory 的循环注册，避免 destroyModule 误把外部共享 factory 当自有模块处理 */
+    private void unlinkBorrowedFactory() {
+        if (moduleFactory != null && borrowedFactoryName != null) {
+            try {
+                moduleFactory.putMsg(moduleFactory, new TLMsg().setAction(FACTORY_REMOVEFROMFACTORY)
+                        .setParam(FACTORY_P_MODULENAME, borrowedFactoryName));
+            } catch (Throwable t) {
+                try { moduleFactory.putLog("unlink usefactory module error: " + t, LogLevel.WARN, "destroy"); }
+                catch (Throwable ignored) {}
+            }
+        }
+        if (borrowedFactory != null && servletName != null) {
+            try {
+                borrowedFactory.putMsg(borrowedFactory, new TLMsg().setAction(FACTORY_REMOVEFROMFACTORY)
+                        .setParam(FACTORY_P_MODULENAME, servletName));
+            } catch (Throwable t) {
+                try { borrowedFactory.putLog("unlink servlet in borrowed factory error: " + t, LogLevel.WARN, "destroy"); }
+                catch (Throwable ignored) {}
+            }
+        }
+        borrowedFactory = null;
+        borrowedFactoryName = null;
     }
 
     protected void registInfactory(TLObjectFactory modulefactory, String name, Object object)

@@ -39,7 +39,7 @@ public class TLWWebSite extends TLWServModule{
             if(params.get("serverName") !=null && !params.get("serverName").isEmpty())
                 serverName = TLDataUtils.splitStrToArray(params.get("serverName"),";");
             if(params.get("status")!=null){
-                if(params.get("status").equals("on"))
+                if("on".equalsIgnoreCase(String.valueOf(params.get("status")).trim()))
                     ifOpen = true ;
                 else
                     ifOpen = false ;
@@ -79,7 +79,12 @@ public class TLWWebSite extends TLWServModule{
 
         if(prohibitIp !=null )
         {
-            if(request == null || checkIp(prohibitIp,request.getRemoteAddr())==true)
+            if(request == null)
+            {
+                putError("无法获取请求上下文");
+                return  createMsg().setSystemParam(MODULE_DONEXTMSG,false);
+            }
+            if(checkIp(prohibitIp,request.getRemoteAddr())==true)
             {
                 putError("ip禁止");
                 return  createMsg().setSystemParam(MODULE_DONEXTMSG,false);
@@ -112,7 +117,12 @@ public class TLWWebSite extends TLWServModule{
         {
             if(permitIp !=null)
             {
-                if(request == null || checkIp(permitIp,request.getRemoteAddr())==false)
+                if(request == null)
+                {
+                    putError("无法获取请求上下文");
+                    return  createMsg().setSystemParam(MODULE_DONEXTMSG,false);
+                }
+                if(checkIp(permitIp,request.getRemoteAddr())==false)
                 {
                     putError("服务关闭");
                     return  createMsg().setSystemParam(MODULE_DONEXTMSG,false);
@@ -128,9 +138,12 @@ public class TLWWebSite extends TLWServModule{
         return null ;
     }
     private boolean checkIp(String[] iptables ,String ip){
-
+        if (iptables == null || ip == null || ip.isEmpty())
+            return false;
         for(int i=0;i<iptables.length;i++)
         {
+            if (iptables[i] == null)
+                continue;
             int index =iptables[i].indexOf("*");
             if(index <0)
             {
@@ -139,6 +152,7 @@ public class TLWWebSite extends TLWServModule{
             }
             else{
                 String subiptable = index > 0 ? iptables[i].substring(0, index) : "";
+                // 空前缀（"*"）表示任意 IP；前缀模式要求 ip 足够长且前缀一致（空 ip 已在入口拒绝）
                 String subip = index > 0 && ip.length() >= index ? ip.substring(0, index) : "";
                 if(subiptable.equals(subip))
                     return true ;

@@ -16,10 +16,10 @@ public class TLWClient extends TLWServModule {
 
     // 运行期切换的接口名按请求线程存（模块是单例，实例字段会被并发请求互相覆盖）。
     // 实例字段只作为配置默认值。
-    private static final String TD_OUT = "__tlw_outInterface";
-    private static final String TD_OUT_PRE = "__tlw_preOutInterface";
-    private static final String TD_IN = "__tlw_inInterface";
-    private static final String TD_IN_PRE = "__tlw_preInInterface";
+    private static final String TD_OUT = "__tlw_client_outInterface";
+    private static final String TD_OUT_PRE = "__tlw_client_preOutInterface";
+    private static final String TD_IN = "__tlw_client_inInterface";
+    private static final String TD_IN_PRE = "__tlw_client_preInInterface";
 
     protected String currentOutInterface() {
         Object v = getThreadData(TD_OUT);
@@ -42,11 +42,11 @@ public class TLWClient extends TLWServModule {
     @Override
     protected void initProperty() {
         super.initProperty();
-        if( params.get("outInterface")!=null)
+        if( params != null && params.get("outInterface")!=null)
             outInterface=params.get("outInterface");
         else
             outInterface=M_VELOCITY;
-        if( params.get("inInterface")!=null)
+        if( params != null && params.get("inInterface")!=null)
             inInterface=params.get("inInterface");
         else
             inInterface=M_DIRECTININTERFACE;
@@ -93,7 +93,7 @@ public class TLWClient extends TLWServModule {
                 returnMsg=getOutContent(fromWho,msg);
                 break;
             default:
-
+                putLog("TLWClient 未知 action: " + msg.getAction(), LogLevel.DEBUG, "checkMsgAction");
         }
         return returnMsg ;
     }
@@ -123,6 +123,8 @@ public class TLWClient extends TLWServModule {
     private void setOutInterface(Object fromWho, TLMsg msg) {
         setThreadData(TD_OUT_PRE, currentOutInterface());
         Object v = msg.getParam("outInterface");
+        if (v == null)
+            v = msg.getParam("interface");      // 兼容 setinInterface 的参数别名
         setThreadData(TD_OUT, v instanceof String ? v : outInterface);
         putLog("outInterface 更换:"+currentOutInterface(),LogLevel.DEBUG);
     }
@@ -130,6 +132,8 @@ public class TLWClient extends TLWServModule {
     private void setinInterface(Object fromWho, TLMsg msg) {
         setThreadData(TD_IN_PRE, currentInInterface());
         Object v = msg.getParam("interface");
+        if (v == null)
+            v = msg.getParam("inInterface");    // 兼容语义化参数名
         setThreadData(TD_IN, v instanceof String ? v : inInterface);
         putLog("inInterface 更换:"+currentInInterface(),LogLevel.DEBUG);
     }

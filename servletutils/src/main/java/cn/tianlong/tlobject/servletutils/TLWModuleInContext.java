@@ -27,6 +27,9 @@ public class TLWModuleInContext extends TLBaseSessionData {
     @Override
     protected TLBaseModule init() {
         servletContext= (ServletContext) getModuleFromFactory("servletContext");
+        if (servletContext == null)
+            putLog("servletContext 未注册，TLWModuleInContext 的 set/get/delete 将无法工作",
+                    cn.tianlong.tlobject.modules.LogLevel.ERROR, "init");
         return this ;
     }
 
@@ -38,7 +41,7 @@ public class TLWModuleInContext extends TLBaseSessionData {
     @Override
     protected TLMsg deleteSessionData(Object fromWho, TLMsg msg) {
         String key = (String) msg.getParam("key");
-        if(key !=null)
+        if(key !=null && servletContext !=null)
             servletContext.removeAttribute(key);
         return null;
     }
@@ -47,15 +50,21 @@ public class TLWModuleInContext extends TLBaseSessionData {
     protected TLMsg putSessionData(Object fromWho, TLMsg msg) {
         String key = (String) msg.getParam("key");
         Object value =msg.getParam("value") ;
-        if(key !=null && value!=null)
-             servletContext.setAttribute(key,value);
+        if(key !=null && servletContext !=null)
+        {
+            // ServletContext.setAttribute(key, null) 语义即移除属性
+            if (value == null)
+                servletContext.removeAttribute(key);
+            else
+                servletContext.setAttribute(key,value);
+        }
         return null;
     }
 
     @Override
     protected TLMsg getSessionData(Object fromWho, TLMsg msg) {
         String key = (String) msg.getParam("key");
-        if(key !=null)
+        if(key !=null && servletContext !=null)
         {
             Object value =servletContext.getAttribute(key);
             return createMsg().setParam("value",value);

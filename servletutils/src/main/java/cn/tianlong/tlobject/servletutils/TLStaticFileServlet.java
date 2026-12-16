@@ -117,6 +117,16 @@ public class TLStaticFileServlet extends HttpServlet {
 
     @Override
     protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+        handleRequest(req, resp, false);
+    }
+
+    /** HEAD 只返回头信息，不读取/丢弃整个文件体（默认 HttpServlet.doHead 会走 doGet 读完文件） */
+    @Override
+    protected void doHead(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+        handleRequest(req, resp, true);
+    }
+
+    private void handleRequest(HttpServletRequest req, HttpServletResponse resp, boolean head) throws IOException {
         try {
             String uri = req.getRequestURI();
             String ctx = req.getContextPath();
@@ -126,6 +136,9 @@ public class TLStaticFileServlet extends HttpServlet {
                 // 重定向壳：只认 context root，其余 404
                 if (indexRedirect != null && isContextRoot(uri, ctx)) {
                     resp.sendRedirect(indexRedirect);
+                } else if (head) {
+                    resp.setStatus(404);
+                    resp.setContentType("application/json;charset=UTF-8");
                 } else {
                     writeNotFound(resp, uri, null);
                 }
@@ -137,7 +150,10 @@ public class TLStaticFileServlet extends HttpServlet {
                 if (indexRedirect != null) {
                     resp.sendRedirect(indexRedirect);
                 } else if (welcomeFile != null) {
-                    serve("/" + welcomeFile, resp);
+                    serve("/" + welcomeFile, resp, head);
+                } else if (head) {
+                    resp.setStatus(404);
+                    resp.setContentType("application/json;charset=UTF-8");
                 } else {
                     writeNotFound(resp, uri, null);
                 }
@@ -147,16 +163,27 @@ public class TLStaticFileServlet extends HttpServlet {
             String resource = toResourcePath(pathInfo);
             if (resource == null) {
                 log(LogLevel.WARN, "拒绝不安全的静态资源路径: " + uri);
-                writeError(resp, 403, "禁止访问的路径");
+                if (head) {
+                    resp.setStatus(403);
+                    resp.setContentType("application/json;charset=UTF-8");
+                } else {
+                    writeError(resp, 403, "禁止访问的路径");
+                }
                 return;
             }
-            serve(resource, resp);
+            serve(resource, resp, head);
         } catch (Exception e) {
             log(LogLevel.WARN, "静态资源处理异常: " + e);
             try {
                 // 部分写出后响应可能已提交：不能再 setStatus/写 JSON，否则保留 200+半截内容外还触发 writer/stream 冲突
-                if (!resp.isCommitted())
-                    writeError(resp, 500, "服务器内部错误");
+                if (!resp.isCommitted()) {
+                    if (head) {
+                        resp.setStatus(500);
+                        resp.setContentType("application/json;charset=UTF-8");
+                    } else {
+                        writeError(resp, 500, "服务器内部错误");
+                    }
+                }
             } catch (Exception ignored) {
             }
         }
@@ -165,9 +192,18 @@ public class TLStaticFileServlet extends HttpServlet {
     // ======================== 静态文件 ========================
 
     private void serve(String resource, HttpServletResponse resp) throws IOException {
+        serve(resource, resp, false);
+    }
+
+    private void serve(String resource, HttpServletResponse resp, boolean head) throws IOException {
         OpenResource r = open(staticRoot, getClass(), fallbackPrefix, resource);
         if (r == null) {
-            writeNotFound(resp, resource, staticRoot);
+            if (head) {
+                resp.setStatus(404);
+                resp.setContentType("application/json;charset=UTF-8");
+            } else {
+                writeNotFound(resp, resource, staticRoot);
+            }
             logMissing(resource);
             return;
         }
@@ -182,6 +218,7 @@ public class TLStaticFileServlet extends HttpServlet {
                 resp.setContentType(mime);
             }
             if (r.length >= 0) resp.setContentLengthLong(r.length);
+            if (head) return;
             byte[] buf = new byte[8192];
             int n;
             while ((n = in.read(buf)) > 0) resp.getOutputStream().write(buf, 0, n);
@@ -292,7 +329,8 @@ public class TLStaticFileServlet extends HttpServlet {
         for (String seg : segments) {
             if (seg.isEmpty()) return null;
             if (seg.indexOf(':') >= 0) return null;
-            if (seg.startsWith(".")) return null;
+            // 隐藏文件拒绝；标准 .well-known（ACME/OAuth 验证）是公开约定路径，允许
+            if (seg.startsWith(".") && !".well-known".equals(seg)) return null;
             if (seg.endsWith(".") || seg.endsWith(" ")) return null;
         }
         return path;

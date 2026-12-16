@@ -8,6 +8,7 @@ import cn.tianlong.tlobject.modules.LogLevel;
 import javax.servlet.*;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
+import java.io.File;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -49,12 +50,12 @@ public class TLServlet extends GenericServlet {
             if(initConfigPath==null || initConfigPath.isEmpty())
                 configDir=moduleFactory.getConfigDir();
             else {
-                // 优先用容器映射出的真实路径；拿不到再退回历史相对路径（webapp 解压深度假设）
+                // 优先用容器映射出的真实路径；拿不到时与 TLServletFactory/Filter 一致，按进程 CWD 解析
                 configDir = context.getRealPath("/WEB-INF/" + initConfigPath);
                 if (configDir == null || configDir.isEmpty()) {
-                    configDir = "../../../../../" + initConfigPath;
-                    moduleFactory.putLog(servletName + " getRealPath 失败，回退相对路径: " + configDir,
-                            LogLevel.WARN, "servletInit");
+                    configDir = new File(initConfigPath).getAbsolutePath();
+                    moduleFactory.putLog(servletName + " getRealPath 失败，configDir 回退为 "
+                            + configDir, LogLevel.WARN, "servletInit");
                 }
             }
            moduleFactory.addConfig(initConfigFile,configDir);
@@ -65,10 +66,20 @@ public class TLServlet extends GenericServlet {
         if (appCenter instanceof TLWAPPCenter) {
             ((TLWAPPCenter) appCenter).setFilter(this);
             ((TLWAPPCenter) appCenter).setFilterName(servletName);
+        } else {
+            moduleFactory.putLog(servletName + " appCenter is not TLWAPPCenter: "
+                            + (appCenter == null ? "null" : appCenter.getClass().getName()),
+                    LogLevel.WARN, "servletInit");
         }
-        requestMap =   (Map<String, HttpServletRequest>) moduleFactory.getModule("servletRequest");
-        responseMap =  (Map<String, HttpServletResponse>) moduleFactory.getModule("servletResponse");
-        threadDatas = (Map<String, HashMap<String, Object>>) moduleFactory.getModule("threadDatas");
+        // 只复用外部 factory 已注册的 Map，不在此处创建（未注册时 service 返回 503）
+        requestMap = TLServletSharedMaps.getExisting(moduleFactory, "servletRequest");
+        responseMap = TLServletSharedMaps.getExisting(moduleFactory, "servletResponse");
+        threadDatas = TLServletSharedMaps.getExisting(moduleFactory, "threadDatas");
+        if (requestMap == null || responseMap == null || threadDatas == null) {
+            moduleFactory.putLog(servletName + " 共享请求上下文 Map 未在工厂注册"
+                    + "（requestMap/responseMap/threadDatas），入口将返回服务未就绪",
+                    LogLevel.WARN, "servletInit");
+        }
 
 
     }
@@ -115,7 +126,7 @@ public class TLServlet extends GenericServlet {
             appCenter.getMsg(moduleFactory, new TLMsg().setAction("start").setParam("uri", uri));
         } catch (Exception e) {
             // 与 TLServletDispatch 一致：业务异常转 500，不把栈甩给容器
-            moduleFactory.putLog("请求处理异常: " + e.getMessage(), LogLevel.ERROR, "servletService");
+            moduleFactory.putLog(e, LogLevel.ERROR, "servletService");
             // 业务可能已获取 OutputStream/提交响应：独立保护 setStatus 与 getWriter，避免异常逃逸或静默丢状态
             try {
                 if (!response.isCommitted())

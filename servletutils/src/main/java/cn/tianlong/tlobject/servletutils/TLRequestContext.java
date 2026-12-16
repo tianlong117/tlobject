@@ -3,7 +3,9 @@ package cn.tianlong.tlobject.servletutils;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -23,6 +25,7 @@ public final class TLRequestContext {
         private final HttpServletRequest request;
         private final HttpServletResponse response;
         private final HashMap<String, Object> data;
+        private final List<Runnable> cleanups = new ArrayList<>();
 
         private Context(HttpServletRequest request, HttpServletResponse response,
                         HashMap<String, Object> data) {
@@ -66,10 +69,35 @@ public final class TLRequestContext {
         ArrayDeque<Context> stack = STACK.get();
         if (stack == null)
             return;
-        if (!stack.isEmpty())
+        if (!stack.isEmpty()) {
+            Context top = stack.peek();
+            if (top != null) {
+                for (Runnable cleanup : top.cleanups) {
+                    try {
+                        cleanup.run();
+                    } catch (Throwable ignored) {
+                        // 清理失败不能影响上下文退出/Map 恢复
+                    }
+                }
+            }
             stack.pop();
+        }
         if (stack.isEmpty())
             STACK.remove();
+    }
+
+    /**
+     * 注册当前请求作用域结束时的清理任务（如上传临时目录）。
+     * 嵌套请求作用域各自在对应 clear/exit 时执行；无请求上下文返回 false，由调用方自行兜底。
+     */
+    public static boolean addCleanup(Runnable task) {
+        if (task == null)
+            return false;
+        Context context = current();
+        if (context == null)
+            return false;
+        context.cleanups.add(task);
+        return true;
     }
 
     /**
@@ -85,26 +113,46 @@ public final class TLRequestContext {
         HttpServletRequest previousRequest = requestMap == null ? null : requestMap.get(key);
         HttpServletResponse previousResponse = responseMap == null ? null : responseMap.get(key);
         HashMap<String, Object> previousDatas = threadDatas == null ? null : threadDatas.get(key);
-        if (requestMap != null)
-            requestMap.put(key, request);
-        if (responseMap != null)
-            responseMap.put(key, response);
-        if (threadDatas != null)
-            threadDatas.put(key, datas);
-        bind(request, response, datas);
+        boolean requestPut = false;
+        boolean responsePut = false;
+        boolean datasPut = false;
+        try {
+            if (requestMap != null) {
+                requestMap.put(key, request);
+                requestPut = true;
+            }
+            if (responseMap != null) {
+                responseMap.put(key, response);
+                responsePut = true;
+            }
+            if (threadDatas != null) {
+                threadDatas.put(key, datas);
+                datasPut = true;
+            }
+            bind(request, response, datas);
+        } catch (Throwable t) {
+            // enter 本身异常时回滚已写入的 Map 条目，避免半登记泄漏
+            if (datasPut)
+                restore(threadDatas, key, datas, previousDatas);
+            if (responsePut)
+                restore(responseMap, key, response, previousResponse);
+            if (requestPut)
+                restore(requestMap, key, request, previousRequest);
+            throw t;
+        }
         return new RequestScope(key, requestMap, responseMap, threadDatas,
                 request, response, datas, previousRequest, previousResponse, previousDatas);
     }
 
-    /** 退出请求作用域：恢复 Map 中的外层值并弹出线程上下文 */
+    /** 退出请求作用域：先在当前上下文/Map 仍有效时执行清理，再恢复外层 Map 并弹出线程上下文 */
     public static void exit(RequestScope scope) {
         if (scope == null || scope.closed)
             return;
         scope.closed = true;
+        clear();
         restore(scope.requestMap, scope.key, scope.request, scope.previousRequest);
         restore(scope.responseMap, scope.key, scope.response, scope.previousResponse);
         restore(scope.threadDatas, scope.key, scope.datas, scope.previousDatas);
-        clear();
     }
 
     private static <T> void restore(Map<String, T> map, String key, T current, T previous) {

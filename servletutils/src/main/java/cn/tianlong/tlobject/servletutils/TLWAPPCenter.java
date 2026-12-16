@@ -20,8 +20,10 @@ import java.util.Map;
 public  class TLWAPPCenter extends TLWServModule {
     protected String filterName ;
     private  Object filter ;
-    protected  String prefixUrl ;
-    protected  String tlobjectPath="/" ;
+    protected volatile String prefixUrl ;
+    protected String tlobjectPath="/" ;
+    /** 无 context 时临时回退 tlobjectPath；后续 context 注册后请求线程首次使用会重算补齐 contextPath */
+    protected volatile boolean prefixUrlNeedsContext = false;
     public TLWAPPCenter(){
         super();
     }
@@ -47,20 +49,41 @@ public  class TLWAPPCenter extends TLWServModule {
         }
         // 在 setModuleParams() 中
         if (prefixUrl == null) {
-            ServletContext context = getContext();
-            if (context != null) {
-                String contextPath = context.getContextPath();
-                prefixUrl = (contextPath == null ? "" : contextPath)
-                        + (tlobjectPath != null ? tlobjectPath : "/");
-            } else {
-                // servletContext 尚未注册（appCenter 被提前实例化/非容器场景）：
-                // 回退到 tlobjectPath，随后容器入口注册 context 时仍可正常工作
-                prefixUrl = tlobjectPath != null ? tlobjectPath : "/";
-            }
+            refreshPrefixFromContext();
         }
 // 规范化：去掉末尾斜杠（但根路径 "/" 保留）
         if (prefixUrl != null && prefixUrl.length() > 1 && prefixUrl.endsWith("/")) {
             prefixUrl = prefixUrl.substring(0, prefixUrl.length() - 1);
+        }
+    }
+
+    private void refreshPrefixFromContext() {
+        ServletContext context = getContext();
+        if (context != null) {
+            String contextPath = context.getContextPath();
+            prefixUrl = (contextPath == null ? "" : contextPath)
+                    + (tlobjectPath != null ? tlobjectPath : "/");
+            prefixUrlNeedsContext = false;
+        } else {
+            // servletContext 尚未注册（appCenter 被提前实例化/非容器场景）：
+            // 先回退 tlobjectPath；标记待 context 注册后由请求入口首次使用时重算补齐 contextPath
+            prefixUrl = tlobjectPath != null ? tlobjectPath : "/";
+            prefixUrlNeedsContext = true;
+        }
+    }
+
+    private void ensurePrefixUrlContext() {
+        if (prefixUrlNeedsContext) {
+            ServletContext context = getContext();
+            if (context != null) {
+                String contextPath = context.getContextPath();
+                String p = (contextPath == null ? "" : contextPath)
+                        + (tlobjectPath != null ? tlobjectPath : "/");
+                if (p.length() > 1 && p.endsWith("/"))
+                    p = p.substring(0, p.length() - 1);
+                prefixUrl = p;
+                prefixUrlNeedsContext = false;
+            }
         }
     }
     @Override
@@ -168,7 +191,7 @@ public  class TLWAPPCenter extends TLWServModule {
     protected String getUserObjName() {
         String userObj = (String) getThreadData("userObj");
         if(userObj ==null)
-            userObj= params.get("defaultClientUser");
+            userObj= params == null ? null : params.get("defaultClientUser");
         return userObj ;
     }
     protected String getClient()
@@ -180,24 +203,21 @@ public  class TLWAPPCenter extends TLWServModule {
         if (returnMsg == null)
             return null;
         Object clientObj = returnMsg.getParam("client");
-        return clientObj instanceof String ? (String) clientObj : null;
+        return clientObj == null ? null : String.valueOf(clientObj);
     }
     private TLMsg getDefaultClient(Object fromWho, TLMsg msg) {
-        return createMsg().setParam("client",params.get("defaultClient"));
+        return createMsg().setParam("client", params == null ? null : params.get("defaultClient"));
     }
 
     private TLMsg getDefaultUser(Object fromWho, TLMsg msg) {
-       return createMsg().setParam("userObj",params.get("defaultClientUser"));
+       return createMsg().setParam("userObj", params == null ? null : params.get("defaultClientUser"));
     }
 
 
     private TLMsg dispatchUrl(Object fromWho, TLMsg msg) {
-        // 返回 null 是正常结果（很多 action 自己写响应后返回 null，如验证码/图片/SSE），
-        // 不能把 null 当成"urlMap 缺失"再补写错误——响应已提交，二次写会抛
-        // IllegalStateException: STREAM 并触发框架异常处理 shutdown(-1)。urlMap 真缺失时
-        // putMsgIfMissingOk 已用 IGNOREMODULEISNULL 拦下（只 WARN，不关停应用）。
-        putMsgIfMissingOk("urlMap",createMsg().setAction("doWithUrl").setParam("url",msg.getParam("url")));
-        return msg ;
+        // 与 start() 保持一致：返回 urlMap 的处理结果（null 是正常结果，如验证码/图片/SSE 已写响应）
+        return putMsgIfMissingOk("urlMap",
+                createMsg().setAction("doWithUrl").setParam("url", msg.getParam("url")));
     }
 
 
@@ -223,10 +243,12 @@ public  class TLWAPPCenter extends TLWServModule {
      */
     protected String resolveUrlFromUri(String uri) {
         String url = uri;
-        if (prefixUrl != null && !prefixUrl.isEmpty() && !"/".equals(prefixUrl)
-                && uri.startsWith(prefixUrl)
-                && (uri.length() == prefixUrl.length() || uri.charAt(prefixUrl.length()) == '/')) {
-            url = uri.substring(prefixUrl.length());
+        ensurePrefixUrlContext();
+        String currentPrefix = prefixUrl;
+        if (currentPrefix != null && !currentPrefix.isEmpty() && !"/".equals(currentPrefix)
+                && uri.startsWith(currentPrefix)
+                && (uri.length() == currentPrefix.length() || uri.charAt(currentPrefix.length()) == '/')) {
+            url = uri.substring(currentPrefix.length());
         }
         // 截取后为空（如 uri 恰好等于 prefixUrl）：设为根路径，保证后续路由能找到默认映射
         if (url.isEmpty())
