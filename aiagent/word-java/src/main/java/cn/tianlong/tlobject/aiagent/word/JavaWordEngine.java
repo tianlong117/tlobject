@@ -7,9 +7,14 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.*;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Word .docx 引擎（纯 POI，不依赖框架）。
@@ -111,6 +116,48 @@ public class JavaWordEngine {
         if (mustExist && !Files.isRegularFile(p))
             throw new IOException("file not found: " + p);
         return p;
+    }
+
+    /**
+     * 技能壳用于同文件串行化的锁键：按引擎同一套路径规则解析成规范绝对路径
+     * （裸名/相对/绝对、正反斜杠都落到同一个 key；Windows 大小写不敏感统一小写）。
+     * fill_template 同时涉及输入 path 与输出 output，两个 key 都返回并按字典序排序，
+     * 多线程按固定顺序加锁避免死锁。
+     */
+    public List<String> lockKeys(String action, Map<String, Object> input) {
+        Set<String> keys = new LinkedHashSet<>();
+        addLockKey(keys, od(input, "path"));
+        if ("fill_template".equals(action))
+            addLockKey(keys, od(input, "output"));
+        List<String> list = new ArrayList<>(keys);
+        if (list.size() > 1)
+            Collections.sort(list);
+        return list;
+    }
+
+    private void addLockKey(Set<String> keys, String raw) {
+        if (raw == null || raw.trim().isEmpty())
+            return;
+        String key;
+        try {
+            key = resolve(raw, false).toString();
+        } catch (Exception e) {
+            try {
+                key = Paths.get(raw.trim()).toAbsolutePath().normalize().toString();
+            } catch (Exception ignored) {
+                key = raw.trim();
+            }
+        }
+        if (isWindows())
+            key = key.toLowerCase(Locale.ROOT);
+        keys.add(key);
+    }
+
+    private static Boolean windowsFlag;
+    private static synchronized boolean isWindows() {
+        if (windowsFlag == null)
+            windowsFlag = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+        return windowsFlag;
     }
 
     private static String od(Map<String, Object> in, String k) {

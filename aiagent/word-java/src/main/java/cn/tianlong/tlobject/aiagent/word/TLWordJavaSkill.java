@@ -11,8 +11,12 @@ import com.google.gson.GsonBuilder;
 
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Word 文档处理 Skill（Java 版）。函数名默认 word。
@@ -233,10 +237,22 @@ public class TLWordJavaSkill extends TLBaseSkill {
             // ensureEngine 在 try 内：classpath 手接线缺失时引擎构造抛的是 LinkageError，
             // 框架工具执行器不兜 Error——放 try 外工具结果会凭空消失（与 browser-java/desktop-java 同款防护）
             JavaWordEngine eng = ensureEngine(msg, input, chineseLayout);
-            JavaWordEngine.Result r = eng.execute(action.toLowerCase(), input);
-            if (r.textMode)
-                return createMsg().setParam(RESULT, r.ok).setParam(AI_P_SKILLOUTPUT, r.text);
-            return createMsg().setParam(RESULT, r.ok).setParam(AI_P_SKILLOUTPUT, GSON.toJson(r.json));
+            String lowerAction = action.toLowerCase();
+            // 同一 .docx 的操作串行化：模型常在同一批并行发多个 format/append 写同一文件，
+            // 而 word 技能是"读整本→改→重写整本"，并发会撞 Windows 文件锁（IOException: file is locked）
+            // 或互相覆盖丢修改。按引擎解析后的规范路径加进程内文件锁，不同文件仍可并行。
+            List<String> lockKeys = eng.lockKeys(lowerAction, input);
+            List<HeldWordLock> held = new ArrayList<>(lockKeys.size());
+            try {
+                for (String key : lockKeys) held.add(acquireWordLock(key));
+                JavaWordEngine.Result r = eng.execute(lowerAction, input);
+                if (r.textMode)
+                    return createMsg().setParam(RESULT, r.ok).setParam(AI_P_SKILLOUTPUT, r.text);
+                return createMsg().setParam(RESULT, r.ok).setParam(AI_P_SKILLOUTPUT, GSON.toJson(r.json));
+            } finally {
+                for (int i = held.size() - 1; i >= 0; i--)
+                    releaseWordLock(held.get(i));
+            }
         } catch (Exception e) {
             putLog("Word action failed: " + e, LogLevel.WARN);
             return createMsg().setParam(RESULT, false)
@@ -306,6 +322,48 @@ public class TLWordJavaSkill extends TLBaseSkill {
 
     private static String esc(String s) {
         return s.replace("\\", "\\\\").replace("\"", "\\\"");
+    }
+
+    // ================= 同文件操作串行化 =================
+
+    private static final class WordFileLockEntry {
+        final ReentrantLock lock = new ReentrantLock(true);
+        int refs;
+    }
+
+    private static final class HeldWordLock {
+        final String key;
+        final WordFileLockEntry entry;
+        HeldWordLock(String key, WordFileLockEntry entry) {
+            this.key = key;
+            this.entry = entry;
+        }
+    }
+
+    private static final ConcurrentHashMap<String, WordFileLockEntry> WORD_FILE_LOCKS = new ConcurrentHashMap<>();
+
+    private static HeldWordLock acquireWordLock(String key) {
+        WordFileLockEntry entry;
+        synchronized (WORD_FILE_LOCKS) {
+            entry = WORD_FILE_LOCKS.get(key);
+            if (entry == null) {
+                entry = new WordFileLockEntry();
+                WORD_FILE_LOCKS.put(key, entry);
+            }
+            entry.refs++;
+        }
+        entry.lock.lock();
+        return new HeldWordLock(key, entry);
+    }
+
+    private static void releaseWordLock(HeldWordLock held) {
+        if (held == null)
+            return;
+        held.entry.lock.unlock();
+        synchronized (WORD_FILE_LOCKS) {
+            if (--held.entry.refs == 0)
+                WORD_FILE_LOCKS.remove(held.key, held.entry);
+        }
     }
 
     /** 与 browser-java/desktop-java 同款：base64 的 "=" 不能被 HTML 转义 */
