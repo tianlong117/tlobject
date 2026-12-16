@@ -93,15 +93,12 @@ public class TLServlet extends GenericServlet {
             return;
         }
         long startTime = System.currentTimeMillis();
-        String threadName=Thread.currentThread().getName();
         HttpServletRequest request = (HttpServletRequest) servletRequest;
         HttpServletResponse response = (HttpServletResponse) servletResponse;
         HashMap<String ,Object> datas =new HashMap<>();
         datas.put("startTime", startTime);
-        requestMap.put(threadName, request);
-        responseMap.put(threadName,  response);
-        threadDatas.put(threadName,datas);
-        TLRequestContext.bind(request, response, datas);
+        TLRequestContext.RequestScope requestScope =
+                TLRequestContext.enter(requestMap, responseMap, threadDatas, request, response, datas);
         try {
             String uri = request.getRequestURI();
             if (uri == null || uri.isEmpty())
@@ -129,10 +126,7 @@ public class TLServlet extends GenericServlet {
                     response.getWriter().println("<h1>服务器内部错误</h1>");
             } catch (Exception ignored) {}
         } finally {
-            TLRequestContext.clear();
-            requestMap.remove(threadName);
-            responseMap.remove(threadName);
-            threadDatas.remove(threadName);
+            TLRequestContext.exit(requestScope);
         }
         long runtime = System.currentTimeMillis() - startTime;
         // 每请求一条：INFO 在高并发下会刷屏，排障时调 DEBUG 即可

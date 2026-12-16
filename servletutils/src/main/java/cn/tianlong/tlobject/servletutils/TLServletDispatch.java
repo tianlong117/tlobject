@@ -123,15 +123,12 @@ public class TLServletDispatch extends GenericServlet {
         }
 
         long startTime = System.currentTimeMillis();
-        String threadName = Thread.currentThread().getName();
         HttpServletRequest request = (HttpServletRequest) servletRequest;
         HttpServletResponse response = (HttpServletResponse) servletResponse;
         HashMap<String, Object> datas = new HashMap<>();
         datas.put("startTime", startTime);
-        requestMap.put(threadName, request);
-        responseMap.put(threadName, response);
-        threadDatas.put(threadName, datas);
-        TLRequestContext.bind(request, response, datas);
+        TLRequestContext.RequestScope requestScope =
+                TLRequestContext.enter(requestMap, responseMap, threadDatas, request, response, datas);
 
         try {
             String uri = request.getRequestURI();
@@ -153,10 +150,7 @@ public class TLServletDispatch extends GenericServlet {
                     response.getWriter().println("<h1>服务器内部错误</h1>");
             } catch (Exception ignored) {}
         } finally {
-            TLRequestContext.clear();
-            requestMap.remove(threadName);
-            responseMap.remove(threadName);
-            threadDatas.remove(threadName);
+            TLRequestContext.exit(requestScope);
         }
 
         long runtime = System.currentTimeMillis() - startTime;

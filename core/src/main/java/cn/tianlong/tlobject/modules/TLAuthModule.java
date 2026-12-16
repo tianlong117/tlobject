@@ -1006,10 +1006,12 @@ public class TLAuthModule extends TLBaseModule {
         // 回退：通过反射从 servletRequest 模块获取（兼容 Web 环境）
         if (ip == null) {
             try {
-                String threadName = Thread.currentThread().getName();
+                // 与 servletutils TLRequestContext.mapKey() 同一 key 规则：存活线程 ID 唯一，
+                // 避免同名线程互相覆盖；core 不依赖 servletutils，这里直接按同一约定计算
+                String requestKey = String.valueOf(Thread.currentThread().getId());
                 Map<String, Object> requestMap = (Map<String, Object>) getModuleInFactory("servletRequest");
                 if (requestMap != null) {
-                    Object request = requestMap.get(threadName);
+                    Object request = requestMap.get(requestKey);
                     if (request != null) {
                         ip = (String) request.getClass().getMethod("getRemoteAddr").invoke(request);
                     }

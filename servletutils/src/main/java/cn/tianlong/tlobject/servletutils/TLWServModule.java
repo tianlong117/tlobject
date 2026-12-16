@@ -375,16 +375,16 @@ public abstract class TLWServModule extends TLBaseModule {
         Map<String,HashMap<String ,Object>> threadDatas = (Map<String, HashMap<String, Object>>) getModule("threadDatas");
         if(threadDatas ==null)            // 无请求上下文（非请求线程/模块未注册）：不记录
             return;
-        String threadName=Thread.currentThread().getName();
-        HashMap<String ,Object> datas =threadDatas.get(threadName);
+        String requestKey = TLRequestContext.mapKey();
+        HashMap<String ,Object> datas =threadDatas.get(requestKey);
         if(datas !=null)
            datas.put(varname,value);
-        else if (hasRequestContext(threadName)) {
+        else if (hasRequestContext(requestKey)) {
             // 只有请求线程的条目会由入口在 finally 里清理；非请求线程新建的条目永远不会被清，
-            // 一次性线程（每个任务一个新线程名）会逐条泄漏，因此不为它们建新条目
+            // 一次性线程（每个任务一个新线程）会逐条泄漏，因此不为它们建新条目
             datas =new HashMap<>();
             datas.put(varname,value);
-            threadDatas.put(threadName,datas) ;
+            threadDatas.put(requestKey,datas) ;
         }
     }
     protected void setThreadData(HashMap<String ,Object>inputdatas)
@@ -394,35 +394,35 @@ public abstract class TLWServModule extends TLBaseModule {
             if (inputdatas != null) tlDatas.putAll(inputdatas);
             return;
         }
-        String threadName=Thread.currentThread().getName();
+        String requestKey = TLRequestContext.mapKey();
         Map<String,HashMap<String ,Object>> threadDatas = (Map<String, HashMap<String, Object>>) getModule("threadDatas");
         if(threadDatas ==null)
             return;
-        HashMap<String ,Object> datas =threadDatas.get(threadName);
+        HashMap<String ,Object> datas =threadDatas.get(requestKey);
         if(datas !=null)
             datas.putAll(inputdatas);
-        else if (hasRequestContext(threadName)) {
+        else if (hasRequestContext(requestKey)) {
             datas =new HashMap<>();
             datas.putAll(inputdatas);
-            threadDatas.put(threadName,datas) ;
+            threadDatas.put(requestKey,datas) ;
         }
     }
     /** 当前线程是否是 Servlet 入口登记的请求线程（其 threadDatas 条目由入口统一清理）。 */
-    private boolean hasRequestContext(String threadName) {
+    private boolean hasRequestContext(String requestKey) {
         Map<String,HttpServletRequest> requestMap =
                 (Map<String, HttpServletRequest>) getModuleInFactory("servletRequest");
-        return requestMap != null && requestMap.containsKey(threadName);
+        return requestMap != null && requestMap.containsKey(requestKey);
     }
     protected Object getThreadData(String varname)
     {
         HashMap<String, Object> tlDatas = TLRequestContext.data();
         if (tlDatas != null)
             return tlDatas.get(varname);
-        String threadName=Thread.currentThread().getName();
+        String requestKey = TLRequestContext.mapKey();
         Map<String,HashMap<String ,Object>> threadDatas = (Map<String, HashMap<String, Object>>) getModule("threadDatas");
         if(threadDatas ==null)
             return null;
-        HashMap<String ,Object> datas =threadDatas.get(threadName);
+        HashMap<String ,Object> datas =threadDatas.get(requestKey);
         return (datas!=null)? datas.get(varname):null;
     }
     protected void removeThreadData(String varname)
@@ -431,11 +431,11 @@ public abstract class TLWServModule extends TLBaseModule {
             TLRequestContext.removeData(varname);
             return;
         }
-        String threadName=Thread.currentThread().getName();
+        String requestKey = TLRequestContext.mapKey();
         Map<String,HashMap<String ,Object>> threadDatas = (Map<String, HashMap<String, Object>>) getModule("threadDatas");
         if(threadDatas ==null)
             return;
-        HashMap<String ,Object> datas =threadDatas.get(threadName);
+        HashMap<String ,Object> datas =threadDatas.get(requestKey);
         if(datas != null) datas.remove(varname);
     }
     protected HashMap<String ,Object> getThreadData()
@@ -443,29 +443,29 @@ public abstract class TLWServModule extends TLBaseModule {
         HashMap<String, Object> tlDatas = TLRequestContext.data();
         if (tlDatas != null)
             return tlDatas;
-        String threadName=Thread.currentThread().getName();
+        String requestKey = TLRequestContext.mapKey();
         Map<String,HashMap<String ,Object>> threadDatas = (Map<String, HashMap<String, Object>>) getModule("threadDatas");
         if(threadDatas ==null)
             return null;
-        return  threadDatas.get(threadName);
+        return  threadDatas.get(requestKey);
     }
     protected  HttpServletResponse getResponse(){
         if (TLRequestContext.data() != null)
             return TLRequestContext.response();
-        String threadName=Thread.currentThread().getName();
+        String requestKey = TLRequestContext.mapKey();
         Map<String,HttpServletResponse>responseMap = (Map<String, HttpServletResponse>) getModuleInFactory("servletResponse");
         if (responseMap ==null)          // 与 getRequest 同款：非请求线程/模块未注册时返回 null
             return null ;
-        return responseMap.get(threadName);
+        return responseMap.get(requestKey);
     }
     protected  HttpServletRequest getRequest(){
         if (TLRequestContext.data() != null)
             return TLRequestContext.request();
-        String threadName=Thread.currentThread().getName();
+        String requestKey = TLRequestContext.mapKey();
         Map<String,HttpServletRequest> requestMap = (Map<String, HttpServletRequest>) getModuleInFactory("servletRequest");
         if (requestMap ==null)
             return null ;
-        return requestMap.get(threadName);
+        return requestMap.get(requestKey);
     }
     protected  ServletContext getContext(){
         ServletContext servletContext  = (ServletContext)getModuleInFactory("servletContext");

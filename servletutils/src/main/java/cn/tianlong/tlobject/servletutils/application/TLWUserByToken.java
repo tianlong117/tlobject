@@ -167,10 +167,10 @@ public class TLWUserByToken extends TLWAbstractUser {
             if (TLRequestContext.data() != null) {
                 request = TLRequestContext.request();
             } else {
-                String threadName=Thread.currentThread().getName();
+                String requestKey = TLRequestContext.mapKey();
                 Map<String,HttpServletRequest> requestMap = (Map<String, HttpServletRequest>) getModuleInFactory("servletRequest");
                 // 非请求线程 / 上下文未就绪时 requestMap、request 都可能为 null
-                request = requestMap == null ? null : requestMap.get(threadName);
+                request = requestMap == null ? null : requestMap.get(requestKey);
             }
             if (request != null)
                 token = request.getHeader("Access-User-Token");
@@ -294,11 +294,11 @@ public class TLWUserByToken extends TLWAbstractUser {
         HashMap<String, Object> tl = TLRequestContext.data();
         if (tl != null)
             return tl;
-        String threadName=Thread.currentThread().getName();
+        String requestKey = TLRequestContext.mapKey();
         Map<String,HashMap<String ,Object>> threadDatas = (Map<String, HashMap<String, Object>>) getModule("threadDatas");
         if (threadDatas == null)
             return null ;
-        return threadDatas.get(threadName);
+        return threadDatas.get(requestKey);
     }
     @Override
     protected TLMsg getData(Object fromWho, TLMsg msg) {

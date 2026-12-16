@@ -254,7 +254,7 @@ public  class TLWUserInSession extends TLWAbstractUser {
             req = null;
             Map<String,HttpServletRequest> requestMap = (Map<String, HttpServletRequest>) getModuleInFactory("servletRequest");
             if (requestMap != null)
-                req = requestMap.get(Thread.currentThread().getName());
+                req = requestMap.get(TLRequestContext.mapKey());
         }
         if (req != null) {
             try {
@@ -288,11 +288,11 @@ public  class TLWUserInSession extends TLWAbstractUser {
         if (TLRequestContext.data() != null) {
             request = TLRequestContext.request();
         } else {
-            String threadName=Thread.currentThread().getName();
+            String requestKey = TLRequestContext.mapKey();
             Map<String,HttpServletRequest> requestMap = (Map<String, HttpServletRequest>) getModuleInFactory("servletRequest");
             if (requestMap == null)          // 非请求线程/上下文未就绪
                 return null;
-            request = requestMap.get(threadName);
+            request = requestMap.get(requestKey);
         }
         if (request == null)
             return null;
