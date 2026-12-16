@@ -25,21 +25,33 @@ public class OnlineListener implements ServletContextListener, HttpSessionAttrib
     private ServletContext application = null;
     //往会话中添加属性时回调的方法
     public void attributeAdded(HttpSessionBindingEvent httpSessionBindingEvent) {
-        //取得用户名列表
-        if ("userid".equals(httpSessionBindingEvent.getName())) {
-            //将当前用户名添加到列表中
-            Map<String, HashMap<String,Object>>  userTable = (Map<String, HashMap<String, Object>>) this.application.getAttribute("userTable");
-            HttpSession httpSession =httpSessionBindingEvent.getSession();
-            String sid = httpSession.getId();
-            HashMap<String,Object> userInfo =userTable.get(sid);
-           if(userInfo ==null)
-             {
-                 userInfo = new HashMap<>();
-                 userTable.put(sid,userInfo) ;
-             }
-            userInfo.put(USER_P_USERID,httpSessionBindingEvent.getValue());
-            userInfo.put("logintime",System.currentTimeMillis());
-            userInfo.put("session",httpSession) ;
+        if ("userid".equals(httpSessionBindingEvent.getName()))
+            syncUserid(httpSessionBindingEvent.getSession(), httpSessionBindingEvent.getValue(), true);
+    }
+
+    /** 登录/切换账号更新在线表（attributeAdded / attributeReplaced 共用） */
+    private void syncUserid(HttpSession httpSession, Object useridValue, boolean updateLoginTime) {
+        if (application == null || httpSession == null)
+            return;
+        Map<String, HashMap<String,Object>> userTable =
+                (Map<String, HashMap<String, Object>>) this.application.getAttribute("userTable");
+        if (userTable == null)
+            return;
+        String sid = httpSession.getId();
+        synchronized (userTable) {
+            if (useridValue == null) {
+                userTable.remove(sid);
+                return;
+            }
+            HashMap<String,Object> userInfo = userTable.get(sid);
+            if (userInfo == null) {
+                userInfo = new HashMap<>();
+                userTable.put(sid, userInfo);
+            }
+            userInfo.put(USER_P_USERID, useridValue);
+            if (updateLoginTime || !userInfo.containsKey("logintime"))
+                userInfo.put("logintime", System.currentTimeMillis());
+            userInfo.put("session", httpSession);
         }
     }
     //应用上下文初始化会回调的方法
@@ -69,9 +81,22 @@ public class OnlineListener implements ServletContextListener, HttpSessionAttrib
     //以下方法用空实现
     @Override
     public void attributeRemoved(HttpSessionBindingEvent httpSessionBindingEvent) {
+        if (!"userid".equals(httpSessionBindingEvent.getName()))
+            return;
+        if (application == null)
+            return;
+        Map<String, HashMap<String,Object>> userTable =
+                (Map<String, HashMap<String, Object>>) this.application.getAttribute("userTable");
+        if (userTable == null)
+            return;
+        synchronized (userTable) {
+            userTable.remove(httpSessionBindingEvent.getSession().getId());
+        }
     }
     @Override
     public void attributeReplaced(HttpSessionBindingEvent httpSessionBindingEvent) {
+        if ("userid".equals(httpSessionBindingEvent.getName()))
+            syncUserid(httpSessionBindingEvent.getSession(), httpSessionBindingEvent.getValue(), true);
     }
     @Override
     public void sessionCreated(HttpSessionEvent httpSessionEvent) {

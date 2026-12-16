@@ -154,7 +154,9 @@ public class TLStaticFileServlet extends HttpServlet {
         } catch (Exception e) {
             log(LogLevel.WARN, "静态资源处理异常: " + e);
             try {
-                writeError(resp, 500, "服务器内部错误");
+                // 部分写出后响应可能已提交：不能再 setStatus/写 JSON，否则保留 200+半截内容外还触发 writer/stream 冲突
+                if (!resp.isCommitted())
+                    writeError(resp, 500, "服务器内部错误");
             } catch (Exception ignored) {
             }
         }
@@ -190,12 +192,16 @@ public class TLStaticFileServlet extends HttpServlet {
     static OpenResource open(Path root, Class<?> ref, String fallbackPrefix, String resource) {
         Path file = resolveFile(root, resource);
         if (file != null) {
+            InputStream in = null;
             try {
-                return new OpenResource(
-                        Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS),
-                        Files.size(file), true, file.toString());
+                in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS);
+                long size = Files.size(file);
+                return new OpenResource(in, size, true, file.toString());
             } catch (IOException ignored) {
-                // 竞态删除：继续 classpath 回退
+                // 竞态删除/取 size 失败：关闭已打开的流，继续 classpath 回退
+                if (in != null) {
+                    try { in.close(); } catch (IOException ignoredClose) { }
+                }
             }
         }
         if (fallbackPrefix != null) {

@@ -57,18 +57,18 @@ public class TLWUploadInInterface extends TLBaseClientDataInInterface {
         TLMsg returnMsg= putMsgIfMissingOk(M_UPLOADFILE, umsg);
         if (returnMsg == null)          // uploadFile 未配置/创建失败
             return createMsg().setParam(UPLOADFILE_R_ERROR, true);
-        HashMap<String ,String> dataMap= (HashMap<String, String>) returnMsg.getParam(UPLOADFILE_R_UPLOADPARAMS);
-        if(dataMap !=null)
-        {
+        Object paramsObj = returnMsg.getParam(UPLOADFILE_R_UPLOADPARAMS);
+        if (paramsObj instanceof java.util.Map) {
+            java.util.Map<?, ?> dataMap = (java.util.Map<?, ?>) paramsObj;
             String[] varname = (String[]) msg.getParam(CLIENT_P_VARNAME);
-            if(varname ==null || varname.length ==0)
-            {
-                for (String key : dataMap.keySet())
-                    returnMsg.setParam(key,dataMap.get(key));
-            }
-            else{
-                for(String key : varname)
-                    returnMsg.setParam(key,dataMap.get(key));
+            if (varname == null || varname.length == 0) {
+                for (Object keyObj : dataMap.keySet()) {
+                    String key = String.valueOf(keyObj);
+                    returnMsg.setParam(key, dataMap.get(keyObj));
+                }
+            } else {
+                for (String key : varname)
+                    returnMsg.setParam(key, dataMap.get(key));
             }
         }
         return  returnMsg ;

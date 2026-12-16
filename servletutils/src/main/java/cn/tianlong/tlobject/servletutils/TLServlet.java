@@ -74,10 +74,19 @@ public class TLServlet extends GenericServlet {
     }
     @Override
     public void service(ServletRequest servletRequest, ServletResponse servletResponse)  {
-        if(moduleFactory ==null || requestMap ==null || responseMap ==null || threadDatas ==null)
-            return;                      // init 未走完/所需模块缺失：别在 put 时 NPE
+        if(moduleFactory ==null || requestMap ==null || responseMap ==null || threadDatas ==null) {
+            try {
+                if (servletResponse instanceof HttpServletResponse)
+                    ((HttpServletResponse) servletResponse).setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
+                servletResponse.setContentType("text/html;charset=utf-8");
+                servletResponse.getWriter().println("<h1>服务未就绪</h1>");
+            } catch (java.io.IOException ignored) {}
+            return;
+        }
         if (!isStartup) {                // appCenter stop 后与其他入口同款提示
             try {
+                if (servletResponse instanceof HttpServletResponse)
+                    ((HttpServletResponse) servletResponse).setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
                 servletResponse.setContentType("text/html;charset=utf-8");
                 servletResponse.getWriter().println("<h1>应用关闭</h1>");
             } catch (java.io.IOException ignored) {}
@@ -92,12 +101,15 @@ public class TLServlet extends GenericServlet {
         requestMap.put(threadName, request);
         responseMap.put(threadName,  response);
         threadDatas.put(threadName,datas);
+        TLRequestContext.bind(request, response, datas);
         try {
             String uri = request.getRequestURI();
             if (uri == null || uri.isEmpty())
                 return;
             if (appCenter == null) {
                 try {
+                    if (servletResponse instanceof HttpServletResponse)
+                        ((HttpServletResponse) servletResponse).setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
                     servletResponse.setContentType("text/html;charset=utf-8");
                     servletResponse.getWriter().println("<h1>服务未就绪</h1>");
                 } catch (java.io.IOException ignored) {}
@@ -117,6 +129,7 @@ public class TLServlet extends GenericServlet {
                     response.getWriter().println("<h1>服务器内部错误</h1>");
             } catch (Exception ignored) {}
         } finally {
+            TLRequestContext.clear();
             requestMap.remove(threadName);
             responseMap.remove(threadName);
             threadDatas.remove(threadName);

@@ -26,7 +26,7 @@ public class TLServletFactory extends GenericServlet {
     protected Map<String,HashMap<String ,Object>>threadDatas ;
     protected TLObjectFactory moduleFactory;
     protected TLBaseModule appCenter;
-    protected boolean isStartup =true ;
+    protected volatile boolean isStartup =true ;
     protected int initialCapacity=256;
     public  void setIsStartup (boolean isStartup){
         this.isStartup =isStartup ;
@@ -124,6 +124,8 @@ public class TLServletFactory extends GenericServlet {
     @Override
     public void service(ServletRequest servletRequest, ServletResponse servletResponse) throws IOException {
         if(isStartup ==false){
+            if (servletResponse instanceof HttpServletResponse)
+                ((HttpServletResponse) servletResponse).setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
             servletResponse.setContentType("text/html;charset=utf-8");//设置编码格式，以防前端页面出现中文乱码
             PrintWriter printWriter = servletResponse.getWriter();//创建输出流
             printWriter.println("<h1>应用关闭</h1>");
@@ -132,8 +134,15 @@ public class TLServletFactory extends GenericServlet {
         }
         // init 因 usefactory 找不到而提前返回时，三张表仍为 null——不能直接 put
         if(moduleFactory ==null || requestMap ==null || responseMap ==null || threadDatas ==null
-                || appCenter ==null)
+                || appCenter ==null) {
+            try {
+                if (servletResponse instanceof HttpServletResponse)
+                    ((HttpServletResponse) servletResponse).setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
+                servletResponse.setContentType("text/html;charset=utf-8");
+                servletResponse.getWriter().println("<h1>服务未就绪</h1>");
+            } catch (java.io.IOException ignored) {}
             return;
+        }
         long startTime = System.currentTimeMillis();
         String threadName=Thread.currentThread().getName();
         HttpServletRequest request = (HttpServletRequest) servletRequest;
@@ -143,6 +152,7 @@ public class TLServletFactory extends GenericServlet {
         requestMap.put(threadName, request);
         responseMap.put(threadName,  response);
         threadDatas.put(threadName,datas);
+        TLRequestContext.bind(request, response, datas);
         try {
             String uri= request.getRequestURI();
             if (uri == null || uri.isEmpty())
@@ -156,6 +166,7 @@ public class TLServletFactory extends GenericServlet {
                 response.getWriter().println("<h1>服务器内部错误</h1>");
             } catch (Exception ignored) {}
         } finally {
+            TLRequestContext.clear();
             requestMap.remove(threadName);
             responseMap.remove(threadName);
             threadDatas.remove(threadName);
@@ -164,6 +175,34 @@ public class TLServletFactory extends GenericServlet {
         // 每请求一条：INFO 在高并发下会刷屏
         moduleFactory.putLog(servletName + " 运行时间：" + runtime,LogLevel.DEBUG,"doFilter");
     }
+    @Override
+    public void destroy() {
+        if (!isStartup)
+            return;
+        isStartup = false;
+        int sessionNumb = responseMap == null ? 0 : responseMap.size();
+        int waited = 0;
+        while (sessionNumb != 0 && waited < 30) {
+            try {
+                Thread.sleep(1000);
+                waited++;
+                sessionNumb = responseMap == null ? 0 : responseMap.size();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        if (moduleFactory != null) {
+            try {
+                moduleFactory.destroyModule();
+            } catch (Exception e) {
+                try { moduleFactory.putLog("servlet destroyModule error: " + e.getMessage(), LogLevel.WARN, "destroy"); }
+                catch (Throwable ignored) {}
+            }
+        }
+        super.destroy();
+    }
+
     protected void registInfactory(TLObjectFactory modulefactory, String name, Object object)
     {
         TLMsg registInFactoryMsg = new TLMsg().setAction(FACTORY_REGISTINFACTORY)

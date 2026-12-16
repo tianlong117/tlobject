@@ -73,9 +73,65 @@ public class TLUrlImageCache extends TLUrlFileCache {
             if (quality <= 0 || quality > 1.0F)
                 quality = 1.0F;
         }
-        String outputFile =msg.getStringParam(URLIMAGE_P_OUTFILE,cacheFileName);
+        String outputFile;
+        String explicit = msg.getStringParam(URLIMAGE_P_OUTFILE, null);
+        if (explicit != null && !explicit.trim().isEmpty()) {
+            // 显式 outfile 必须仍落在 cachePath 内，不能由消息参数任意覆盖目录外文件
+            File requested = new File(explicit.trim());
+            File baseDir = (cachePath != null && !cachePath.isEmpty())
+                    ? new File(cachePath) : new File(cacheFileName).getParentFile();
+            if (!requested.isAbsolute() && baseDir != null)
+                requested = new File(baseDir, explicit.trim());
+            String contained = containedCachePath(
+                    cachePath != null && !cachePath.isEmpty()
+                            ? cachePath
+                            : (baseDir == null ? null : baseDir.getPath()),
+                    requested.getPath());
+            if (contained == null) {
+                putLog("URLImageCache outfile escapes cachePath, reject: " + explicit,
+                        LogLevel.WARN, "afterSaveFile");
+                return cacheFileName;
+            }
+            outputFile = contained;
+        } else {
+            // 默认不覆盖原图缓存：按本次尺寸/质量生成独立变体文件，缓存命中后换参数仍能重新缩放
+            outputFile = imageVariantPath(cacheFileName, height, width, quality);
+        }
         return compressPic(cacheFileName,outputFile,height,width,quality) ;
     }
+    /** 图片变体输出路径：保留原缓存文件作为原图，后缀含尺寸/质量与合法图片扩展名 */
+    private static String imageVariantPath(String cacheFileName, int height, int width, float quality) {
+        String ext = imageExtension(cacheFileName);
+        if (ext == null) ext = "png";
+        String q = "";
+        if (quality < 1.0f)
+            q = ".q" + Math.round(quality * 100f);
+        return cacheFileName + ".w" + width + "h" + height + q + "." + ext;
+    }
+
+    /** 从缓存文件名（可能是编码过 query 的 URL 派生名）提取图片扩展名 */
+    private static String imageExtension(String name) {
+        if (name == null) return null;
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        int dot = name.lastIndexOf('.');
+        if (dot <= slash || dot == name.length() - 1) return null;
+        String ext = name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
+        int cut = ext.length();
+        int pct = ext.indexOf('%');
+        if (pct >= 0) cut = Math.min(cut, pct);
+        int amp = ext.indexOf('&');
+        if (amp >= 0) cut = Math.min(cut, amp);
+        int eq = ext.indexOf('=');
+        if (eq >= 0) cut = Math.min(cut, eq);
+        ext = ext.substring(0, cut);
+        switch (ext) {
+            case "jpg": case "jpeg": case "png": case "gif": case "bmp": case "webp":
+                return ext;
+            default:
+                return null;
+        }
+    }
+
     public String compressPic(String inputFile, String outputFile, int height,int width, float quality) {
         if(inputFile ==null || inputFile.isEmpty())
             return null ;

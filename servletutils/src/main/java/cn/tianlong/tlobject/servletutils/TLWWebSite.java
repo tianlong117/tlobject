@@ -13,7 +13,7 @@ import javax.servlet.http.HttpServletRequest;
  * 作者:tianlong
  */
 public class TLWWebSite extends TLWServModule{
-    protected  boolean ifOpen=true ;
+    protected volatile boolean ifOpen=true ;
     private String[] prohibitIp;
     private String[] permitIp;
     private String[] serverName;

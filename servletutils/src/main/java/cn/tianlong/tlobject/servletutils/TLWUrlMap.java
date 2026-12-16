@@ -255,6 +255,9 @@ public class TLWUrlMap extends TLWServModule {
         TLMsg dmsg = createMsg();
         dmsg.setDestination(smsg.getDestination());
         dmsg.setWaitFlag(smsg.getWaitFlag());
+        // 源消息用 msgId 路由时，通配映射必须一并复制 msgId，否则新消息既无 action 也无 msgId
+        if (smsg.getMsgId() != null && !smsg.getMsgId().isEmpty())
+            dmsg.setMsgId(smsg.getMsgId());
         if (smsg.getAction() != null && !smsg.getAction().isEmpty()) {
             dmsg.setAction(smsg.getAction());
         } else if (smsg.getMsgId() == null) {
@@ -280,6 +283,8 @@ public class TLWUrlMap extends TLWServModule {
         String clientType =(String) dmsg.getParam("clientType");
         if(clientType!=null && !clientType.isEmpty())
             setThreadData("client" ,clientType);
+        else
+            removeThreadData("client");   // 多段路由：当前段没配 clientType 不能继承上一段的输出通道
         String beforeMsgId= (String) dmsg.getAndRemoveParam("beforeMsgId",null);
         if(beforeMsgId ==null || beforeMsgId.isEmpty())
         {

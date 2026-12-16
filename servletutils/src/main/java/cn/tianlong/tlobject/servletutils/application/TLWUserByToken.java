@@ -5,6 +5,7 @@ import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
 import cn.tianlong.tlobject.network.common.TLJWT;
 import cn.tianlong.tlobject.modules.LogLevel;
+import cn.tianlong.tlobject.servletutils.TLRequestContext;
 import cn.tianlong.tlobject.utils.TLDataUtils;
 import org.apache.commons.lang3.time.DateUtils;
 
@@ -24,6 +25,8 @@ public class TLWUserByToken extends TLWAbstractUser {
     /** 历史默认密钥（开源可见）：只作兼容默认值，启动时 WARN 提示生产环境必须覆盖 */
     private static final String DEFAULT_TOKEN_SECRET = "tlwuserbytoken20190719";
     protected String tokenSecret =DEFAULT_TOKEN_SECRET;
+    /** 显式允许公开默认密钥（仅兼容旧部署/测试；默认拒绝启动） */
+    protected boolean allowDefaultTokenSecret = false;
     protected String tokenIssure ="cn.tianlong";
     protected int tokenExpireMinute =30;
     public TLWUserByToken() {
@@ -48,17 +51,25 @@ public class TLWUserByToken extends TLWAbstractUser {
                 tokenIssure=params.get("tokenIssure");
             if( params.get("tokenExpireMinute")!=null)
                 tokenExpireMinute=Integer.parseInt(params.get("tokenExpireMinute"));
+            if( params.get("allowDefaultTokenSecret")!=null)
+                allowDefaultTokenSecret = Boolean.parseBoolean(params.get("allowDefaultTokenSecret"));
         }
     }
     @Override
     protected TLBaseModule init() {
+        if (DEFAULT_TOKEN_SECRET.equals(tokenSecret) && !allowDefaultTokenSecret) {
+            putLog("tokenSecret 仍使用开源默认值，任何人都可伪造 token；拒绝启动。请在配置中覆盖 tokenSecret"
+                            + "（确需兼容旧部署请显式配置 allowDefaultTokenSecret=true）",
+                    LogLevel.ERROR, "init");
+            return null;
+        }
         return this ;
     }
     @Override
     public void runStartMsg() {
         super.runStartMsg();
         if (DEFAULT_TOKEN_SECRET.equals(tokenSecret))
-            putLog("tokenSecret 使用开源默认值，任何人都可伪造 token；请在 tokenUser 配置中覆盖 tokenSecret",
+            putLog("tokenSecret 使用开源默认值（已显式 allowDefaultTokenSecret=true），任何人都可伪造 token",
                     LogLevel.WARN, "tokenSecret");
     }
 
@@ -152,10 +163,15 @@ public class TLWUserByToken extends TLWAbstractUser {
         String token = (String) msg.getParam(TOKENUSER_P_TOKEN);
         if (token == null )
         {
-            String threadName=Thread.currentThread().getName();
-            Map<String,HttpServletRequest> requestMap = (Map<String, HttpServletRequest>) getModuleInFactory("servletRequest");
-            // 非请求线程 / 上下文未就绪时 requestMap、request 都可能为 null
-            HttpServletRequest request = requestMap == null ? null : requestMap.get(threadName);
+            HttpServletRequest request;
+            if (TLRequestContext.data() != null) {
+                request = TLRequestContext.request();
+            } else {
+                String threadName=Thread.currentThread().getName();
+                Map<String,HttpServletRequest> requestMap = (Map<String, HttpServletRequest>) getModuleInFactory("servletRequest");
+                // 非请求线程 / 上下文未就绪时 requestMap、request 都可能为 null
+                request = requestMap == null ? null : requestMap.get(threadName);
+            }
             if (request != null)
                 token = request.getHeader("Access-User-Token");
         }
@@ -275,6 +291,9 @@ public class TLWUserByToken extends TLWAbstractUser {
         return roleList ;
     }
     private HashMap<String ,Object> getThreadData(){
+        HashMap<String, Object> tl = TLRequestContext.data();
+        if (tl != null)
+            return tl;
         String threadName=Thread.currentThread().getName();
         Map<String,HashMap<String ,Object>> threadDatas = (Map<String, HashMap<String, Object>>) getModule("threadDatas");
         if (threadDatas == null)

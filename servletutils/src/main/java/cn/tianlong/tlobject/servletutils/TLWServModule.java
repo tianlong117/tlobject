@@ -367,6 +367,11 @@ public abstract class TLWServModule extends TLBaseModule {
 
     protected void setThreadData(String varname ,Object value)
     {
+        HashMap<String, Object> tlDatas = TLRequestContext.data();
+        if (tlDatas != null) {
+            tlDatas.put(varname, value);
+            return;
+        }
         Map<String,HashMap<String ,Object>> threadDatas = (Map<String, HashMap<String, Object>>) getModule("threadDatas");
         if(threadDatas ==null)            // 无请求上下文（非请求线程/模块未注册）：不记录
             return;
@@ -384,6 +389,11 @@ public abstract class TLWServModule extends TLBaseModule {
     }
     protected void setThreadData(HashMap<String ,Object>inputdatas)
     {
+        HashMap<String, Object> tlDatas = TLRequestContext.data();
+        if (tlDatas != null) {
+            if (inputdatas != null) tlDatas.putAll(inputdatas);
+            return;
+        }
         String threadName=Thread.currentThread().getName();
         Map<String,HashMap<String ,Object>> threadDatas = (Map<String, HashMap<String, Object>>) getModule("threadDatas");
         if(threadDatas ==null)
@@ -405,6 +415,9 @@ public abstract class TLWServModule extends TLBaseModule {
     }
     protected Object getThreadData(String varname)
     {
+        HashMap<String, Object> tlDatas = TLRequestContext.data();
+        if (tlDatas != null)
+            return tlDatas.get(varname);
         String threadName=Thread.currentThread().getName();
         Map<String,HashMap<String ,Object>> threadDatas = (Map<String, HashMap<String, Object>>) getModule("threadDatas");
         if(threadDatas ==null)
@@ -412,8 +425,24 @@ public abstract class TLWServModule extends TLBaseModule {
         HashMap<String ,Object> datas =threadDatas.get(threadName);
         return (datas!=null)? datas.get(varname):null;
     }
+    protected void removeThreadData(String varname)
+    {
+        if (TLRequestContext.data() != null) {
+            TLRequestContext.removeData(varname);
+            return;
+        }
+        String threadName=Thread.currentThread().getName();
+        Map<String,HashMap<String ,Object>> threadDatas = (Map<String, HashMap<String, Object>>) getModule("threadDatas");
+        if(threadDatas ==null)
+            return;
+        HashMap<String ,Object> datas =threadDatas.get(threadName);
+        if(datas != null) datas.remove(varname);
+    }
     protected HashMap<String ,Object> getThreadData()
     {
+        HashMap<String, Object> tlDatas = TLRequestContext.data();
+        if (tlDatas != null)
+            return tlDatas;
         String threadName=Thread.currentThread().getName();
         Map<String,HashMap<String ,Object>> threadDatas = (Map<String, HashMap<String, Object>>) getModule("threadDatas");
         if(threadDatas ==null)
@@ -421,6 +450,8 @@ public abstract class TLWServModule extends TLBaseModule {
         return  threadDatas.get(threadName);
     }
     protected  HttpServletResponse getResponse(){
+        if (TLRequestContext.data() != null)
+            return TLRequestContext.response();
         String threadName=Thread.currentThread().getName();
         Map<String,HttpServletResponse>responseMap = (Map<String, HttpServletResponse>) getModuleInFactory("servletResponse");
         if (responseMap ==null)          // 与 getRequest 同款：非请求线程/模块未注册时返回 null
@@ -428,6 +459,8 @@ public abstract class TLWServModule extends TLBaseModule {
         return responseMap.get(threadName);
     }
     protected  HttpServletRequest getRequest(){
+        if (TLRequestContext.data() != null)
+            return TLRequestContext.request();
         String threadName=Thread.currentThread().getName();
         Map<String,HttpServletRequest> requestMap = (Map<String, HttpServletRequest>) getModuleInFactory("servletRequest");
         if (requestMap ==null)

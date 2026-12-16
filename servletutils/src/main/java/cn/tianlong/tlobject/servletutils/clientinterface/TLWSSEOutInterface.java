@@ -61,6 +61,12 @@ public class TLWSSEOutInterface extends TLWJsonDataOutInterface {
         response.setHeader("Cache-Control", "no-cache");
 
         SseChannel channel = new SseChannel(response);
+        if (!channel.isOpen()) {
+            putLog("SSE 通道创建失败（getWriter 不可用），不注册: key=" + sseKey,
+                    LogLevel.WARN, "sseRegister");
+            try { response.setStatus(500); } catch (Exception ignored) { }
+            return createMsg().setParam(RESULT, false);
+        }
         // 注册给业务模块（同步 putMsg：注册完成后调用方才提交后台任务，保证无丢帧）
         TLMsg registerMsg = createMsg().setAction("registerSseChannel")
                 .setParam(P_SSE_KEY, sseKey)
@@ -134,7 +140,13 @@ public class TLWSSEOutInterface extends TLWJsonDataOutInterface {
         @Override
         public synchronized void write(String data) {
             if (!open || writer == null) return;
-            writer.print("data: " + data + "\n\n");
+            // SSE 帧每行都必须带 data: 前缀；多行/换行数据不能裸拼，否则破坏帧或注入 event/id 字段
+            String text = data == null ? "" : data;
+            String[] lines = text.split("\\r\\n|\\r|\\n", -1);
+            for (String line : lines) {
+                writer.print("data: " + line + "\n");
+            }
+            writer.print("\n");
             writer.flush();
             if (writer.checkError()) close();
         }

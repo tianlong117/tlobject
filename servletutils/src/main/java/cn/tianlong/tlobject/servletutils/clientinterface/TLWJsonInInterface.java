@@ -13,6 +13,7 @@ import java.lang.reflect.Type;
 import java.util.Map;
 
 import static cn.tianlong.tlobject.servletutils.TLParamString.CLIENT_R_CONTENT;
+import static cn.tianlong.tlobject.servletutils.TLParamString.CLIENT_P_VARNAME;
 
 public class TLWJsonInInterface extends TLWDirectInInterface {
     /** 类型标记（匿名子类反射取泛型）：每请求 new 一次的代价约为解析本身数倍，必须缓存 */
@@ -57,10 +58,47 @@ public class TLWJsonInInterface extends TLWDirectInInterface {
         }
         if(contentmap!=null )
         {
+            // 显式配置字段白名单（varname 存在且不是 *）时按白名单过滤；
+            // 未配置/通配 * 是 JSON 路由的默认全量约定，保持原行为
+            Map<String, Object> selected = filterByVarname(msg, contentmap);
             returnMsg.clear();
-            return  returnMsg.addArgs(contentmap) ;
+            return  returnMsg.addArgs(selected) ;
         }
         return  null ;
+    }
+
+    /** 按消息的 varname 白名单过滤 JSON 字段；varname 缺失/为空/含 "*" 时返回全部 */
+    protected Map<String, Object> filterByVarname(TLMsg msg, Map<String, Object> contentmap) {
+        if (msg == null || contentmap == null)
+            return contentmap;
+        Object raw = msg.getParam(CLIENT_P_VARNAME);
+        if (raw == null)
+            return contentmap;
+        String[] varnames = null;
+        if (raw instanceof String[]) {
+            varnames = (String[]) raw;
+        } else if (raw instanceof String) {
+            String s = ((String) raw).trim();
+            varnames = s.isEmpty() ? null : s.split(";");
+        } else {
+            Object arr = msg.getArrayParam(CLIENT_P_VARNAME, null);
+            if (arr instanceof String[])
+                varnames = (String[]) arr;
+        }
+        if (varnames == null || varnames.length == 0)
+            return contentmap;
+        for (String v : varnames) {
+            if ("*".equals(v == null ? null : v.trim()))
+                return contentmap;
+        }
+        Map<String, Object> selected = new java.util.LinkedHashMap<>();
+        for (String v : varnames) {
+            if (v == null) continue;
+            String key = v.trim();
+            if (!key.isEmpty() && contentmap.containsKey(key))
+                selected.put(key, contentmap.get(key));
+        }
+        return selected;
     }
 
     @Override

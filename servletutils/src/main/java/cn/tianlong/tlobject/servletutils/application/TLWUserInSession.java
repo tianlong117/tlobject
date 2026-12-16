@@ -4,6 +4,7 @@ import cn.tianlong.tlobject.base.TLBaseModule;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
 import cn.tianlong.tlobject.modules.LogLevel;
+import cn.tianlong.tlobject.servletutils.TLRequestContext;
 
 import javax.servlet.ServletContext;
 import javax.servlet.http.HttpServletRequest;
@@ -56,8 +57,13 @@ public  class TLWUserInSession extends TLWAbstractUser {
         HashMap <String ,Object> sessionDatas = (HashMap<String, Object>)userSessionData.getAttribute(USER_P_USERDATAS);
         if(sessionDatas ==null)            // 新会话未 save 过：没有数据可删
             return createMsg().setParam(RESULT,true) ;
-        if(sessionDatas.containsKey(dataName))
-            sessionDatas.remove(dataName) ;
+        boolean removed;
+        synchronized (sessionDatas) {
+            removed = sessionDatas.containsKey(dataName);
+            if (removed) sessionDatas.remove(dataName);
+        }
+        if (removed)
+            userSessionData.setAttribute(USER_P_USERDATAS, sessionDatas);
         return createMsg().setParam(RESULT,true) ;
     }
     @Override
@@ -69,22 +75,24 @@ public  class TLWUserInSession extends TLWAbstractUser {
         if(sessionDatas ==null)            // 新会话第一次读：返回空而不是 NPE
             return createMsg().setParam(RESULT,false) ;
         String dataName = (String) msg.getParam( USER_P_DATANAMES);
-        if(dataName !=null) {
-            Object value = sessionDatas.get(dataName);
-            TLMsg dataMsg = createMsg().setParam(dataName, value);
-            if (value == null)          // key 不存在：与"未登录"一样用 RESULT=false 区分
-                dataMsg.setParam(RESULT, false);
-            return dataMsg;
+        synchronized (sessionDatas) {
+            if(dataName !=null) {
+                Object value = sessionDatas.get(dataName);
+                TLMsg dataMsg = createMsg().setParam(dataName, value);
+                if (value == null)          // key 不存在：与"未登录"一样用 RESULT=false 区分
+                    dataMsg.setParam(RESULT, false);
+                return dataMsg;
+            }
+            HashMap <String ,Object> datas =msg.getArgs();
+            TLMsg returnMsg =createMsg();
+            if (datas == null)          // 没带参数名清单：返回空，不 NPE
+                return returnMsg;
+            for(String key:datas.keySet())
+            {
+                returnMsg.setParam(key,sessionDatas.get(key));
+            }
+            return  returnMsg;
         }
-        HashMap <String ,Object> datas =msg.getArgs();
-        TLMsg returnMsg =createMsg();
-        if (datas == null)          // 没带参数名清单：返回空，不 NPE
-            return returnMsg;
-        for(String key:datas.keySet())
-        {
-            returnMsg.setParam(key,sessionDatas.get(key));
-        }
-        return  returnMsg;
     }
     @Override
     protected TLMsg getAllData(Object fromWho, TLMsg msg) {
@@ -92,8 +100,16 @@ public  class TLWUserInSession extends TLWAbstractUser {
         if(userSessionData ==null)
             return createMsg().setParam(RESULT,false) ;
         HashMap <String ,Object> sessionDatas = (HashMap<String, Object>)userSessionData.getAttribute(USER_P_USERDATAS);
-        TLMsg returnMsg =createMsg().addArgs(sessionDatas);   // addArgs 对 null 安全
-        return  returnMsg;
+        HashMap <String ,Object> snapshot;
+        if (sessionDatas == null) {
+            snapshot = null;
+        } else {
+            synchronized (sessionDatas) {
+                snapshot = new HashMap<>(sessionDatas);
+            }
+        }
+        TLMsg returnMsg =createMsg().addArgs(snapshot);   // addArgs 对 null 安全
+        return  returnMsg ;
     }
     @Override
     protected TLMsg saveData(Object fromWho, TLMsg msg) {
@@ -109,7 +125,11 @@ public  class TLWUserInSession extends TLWAbstractUser {
             sessionDatas =new HashMap<>();
             userSessionData.setAttribute(USER_P_USERDATAS,sessionDatas);
         }
-        sessionDatas.putAll(datas);
+        synchronized (sessionDatas) {
+            sessionDatas.putAll(datas);
+        }
+        // 分布式/固化 Session 需要再次 setAttribute 才会标记 dirty 并复制
+        userSessionData.setAttribute(USER_P_USERDATAS,sessionDatas);
         return createMsg().setParam(RESULT,true) ;
     }
 
@@ -146,6 +166,9 @@ public  class TLWUserInSession extends TLWAbstractUser {
                 continue;
             String suserid = (String) userInfo.get(USER_P_USERID);
             if(suserid==null)
+                continue;
+            // 必须校验本模块前缀：旧实现直接按本模块前缀长度截断，可能误匹配其它用户模块的 id
+            if (!suserid.startsWith(useridPrefix))
                 continue;
             if(useridFormSesstion(suserid).equals(userid))
                return userInfo;
@@ -223,6 +246,23 @@ public  class TLWUserInSession extends TLWAbstractUser {
             putLog("login: 缺少 userid，登录未生效", LogLevel.WARN, "login");
             return createMsg().setParam(RESULT,false) ;
         }
+        // 登录时轮换 Session ID，防 Session Fixation（Servlet 3.1+；无请求上下文/容器不支持时降级）
+        HttpServletRequest req;
+        if (TLRequestContext.data() != null) {
+            req = TLRequestContext.request();
+        } else {
+            req = null;
+            Map<String,HttpServletRequest> requestMap = (Map<String, HttpServletRequest>) getModuleInFactory("servletRequest");
+            if (requestMap != null)
+                req = requestMap.get(Thread.currentThread().getName());
+        }
+        if (req != null) {
+            try {
+                req.changeSessionId();
+            } catch (RuntimeException e) {
+                putLog("login: changeSessionId 不可用，继续使用当前会话: " + e.getMessage(), LogLevel.WARN, "login");
+            }
+        }
         if(params !=null && params.get(USER_P_TIMEOUT)!=null)
            userSessionData.setMaxInactiveInterval(Integer.valueOf(params.get(USER_P_TIMEOUT))*60);
         userSessionData.setAttribute(USER_P_USEROBJ,this);
@@ -232,19 +272,28 @@ public  class TLWUserInSession extends TLWAbstractUser {
         String userGroup= (String) msg.getParam(USER_P_GROUP);
         if(userGroup !=null)
             userSessionData.setAttribute(USER_P_GROUP,userGroup);
+        else
+            userSessionData.removeAttribute(USER_P_GROUP);   // 切换账号：未提供 group 不能沿用上一用户
         if (!msg.isNull(USER_P_USERDATAS))
         {
             HashMap <String ,Object> sessionDatas = (HashMap<String, Object>) msg.getParam(USER_P_USERDATAS);
             userSessionData.setAttribute(USER_P_USERDATAS,sessionDatas);
         }
+        else
+            userSessionData.removeAttribute(USER_P_USERDATAS); // 未提供 datas 清掉上一用户的业务数据
         return createMsg().setParam(RESULT,TRUESTR) ;
     }
     protected HttpSession getSesstion () {
-        String threadName=Thread.currentThread().getName();
-        Map<String,HttpServletRequest> requestMap = (Map<String, HttpServletRequest>) getModuleInFactory("servletRequest");
-        if (requestMap == null)          // 非请求线程/上下文未就绪
-            return null;
-        HttpServletRequest request = requestMap.get(threadName);
+        HttpServletRequest request;
+        if (TLRequestContext.data() != null) {
+            request = TLRequestContext.request();
+        } else {
+            String threadName=Thread.currentThread().getName();
+            Map<String,HttpServletRequest> requestMap = (Map<String, HttpServletRequest>) getModuleInFactory("servletRequest");
+            if (requestMap == null)          // 非请求线程/上下文未就绪
+                return null;
+            request = requestMap.get(threadName);
+        }
         if (request == null)
             return null;
         return request.getSession();

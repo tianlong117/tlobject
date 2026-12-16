@@ -119,26 +119,35 @@ public class TLThymeleafOutInterface extends TLBaseClientDataOutInterface {
         }
         HttpServletRequest request = getRequest();
         HttpServletResponse response = getResponse();
+        if (request == null || response == null) {
+            putLog("putDataToUser: 无请求上下文，无法渲染模板: " + template, LogLevel.WARN, "putDataToUser");
+            return createMsg().setParam(RESULT, false).setParam("writeFailed", true);
+        }
+        if (datas == null) {
+            putLog("putDataToUser: outData 内容为空，无法渲染模板", LogLevel.ERROR, "putDataToUser");
+            return createMsg().setParam(RESULT, false);
+        }
         String charset = (String) msg.getParam(CHARSET);
         if (charset == null)
             charset = "UTF-8";
         String contentType = "text/html;charset=" + charset;
-        response.setContentType(contentType);
-        response.setHeader("Pragma", "no-cache");
-        response.setHeader("Cache-Control", "no-cache");
-        response.setDateHeader("Expires", 0);
-        WebContext ctx = new WebContext(request, response, request.getServletContext(), request.getLocale());
-        for (String key : datas.keySet()) {
-            ctx.setVariable(key, datas.get(key));
-        }
         try {
+            response.setContentType(contentType);
+            response.setHeader("Pragma", "no-cache");
+            response.setHeader("Cache-Control", "no-cache");
+            response.setDateHeader("Expires", 0);
+            WebContext ctx = new WebContext(request, response, request.getServletContext(), request.getLocale());
+            for (String key : datas.keySet()) {
+                ctx.setVariable(key, datas.get(key));
+            }
             PrintWriter printWriter = response.getWriter();
             templateEngine.process(template, ctx, printWriter);
-        } catch (IOException e) {
-            e.printStackTrace();
-            putLog("get writer error", LogLevel.ERROR, "putDataToUser");
+            return createMsg().setParam(RESULT, true);
+        } catch (Exception e) {
+            // IOException + 模板运行时异常（TemplateProcessingException 等）都要收口，不能逃出框架异常链
+            putLog("thymeleaf render failed: template=" + template + " err=" + e, LogLevel.ERROR, "putDataToUser");
+            return createMsg().setParam(RESULT, false).setParam("writeFailed", true);
         }
-        return null;
     }
 
     protected class myConfig extends TLModuleConfig {

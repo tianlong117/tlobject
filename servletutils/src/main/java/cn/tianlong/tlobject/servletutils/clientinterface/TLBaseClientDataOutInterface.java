@@ -66,23 +66,29 @@ public abstract class TLBaseClientDataOutInterface extends TLWServModule {
         PrintWriter out = null;
         HttpServletResponse response =getResponse();
         if (response == null) {
-            // 请求上下文已失效（服务关闭瞬间线程回收）：放弃输出，避免 NPE
-            return createMsg().setParam(CLIENT_R_OUTCONTENT, content);
+            // 请求上下文已失效（服务关闭瞬间线程回收）：放弃输出，避免 NPE；同时明确标记未写出
+            return createMsg().setParam(CLIENT_R_OUTCONTENT, content)
+                    .setParam(RESULT, false).setParam("writeFailed", true);
         }
         response.setContentType(responseContentType() + ";charset=" + (charset != null ? charset : "UTF-8"));
+        boolean failed = false;
         try {
             out = response.getWriter();
             out.write(content);
             out.flush();
-        } catch (IOException e) {
-            // 客户端提前断连时写/关流都会抛；响应可能已 commit，不能再让异常冒到框架异常链
+        } catch (Exception e) {
+            failed = true;
+            // 客户端提前断连时写/关流都会抛；也可能是响应已用 OutputStream 导致 getWriter 抛 ISE：
+            // 响应可能已 commit，不能再让异常冒到框架异常链
             putLog("response write failed: " + e.getMessage(), LogLevel.WARN, "responseWrite");
         } finally {
             if (out != null) {
                 try { out.close(); } catch (Exception ignored) { }
             }
         }
-        return createMsg().setParam(CLIENT_R_OUTCONTENT ,content);
+        return createMsg().setParam(CLIENT_R_OUTCONTENT ,content)
+                .setParam(RESULT, !failed)
+                .setParam("writeFailed", failed);
     }
     protected abstract TLMsg putContentToUser(Object fromWho, TLMsg msg);
 

@@ -1576,10 +1576,15 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
     /** 上传 multipart 到指定目录（调用方已完成身份/目录校验）。 */
     private TLMsg uploadToDir(java.nio.file.Path targetDir) {
         try {
-            TLMsg r = putMsg("uploadFile", createMsg().setAction(UPLOADFILE_UPLOAD)
-                    .setParam(UPLOADFILE_P_FILESIZE, uploadSizeMaxMB * 1024 * 1024)   // int 字节，覆盖模块默认 1MB
+            long perFileBytes = uploadSizeMaxMB * 1024L * 1024L;
+            long totalBytes = uploadMaxFiles > 0 ? perFileBytes * uploadMaxFiles : 0L;
+            TLMsg upMsg = createMsg().setAction(UPLOADFILE_UPLOAD)
+                    .setParam(UPLOADFILE_P_FILESIZE, perFileBytes)                    // 字节（long），覆盖模块默认配置
                     .setParam(UPLOADFILE_P_FILECOUNTMAX, uploadMaxFiles)              // 单次文件数上限（0=不限），写盘前整批拒绝
-                    .setParam(UPLOADFILE_P_FILEPATH, targetDir.toString()));          // 不传 fileTypes → 无类型限制（内置危险扩展名黑名单仍生效）
+                    .setParam(UPLOADFILE_P_FILEPATH, targetDir.toString());           // 不传 fileTypes → 无类型限制（内置危险扩展名黑名单仍生效）
+            if (totalBytes > 0)
+                upMsg.setParam("sizeMax", totalBytes);                             // 整个 multipart 请求总大小上限
+            TLMsg r = putMsg("uploadFile", upMsg);
             if (r == null) return outJson(failMap("上传模块无响应"), null);
             if (r.parseBoolean(UPLOADFILE_R_ERROR, false)) {
                 Map<String, Object> e = new LinkedHashMap<>();
@@ -1588,6 +1593,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
                     e.put("error", "文件超过大小限制(" + uploadSizeMaxMB + "MB)");
                 else if (r.containsParam(UPLOADFILE_P_FILECOUNTMAX))
                     e.put("error", "一次最多上传 " + uploadMaxFiles + " 个文件");
+                else if (r.containsParam("sizeMax"))
+                    e.put("error", "上传请求总大小超限");
                 else if (r.containsParam(UPLOADFILE_R_FILETYPE))
                     e.put("error", "forbidden".equals(r.getStringParam(UPLOADFILE_R_FILETYPE, ""))
                             ? "文件类型不允许（危险扩展名）" : "文件类型不允许: " + r.getStringParam(UPLOADFILE_R_FILETYPE, ""));

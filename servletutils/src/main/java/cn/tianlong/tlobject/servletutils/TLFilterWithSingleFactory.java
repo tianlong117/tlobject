@@ -118,6 +118,8 @@ public class TLFilterWithSingleFactory implements Filter{
     public void doFilter(ServletRequest req, ServletResponse resp, FilterChain chain) throws ServletException, IOException
     {
        if(isStartup ==false){
+           if (resp instanceof HttpServletResponse)
+               ((HttpServletResponse) resp).setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
            resp.setContentType("text/html;charset=utf-8");//设置编码格式，以防前端页面出现中文乱码
            PrintWriter printWriter = resp.getWriter();//创建输出流
            printWriter.println("<h1>应用关闭</h1>");
@@ -128,6 +130,8 @@ public class TLFilterWithSingleFactory implements Filter{
         // 与三个 Servlet 入口一致：init 未走完/模块缺失时给"服务未就绪"，不能每个请求 NPE
         if(moduleFactory ==null || requestMap ==null || responseMap ==null || threadDatas ==null
                 || appCenter ==null){
+            if (resp instanceof HttpServletResponse)
+                ((HttpServletResponse) resp).setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
             resp.setContentType("text/html;charset=utf-8");
             resp.getWriter().println("<h1>服务未就绪</h1>");
             return;
@@ -141,6 +145,7 @@ public class TLFilterWithSingleFactory implements Filter{
         requestMap.put(threadName, request);
         responseMap.put(threadName,  response);
         threadDatas.put(threadName,datas);
+        TLRequestContext.bind(request, response, datas);
         try {
             String uri= request.getRequestURI();
             if (uri == null || uri.isEmpty())
@@ -154,6 +159,7 @@ public class TLFilterWithSingleFactory implements Filter{
                 response.getWriter().println("<h1>服务器内部错误</h1>");
             } catch (Exception ignored) {}
         } finally {
+            TLRequestContext.clear();
             requestMap.remove(threadName);
             responseMap.remove(threadName);
             threadDatas.remove(threadName);

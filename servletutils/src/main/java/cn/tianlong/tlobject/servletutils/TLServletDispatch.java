@@ -35,7 +35,7 @@ public class TLServletDispatch extends GenericServlet {
     protected Map<String, HttpServletRequest> requestMap;
     protected Map<String, HttpServletResponse> responseMap;
     protected Map<String, HashMap<String, Object>> threadDatas;
-    protected boolean isStartup = true;
+    protected volatile boolean isStartup = true;
     protected int initialCapacity = 256;
 
     public TLServletDispatch(String name, TLObjectFactory moduleFactory) {
@@ -105,6 +105,8 @@ public class TLServletDispatch extends GenericServlet {
     @Override
     public void service(ServletRequest servletRequest, ServletResponse servletResponse) throws IOException {
         if (!isStartup) {
+            if (servletResponse instanceof HttpServletResponse)
+                ((HttpServletResponse) servletResponse).setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
             servletResponse.setContentType("text/html;charset=utf-8");
             PrintWriter printWriter = servletResponse.getWriter();
             printWriter.println("<h1>应用关闭</h1>");
@@ -113,6 +115,8 @@ public class TLServletDispatch extends GenericServlet {
         }
 
         if (appCenter == null) {
+            if (servletResponse instanceof HttpServletResponse)
+                ((HttpServletResponse) servletResponse).setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
             servletResponse.setContentType("text/html;charset=utf-8");
             servletResponse.getWriter().println("<h1>服务未就绪</h1>");
             return;
@@ -127,6 +131,7 @@ public class TLServletDispatch extends GenericServlet {
         requestMap.put(threadName, request);
         responseMap.put(threadName, response);
         threadDatas.put(threadName, datas);
+        TLRequestContext.bind(request, response, datas);
 
         try {
             String uri = request.getRequestURI();
@@ -148,6 +153,7 @@ public class TLServletDispatch extends GenericServlet {
                     response.getWriter().println("<h1>服务器内部错误</h1>");
             } catch (Exception ignored) {}
         } finally {
+            TLRequestContext.clear();
             requestMap.remove(threadName);
             responseMap.remove(threadName);
             threadDatas.remove(threadName);
