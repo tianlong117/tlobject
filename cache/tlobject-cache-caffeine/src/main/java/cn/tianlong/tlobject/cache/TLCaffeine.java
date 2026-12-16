@@ -74,6 +74,8 @@ public class TLCaffeine extends TLBaseCache {
 
     @Override
     public Object getCache(String cacheName, String cacheKey, String valueType) {
+        if (!isValidCacheName(cacheName) || !isValidCacheKey(cacheKey))
+            return this;
         Cache<Object, Object>  caffeine =caches.get(cacheName) ;
         if ( caffeine ==null )
             return this ;
@@ -100,6 +102,8 @@ public class TLCaffeine extends TLBaseCache {
 
     @Override
     public boolean deleteCache(String cacheName, String cacheKey, String valueType) {
+        if (!isValidCacheName(cacheName) || !isValidCacheKey(cacheKey))
+            return false;
         Cache<Object, Object>  caffeine =caches.get(cacheName) ;
         if ( caffeine ==null )
             return false ;
@@ -114,6 +118,8 @@ public class TLCaffeine extends TLBaseCache {
 
     @Override
     public boolean writeCache(String cacheName, String cacheKey, Object cacheValue, int exptime, String valueType) {
+        if (!isValidCacheName(cacheName) || !isValidCacheKey(cacheKey))
+            return false;
         // 与 TLMemoryCache 对齐：null 用哨兵存，读取时按未命中处理（Caffeine 的 put 不接受 null）
         if (cacheValue == null)
             cacheValue = this;

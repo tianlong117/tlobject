@@ -6,20 +6,34 @@ import cn.tianlong.tlobject.base.TLObjectFactory;
 import cn.tianlong.tlobject.modules.LogLevel;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 
 import java.io.*;
-import java.net.URLEncoder;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import static cn.tianlong.tlobject.cache.TLParamString.*;
 
 public class TLFileCache extends TLBaseCache {
 
+    /** 缓存 JSON 中的值类型元数据：用于无显式 valueType 时恢复写入时的实际类型（DTO/数字包装类等） */
+    protected static final String CACHE_FILE_VALUE_CLASS = "valueClass";
 
     protected String cachePath;
     protected Gson gson = new Gson();
@@ -73,11 +87,12 @@ public class TLFileCache extends TLBaseCache {
 
     @Override
     public Object getCache(String cacheName, String cacheKey, String valueType) {
-        if (cacheName == null || cacheTables == null || !cacheTables.containsKey(cacheName))
+        if (!isValidCacheName(cacheName) || !isValidCacheKey(cacheKey)
+                || cacheTables == null || !cacheTables.containsKey(cacheName))
             return this;
-        cacheKey = checkCacheKey(cacheKey);
+        cacheKey = checkCacheKey(cacheName, cacheKey);
         try {
-            return get(cacheName, cacheKey);
+            return get(cacheName, cacheKey, valueType);
         } catch (Exception e) {
             e.printStackTrace();
             putLog("缓存读错误,cacheName " + cacheName + " cacheKey:" + cacheKey, LogLevel.ERROR, "getCache");
@@ -86,86 +101,319 @@ public class TLFileCache extends TLBaseCache {
     }
 
     protected Object get(String cacheName, String cacheKey) throws Exception {
+        return get(cacheName, cacheKey, null);
+    }
 
+    protected Object get(String cacheName, String cacheKey, String valueType) throws Exception {
         String filePath = getCacheFileName(cacheName, cacheKey);
-        ReentrantReadWriteLock lock = getLock(filePath);
-        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
-        readLock.lock();
         File file = new File(filePath);
-        byte[] b;
+        ReentrantReadWriteLock lock = getLock(filePath);
+        // 一次 getLock 对应一次 reBackLock：租约覆盖整个读/过期清理流程。
+        // 读锁与写锁各自仍成对 lock/unlock；租约统一在 finally 归还，避免过期分支重复扣减锁池计数。
         try {
-            if (!file.exists())
-                return this;
-            try (InputStream in = new FileInputStream(file)) {
-                b = new byte[(int) file.length()];
-                int offset = 0;
-                while (offset < b.length) {
-                    int read = in.read(b, offset, b.length - offset);
-                    if (read == -1) break;
-                    offset += read;
-                }
+            byte[] b;
+            ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+            readLock.lock();
+            try {
+                if (!file.exists())
+                    return this;
+                b = readFileBytes(file);
+            } finally {
+                readLock.unlock();
             }
-        } finally {
-            // 文件打开失败/读异常时也必须归还读锁，否则锁池计数永久泄漏
-            readLock.unlock();
-            reBackLock();
-        }
-        String jsonStr = new String(b, StandardCharsets.UTF_8);
-        HashMap<String, Object> cachedata;
-        try {
-            cachedata = gson.fromJson(jsonStr, HashMap.class);
-        } catch (Exception e) {
-            putLog("json 解析错误" + cacheName + " cacheKey:" + cacheKey, LogLevel.ERROR, "getCache");
-            return this;
-        }
-        if (cachedata == null) {
-            putLog("缓存内容为空: " + cacheName + " cacheKey:" + cacheKey, LogLevel.WARN, "getCache");
-            return this;
-        }
-        Object cacheTimeObj = cachedata.get(CACHE_P_EXPTTIME);
-        if (!(cacheTimeObj instanceof Number)) {
-            putLog("缓存过期字段缺失/类型错误: " + cacheName + " cacheKey:" + cacheKey, LogLevel.WARN, "getCache");
-            return this;
-        }
-        long expTime = ((Number) cacheTimeObj).longValue();
-        if (expTime > System.currentTimeMillis() || expTime == 0L) {
-            return cachedata.get(CACHE_R_VALUE);
-        } else {
+            String jsonStr = new String(b, StandardCharsets.UTF_8);
+            JsonObject cachedata = parseCacheObject(jsonStr);
+            if (cachedata == null) {
+                if (jsonStr == null || jsonStr.trim().isEmpty())
+                    putLog("缓存内容为空: " + cacheName + " cacheKey:" + cacheKey, LogLevel.WARN, "getCache");
+                else
+                    putLog("json 解析错误" + cacheName + " cacheKey:" + cacheKey, LogLevel.ERROR, "getCache");
+                return this;
+            }
+            Long expTime = extractExpireTime(cachedata);
+            if (expTime == null) {
+                putLog("缓存过期字段缺失/类型错误: " + cacheName + " cacheKey:" + cacheKey,
+                        LogLevel.WARN, "getCache");
+                return this;
+            }
+            if (expTime == 0L || expTime > System.currentTimeMillis()) {
+                return readCacheValue(cachedata, valueType, cacheName, cacheKey);
+            }
             putLog("缓存过期:cacheName " + cacheName + " cacheKey:" + cacheKey, LogLevel.DEBUG, "getCache");
             ReentrantReadWriteLock.WriteLock writeLock = lock.writeLock();
             writeLock.lock();
             try {
                 // 释放读锁到取得写锁之间可能已有新值写入：必须在写锁内重读文件确认仍然过期才删
                 if (file.exists()) {
-                    try (InputStream in = new FileInputStream(file)) {
-                        byte[] nb = new byte[(int) file.length()];
-                        int off = 0;
-                        while (off < nb.length) {
-                            int r = in.read(nb, off, nb.length - off);
-                            if (r == -1) break;
-                            off += r;
-                        }
-                        HashMap<String, Object> fresh = gson.fromJson(
-                                new String(nb, StandardCharsets.UTF_8), HashMap.class);
+                    try {
+                        JsonObject fresh = parseCacheObject(new String(readFileBytes(file), StandardCharsets.UTF_8));
                         if (fresh != null) {
-                            Object ft = fresh.get(CACHE_P_EXPTTIME);
-                            if (ft instanceof Number) {
-                                long freshExp = ((Number) ft).longValue();
-                                if (freshExp == 0L || freshExp > System.currentTimeMillis())
-                                    return fresh.get(CACHE_R_VALUE);
+                            Long freshExp = extractExpireTime(fresh);
+                            if (freshExp != null) {
+                                long freshExpValue = freshExp;
+                                if (freshExpValue == 0L || freshExpValue > System.currentTimeMillis())
+                                    return readCacheValue(fresh, valueType, cacheName, cacheKey);
                             }
                         }
                     } catch (Exception ignored) {
                         // 新文件损坏/读不到：按仍需删除处理
                     }
-                    file.delete();
+                    if (!file.delete()) {
+                        putLog("缓存过期文件删除失败:" + filePath, LogLevel.WARN, "getCache");
+                    }
                 }
                 return this;
             } finally {
                 writeLock.unlock();
-                reBackLock();
+            }
+        } finally {
+            reBackLock();
+        }
+    }
+
+    private static byte[] readFileBytes(File file) throws IOException {
+        try (InputStream in = new FileInputStream(file)) {
+            long length = file.length();
+            if (length > Integer.MAX_VALUE - 8)
+                throw new IOException("cache file too large: " + length);
+            byte[] b = new byte[(int) length];
+            int offset = 0;
+            while (offset < b.length) {
+                int read = in.read(b, offset, b.length - offset);
+                if (read == -1) break;
+                offset += read;
+            }
+            return offset == b.length ? b : java.util.Arrays.copyOf(b, offset);
+        }
+    }
+
+    private JsonObject parseCacheObject(String jsonStr) {
+        if (jsonStr == null || jsonStr.trim().isEmpty())
+            return null;
+        try {
+            JsonElement root = JsonParser.parseString(jsonStr);
+            if (root != null && root.isJsonObject())
+                return root.getAsJsonObject();
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private Long extractExpireTime(JsonObject cachedata) {
+        JsonElement expEl = cachedata.get(CACHE_P_EXPTTIME);
+        if (expEl == null || !expEl.isJsonPrimitive() || !expEl.getAsJsonPrimitive().isNumber())
+            return null;
+        try {
+            return expEl.getAsLong();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private Object readCacheValue(JsonObject cachedata, String valueType, String cacheName, String cacheKey) {
+        JsonElement valueEl = cachedata.get(CACHE_R_VALUE);
+        if (valueEl == null || valueEl.isJsonNull())
+            return null;
+        Class<?> target = resolveFileValueType(valueType, cachedata);
+        return convertJsonValue(valueEl, target, cacheName, cacheKey);
+    }
+
+    /** 优先使用调用方显式 valueType；未指定/未知类型时使用写入时记录的实际类名恢复 DTO/数字类型 */
+    private Class<?> resolveFileValueType(String valueType, JsonObject cachedata) {
+        Class<?> type = resolveDeclaredValueType(valueType);
+        if (type == null || type == Object.class) {
+            JsonElement classEl = cachedata.get(CACHE_FILE_VALUE_CLASS);
+            if (classEl != null && classEl.isJsonPrimitive() && classEl.getAsJsonPrimitive().isString()) {
+                Class<?> stored = loadClassSafe(classEl.getAsString());
+                if (stored != null)
+                    return stored;
             }
         }
+        return type == null ? Object.class : type;
+    }
+
+    private Class<?> resolveDeclaredValueType(String valueType) {
+        if (valueType == null)
+            return Object.class;
+        String vt = valueType.trim();
+        if (vt.isEmpty())
+            return Object.class;
+        Class<?> type = getValueType(vt);
+        if (type != Object.class)
+            return type;
+        String lower = vt.toLowerCase(Locale.ROOT);
+        if (!lower.equals(vt)) {
+            type = getValueType(lower);
+            if (type != Object.class)
+                return type;
+        }
+        switch (lower) {
+            case "array":
+                return Object[].class;
+            case "arraylist":
+            case "maplist":
+            case "beanlist":
+                return ArrayList.class;
+            case "keyed":
+            case "beanmap":
+                return LinkedHashMap.class;
+            case "set":
+                return LinkedHashSet.class;
+            case "boolean":
+                return Boolean.class;
+            default:
+                // 支持直接传类全限定名，例如自定义 DTO
+                if (vt.indexOf('.') > 0) {
+                    Class<?> loaded = loadClassSafe(vt);
+                    if (loaded != null)
+                        return loaded;
+                }
+                return Object.class;
+        }
+    }
+
+    private Class<?> loadClassSafe(String className) {
+        if (className == null || className.isEmpty())
+            return null;
+        ClassLoader contextLoader = Thread.currentThread().getContextClassLoader();
+        if (contextLoader != null) {
+            try {
+                return Class.forName(className, false, contextLoader);
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            return Class.forName(className, false, TLFileCache.class.getClassLoader());
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private Gson readGson() {
+        return writeGson != null ? writeGson : gson;
+    }
+
+    private Object convertJsonValue(JsonElement valueEl, Class<?> target, String cacheName, String cacheKey) {
+        if (valueEl == null || valueEl.isJsonNull())
+            return null;
+        if (target == null || target == Object.class)
+            return genericJsonToJava(valueEl);
+        try {
+            if (target.isArray()) {
+                if (valueEl.isJsonArray()) {
+                    JsonArray arr = valueEl.getAsJsonArray();
+                    Class<?> component = target.getComponentType();
+                    Object out = java.lang.reflect.Array.newInstance(component, arr.size());
+                    for (int i = 0; i < arr.size(); i++)
+                        java.lang.reflect.Array.set(out, i,
+                                convertJsonValue(arr.get(i), component, cacheName, cacheKey));
+                    return out;
+                }
+                return readGson().fromJson(valueEl, target);
+            }
+            if (List.class.isAssignableFrom(target)) {
+                if (valueEl.isJsonArray() && target.isAssignableFrom(ArrayList.class)) {
+                    ArrayList<Object> list = new ArrayList<>();
+                    for (JsonElement e : valueEl.getAsJsonArray())
+                        list.add(genericJsonToJava(e));
+                    return list;
+                }
+                return readGson().fromJson(valueEl, target);
+            }
+            if (Set.class.isAssignableFrom(target)) {
+                if (valueEl.isJsonArray() && target.isAssignableFrom(LinkedHashSet.class)) {
+                    LinkedHashSet<Object> set = new LinkedHashSet<>();
+                    for (JsonElement e : valueEl.getAsJsonArray())
+                        set.add(genericJsonToJava(e));
+                    return set;
+                }
+                return readGson().fromJson(valueEl, target);
+            }
+            if (Map.class.isAssignableFrom(target)) {
+                if (valueEl.isJsonObject()) {
+                    Map<Object, Object> map = null;
+                    if (target == HashMap.class)
+                        map = new HashMap<>();
+                    else if (target.isAssignableFrom(LinkedHashMap.class))
+                        map = new LinkedHashMap<>();
+                    if (map != null) {
+                        for (Map.Entry<String, JsonElement> e : valueEl.getAsJsonObject().entrySet())
+                            map.put(e.getKey(), genericJsonToJava(e.getValue()));
+                        return map;
+                    }
+                }
+                return readGson().fromJson(valueEl, target);
+            }
+            if (target == Character.class || target == char.class) {
+                if (valueEl.isJsonPrimitive()) {
+                    String s = valueEl.getAsString();
+                    if (s.length() == 1)
+                        return s.charAt(0);
+                }
+                return readGson().fromJson(valueEl, Character.class);
+            }
+            return readGson().fromJson(valueEl, target);
+        } catch (Exception e) {
+            putLog("缓存值类型转换失败，按通用 JSON 结构返回: cacheName=" + cacheName
+                    + " cacheKey=" + cacheKey + " expected=" + target.getName()
+                    + " err=" + e.getMessage(), LogLevel.WARN, "getCache");
+            return genericJsonToJava(valueEl);
+        }
+    }
+
+    /** 无类型信息的通用 JSON 转换：整数按范围还原 Integer/Long，小数 Double，对象 LinkedHashMap，数组 ArrayList */
+    private static Object genericJsonToJava(JsonElement el) {
+        if (el == null || el.isJsonNull())
+            return null;
+        if (el.isJsonPrimitive()) {
+            JsonPrimitive p = el.getAsJsonPrimitive();
+            if (p.isBoolean())
+                return p.getAsBoolean();
+            if (p.isString())
+                return p.getAsString();
+            if (p.isNumber())
+                return parseJsonNumber(p);
+            return p.getAsString();
+        }
+        if (el.isJsonArray()) {
+            ArrayList<Object> list = new ArrayList<>();
+            for (JsonElement e : el.getAsJsonArray())
+                list.add(genericJsonToJava(e));
+            return list;
+        }
+        if (el.isJsonObject()) {
+            LinkedHashMap<String, Object> map = new LinkedHashMap<>();
+            for (Map.Entry<String, JsonElement> e : el.getAsJsonObject().entrySet())
+                map.put(e.getKey(), genericJsonToJava(e.getValue()));
+            return map;
+        }
+        return null;
+    }
+
+    private static Object parseJsonNumber(JsonPrimitive p) {
+        String raw = p.getAsString();
+        if (raw != null) {
+            if (raw.indexOf('.') < 0 && raw.indexOf('e') < 0 && raw.indexOf('E') < 0) {
+                try {
+                    return Integer.valueOf(raw);
+                } catch (NumberFormatException ignored) {
+                }
+                try {
+                    return Long.valueOf(raw);
+                } catch (NumberFormatException ignored) {
+                }
+                try {
+                    return new BigInteger(raw);
+                } catch (NumberFormatException ignored) {
+                }
+            } else {
+                try {
+                    return Double.valueOf(raw);
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return p.getAsDouble();
     }
 
     public boolean writeCache(String cacheName, String cacheKey, Object cacheValue, int exptime) {
@@ -174,7 +422,7 @@ public class TLFileCache extends TLBaseCache {
 
     @Override
     public boolean writeCache(String cacheName, String cacheKey, Object cacheValue, int exptime, String valueType) {
-        if (cacheName == null || cacheName.isEmpty() || cacheTables == null)
+        if (!isValidCacheName(cacheName) || !isValidCacheKey(cacheKey) || cacheTables == null)
             return false;
         // 与 get/delete 同口径：未配置的缓存名不能写。否则显式传 exptime>0 时会写成功，
         // 但 getCache 按配置校验直接判未命中，读永远读不到（行为不一致）
@@ -182,7 +430,7 @@ public class TLFileCache extends TLBaseCache {
             putLog("缓存名未配置，拒绝写入: " + cacheName, LogLevel.WARN, "writeCache");
             return false;
         }
-        cacheKey = checkCacheKey(cacheKey);
+        cacheKey = checkCacheKey(cacheName, cacheKey);
         Long cacheExptime = takeExptime(cacheName, exptime);
         if (cacheExptime < 0L)
             return false;
@@ -203,6 +451,8 @@ public class TLFileCache extends TLBaseCache {
         try {
             HashMap<String, Object> cachedatas = new HashMap<>();
             cachedatas.put(CACHE_P_EXPTTIME, cacheExptime);
+            if (cacheValue != null)
+                cachedatas.put(CACHE_FILE_VALUE_CLASS, cacheValue.getClass().getName());
             cachedatas.put(CACHE_P_VALUE, cacheValue);
             String jsonString = writeGson.toJson(cachedatas);
             // 原子写入：先写临时文件，成功后再 rename
@@ -255,58 +505,104 @@ public class TLFileCache extends TLBaseCache {
 
     @Override
     public boolean deleteCache(String cacheName, String cacheKey, String valueType) {
-        if (cacheName == null || cacheTables == null || !cacheTables.containsKey(cacheName))
+        if (!isValidCacheName(cacheName) || !isValidCacheKey(cacheKey)
+                || cacheTables == null || !cacheTables.containsKey(cacheName))
             return false;
-        cacheKey = checkCacheKey(cacheKey);
+        cacheKey = checkCacheKey(cacheName, cacheKey);
         String filePath = getCacheFileName(cacheName, cacheKey);
         ReentrantReadWriteLock lock = getLock(filePath);
         ReentrantReadWriteLock.WriteLock writeLock = lock.writeLock();
         writeLock.lock();
         try {
+            boolean success = true;
             File file = new File(filePath);
             if (file.exists()) {
-                file.delete();
+                if (!file.delete()) {
+                    putLog("缓存文件删除失败:" + filePath, LogLevel.ERROR, "deleteCache");
+                    success = false;
+                }
             }
-            // 清理同目标残留的临时文件（各实例/线程后缀不同）
+            // 清理同目标残留的临时文件（各实例/线程后缀不同）；临时文件不是可读缓存项，
+            // 清理失败只留日志，不改变"目标缓存项是否删除"的返回语义
             File target = new File(filePath);
             File parent = target.getParentFile();
             if (parent != null) {
                 File[] temps = parent.listFiles((d, n) ->
                         n.startsWith(target.getName() + ".") && n.endsWith(".tmp"));
                 if (temps != null) {
-                    for (File tf : temps) tf.delete();
+                    for (File tf : temps) {
+                        if (!tf.delete()) {
+                            putLog("缓存临时文件删除失败:" + tf.getPath(), LogLevel.WARN, "deleteCache");
+                        }
+                    }
                 }
             }
-            return true;
+            return success;
         } finally {
             writeLock.unlock();
             reBackLock();
         }
     }
 
-    /** key 编码后超过该长度改用哈希：文件名受文件系统 255 字节限制（长 URL 会写失败） */
+    /** key 编码后 UTF-8 字节数上限（完整文件名同时受文件系统 255 字节限制） */
     private static final int MAX_KEY_FILE_LEN = 120;
+    /** 常见文件系统单个文件名上限（UTF-8 字节） */
+    private static final int MAX_FILE_NAME_BYTES = 255;
+
+    /** 将 key 中的非法/不可打印字符编码，并保证完整文件名不超过 UTF-8 字节预算 */
+    protected String checkCacheKey(String cacheName, String cacheKey) {
+        if (cacheKey == null || cacheKey.isEmpty())
+            return "";
+        String encoded = encodeCacheKey(cacheKey);
+        int budget = MAX_KEY_FILE_LEN;
+        if (cacheName != null) {
+            // 文件名形如 cacheName_cacheKey.json：预算必须计入重复的 cacheName、下划线和 .json 后缀
+            int overhead = utf8Length(cacheName) + 1 + ".json".length();
+            int fullNameBudget = MAX_FILE_NAME_BYTES - overhead;
+            if (fullNameBudget < budget)
+                budget = fullNameBudget;
+        }
+        if (budget < 0)
+            budget = 0;
+        if (utf8Length(encoded) > budget) {
+            // 超长 key（长 URL / 多字节字符等）用 SHA-256 摘要做文件名，避免超出文件系统限制导致写入失败
+            encoded = "h_" + sha256Hex(cacheKey);
+        }
+        return encoded;
+    }
 
     /** 将 key 中的非法文件名字符进行编码，防止不同 key 映射到同一文件 */
     protected String checkCacheKey(String cacheKey) {
-        if (cacheKey == null || cacheKey.isEmpty())
-            return "";
-        // 对文件名不安全的字符做编码。必须包含 '%' 本身：
-        // 否则 "a/b"（编码为 a%2Fb）与字面量 "a%2Fb" 会落到同一个缓存文件
+        return checkCacheKey(null, cacheKey);
+    }
+
+    private static String encodeCacheKey(String cacheKey) {
         StringBuilder sb = new StringBuilder(cacheKey.length());
-        for (char c : cacheKey.toCharArray()) {
-            if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' || c == '%') {
-                sb.append('%').append(String.format("%02X", (int) c));
+        for (int i = 0; i < cacheKey.length(); i++) {
+            char c = cacheKey.charAt(i);
+            if (isUnsafeFileNameChar(c)) {
+                if (c <= 0xFF)
+                    sb.append('%').append(String.format("%02X", (int) c));
+                else
+                    sb.append("%u").append(String.format("%04X", (int) c));
             } else {
                 sb.append(c);
             }
         }
-        String encoded = sb.toString();
-        if (encoded.length() > MAX_KEY_FILE_LEN) {
-            // 超长 key（长 URL 等）用 SHA-256 摘要做文件名，避免超出文件系统限制导致写入失败
-            encoded = "h_" + sha256Hex(cacheKey);
-        }
-        return encoded;
+        return sb.toString();
+    }
+
+    private static boolean isUnsafeFileNameChar(char c) {
+        return c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"'
+                || c == '<' || c == '>' || c == '|' || c == '%'
+                || Character.isISOControl(c)
+                || c == 0x2028 || c == 0x2029
+                || Character.getType(c) == Character.FORMAT
+                || Character.isSurrogate(c);
+    }
+
+    private static int utf8Length(String s) {
+        return s.getBytes(StandardCharsets.UTF_8).length;
     }
 
     private static String sha256Hex(String s) {
@@ -323,15 +619,17 @@ public class TLFileCache extends TLBaseCache {
     }
 
     protected String getCacheFileName(String cacheName, String cacheKey) {
+        String fileName = cacheName + "_" + cacheKey + ".json";
+        if (utf8Length(fileName) > MAX_FILE_NAME_BYTES) {
+            // cacheName 自身过长时即使 key 已哈希仍可能超 255 字节：对整个条目名做摘要兜底
+            fileName = "h_" + sha256Hex(cacheName + "_" + cacheKey) + ".json";
+        }
         StringBuilder sb = new StringBuilder();
         sb.append(cachePath);
         sb.append(File.separator);
         sb.append(cacheName);
         sb.append(File.separator);
-        sb.append(cacheName);
-        sb.append("_");
-        sb.append(cacheKey);
-        sb.append(".json");
+        sb.append(fileName);
         return sb.toString();
     }
 

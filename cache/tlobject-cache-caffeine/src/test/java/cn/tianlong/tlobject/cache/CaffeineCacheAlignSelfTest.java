@@ -28,6 +28,23 @@ public class CaffeineCacheAlignSelfTest {
         check("8 未配置且 exptime<0 仍失败",
                 !cache.writeCache("notConfigured", "k", "v", -1, null));
 
+        boolean nullThrew = false;
+        boolean nullWrite = true, nullDelete = true;
+        Object nullGet = null;
+        try {
+            nullGet = cache.getCache("dyn", null, null);
+            nullWrite = cache.writeCache("dyn", null, "v", 0, null);
+            nullDelete = cache.deleteCache("dyn", null, null);
+        } catch (Throwable t) {
+            nullThrew = true;
+        }
+        check("9 null key 统一拒绝不抛异常",
+                !nullThrew && nullGet == cache && !nullWrite && !nullDelete);
+        check("10 空串 key 统一拒绝",
+                !cache.writeCache("dyn", "", "v", 0, null)
+                        && !cache.isCacheValue(cache.getCache("dyn", "", null))
+                        && !cache.deleteCache("dyn", "", null));
+
         System.out.println("[CaffeineCacheAlignSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

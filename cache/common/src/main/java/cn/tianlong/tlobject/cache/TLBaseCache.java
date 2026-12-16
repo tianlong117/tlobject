@@ -114,14 +114,29 @@ public abstract class TLBaseCache extends TLBaseModule {
         locksPool.useModuleOver() ;
     }
 
+    /** 缓存名必须非 null 且非空（各实现与消息入口统一口径） */
+    protected boolean isValidCacheName(String cacheName) {
+        return cacheName != null && !cacheName.isEmpty();
+    }
+
+    /**
+     * 缓存 key 必须非 null 且非空。各实现（内存/文件/Ehcache/Caffeine）与消息入口
+     * 统一拒绝 null/空串，避免 ConcurrentHashMap NPE 或文件缓存把 null/空串折叠成同一文件。
+     */
+    protected boolean isValidCacheKey(String cacheKey) {
+        return cacheKey != null && !cacheKey.isEmpty();
+    }
+
 
     public  abstract Object getCache(String cacheName,  String cacheKey,String valueType) ;
 
     protected TLMsg getCache(Object fromWho, TLMsg msg)  {
         String cacheName=  msg.getStringParam(CACHE_P_CACHENAME,null);
-        if(cacheName ==null || cacheName.isEmpty())
+        if(!isValidCacheName(cacheName))
             return createMsg().setParam(CACHE_P_VALUE,this);
         String cacheKey= msg.getStringParam(CACHE_P_KEY,null);
+        if(!isValidCacheKey(cacheKey))
+            return createMsg().setParam(CACHE_P_VALUE,this);
         String valueType= msg.getStringParam(CACHE_P_VALUETYPE,null);
         Object cacheValue= getCache( cacheName, cacheKey,valueType);
         return createMsg().setParam(CACHE_P_VALUE,cacheValue);
@@ -133,6 +148,8 @@ public abstract class TLBaseCache extends TLBaseModule {
         String cacheName=  msg.getStringParam(CACHE_P_CACHENAME,null);
         String cacheKey= msg.getStringParam(CACHE_P_KEY,null);
         String valueType= msg.getStringParam(CACHE_P_VALUETYPE,null);
+        if(!isValidCacheName(cacheName) || !isValidCacheKey(cacheKey))
+            return createMsg().setParam(RESULT,false).setParam("isCache",false);
         Boolean result=deleteCache( cacheName,  cacheKey,valueType) ;
         return createMsg().setParam(RESULT,result).setParam("isCache",result);
     }
@@ -141,9 +158,11 @@ public abstract class TLBaseCache extends TLBaseModule {
 
     protected TLMsg writeCache(Object fromWho, TLMsg msg) {
         String cacheName=  msg.getStringParam(CACHE_P_CACHENAME,null);
-        if(cacheName ==null || cacheName.isEmpty())
+        if(!isValidCacheName(cacheName))
             return createMsg().setParam(RESULT,false).setParam("isCache",false);
         String cacheKey= msg.getStringParam(CACHE_P_KEY,null);
+        if(!isValidCacheKey(cacheKey))
+            return createMsg().setParam(RESULT,false).setParam("isCache",false);
         String valueType= msg.getStringParam(CACHE_P_VALUETYPE,null);
         Object cacheValue=  msg.getParam(CACHE_P_VALUE);
         int exptime= msg.getIntParam(CACHE_P_EXPTTIME,-1);

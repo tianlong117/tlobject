@@ -98,24 +98,50 @@ public class TLMemoryCache extends TLBaseCache {
             cleanupThread.interrupt();
         return super.destroy(fromWho, msg);
     }
+    private ConcurrentHashMap<String, HashMap<String, String>> ensureCacheTables() {
+        ConcurrentHashMap<String, HashMap<String, String>> tables = cacheTables;
+        if (tables == null) {
+            synchronized (this) {
+                if (cacheTables == null)
+                    cacheTables = new ConcurrentHashMap<>();
+                tables = cacheTables;
+            }
+        }
+        return tables;
+    }
+
     public boolean addCache(String cacheName,String exptime){
-        if(cacheDatas.containsKey(cacheName))
-            return false ;
-        if(cacheTables !=null && cacheTables.containsKey(cacheName))
+        if (!isValidCacheName(cacheName))
+            return false;
+        final ConcurrentHashMap<String, HashMap<String, String>> tables = ensureCacheTables();
+        if (cacheDatas.containsKey(cacheName) || tables.containsKey(cacheName))
             return false ;
         HashMap<String,String> cacheParam =new HashMap<>() ;
         if(exptime !=null)
              cacheParam.put(CACHE_P_EXPTTIME,exptime);
-        if (cacheTables == null)
-            cacheTables = new ConcurrentHashMap<>();
-        cacheTables.put(cacheName,cacheParam) ;
-        ConcurrentHashMap<String, ConcurrentHashMap<String, Object>> cacheMap = new ConcurrentHashMap<>();
-        cacheDatas.put(cacheName, cacheMap);
-        cacheKeysOrder.putIfAbsent(cacheName, new ConcurrentLinkedDeque<>());
+        // 建表与 writeCache 的 computeIfAbsent 在同一 cacheDatas key 上原子竞争：
+        // 已存在（初始化/并发写/并发 addCache）时绝不能用新 Map 覆盖旧 Map，
+        // 否则旧数据丢失、不同线程还会拿到不同 Map 作为 synchronized 锁。
+        final boolean[] created = {false};
+        cacheDatas.compute(cacheName, (k, existing) -> {
+            if (existing != null)
+                return existing;
+            if (tables.containsKey(k))
+                return null;
+            created[0] = true;
+            return new ConcurrentHashMap<>();
+        });
+        if (!created[0])
+            return false;
+        // 配置也只在本次成功建表时写入；putIfAbsent 避免与并发配置互相覆盖
+        tables.putIfAbsent(cacheName, cacheParam);
+        cacheKeysOrder.computeIfAbsent(cacheName, k -> new ConcurrentLinkedDeque<>());
         return true ;
     }
     @Override
     public Object getCache(String cacheName, String cacheKey, String valueType) {
+        if (!isValidCacheName(cacheName) || !isValidCacheKey(cacheKey))
+            return this;
         if (cacheDatas == null)
             return this;
         ConcurrentHashMap<String, ConcurrentHashMap<String, Object>> cacheMap = cacheDatas.get(cacheName);
@@ -157,6 +183,8 @@ public class TLMemoryCache extends TLBaseCache {
 
     @Override
     public boolean deleteCache(String cacheName, String cacheKey, String valueType) {
+        if (!isValidCacheName(cacheName) || !isValidCacheKey(cacheKey))
+            return false;
         if (cacheDatas == null)
             return false;
         ConcurrentHashMap<String, ConcurrentHashMap<String, Object>> cacheMap = cacheDatas.get(cacheName);
@@ -174,6 +202,8 @@ public class TLMemoryCache extends TLBaseCache {
 
     @Override
     public boolean writeCache(String cacheName, String cacheKey, Object cacheValue, int exptime, String valueType) {
+        if (!isValidCacheName(cacheName) || !isValidCacheKey(cacheKey))
+            return false;
 
         if(cacheValue ==null)
             cacheValue = this  ;

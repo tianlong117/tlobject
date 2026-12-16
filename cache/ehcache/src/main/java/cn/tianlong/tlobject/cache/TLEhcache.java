@@ -91,6 +91,8 @@ public class TLEhcache extends TLBaseCache {
 
     @Override
     public Object getCache(String cacheName, String cacheKey,String valueType) {
+        if (!isValidCacheName(cacheName) || !isValidCacheKey(cacheKey))
+            return this;
         if (cacheManager == null) {
             putLog("Ehcache Manager 未初始化", LogLevel.WARN, "getCache");
             return this;
@@ -117,6 +119,8 @@ public class TLEhcache extends TLBaseCache {
 
     @Override
     public boolean deleteCache(String cacheName, String cacheKey,String valueType) {
+        if (!isValidCacheName(cacheName) || !isValidCacheKey(cacheKey))
+            return false;
         if (cacheManager == null) {
             putLog("Ehcache Manager 未初始化", LogLevel.WARN, "deleteCache");
             return false;
@@ -140,6 +144,8 @@ public class TLEhcache extends TLBaseCache {
 
     @Override
     public boolean writeCache(String cacheName, String cacheKey, Object cacheValue, int exptime, String valueType) {
+        if (!isValidCacheName(cacheName) || !isValidCacheKey(cacheKey))
+            return false;
         if (cacheManager == null) {
             putLog("Ehcache Manager 未初始化", LogLevel.WARN, "writeCache");
             return false;
