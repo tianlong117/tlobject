@@ -31,7 +31,7 @@ public class TLThreadTaskInterruptSelfTest {
 
         // ---- 1) 线程池路径：run() 由外部 worker 线程执行（与 TLThreadPool.execute 一致）----
         BlockingTarget poolTarget = new BlockingTarget();
-        TLBaseObject.ThreadTask poolTask = owner.new ThreadTask(poolTarget, new TLMsg().setAction("work"), owner);
+        TLBaseObject.ThreadTask poolTask = new TLBaseObject.ThreadTask(owner, poolTarget, new TLMsg().setAction("work"), owner);
         Thread worker = new Thread(poolTask, "pool-worker-sim");
         worker.setDaemon(true);
         worker.start();
@@ -48,7 +48,7 @@ public class TLThreadTaskInterruptSelfTest {
 
         // ---- 2) 直接 start() 路径：不能回退 ----
         BlockingTarget directTarget = new BlockingTarget();
-        TLBaseObject.ThreadTask directTask = owner.new ThreadTask(directTarget, new TLMsg().setAction("work"), owner);
+        TLBaseObject.ThreadTask directTask = new TLBaseObject.ThreadTask(owner, directTarget, new TLMsg().setAction("work"), owner);
         directTask.setDaemon(true);
         directTask.start();
         check("直接 start()：任务已启动", directTarget.awaitStarted(2000));

@@ -157,6 +157,8 @@ public  class TLModuleConfig extends TLBaseModule {
         return  parseFile(paramName,null) ;
     }
     public void parseFile(File file){
+        // 完整解析新文件前复位解析产物，避免复用同一配置对象时旧表/旧参数残留累积
+        resetParseState();
         parseOk = true;
         parseError = null;
         try (InputStream in = new FileInputStream(file)) {
@@ -174,6 +176,10 @@ public  class TLModuleConfig extends TLBaseModule {
     public Object parseFile (String paramName ,String file){
         if(file ==null)
             file = configFile ;
+        // paramName==null 是整份配置解析，需要和 parse() 一样复位旧产物；
+        // paramName 非 null 是按段提取（parseParamFromConfig），不能清掉已有模块配置
+        if (paramName == null)
+            resetParseState();
         InputStream xmlData= setFileInputStream(file);
         try {
             return parseconfig(xmlData,paramName);
@@ -507,31 +513,28 @@ public  class TLModuleConfig extends TLBaseModule {
                     if(initMsgTable ==null)
                         initMsgTable=new ArrayList<>();
                     if(config.getInitMsg()!=null)
-                        initMsgTable.addAll(config.getInitMsg());
+                        initMsgTable.addAll(copyMsgList(config.getInitMsg()));
                     break;
                 case "startMsg":
                     if(startMsgTable ==null)
                         startMsgTable=new ArrayList<>();
                     if(config.getStartMsgTable()!=null)
-                        startMsgTable.addAll(config.getStartMsgTable());
+                        startMsgTable.addAll(copyMsgList(config.getStartMsgTable()));
                     break;
                 case "msgTable":
                     if(msgTable ==null)
                         msgTable=new ConcurrentHashMap<>();
-                    if(config.getMsgTable()!=null)
-                        msgTable.putAll(config.getMsgTable());
+                    mergeMsgTableCopy(msgTable, config.getMsgTable());
                     break;
                 case "beforeMsgTable":
                     if(beforeMsgTable ==null)
                         beforeMsgTable=new ConcurrentHashMap<>();
-                    if(config.getBeforeMsgTable()!=null)
-                        beforeMsgTable.putAll(config.getBeforeMsgTable());
+                    mergeMsgListMapCopy(beforeMsgTable, config.getBeforeMsgTable());
                     break;
                 case "afterMsgTable":
                     if(afterMsgTable ==null)
                         afterMsgTable=new ConcurrentHashMap<>();
-                    if(config.getAfterMsgTable()!=null)
-                        afterMsgTable.putAll(config.getAfterMsgTable());
+                    mergeMsgListMapCopy(afterMsgTable, config.getAfterMsgTable());
                     break;
                 default:
                    ;
@@ -549,13 +552,60 @@ public  class TLModuleConfig extends TLBaseModule {
             array[i]=array[i].trim();
         return array;
     }
+
+    private ArrayList<TLMsg> copyMsgList(ArrayList<TLMsg> source) {
+        if (source == null)
+            return null;
+        ArrayList<TLMsg> copy = new ArrayList<>(source.size());
+        for (TLMsg msg : source)
+            copy.add(msg == null ? null : new TLMsg().copyFromWithChain(msg));
+        return copy;
+    }
+
+    @SuppressWarnings("unchecked")
+    private HashMap<String, Object> copyMsgTableEntry(HashMap<String, Object> entry) {
+        if (entry == null)
+            return null;
+        HashMap<String, Object> copy = new HashMap<>(entry);
+        Object list = entry.get("msglist");
+        if (list instanceof ArrayList)
+            copy.put("msglist", copyMsgList((ArrayList<TLMsg>) list));
+        return copy;
+    }
+
+    private void mergeMsgTableCopy(ConcurrentHashMap<String, HashMap<String, Object>> target,
+                                   ConcurrentHashMap<String, HashMap<String, Object>> source) {
+        if (source == null)
+            return;
+        for (Map.Entry<String, HashMap<String, Object>> e : source.entrySet())
+            target.put(e.getKey(), copyMsgTableEntry(e.getValue()));
+    }
+
+    private void mergeMsgListMapCopy(ConcurrentHashMap<String, ArrayList<TLMsg>> target,
+                                     ConcurrentHashMap<String, ArrayList<TLMsg>> source) {
+        if (source == null)
+            return;
+        for (Map.Entry<String, ArrayList<TLMsg>> e : source.entrySet())
+            target.put(e.getKey(), copyMsgList(e.getValue()));
+    }
+
+    private static Object copyMapValue(Object value) {
+        if (value instanceof Map)
+            return new HashMap((Map) value);
+        return value;
+    }
+
     private Map mapCopy( Map map , Map source , String[] keys){
         if(map ==null)
             map =new HashMap();
         if(source ==null)
             return map ;
-        if(keys==null || keys.length==0)
-            map.putAll(source);
+        if(keys==null || keys.length==0) {
+            for (Object o : source.entrySet()) {
+                Map.Entry e = (Map.Entry) o;
+                map.put(e.getKey(), copyMapValue(e.getValue()));
+            }
+        }
         else{
             for(String key : keys){
                 Object value = source.get(key);
@@ -566,7 +616,7 @@ public  class TLModuleConfig extends TLBaseModule {
                             LogLevel.WARN, "include");
                     continue;
                 }
-                map.put(key,value);
+                map.put(key,copyMapValue(value));
             }
         }
         return map ;
@@ -659,6 +709,8 @@ public  class TLModuleConfig extends TLBaseModule {
                     msgTable.put(msgid, entry);
                 }
                 params = null;
+                msgid = null;
+                msglist = null;
             }
             if (xpp.getEventType() == XmlPullParser.START_TAG) {
                 String name = xpp.getName();
@@ -683,7 +735,7 @@ public  class TLModuleConfig extends TLBaseModule {
                 }
                 if (name.equals("msg")) {
                     TLMsg msg = getMsg(xpp);
-                    if(msg !=null)
+                    if(msg !=null && msglist !=null)
                         msglist.add(msg);
                 }
             }
@@ -731,6 +783,8 @@ public  class TLModuleConfig extends TLBaseModule {
                         msgTable = new LinkedHashMap<>();
                     msgTable.put(msgid, msglist);
                 }
+                msgid = null;
+                msglist = null;
             }
             if (xpp.getEventType() == XmlPullParser.START_TAG) {
                 String name = xpp.getName();
@@ -740,7 +794,7 @@ public  class TLModuleConfig extends TLBaseModule {
                 }
                 if (name.equals("msg")) {
                     TLMsg msg = getMsg(xpp);
-                    if(msg !=null)
+                    if(msg !=null && msglist !=null)
                         msglist.add(msg);
                 }
             }

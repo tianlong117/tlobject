@@ -17,10 +17,12 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.lang.Thread.sleep;
 
@@ -60,6 +62,9 @@ public abstract class TLBaseModule extends TLBaseObject {
     protected TLModuleConfig mconfig;
     protected boolean destroy = true;       //工厂发出销毁命令时，返回的销毁标志
     protected volatile boolean shutdownable = true;  //是否允许关闭，默认允许
+    /** 由 runActionWithFixedDelay/putMsgWithFixedDelay 创建并纳入模块生命周期管理的调度器 */
+    protected final List<ScheduledExecutorService> scheduledServices = new CopyOnWriteArrayList<>();
+    private static final AtomicInteger SCHEDULED_SERVICE_SEQ = new AtomicInteger();
     protected boolean autoConfig = true; //当配置文件没有设置 ，是否采取工厂自动配置 ，默认采用
     protected boolean ifLog = true;        //是否开启日志 ，默认开启
     protected boolean logWait = true;      //日志是否同步，默认同步
@@ -466,8 +471,8 @@ public abstract class TLBaseModule extends TLBaseObject {
                         ArrayList<TLMsg> actionMsgList =tmpMsgList.get(actionUnit);
                         msgListCopy.addAll(actionMsgList);
                     }
-                    else
-                        tmpMsgList.put(actionUnit,msgListCopy);
+                    // 无论是否与之前的多键条目重叠，都要写回合并后的列表，否则新组消息被丢弃
+                    tmpMsgList.put(actionUnit, msgListCopy);
                 }
             }
         }
@@ -621,7 +626,12 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
 
     protected Object  parseConfig(String paramName){
-       return mconfig.parseParamFromConfig(paramName);
+        if (mconfig == null) {
+            putLog("parseConfig: mconfig 未初始化，无法解析配置段: " + paramName,
+                    LogLevel.WARN, "parseConfig");
+            return null;
+        }
+        return mconfig.parseParamFromConfig(paramName);
     }
 
     protected TLMsg doAfterMsgTable( String action, TLMsg msg, TLMsg actionReturnMsg) {
@@ -702,6 +712,7 @@ public abstract class TLBaseModule extends TLBaseObject {
             TLMsg msgInMsgList = msgList.get(i);
             TLMsg cmsg ;
             String msgTableUserType = (String) msgInMsgList.getSystemParam(MSGTABLEUSETYPE);
+            String[] paramKeys = resolveParamsFromMsg(msgInMsgList);
             if (msgTableUserType !=null && msgTableUserType.equals(MSGTABLEONLY))
             {
                 // MSGTABLEONLY 语义是"内容用表里的"，不是"引用用表里的"。
@@ -713,7 +724,6 @@ public abstract class TLBaseModule extends TLBaseObject {
             }
             else
                 {
-                    String[] paramKeys = resolveParamsFromMsg(msgInMsgList);
                     if (msgTableUserType !=null && msgTableUserType.equals(USEMSG))
                     {
                         cmsg =msg ;
@@ -733,14 +743,15 @@ public abstract class TLBaseModule extends TLBaseObject {
                                   }
                              }
                         }
-                     usePreReturnMsg(cmsg , returnMsg) ;
-                     if (actionReturnMsg != null )
-                     {
-                        cmsg.setSystemParam(PRERESULT, actionReturnMsg);
-                        if(TLDataUtils.parseBoolean(msgInMsgList.getSystemParam(USEACTIONRETURNMSG),false)==true)
-                            cmsg.copyParams(paramKeys,actionReturnMsg );
-                     }
                 }
+            // 前一条消息返回值/action 返回值注入对 MSGTABLEONLY 同样生效（initMsg/startMsg 表默认该模式）
+            usePreReturnMsg(cmsg , returnMsg) ;
+            if (actionReturnMsg != null )
+            {
+                cmsg.setSystemParam(PRERESULT, actionReturnMsg);
+                if(TLDataUtils.parseBoolean(msgInMsgList.getSystemParam(USEACTIONRETURNMSG),false)==true)
+                    cmsg.copyParams(paramKeys,actionReturnMsg );
+            }
             putLog(cmsg,LogLevel.DEBUG,"doMsgList");
             if(cmsg.getWaitFlag()==true)
                 returnMsg = putMsg(name, cmsg);
@@ -804,7 +815,10 @@ public abstract class TLBaseModule extends TLBaseObject {
     protected   boolean ifToMySelf(String destination ){
         if(destination ==null)
             return true ;
-        // 无工厂（单元测试/独立使用）时没有 "name@factory" 形式可比，按"不是自己"处理
+        // 先判断裸模块名（独立/单元测试无工厂时也要能识别发给自身）
+        if(destination.equals(name))
+            return true ;
+        // 无工厂时没有 "name@factory" 形式可比，按"不是自己"处理
         if(moduleFactory ==null)
             return false ;
         int index =destination.indexOf("@");
@@ -818,8 +832,11 @@ public abstract class TLBaseModule extends TLBaseObject {
         putLog(msg, LogLevel.TRACE, "getMsg");
         if (ifMonitor)
             msg = moduleFactory.moduleActionStart(name, msg);
-        if (!ifDoNextMsg(msg))
+        if (!ifDoNextMsg(msg)) {
+            if (ifMonitor)
+                return moduleFactory.moduleActionEnd(name, msg, msg);
             return msg;
+        }
         TLMsg returnMsg;
         String destination = msg.getDestination();
         if (!ifToMySelf(destination) )
@@ -851,6 +868,12 @@ public abstract class TLBaseModule extends TLBaseObject {
             {
                 returnMsg =doBeforMsgTable( action, msg);
                 preResult= (TLMsg) returnMsg.getSystemParam(PRERESULT);
+                if (preResult == null && returnMsg != null && returnMsg != msg
+                        && !returnMsg.systemParamIsNull(MODULE_DONEXTMSG)) {
+                    // before 钩子以 RESULTFORNEXTMSG=true 直接返回替换消息时，若同时带
+                    // DONEXTMSG=false，也必须阻止后续 action（此前 preResult=null 被当成继续）
+                    preResult = returnMsg;
+                }
             }
             else
                 returnMsg =msg ;
@@ -926,10 +949,19 @@ public abstract class TLBaseModule extends TLBaseObject {
         TLMsg returnMsg;
         if(exceptionHandler !=null)
            returnMsg= putMsg(exceptionHandler,handlerMsg);
-        else
+        else if(moduleFactory != null)
             returnMsg= putMsg(moduleFactory,handlerMsg);
-        if(returnMsg ==null)
-            moduleFactory.shutdown(-1);
+        else {
+            putLog("exception handler unavailable (no moduleFactory), module:" + name,
+                    LogLevel.WARN, "exception");
+            return createMsg().setParam(EXCEPTIONHANDLER_P_MSG, msg);
+        }
+        if(returnMsg ==null) {
+            if(moduleFactory != null)
+                moduleFactory.shutdown(-1);
+            else
+                putLog("exception handler returned null", LogLevel.WARN, "exception");
+        }
         return returnMsg;
     }
 
@@ -939,12 +971,14 @@ public abstract class TLBaseModule extends TLBaseObject {
          return TLDataUtils.parseBoolean(returnMsg.getSystemParam(MODULE_DONEXTMSG),true);
     }
     protected String getFactoryParam(String paramName){
-        return moduleFactory.getParam(paramName) ;
+        return moduleFactory == null ? null : moduleFactory.getParam(paramName) ;
     }
     protected String getModuleParam(String moduleName ,String paramName){
         TLMsg returnMsg =putMsg(moduleName,createMsg().setAction(MODULE_GETPARAM)
                 .setParam(MODULE_PARAMS,paramName));
-       return (String) returnMsg.getParam(paramName);
+        if (returnMsg == null)
+            return null;
+        return returnMsg.getStringParam(paramName, null);
     }
     protected void invokeActionInThread(String action ,IObject fromWho ,TLMsg msg)
     {
@@ -1045,16 +1079,19 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
     protected ScheduledExecutorService runActionWithFixedDelay(String taskAction,Object fromWho,TLMsg msg ,int delay ,int period ,TimeUnit unit)
     {
+        final TLMsg template = msg;
         Runnable runnable = new Runnable() {
             public void run() {
                 try {
-                    invokeAction( taskAction, fromWho, msg);
+                    // 每次执行使用消息副本：避免 getMsg/putMsg/业务方法改写同一消息导致后续周期脏状态
+                    TLMsg runMsg = template == null ? null : new TLMsg().copyFromWithChain(template);
+                    invokeAction( taskAction, fromWho, runMsg);
                 } catch (Exception e) {
-                   putLog("task error:"+taskAction,LogLevel.ERROR);
+                   putLog(e, LogLevel.ERROR, "runActionWithFixedDelay");
                 }
             };
         };
-        ScheduledExecutorService service = Executors.newSingleThreadScheduledExecutor();
+        ScheduledExecutorService service = newScheduledService("runActionWithFixedDelay");
         service.scheduleWithFixedDelay(runnable, delay, period, unit);
         return service ;
     }
@@ -1064,18 +1101,43 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
     protected ScheduledExecutorService putMsgWithFixedDelay(String toWho,TLMsg msg ,int delay ,int period ,TimeUnit unit)
     {
+        final TLMsg template = msg;
         Runnable runnable = new Runnable() {
             public void run() {
                 try {
-                   putMsg(toWho,msg);
+                    TLMsg runMsg = template == null ? null : new TLMsg().copyFromWithChain(template);
+                    putMsg(toWho,runMsg);
                 } catch (Exception e) {
-                    putLog("task error:"+TLMsgUtils.msgToStr(msg),LogLevel.ERROR);
+                    putLog(e, LogLevel.ERROR, "putMsgWithFixedDelay");
                 }
             };
         };
-        ScheduledExecutorService service = Executors.newSingleThreadScheduledExecutor();
+        ScheduledExecutorService service = newScheduledService("putMsgWithFixedDelay");
         service.scheduleWithFixedDelay(runnable, delay, period, unit);
         return service ;
+    }
+
+    /** 创建守护线程单线程调度器并登记到模块生命周期，destroy 时统一关闭 */
+    private ScheduledExecutorService newScheduledService(String tag) {
+        final String threadName = "tl-scheduled-" + name + "-" + tag + "-"
+                + SCHEDULED_SERVICE_SEQ.incrementAndGet();
+        ScheduledExecutorService service = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, threadName);
+            t.setDaemon(true);
+            return t;
+        });
+        scheduledServices.add(service);
+        return service;
+    }
+
+    protected void shutdownScheduledServices() {
+        for (ScheduledExecutorService service : scheduledServices) {
+            try {
+                service.shutdownNow();
+            } catch (Throwable ignored) {
+            }
+        }
+        scheduledServices.clear();
     }
     protected TLMsg runAction(Object fromWho, TLMsg msg) {
         String action = msg.getAction();
@@ -1460,6 +1522,7 @@ public abstract class TLBaseModule extends TLBaseObject {
         while (!shutdownable) {
             try { Thread.sleep(1000); } catch (InterruptedException e) { break; }
         }
+        shutdownScheduledServices();
         return createMsg().setParam("destroy", destroy);
     }
 

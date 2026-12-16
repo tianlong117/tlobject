@@ -79,7 +79,7 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
     }
     /**  异步put****/
     public TLMsg putMsgNoWait(IObject toWho,TLMsg msg){
-        ThreadTask threadTask=  new ThreadTask(toWho,msg,this);
+        ThreadTask threadTask=  new ThreadTask(this, toWho, msg, this);
         if(TLDataUtils.parseBoolean(msg.getSystemParam(IFTASKDEAMON),false)==true)
             threadTask.setDaemon(true);
         Object exceptionHandler = msg.getSystemParam(EXCEPTIONHANDLER);
@@ -107,7 +107,9 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
            return createMsg().setParam(THREADPOOL_TASK,threadTask);
     }
 
-   protected class  ThreadTask extends Thread{
+   protected static class ThreadTask extends Thread{
+        /** 构造/发送者：原非静态内部类的外层对象，用于回送 taskResult 与解析模块名 */
+        private final TLBaseObject owner;
         private IObject toWho ;
         private IObject fromWho ;
         private TLMsg msg;
@@ -134,7 +136,8 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
         private volatile boolean interruptRequested;
         /** 当前线程正在执行的 ThreadTask，供模块内部检查暂停状态 */
         static final ThreadLocal<ThreadTask> currentTask = new ThreadLocal<>();
-        public ThreadTask(IObject toWho ,TLMsg msg,IObject fromWho){
+        public ThreadTask(TLBaseObject owner, IObject toWho ,TLMsg msg,IObject fromWho){
+            this.owner = owner;
             this.toWho=toWho;
             this.fromWho=fromWho;
             this.callerMsg = msg;
@@ -149,7 +152,17 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
             Object exceptionObj = execMsg.getSystemParam(EXCEPTIONMSG);
             exceptionMsg = exceptionObj instanceof TLMsg ? (TLMsg) exceptionObj : null;
             Object taskResultForObj = execMsg.getAndRemoveSystemParam(TASKRESULTFOR);
-            taskResultFor = taskResultForObj instanceof IObject ? (IObject) taskResultForObj : null;
+            if (taskResultForObj instanceof IObject) {
+                taskResultFor = (IObject) taskResultForObj;
+            } else if (taskResultForObj instanceof String && owner instanceof TLBaseModule) {
+                // 直接走 TLBaseObject.putMsgNoWait 时 TASKRESULTFOR 可能是配置里的模块名字符串；
+                // TLBaseModule.putMsgNoWait 已提前解析，这里兜底普通 TLBaseObject 路径
+                String targetName = (String) taskResultForObj;
+                Object resolved = ((TLBaseModule) owner).getModule(targetName);
+                taskResultFor = resolved instanceof IObject ? (IObject) resolved : null;
+            } else {
+                taskResultFor = null;
+            }
             Object traObj = execMsg.getAndRemoveSystemParam(TASKRESULTACTION);
             taskResultAction = traObj instanceof String ? (String) traObj
                     : (traObj == null ? null : String.valueOf(traObj));
@@ -171,8 +184,18 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
                 callerMsg.removeSystemParam(TASKRESULTACTION);
                 callerMsg.removeSystemParam(TASKRESULTMSG);
                 callerMsg.removeSystemParam(IFTASKRESULT);
+                // 超时/延迟也必须在构造时（副本复制完成后）同步消费，
+                // 否则异步发送后立即复用原消息会复制到旧值或丢失值
+                callerMsg.removeSystemParam(TASKTIMEOUT);
+                callerMsg.removeSystemParam(TASKDELAYTIME);
             }
         }
+
+        /** 兼容旧 3 参构造（owner 默认取 fromWho 为 TLBaseObject 时） */
+        public ThreadTask(IObject toWho ,TLMsg msg,IObject fromWho){
+            this(fromWho instanceof TLBaseObject ? (TLBaseObject) fromWho : null, toWho, msg, fromWho);
+        }
+
        /** 共享 worker 线程池，daemon 线程，供超时 task 的 getMsg 外包执行 */
        private static final ExecutorService timeoutWorkerPool =
                Executors.newCachedThreadPool(r -> {
@@ -180,6 +203,17 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
                    t.setDaemon(true);
                    return t;
                });
+
+       private void sendTaskResult(IObject target, TLMsg result) {
+           if (target == null || result == null)
+               return;
+           if (owner != null)
+               owner.putMsg(target, result);
+           else if (fromWho != null)
+               fromWho.putMsg(target, result);
+           else
+               target.getMsg(null, result);
+       }
 
        public void run() {
            currentTask.set(this);
@@ -189,8 +223,6 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
                executingThread.interrupt();
            }
            Object timeoutObj = msg.getAndRemoveSystemParam(TASKTIMEOUT);
-           if (callerMsg != null && callerMsg != msg)
-               callerMsg.removeSystemParam(TASKTIMEOUT);
            // XML/CLI 来的参数是 String（strToMsg 不做类型转换）；只认 Number 会让
            // "taskTimeout=5000" 这类配置静默失效
            int timeout = TLDataUtils.getIntParam(timeoutObj, 0);
@@ -203,7 +235,7 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
                if (timeout > 0) {
                    final int timeoutMs = timeout;
                    Future<TLMsg> future = timeoutWorkerPool.submit(() -> {
-                       currentTask.set(ThreadTask.this);
+                       currentTask.set(this);
                        try { return doExecute(timeoutMs); } finally { currentTask.remove(); }
                    });
                    try {
@@ -236,7 +268,7 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
                        returnMsg.setAction(taskResultAction);
                        if(taskSessionData!=null)
                            returnMsg.setSystemParam(TASKRESESSIONDATA,taskSessionData);
-                       putMsg(taskResultFor,returnMsg);
+                       sendTaskResult(taskResultFor, returnMsg);
                    }
                    else
                    {
@@ -244,7 +276,7 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
                           taskResultMsg.addArgs(returnMsg.getArgs());
                        if(taskSessionData!=null)
                           taskResultMsg.setSystemParam(TASKRESESSIONDATA,taskSessionData);
-                       putMsg(taskResultFor,taskResultMsg);
+                       sendTaskResult(taskResultFor, taskResultMsg);
                    }
                }
            } catch (Exception e) {
@@ -306,8 +338,6 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
                // TASKDELAYTIME 可能来自 XML/JSON（String/Long/Double），直接 (int) 强转会 CCE；
                // 非数字值按 0 处理（不阻塞），与"没设延迟"语义一致。
                int time;
-               if (callerMsg != null && callerMsg != msg)
-                   callerMsg.removeSystemParam(TASKDELAYTIME);
                try {
                    time = TLDataUtils.parseInt(msg.getAndRemoveSystemParam(TASKDELAYTIME), 0);
                } catch (NumberFormatException e) {

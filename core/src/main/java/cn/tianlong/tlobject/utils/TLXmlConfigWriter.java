@@ -311,7 +311,7 @@ public class TLXmlConfigWriter {
         sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
         serializeNode(doc.getDocumentElement(), sb, 0);
 
-        Files.writeString(tmpPath, sb.toString(), StandardCharsets.UTF_8);
+        Files.write(tmpPath, sb.toString().getBytes(StandardCharsets.UTF_8));
 
         // 原子替换：优先 ATOMIC_MOVE，不支持的平台降级 REPLACE_EXISTING
         try {

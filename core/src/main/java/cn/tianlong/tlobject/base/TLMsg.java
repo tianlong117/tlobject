@@ -4,7 +4,10 @@ package cn.tianlong.tlobject.base;
 import cn.tianlong.tlobject.utils.TLDataUtils;
 
 import java.io.Serializable;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -238,8 +241,12 @@ public class TLMsg implements Serializable , Cloneable{
     public  TLMsg  addMap(Map map){
         if(map ==null || map.isEmpty())
             return this ;
-        for(Object key : map.keySet() ){
-            setParam(key.toString(),map.get(key));
+        // 快照 key：map 可能就是 this.args，遍历时写入新 String key 会触发 CME；null key 跳过
+        List<Object> keys = new ArrayList<>(map.keySet());
+        for(Object key : keys ){
+            if (key == null)
+                continue;
+            setParam(key.toString(), map.get(key));
         }
         return this ;
     }
@@ -502,7 +509,7 @@ public class TLMsg implements Serializable , Cloneable{
     }
     public TLMsg clear()
     {
-        action ="";
+        action =null;
         if(args != null)
            args.clear();
         if(systemArgs !=null)
@@ -546,10 +553,20 @@ public class TLMsg implements Serializable , Cloneable{
     public TLMsg copyFromWithChain(TLMsg msg){
         TLMsg dst = this;
         TLMsg src = msg;
+        // 防 nextMsg 成环：身份集合记录已复制节点，遇到环时截断（置尾 nextMsg=null）
+        Set<TLMsg> visited = Collections.newSetFromMap(new IdentityHashMap<TLMsg, Boolean>());
         while (src != null) {
+            if (!visited.add(src)) {
+                dst.setNextMsg(null);
+                break;
+            }
             dst.copyFrom(src);
             TLMsg srcNext = src.getNextMsg();
             if (srcNext == null) {
+                dst.setNextMsg(null);
+                break;
+            }
+            if (visited.contains(srcNext)) {
                 dst.setNextMsg(null);
                 break;
             }

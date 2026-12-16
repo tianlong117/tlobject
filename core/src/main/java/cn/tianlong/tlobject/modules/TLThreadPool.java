@@ -91,7 +91,7 @@ public class TLThreadPool extends TLBaseModule {
         }
         if(toWho ==null)
             return null ;
-        ThreadTask threadTask = new ThreadTask(toWho,dmsg, (IObject) fromWho);
+        ThreadTask threadTask = new ThreadTask(this, toWho, dmsg, (IObject) fromWho);
         putLog("start thread task,source:"+((IObject) fromWho).getName()+" action:"+dmsg.getAction(),LogLevel.DEBUG);
         try {
             threadPool.execute(threadTask);
