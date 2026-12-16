@@ -69,7 +69,7 @@
                  inInterface="directInInterface" clientType="jsonClient" />
        </url>
        <url  value="/db/dbmodle" >
-           <msg  beforeMsgId="testMsgid" action="dbmodle" destination="servletDbTest" clientVars="name" />
+           <msg  action="dbmodle" destination="servletDbTest" clientVars="name" />
        </url>
         <url  value="/db/dbmodleache" >
             <msg action="dbmodleCache" destination="servletDbTest" clientVars="name" />

@@ -46,6 +46,7 @@ public class ServletHardeningAudit1216SelfTest {
 
     static class UrlMapHarness extends TLWUrlMap {
         String lastError;
+        String lastForwardModule;
 
         UrlMapHarness(String name) {
             super(name);
@@ -56,6 +57,12 @@ public class ServletHardeningAudit1216SelfTest {
         protected TLMsg putError(String content) {
             lastError = content;
             return createMsg().setParam("err", content);
+        }
+
+        @Override
+        protected TLMsg putMsgIfMissingOk(String moduleName, TLMsg msg) {
+            lastForwardModule = moduleName;
+            return createMsg().setParam("forwarded", moduleName);
         }
 
         TLMsg doMsg(TLMsg dmsg) throws Exception {
@@ -216,14 +223,25 @@ public class ServletHardeningAudit1216SelfTest {
                             && d2 != null && "def".equals(d2.getAction())
                             && d3 != null && "def".equals(d3.getAction()));
 
-            // 5) beforeMsgId 找不到时 fail-closed，不继续转发 destination
+            // 5) beforeMsgId 找不到时默认兼容旧行为（告警后继续转发 destination），严格模式才拒绝
             TLMsg dmsg = h.createMsg().setDestination("dest").setParam("beforeMsgId", "missingHook")
                     .setParam("clientUser", "webUser");
             h.lastError = null;
+            h.lastForwardModule = null;
             TLMsg result = h.doMsg(dmsg);
-            check("5 beforeMsgId 缺失时 fail-closed 且报告错误",
+            check("5 默认 beforeMsgId 缺失兼容旧行为并继续转发",
+                    h.lastError == null && "dest".equals(h.lastForwardModule)
+                            && result != null && result.containsParam("forwarded"));
+            h.strictBeforeMsgId = true;
+            TLMsg dmsg2 = h.createMsg().setDestination("dest").setParam("beforeMsgId", "missingHook")
+                    .setParam("clientUser", "webUser");
+            h.lastError = null;
+            h.lastForwardModule = null;
+            TLMsg result2 = h.doMsg(dmsg2);
+            check("5b strictBeforeMsgId=true 时 beforeMsgId 缺失 fail-closed",
                     h.lastError != null && h.lastError.contains("beforeMsgId")
-                            && result != null && result.containsParam("err"));
+                            && h.lastForwardModule == null
+                            && result2 != null && result2.containsParam("err"));
 
             check("6 prefixUrl/defaultClientUser volatile",
                     Modifier.isVolatile(TLWUrlMap.class.getDeclaredField("prefixUrl").getModifiers())

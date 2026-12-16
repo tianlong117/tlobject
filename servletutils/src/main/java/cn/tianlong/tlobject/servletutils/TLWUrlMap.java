@@ -19,6 +19,8 @@ public class TLWUrlMap extends TLWServModule {
     protected volatile HashMap<String, ArrayList<TLMsg>> urlMapTable;
     protected volatile String prefixUrl;
     protected volatile String defaultClientUser ="webUser";
+    /** 可选严格模式：beforeMsgId 未在 msgTable 配置时拒绝转发（默认 false：告警后沿用旧行为继续处理） */
+    protected boolean strictBeforeMsgId = false;
     public TLWUrlMap(){
         super();
     }
@@ -42,6 +44,8 @@ public class TLWUrlMap extends TLWServModule {
         if (params != null && params.get("defaultClientUser") != null
                 && !params.get("defaultClientUser").trim().isEmpty())
             defaultClientUser = params.get("defaultClientUser");
+        if (params != null && params.get("strictBeforeMsgId") != null)
+            strictBeforeMsgId = Boolean.parseBoolean(params.get("strictBeforeMsgId").trim());
         setClientVarToArray() ;
     }
     protected void setClientVarToArray(){
@@ -381,10 +385,15 @@ public class TLWUrlMap extends TLWServModule {
         else
         {
             if (!hasMsgIdRoute(beforeMsgId)) {
-                // 前置钩子配置丢失/写错时不能静默跳过继续转发（可能绕过登录/鉴权前置处理）
-                putLog("urlmap beforeMsgId 未匹配到 msgTable 条目，拒绝转发: " + beforeMsgId
-                        + ", action:" + dmsg.getAction(), LogLevel.ERROR, "doWithUrl");
-                return putError("beforeMsgId not found");
+                if (strictBeforeMsgId) {
+                    // 可选严格模式：前置钩子配置丢失/写错时拒绝转发（可能绕过登录/鉴权前置处理）
+                    putLog("urlmap beforeMsgId 未匹配到 msgTable 条目，拒绝转发: " + beforeMsgId
+                            + ", action:" + dmsg.getAction(), LogLevel.ERROR, "doWithUrl");
+                    return putError("beforeMsgId not found");
+                }
+                // 兼容旧行为：demo/历史配置可能残留已不存在的 beforeMsgId，告警后忽略该前置钩子继续转发
+                putLog("urlmap beforeMsgId 未匹配到 msgTable 条目，忽略该前置钩子继续处理: " + beforeMsgId
+                        + ", action:" + dmsg.getAction(), LogLevel.WARN, "doWithUrl");
             }
             dmsg.addArgs(getInputVar(dmsg));
             TLMsg returnMsg=putMsg(this,createMsg().setMsgId(beforeMsgId).setParam("domsg",dmsg));
