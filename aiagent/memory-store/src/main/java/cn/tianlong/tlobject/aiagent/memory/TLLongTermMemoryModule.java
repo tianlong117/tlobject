@@ -232,20 +232,24 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         return createMsg().setParam(RESULT, true).setParam("key", entry.getKey());
     }
 
-    /** 摘要条目持久化：内存缓存 + 异步追加 JSONL（与碎片同通道） */
+    /** 摘要条目持久化：内存缓存 + 异步追加 JSONL（与碎片同通道）。返回是否已登记落盘 */
     @Override
-    protected void storeSummaryEntry(TLMemoryEntry entry) {
+    protected boolean storeSummaryEntry(TLMemoryEntry entry) {
         cache.put(entry.getKey(), entry);
         pendingWrites.add(entry);
         schedulePersist();
+        return true;
     }
 
     /** 补批收集：该 userId 未被摘要覆盖的历史碎片（createdAt > fromTs，时间序） */
     @Override
     protected List<String> seedSummaryBuffer(String userId, long fromTs) {
+        // 必须经 buildScopedKey 拼前缀：配了 agentNamespace 时 key 是 "ns:userId:..."，
+        // 裸前缀匹配不到（与 search/clearAll 同口径）
+        String chatHistoryPrefix = buildScopedKey(userId + ":" + TAG_CHAT_HISTORY + ":");
         return cache.values().stream()
                 .filter(e -> !e.isExpired())
-                .filter(e -> e.getKey().startsWith(userId + ":" + TAG_CHAT_HISTORY + ":"))
+                .filter(e -> e.getKey().startsWith(chatHistoryPrefix))
                 .filter(e -> e.getCreatedAt() > fromTs)
                 .sorted(Comparator.comparingLong(TLMemoryEntry::getCreatedAt))
                 .map(e -> e.getValue() != null ? e.getValue().toString() : "")
@@ -291,11 +295,13 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         // 未被覆盖的碎片（开启前的历史碎片、补批残余）照常召回——不丢记忆。
         // 存在未覆盖碎片时触发后台增量补批（一次性）。
         boolean excludeChatHistory = summaryEnabled && tag == null;
+        // 用户前缀必须经 buildScopedKey（含 agentNamespace），裸 userId: 在配置 namespace 时匹配不到
+        String scopePrefix = buildScopedKey(userId + ":");
         long maxSummaryTs = 0L, maxFragmentTs = 0L;
         if (excludeChatHistory) {
             for (TLMemoryEntry e : cache.values()) {
                 if (e.isExpired()) continue;
-                if (!"global".equals(userId) && !e.getKey().startsWith(userId + ":")) continue;
+                if (!"global".equals(userId) && !e.getKey().startsWith(scopePrefix)) continue;
                 if (e.getKey().contains(":" + TAG_SESSION_SUMMARY + ":")) {
                     if (e.getCreatedAt() > maxSummaryTs) maxSummaryTs = e.getCreatedAt();
                 } else if (TAG_CHAT_HISTORY.equals(e.getTag())) {
@@ -320,7 +326,7 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
                     List<Map.Entry<TLMemoryEntry, Double>> scored = new ArrayList<>();
                     for (TLMemoryEntry e : cache.values()) {
                         if (e.isExpired()) continue;
-                        if (!"global".equals(userId) && !e.getKey().startsWith(userId + ":")) continue;
+                        if (!"global".equals(userId) && !e.getKey().startsWith(scopePrefix)) continue;
                         if (tag != null && !tag.equals(e.getTag())) continue;
                         if (excludeChatHistory && TAG_CHAT_HISTORY.equals(e.getTag())
                                 && e.getCreatedAt() <= maxSummaryTs) continue;
@@ -349,7 +355,7 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         List<TLMemoryEntry> results = cache.values().stream()
                 .filter(e -> !e.isExpired())
                 .filter(e -> {
-                    if (!"global".equals(userId) && !e.getKey().startsWith(userId + ":")) {
+                    if (!"global".equals(userId) && !e.getKey().startsWith(scopePrefix)) {
                         return false;
                     }
                     if (tag != null && !tag.equals(e.getTag())) {

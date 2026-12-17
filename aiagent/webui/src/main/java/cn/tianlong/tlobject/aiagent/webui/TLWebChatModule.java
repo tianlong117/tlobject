@@ -669,18 +669,22 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
     public Map<String, Object> beginChatStream(String userId, String sessionId, String message,
                                                String reasoningMode, boolean resume,
                                                List<Object> attachments, TLWebChannel channel) {
+        String denyOwner = denyForeignSession(sessionId, userId);
+        if (denyOwner != null) {
+            channel.close();
+            return failMap(denyOwner);
+        }
         String key = streamKey(userId, sessionId);
         List<Object> norm = (attachments != null && !attachments.isEmpty())
                 ? normalizeAttachments(attachments, userId) : null;
         TLWebStreamHub hub = new TLWebStreamHub(userId, sessionId, "", resume, message, norm,
                 streamReplayMaxBytes, streamAttachMaxClients,
                 h -> { streamHubs.remove(key, h); sessionOwner.remove(sessionId, userId); });
-        TLWebStreamHub existing = streamHubs.putIfAbsent(key, hub);
-        if (existing != null && !existing.isClosed()) {
+        TLWebStreamHub existing = registerStreamHub(key, hub);
+        if (existing != null) {
             channel.close();
             return failMap("该会话已有进行中的对话，请先停止");
         }
-        if (existing != null) streamHubs.put(key, hub);   // 旧 hub 已关闭：显式覆盖
         if (!hub.setPrimary(channel)) {
             channel.close();
             streamHubs.remove(key, hub);
@@ -740,7 +744,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         if (lookupSupported && (owner == null || owner.isEmpty()))
             return failMap("会话不存在或不属于当前用户");
         try {
-            putMsg(serviceModule, createMsg().setAction("stopChat").setParam(AI_P_SESSIONID, sessionId));
+            putMsg(serviceModule, createMsg().setAction("stopChat")
+                    .setParam(AI_P_SESSIONID, sessionId).setParam("userId", userId));
         } catch (Exception ignored) {}
         TLWebStreamHub hub = streamHubs.get(streamKey(userId, sessionId));
         if (hub != null) hub.closeAll("stopped");   // onClosed 负责摘除 map + sessionOwner
@@ -1459,6 +1464,9 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         if (sessionId == null || sessionId.isEmpty())
             sessionId = "webchat_" + userId + "_" + System.currentTimeMillis();
         sessionId = ensureSessionOwner(sessionId, userId);   // 防串用户：webchat_ 前缀会话必须属于当前用户
+        // 自定义 sessionId 的持久属主校验：他人会话/无主会话/查询故障拒绝，新会话放行
+        String denyOwner = denyForeignSession(sessionId, userId);
+        if (denyOwner != null) return outJson(failMap(denyOwner), null);
         // 会话占用校验（登录级互斥）：被其他登录占用 → 拒绝；空闲/同登录 → 登记
         String loginId = msg.getStringParam("loginId", "");
         if (!loginId.isEmpty()) {
@@ -1508,6 +1516,14 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             return outJson(out, null);
         }
         sessionId = ensureSessionOwner(sessionId, userId);
+        String denyOwner = denyForeignSession(sessionId, userId);
+        if (denyOwner != null) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("success", false);
+            out.put("errorCode", "forbidden");
+            out.put("error", denyOwner);
+            return outJson(out, null);
+        }
         if (hasPendingApproval(userId, sessionId)) {
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("success", false);
@@ -1815,6 +1831,9 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         if (sessionId == null || sessionId.isEmpty())
             sessionId = "webchat_" + userId + "_" + System.currentTimeMillis();
         sessionId = ensureSessionOwner(sessionId, userId);   // 防串用户：webchat_ 前缀会话必须属于当前用户
+        // 自定义 sessionId 的持久属主校验：他人会话/无主会话/查询故障拒绝，新会话放行
+        String denyOwner = denyForeignSession(sessionId, userId);
+        if (denyOwner != null) return outJson(failMap(denyOwner), null);
         // 会话占用校验（登录级互斥）：被其他登录占用 → 拒绝；空闲/同登录 → 登记
         String loginId = msg.getStringParam("loginId", "");
         if (!loginId.isEmpty()) {
@@ -1841,11 +1860,10 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         TLWebStreamHub hub = new TLWebStreamHub(userId, streamSid, loginId, resume, message, norm,
                 streamReplayMaxBytes, streamAttachMaxClients,
                 h -> { streamHubs.remove(key, h); sessionOwner.remove(streamSid, userId); });
-        TLWebStreamHub existing = streamHubs.putIfAbsent(key, hub);
-        if (existing != null && !existing.isClosed()) {
+        TLWebStreamHub existing = registerStreamHub(key, hub);
+        if (existing != null) {
             return outJson(failMap("该会话已有进行中的对话，请先停止"), null);
         }
-        if (existing != null) streamHubs.put(key, hub);   // 旧 hub 已关闭：显式覆盖
         TLMsg reg = openSseChannel(getName(), key, "stream");
         if (reg == null || !reg.parseBoolean(RESULT, false)) {
             streamHubs.remove(key, hub);
@@ -2183,6 +2201,55 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             return "webchat_" + userId + "_" + System.currentTimeMillis();
         }
         return sessionId;
+    }
+
+    /**
+     * 原子注册流 hub：同 key 已有活跃 hub → 返回它（调用方报"已有进行中对话"）；
+     * 旧 hub 已关闭则用 replace(key, old, new) 原子替换（原无条件 put 会让两个并发
+     * 请求互相覆盖新 hub、重复启动聊天）。成功返回 null。
+     */
+    private TLWebStreamHub registerStreamHub(String key, TLWebStreamHub hub) {
+        while (true) {
+            TLWebStreamHub existing = streamHubs.putIfAbsent(key, hub);
+            if (existing == null) return null;
+            if (!existing.isClosed()) return existing;
+            if (streamHubs.replace(key, existing, hub)) return null;
+            // replace 失败：旧 hub 已被移除/替换，重新尝试 putIfAbsent
+        }
+    }
+
+    /**
+     * 自定义 sessionId 的会话属主校验（chat/chatStream/steer 入口）：
+     * 内存属主或 sessionManager 持久属主命中他人 / 无主会话 / 查询故障 → 返回拒绝原因；
+     * 新会话（持久属主不存在）/本人 / 会话管理器不支持属主查询 → 返回 null 放行。
+     */
+    private String denyForeignSession(String sessionId, String userId) {
+        if (sessionId == null || sessionId.isEmpty() || userId == null || userId.isEmpty())
+            return null;
+        String memOwner = sessionOwner.get(sessionId);
+        if (memOwner != null && !memOwner.isEmpty() && !memOwner.equals(userId))
+            return "无权访问该会话: " + sessionId;
+        if (serviceModule == null || serviceModule.isEmpty()) return null;
+        try {
+            TLMsg q = putMsg(serviceModule, createMsg().setAction("sessionOwner")
+                    .setSystemParam(IGNOREMODULEISNULL, true)
+                    .setParam(AI_P_SESSIONID, sessionId));
+            if (q == null) return null;
+            if (Boolean.FALSE.equals(q.getParam(IGNOREMODULEISNULL))) return null;   // 未配置会话管理器
+            if (q.parseBoolean("error", false))
+                return "会话归属校验失败，请稍后重试";
+            if (q.parseBoolean("found", false)) {
+                String owner = q.getStringParam("owner", "");
+                if (owner == null || owner.isEmpty())
+                    return "会话无有效属主，拒绝访问: " + sessionId;
+                if (!owner.equals(userId))
+                    return "无权访问该会话: " + sessionId;
+            }
+        } catch (Exception e) {
+            putLog("会话归属校验失败: " + sessionId + " " + e, LogLevel.WARN);
+            return "会话归属校验失败，请稍后重试";
+        }
+        return null;
     }
 
     /** filenames 是 Map<fieldName, savedName>（HashMap 无序），按 file_ 下标排序还原前端选择顺序 */

@@ -126,7 +126,10 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
         sqlparams.put("expires_at", entry.getExpiresAt());
         sqlparams.put("metadata", entry.getMetadata() != null ? gson.toJson(entry.getMetadata()) : null);
 
-        sendToTable(memTable, createMsg().setAction(DB_INSERT).setParam(DB_P_PARAMS, sqlparams));
+        if (!upsertByMemKey(sqlparams)) {
+            putLog("DB memory store failed: " + entry.getKey(), LogLevel.ERROR);
+            return createMsg().setParam(RESULT, false).setParam("error", "memory store failed");
+        }
 
         cache.put(entry.getKey(), entry);
         ensureCacheCapacity();
@@ -146,9 +149,35 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
         return createMsg().setParam(RESULT, true).setParam("key", entry.getKey());
     }
 
-    /** 摘要条目持久化：DB INSERT（aiMemory 表已有 tag/metadata 字段，无需新表）+ 内存缓存 */
+    /**
+     * 按 mem_key 幂等写入：同事务内先删同 key 旧行再插新行（旧实现恒 DB_INSERT，
+     * mem_key 无唯一约束 → 同 key 多次 store 产生多行，retrieve 取 rows[0] 可能读到旧值）。
+     * 成功返回 true；DB 不可用/事务回滚返回 false（调用方不得更新缓存或谎报成功）。
+     */
+    private boolean upsertByMemKey(LinkedHashMap<String, Object> rowParams) {
+        if (memTable == null) return false;
+        try {
+            Object keyObj = rowParams.get("mem_key");
+            if (keyObj == null) return false;
+            LinkedHashMap<String, Object> delP = new LinkedHashMap<>();
+            delP.put("mem_key", String.valueOf(keyObj));
+            ArrayList<TLMsg> tx = new ArrayList<>(2);
+            tx.add(createMsg().setAction(DB_DELETE)
+                    .setParam(DB_P_SQL, "delete from [table] where mem_key = ?")
+                    .setParam(DB_P_PARAMS, delP));
+            tx.add(createMsg().setAction(DB_INSERT).setParam(DB_P_PARAMS, rowParams));
+            TLMsg r = putMsg(memTable, createMsg()
+                    .setAction(DB_STARTTRANSACTION).setParam(DB_P_MSGLIST, tx));
+            return r != null && r.parseBoolean(RESULT, false);
+        } catch (Exception e) {
+            putLog("DB memory upsert failed: " + e, LogLevel.WARN);
+            return false;
+        }
+    }
+
+    /** 摘要条目持久化：按 mem_key 幂等写入（aiMemory 表已有 tag/metadata 字段，无需新表）+ 内存缓存。返回是否落库成功 */
     @Override
-    protected void storeSummaryEntry(TLMemoryEntry entry) {
+    protected boolean storeSummaryEntry(TLMemoryEntry entry) {
         String sid = null;
         if (entry.getMetadata() != null) {
             Object sidObj = entry.getMetadata().get("sessionId");
@@ -164,8 +193,12 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
         sqlparams.put("created_at", entry.getCreatedAt());
         sqlparams.put("expires_at", entry.getExpiresAt());
         sqlparams.put("metadata", entry.getMetadata() != null ? gson.toJson(entry.getMetadata()) : null);
-        sendToTable(memTable, createMsg().setAction(DB_INSERT).setParam(DB_P_PARAMS, sqlparams));
-        cache.put(entry.getKey(), entry);
+        if (upsertByMemKey(sqlparams)) {
+            cache.put(entry.getKey(), entry);
+            return true;
+        }
+        putLog("DB memory summary store failed: " + entry.getKey(), LogLevel.ERROR);
+        return false;
     }
 
     /** 补批收集：该 userId 未被摘要覆盖的历史碎片（createdAt > fromTs，时间序） */
@@ -210,7 +243,7 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
         LinkedHashMap<String, Object> sqlparams = new LinkedHashMap<>();
         sqlparams.put("mem_key", scopedKey);
         TLMsg result = sendToTable(memTable, createMsg().setAction(DB_QUERY)
-                .setParam(DB_P_SQL, "select * from [table] where mem_key = ?")
+                .setParam(DB_P_SQL, "select * from [table] where mem_key = ? order by id desc limit 1")
                 .setParam(DB_P_PARAMS, sqlparams));
 
         List<Map<String, Object>> rows = getResultList(result);
@@ -289,15 +322,19 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
                     }
                     sql.append(" and metadata is not null and metadata like '%embedding%'");
                     sql.append(" and (expires_at = 0 or expires_at > ?)");
+                    sql.append(" order by created_at desc, id desc");
                     sqlparams.put("expires_at", System.currentTimeMillis());
                     TLMsg dbResult = sendToTable(memTable, createMsg().setAction(DB_QUERY)
                             .setParam(DB_P_SQL, sql.toString()).setParam(DB_P_PARAMS, sqlparams));
                     List<Map<String, Object>> rows = (List<Map<String, Object>>) dbResult.getListParam(DB_R_RESULT, new ArrayList<>());
 
                     List<AbstractMap.SimpleEntry<TLMemoryEntry, Double>> scored = new ArrayList<>();
+                    java.util.Set<String> seenKeys = new java.util.HashSet<>();
                     if (rows != null) {
                         for (Map<String, Object> row : rows) {
                             TLMemoryEntry e = rowToEntry(row);
+                            // 旧数据可能有同 mem_key 多行：只取最新一行（已按 created_at/id 倒序）
+                            if (!seenKeys.add(e.getKey())) continue;
                             float[] entryVec = getEmbedding(e);
                             if (entryVec == null) continue;
                             double sim = cosineSimilarity(queryVec, entryVec);
@@ -342,7 +379,7 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
         }
         sql.append(" and (expires_at = 0 or expires_at > ?)");
         sqlparams.put("expires_at", System.currentTimeMillis());
-        sql.append(" order by created_at desc limit ?");
+        sql.append(" order by created_at desc, id desc limit ?");
         sqlparams.put("limit", topK);
 
         TLMsg result = sendToTable(memTable, createMsg().setAction(DB_QUERY)
@@ -350,7 +387,12 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
 
         List<Map<String, Object>> rows = (List<Map<String, Object>>) result.getListParam(DB_R_RESULT, new ArrayList<>());
         List<TLMemoryEntry> entries = new ArrayList<>();
-        if (rows != null) for (Map<String, Object> row : rows) entries.add(rowToEntry(row));
+        java.util.Set<String> seenKeys = new java.util.HashSet<>();
+        if (rows != null) for (Map<String, Object> row : rows) {
+            TLMemoryEntry e = rowToEntry(row);
+            // 旧数据可能同 mem_key 多行：只保留最新一条（已按 created_at/id 倒序）
+            if (seenKeys.add(e.getKey())) entries.add(e);
+        }
 
         return createMsg().setParam(RESULT, true).setParam(AI_P_MEMORYRESULT, entries).setParam("count", entries.size());
     }
@@ -374,25 +416,33 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
         String userId = msg.getStringParam("userId", sessionId);
         String tag = msg.getStringParam(AI_P_MEMORYTAG, null);
         String scopedKey = buildScopedKey(userId + ":" + (tag != null ? tag + ":" : "") + msg.getStringParam(AI_P_MEMORYKEY, ""));
-        delete(scopedKey);
-        return createMsg().setParam(RESULT, true);
+        boolean removed = delete(scopedKey);
+        return createMsg().setParam(RESULT, removed).setParam("removed", removed);
     }
 
     @Override
     protected TLMsg clearAll(Object fromWho, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, "");
         if (sessionId.isEmpty()) {
-            sendToTable(memTable, createMsg().setAction(DB_DELETE)
+            TLMsg r = sendToTable(memTable, createMsg().setAction(DB_DELETE)
                     .setParam(DB_P_SQL, "delete from [table]"));
+            if (r == null || !r.parseBoolean(RESULT, false)) {
+                putLog("DB memory clearAll failed", LogLevel.ERROR);
+                return createMsg().setParam(RESULT, false).setParam("error", "clear failed");
+            }
             int size = cache.size(); cache.clear();
             putLog("All DB memory cleared: " + size + " entries", LogLevel.DEBUG);
             return createMsg().setParam(RESULT, true).setParam("cleared", size);
         } else {
             LinkedHashMap<String, Object> sqlparams = new LinkedHashMap<>();
             sqlparams.put("session_id", sessionId);
-            sendToTable(memTable, createMsg().setAction(DB_DELETE)
+            TLMsg r = sendToTable(memTable, createMsg().setAction(DB_DELETE)
                     .setParam(DB_P_SQL, "delete from [table] where session_id = ?")
                     .setParam(DB_P_PARAMS, sqlparams));
+            if (r == null || !r.parseBoolean(RESULT, false)) {
+                putLog("DB memory clearAll for session failed: " + sessionId, LogLevel.ERROR);
+                return createMsg().setParam(RESULT, false).setParam("error", "clear failed");
+            }
             cache.keySet().removeIf(k -> k.startsWith(sessionId + ":"));
             putLog("DB memory cleared for session: " + sessionId, LogLevel.DEBUG);
             return createMsg().setParam(RESULT, true).setParam("cleared", -1);
@@ -467,7 +517,8 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
     private boolean deleteRows(String sql, LinkedHashMap<String, Object> params) {
         TLMsg r = sendToTable(memTable, createMsg().setAction(DB_DELETE)
                 .setParam(DB_P_SQL, sql).setParam(DB_P_PARAMS, params));
-        return r == null || r.parseBoolean(RESULT, true);
+        // null 响应（表不可用/无响应）与缺 RESULT 都不能当成功——彻底删用户时谎报会留下记忆数据
+        return r != null && r.parseBoolean(RESULT, false);
     }
 
     private static String placeholders(List<String> values, LinkedHashMap<String, Object> params) {
@@ -553,13 +604,16 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
         return null;
     }
 
-    private void delete(String scopedKey) {
+    private boolean delete(String scopedKey) {
         LinkedHashMap<String, Object> sqlparams = new LinkedHashMap<>();
         sqlparams.put("mem_key", scopedKey);
-        sendToTable(memTable, createMsg().setAction(DB_DELETE)
+        TLMsg r = sendToTable(memTable, createMsg().setAction(DB_DELETE)
                 .setParam(DB_P_SQL, "delete from [table] where mem_key = ?")
                 .setParam(DB_P_PARAMS, sqlparams));
-        cache.remove(scopedKey);
+        boolean ok = r != null && r.parseBoolean(RESULT, false);
+        if (ok) cache.remove(scopedKey);
+        else putLog("DB memory delete failed: " + scopedKey, LogLevel.WARN);
+        return ok;
     }
 
     private TLMemoryEntry rowToEntry(Map<String, Object> row) {

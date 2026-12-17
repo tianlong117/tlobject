@@ -90,6 +90,8 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
 
     /** 审批请求注册表：approvalId → TLApprovalRequest */
     private final ConcurrentHashMap<String, TLApprovalRequest> pendingApprovals = new ConcurrentHashMap<>();
+    /** 容量检查+淘汰+登记 的互斥锁：并发请求不能同时通过容量检查超出上限 */
+    private final Object capacityLock = new Object();
     /** pendingApprovals 的上限：超过后淘汰已决策的旧条目（PENDING 的不动） */
     private static final int MAX_PENDING_APPROVALS = 500;
 
@@ -564,23 +566,27 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         request.setRiskLevel(riskLevel);
         request.setRationale(rationale);
         request.setTimeoutMs(approvalTimeoutMs);
-        evictDecidedApprovals();       // 先腾地方，避免 pendingApprovals 只增不减
-        // 全是 PENDING 时 evict 清不掉任何东西（approvalTimeoutMs=0 时也没有 TTL），
-        // 达到硬上限后拒绝新请求，防止大量"只创建不决策"把内存撑爆
-        if (pendingApprovals.size() >= MAX_PENDING_APPROVALS) {
-            String busy = "审批请求过多，请稍后重试";
-            putLog("pendingApprovals 达到上限 " + MAX_PENDING_APPROVALS
-                    + "，拒绝新请求 tool=" + toolName + " session=" + sessionId, LogLevel.WARN);
-            // 这是系统侧过载，不是用户拒绝：REJECTED 会让 agent 往 history 写
-            // "用户已拒绝，不要重试"，把本可重试的调用永久放弃。用 UNAVAILABLE
-            // 走普通工具错误结果（执行器不认识该控制态 → 结果回喂、LLM 可重试）。
-            return createMsg().setParam(RESULT, false)
-                    .setParam(AI_P_APPROVAL_STATE, TLApprovalRequest.UNAVAILABLE)
-                    .setParam(AI_P_APPROVAL_REJECTREASON, busy)
-                    .setParam(AI_P_SKILLOUTPUT,
-                            "⚠️ 审批系统繁忙，本次未执行（不是用户拒绝），请稍后重试。");
+        // 容量检查 + 淘汰终态记录 + 登记 在同一锁内完成：既防并发超上限，也保证恰好
+        // MAX 条时空闲终态记录能被先清掉而不是被 >= MAX 永久拒绝
+        synchronized (capacityLock) {
+            evictDecidedApprovals();       // 先腾地方，避免 pendingApprovals 只增不减
+            // 全是 PENDING 时 evict 清不掉任何东西（approvalTimeoutMs=0 时也没有 TTL），
+            // 达到硬上限后拒绝新请求，防止大量"只创建不决策"把内存撑爆
+            if (pendingApprovals.size() >= MAX_PENDING_APPROVALS) {
+                String busy = "审批请求过多，请稍后重试";
+                putLog("pendingApprovals 达到上限 " + MAX_PENDING_APPROVALS
+                        + "，拒绝新请求 tool=" + toolName + " session=" + sessionId, LogLevel.WARN);
+                // 这是系统侧过载，不是用户拒绝：REJECTED 会让 agent 往 history 写
+                // "用户已拒绝，不要重试"，把本可重试的调用永久放弃。用 UNAVAILABLE
+                // 走普通工具错误结果（执行器不认识该控制态 → 结果回喂、LLM 可重试）。
+                return createMsg().setParam(RESULT, false)
+                        .setParam(AI_P_APPROVAL_STATE, TLApprovalRequest.UNAVAILABLE)
+                        .setParam(AI_P_APPROVAL_REJECTREASON, busy)
+                        .setParam(AI_P_SKILLOUTPUT,
+                                "⚠️ 审批系统繁忙，本次未执行（不是用户拒绝），请稍后重试。");
+            }
+            pendingApprovals.put(request.getApprovalId(), request);
         }
-        pendingApprovals.put(request.getApprovalId(), request);
 
         // 4. 排期超时
         scheduleTimeout(request.getApprovalId(), approvalTimeoutMs);
@@ -1626,10 +1632,12 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
      * <b>非 PENDING</b> 的旧条目 —— 待审批的绝不淘汰，所以不会影响在途审批。
      */
     private void evictDecidedApprovals() {
-        if (pendingApprovals.size() <= MAX_PENDING_APPROVALS)
+        // 调用方须持 capacityLock。达到上限（>=）就清，而不是 >：旧实现 size <= MAX 直接
+        // return，恰好 500 条时清理永不执行、新请求又被 >= 500 拒绝 → 永久卡死
+        if (pendingApprovals.size() < MAX_PENDING_APPROVALS)
             return;
         for (Map.Entry<String, TLApprovalRequest> e : pendingApprovals.entrySet()) {
-            if (pendingApprovals.size() <= MAX_PENDING_APPROVALS)
+            if (pendingApprovals.size() < MAX_PENDING_APPROVALS)
                 break;
             if (!TLApprovalRequest.PENDING.equals(e.getValue().getState())
                     && pendingApprovals.remove(e.getKey(), e.getValue())) {

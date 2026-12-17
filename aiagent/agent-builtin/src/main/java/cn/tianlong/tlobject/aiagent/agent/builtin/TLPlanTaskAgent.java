@@ -93,6 +93,9 @@ public class TLPlanTaskAgent extends TLAiAgent {
         }
 
         TLMsg result = super.executeAsTool(fromWho, msg);
+        if (result == null) return null;
+        // 失败结果不能把错误文案当"计划"落盘
+        if (!result.parseBoolean(RESULT, false)) return result;
         String checklist = result.getStringParam(AI_P_SKILLOUTPUT, "");
 
         if (checklist != null && !checklist.isEmpty()) {
@@ -109,6 +112,9 @@ public class TLPlanTaskAgent extends TLAiAgent {
 
     // ======================== 文件输出 ========================
 
+    private static final java.util.concurrent.atomic.AtomicLong PLAN_FILE_SEQ =
+            new java.util.concurrent.atomic.AtomicLong();
+
     private String savePlanToFile(String task, String checklist) {
         try {
             Path dir = Paths.get(planOutputDir);
@@ -116,10 +122,10 @@ public class TLPlanTaskAgent extends TLAiAgent {
                 Files.createDirectories(dir);
             }
 
-            // 带毫秒：同一秒内连续两次调用（重试/批量）会互相覆盖
+            // 带毫秒 + 进程内序号：同毫秒并发调用也不会互相覆盖
             String timestamp = LocalDateTime.now()
                     .format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss_SSS"));
-            String filename = "plan_" + timestamp + ".md";
+            String filename = "plan_" + timestamp + "_" + PLAN_FILE_SEQ.incrementAndGet() + ".md";
             Path filePath = dir.resolve(filename);
 
             StringBuilder sb = new StringBuilder();

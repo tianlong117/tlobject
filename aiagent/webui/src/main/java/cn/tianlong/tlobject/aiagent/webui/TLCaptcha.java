@@ -163,11 +163,15 @@ public final class TLCaptcha {
                 (userId == null ? "" : userId) + "\0" + (now + LOGIN_PASS_MS));
     }
 
-    /** 取出一次性通行证：有效、未过期且 userId 匹配才消费并返回 true（取即删除）。 */
+    /** 取出一次性通行证：有效、未过期且 userId 匹配才消费并返回 true（取即删除）。
+     *  读+删与 verify 同锁：并发登录不能同时读到同一口令都通过。 */
     public static boolean takeLoginPass(HttpSession session, String userId, long now) {
         if (session == null) return false;
-        Object value = session.getAttribute(SES_LOGIN_PASS);
-        session.removeAttribute(SES_LOGIN_PASS);
+        Object value;
+        synchronized (session) {
+            value = session.getAttribute(SES_LOGIN_PASS);
+            session.removeAttribute(SES_LOGIN_PASS);
+        }
         if (!(value instanceof String)) return false;
         String s = (String) value;
         int idx = s.lastIndexOf('\0');

@@ -75,6 +75,33 @@ public class TLSessionOwnershipSelfTest implements TLAiAgentParamString {
                 && unknown.parseBoolean(RESULT, false)
                 && !unknown.parseBoolean("found", true));
 
+        // 写路径（sessionUpdated/chatFinished/chatStopped/chatAborted）同样受归属守卫：
+        // 知道他人 sessionId 不能往对方会话写轮次/覆盖汇总
+        for (String act : new String[]{"sessionUpdated", "chatFinished", "chatStopped", "chatAborted"}) {
+            TLMsg wr = sm.checkMsgAction(null, new TLMsg().setAction(act)
+                    .setParam("sessionId", "bob-session").setParam("userId", "alice")
+                    .setParam("roundId", "r-w"));
+            check(act + " 写路径拒绝他人会话", wr != null
+                    && !wr.parseBoolean(RESULT, true)
+                    && String.valueOf(wr.getParam("error")).contains("无权访问该会话"));
+        }
+        TLMsg ownW = sm.checkMsgAction(null, new TLMsg().setAction("sessionUpdated")
+                .setParam("sessionId", "alice-session").setParam("userId", "alice"));
+        check("本人 sessionUpdated 写路径放行", ownW != null && ownW.parseBoolean(RESULT, false));
+        // 写路径属主查询故障 fail-closed
+        sm.failLookup = true;
+        TLMsg wrErr = sm.checkMsgAction(null, new TLMsg().setAction("chatFinished")
+                .setParam("sessionId", "alice-session").setParam("userId", "alice"));
+        sm.failLookup = false;
+        check("写路径属主查询失败 fail-closed", wrErr != null
+                && !wrErr.parseBoolean(RESULT, true)
+                && String.valueOf(wrErr.getParam("error")).contains("查询失败"));
+        // 无 userId（内部调用）不因归属被拒
+        TLMsg wrNoUser = sm.checkMsgAction(null, new TLMsg().setAction("sessionUpdated")
+                .setParam("sessionId", "bob-session"));
+        check("写路径无 userId 内部调用不因归属被拒",
+                wrNoUser != null && wrNoUser.parseBoolean(RESULT, false));
+
         System.out.println("[TLSessionOwnershipSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

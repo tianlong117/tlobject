@@ -185,6 +185,10 @@ public class JavaBrowserEngine {
             if (started.get()) forceCloseQuietly();
             return err("browser action timeout (" + timeoutMs + "ms): " + action);
         } catch (InterruptedException e) {
+            // 与超时分支同口径：取消 worker 中的动作并失效当前实例。只返回错误的话
+            // 已排队的点击/输入/导航会在 worker 线程继续执行
+            if (f != null) f.cancel(true);
+            if (started.get()) forceCloseQuietly();
             Thread.currentThread().interrupt();
             return err("browser action interrupted: " + action);
         } catch (ExecutionException e) {

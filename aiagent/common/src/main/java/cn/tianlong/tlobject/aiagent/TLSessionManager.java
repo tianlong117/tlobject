@@ -63,7 +63,12 @@ public class TLSessionManager extends TLBaseSessionManager {
             java.io.File dir = new java.io.File(getSessionStorePath(userId));
             if (!dir.exists()) dir.mkdirs();
 
-            java.io.File file = new java.io.File(dir, sessionFileName(agentName, sessionId));
+            // 同 sessionId 只保留一个会话文件：换 Agent 继续同一会话时追加到已有文件，
+            // 不再按 agentName 拆出第二个文件（历史多文件由 load/delete 合并处理）
+            java.util.List<java.io.File> existingFiles = findSessionFiles(dir.getPath(), sessionId);
+            java.io.File file = existingFiles.isEmpty()
+                    ? new java.io.File(dir, sessionFileName(agentName, sessionId))
+                    : existingFiles.get(existingFiles.size() - 1);
             String counterKey = file.getAbsolutePath();
             // 首次见到该文件时才扫一次（进程重启后重新计数），之后走内存计数。
             // 读计数→写计数→追加落盘必须在同一把文件锁内：并发时两个线程会读到同一个
@@ -107,11 +112,14 @@ public class TLSessionManager extends TLBaseSessionManager {
     protected java.util.List<java.util.Map<String, Object>> loadRoundData(String sessionId, String userId) {
         java.util.List<java.util.Map<String, Object>> rounds = new java.util.ArrayList<>();
         try {
-            java.io.File file = findSessionFile(getSessionStorePath(userId), sessionId);
-            if (file == null || !file.exists()) return rounds;
-
-            java.util.List<String> lines = java.nio.file.Files.readAllLines(file.toPath(), java.nio.charset.StandardCharsets.UTF_8);
-            for (String line : lines) {
+            // 同 sessionId 若有多个 Agent 前缀文件（历史数据），按修改时间从旧到新合并读取，
+            // 保证同 roundId last-wins 取最新文件里的行，也不丢另一 Agent 写入的轮次
+            java.util.List<java.io.File> files = findSessionFiles(getSessionStorePath(userId), sessionId);
+            if (files.isEmpty()) return rounds;
+            for (java.io.File file : files) {
+                if (!file.exists()) continue;
+                java.util.List<String> lines = java.nio.file.Files.readAllLines(file.toPath(), java.nio.charset.StandardCharsets.UTF_8);
+                for (String line : lines) {
                 if (line.trim().isEmpty()) continue;
                 com.google.gson.JsonObject obj = gson.fromJson(line, com.google.gson.JsonObject.class);
                 java.util.Map<String, Object> map = new java.util.LinkedHashMap<>();
@@ -142,6 +150,7 @@ public class TLSessionManager extends TLBaseSessionManager {
                     map.put("roundSeq", ((Double) map.get("roundSeq")).intValue());
                 }
                 rounds.add(map);
+                }
             }
         } catch (Exception e) {
             putLog("loadRoundData failed: " + e.toString(), cn.tianlong.tlobject.modules.LogLevel.WARN);
@@ -188,10 +197,10 @@ public class TLSessionManager extends TLBaseSessionManager {
             java.io.File[] files = dir.listFiles((d, n) -> n.endsWith(".json"));
             if (files == null || files.length == 0) return null;
 
-            // 可选按会话限定（断点弹框的"放弃该操作"路径按 sessionId 精确定位）
-            java.io.File want = (sessionId != null && !sessionId.isEmpty())
-                    ? findSessionFile(getSessionStorePath(userId), sessionId) : null;
-            if (sessionId != null && !sessionId.isEmpty() && want == null) return null;   // 指定会话无文件 = 该会话无未完成断点
+            // 可选按会话限定（断点弹框的"放弃该操作"路径按 sessionId 精确定位）：
+            // 匹配该 sessionId 的全部 Agent 前缀文件（历史可能有多文件），而不是任意取一个
+            String sidFilter = (sessionId != null && !sessionId.isEmpty())
+                    ? sanitizePathSegment(sessionId) : null;
 
             // 两类候选同时扫描：
             //  a) 开态待批轮（pending_approval 黏住语义）：文件内按 roundId last-wins 后仍为 pending_approval 的最大 roundSeq——
@@ -203,7 +212,10 @@ public class TLSessionManager extends TLBaseSessionManager {
             java.io.File best = null;
             TLMsg bestMeta = null;
             for (java.io.File f : files) {
-                if (want != null && !f.equals(want)) continue;
+                if (sidFilter != null) {
+                    String fn = f.getName();
+                    if (!fn.endsWith("_" + sidFilter + ".json") && !fn.equals(sidFilter + ".json")) continue;
+                }
                 java.util.Map<String, Object> pr = findOpenPendingRound(f);
                 if (pr != null && (bestPendingFile == null || f.lastModified() > bestPendingFile.lastModified())) {
                     bestPendingFile = f;
@@ -282,13 +294,16 @@ public class TLSessionManager extends TLBaseSessionManager {
     @Override
     protected void deleteSessionData(String sessionId, String userId) {
         try {
-            java.io.File file = findSessionFile(getSessionStorePath(userId), sessionId);
-            if (file != null && file.exists()) {
-                file.delete();
-                // 同 sessionId 重建会话时不能沿用旧行数：计数残留会让 roundSeq 跳号，
-                // 且 map 永久持有已删文件路径（慢性泄漏）。fileLocks 不删——删除锁对象
-                // 会让正在持锁的线程失去互斥。
-                roundSeqCounters.remove(file.getAbsolutePath());
+            // 删除该 sessionId 的全部 Agent 前缀文件（历史多文件不残留）
+            java.util.List<java.io.File> files = findSessionFiles(getSessionStorePath(userId), sessionId);
+            for (java.io.File file : files) {
+                if (file != null && file.exists()) {
+                    file.delete();
+                    // 同 sessionId 重建会话时不能沿用旧行数：计数残留会让 roundSeq 跳号，
+                    // 且 map 永久持有已删文件路径（慢性泄漏）。fileLocks 不删——删除锁对象
+                    // 会让正在持锁的线程失去互斥。
+                    roundSeqCounters.remove(file.getAbsolutePath());
+                }
             }
         } catch (Exception ignored) {}
         // 顺带删标题/置顶：防 sidecar 留陈旧条目（会话 id 复用时会误显示旧标题/置顶）
@@ -365,11 +380,14 @@ public class TLSessionManager extends TLBaseSessionManager {
             java.util.Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
             java.util.Map<String, String> titles = loadTitles(userId);   // 一次性读标题 sidecar
             java.util.Set<String> pins = loadPins(userId);               // 一次性读置顶 sidecar
+            java.util.Set<String> seenSids = new java.util.HashSet<>();
 
             for (java.io.File f : files) {
                 TLMsg meta = readLastLineMeta(f);
                 if (meta == null) continue;
                 String sid = meta.getStringParam("sessionId", "");
+                // 同 sessionId 多 Agent 前缀文件（历史数据）只列最新一个（files 已按 mtime 倒序）
+                if (!sid.isEmpty() && !seenSids.add(sid)) continue;
                 java.util.LinkedHashMap<String, Object> info = new java.util.LinkedHashMap<>();
                 info.put("sessionId", sid);
                 info.put("state", meta.getStringParam("state", ""));
@@ -443,7 +461,7 @@ public class TLSessionManager extends TLBaseSessionManager {
     protected synchronized boolean setSessionTitle(String sessionId, String userId, String title, boolean onlyIfEmpty) {
         if (sessionId == null || sessionId.isEmpty()) return false;
         // 会话不存在不写（与 DB 版契约一致：不存在→updated=false；防 sidecar 留脏条目）
-        if (findSessionFile(getSessionStorePath(userId), sessionId) == null) return false;
+        if (findSessionFiles(getSessionStorePath(userId), sessionId).isEmpty()) return false;
         java.util.Map<String, String> titles = loadTitles(userId);
         String cur = titles.get(sessionId);
         if (onlyIfEmpty && cur != null && !cur.isEmpty()) return false;
@@ -502,7 +520,7 @@ public class TLSessionManager extends TLBaseSessionManager {
     @Override
     protected synchronized boolean setSessionPinned(String sessionId, String userId, boolean pinned) {
         if (sessionId == null || sessionId.isEmpty()) return false;
-        if (findSessionFile(getSessionStorePath(userId), sessionId) == null) return false;
+        if (findSessionFiles(getSessionStorePath(userId), sessionId).isEmpty()) return false;
         java.util.Set<String> pins = loadPins(userId);
         boolean changed = pinned ? pins.add(sessionId) : pins.remove(sessionId);
         if (!changed) return true;
@@ -527,14 +545,20 @@ public class TLSessionManager extends TLBaseSessionManager {
         return agent + "_" + sid + ".json";
     }
 
-    private java.io.File findSessionFile(String dir, String sessionId) {
+    /** 同 sessionId 的全部会话文件：Agent 前缀匹配 + 旧版无前缀文件；按修改时间从旧到新排序 */
+    private java.util.List<java.io.File> findSessionFiles(String dir, String sessionId) {
+        java.util.List<java.io.File> out = new java.util.ArrayList<>();
         java.io.File d = new java.io.File(dir);
-        if (!d.exists() || !d.isDirectory()) return null;
-        String sid = sanitizePathSegment(sessionId);
+        if (!d.exists() || !d.isDirectory()) return out;
+        String sid = sanitizePathSegment(sessionId != null ? sessionId : "unknown");
         java.io.File[] files = d.listFiles((dn, n) -> n.endsWith("_" + sid + ".json"));
-        if (files != null && files.length > 0) return files[0];
+        if (files != null) {
+            java.util.Arrays.sort(files, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+            for (java.io.File f : files) out.add(f);
+        }
         java.io.File legacy = new java.io.File(d, sid + ".json");
-        return legacy.exists() ? legacy : null;
+        if (legacy.exists() && !out.contains(legacy)) out.add(legacy);
+        return out;
     }
 
     private TLMsg readLastLineMeta(java.io.File file) {

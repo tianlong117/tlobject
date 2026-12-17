@@ -142,6 +142,10 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
     @SuppressWarnings("unchecked")
     private TLMsg doSessionUpdated(Object fromWho, TLMsg msg) {
         if (!enableCheckpoint) return createMsg().setParam(RESULT, true);
+        // 写路径同样做归属守卫：知道他人 sessionId 不能往对方会话写轮次/覆盖汇总
+        TLMsg deny = denyIfNotOwner(msg.getStringParam("sessionId", ""),
+                msg.getStringParam("userId", null));
+        if (deny != null) return deny;
         storeRound(buildRoundData(msg, msg.containsParam("pendingToolCall")
                 ? SESSION_STATE_PENDING_APPROVAL : SESSION_STATE_CHECKPOINT));
         return createMsg().setParam(RESULT, true);
@@ -150,6 +154,9 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
     @SuppressWarnings("unchecked")
     private TLMsg doChatFinished(Object fromWho, TLMsg msg) {
         if (!enableCheckpoint) return createMsg().setParam(RESULT, true);
+        TLMsg deny = denyIfNotOwner(msg.getStringParam("sessionId", ""),
+                msg.getStringParam("userId", null));
+        if (deny != null) return deny;
         storeRound(buildRoundData(msg, SESSION_STATE_COMPLETED));
         // 新一轮正常收尾：上一轮遗留的 stopped 断点已被消费/失效，顺手关闭（安全网）
         closeStoppedRounds(loadRoundData(msg.getStringParam("sessionId", ""),
@@ -160,6 +167,9 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
     @SuppressWarnings("unchecked")
     private TLMsg doChatAborted(Object fromWho, TLMsg msg) {
         if (!enableCheckpoint) return createMsg().setParam(RESULT, true);
+        TLMsg deny = denyIfNotOwner(msg.getStringParam("sessionId", ""),
+                msg.getStringParam("userId", null));
+        if (deny != null) return deny;
         // 非人为中断（级联停止/异常收口）：存为 completed，不留断点。
         // 用户主动停止走 chatStopped（stopped 状态，供下一轮"继续"使用）。
         storeRound(buildRoundData(msg, SESSION_STATE_COMPLETED));
@@ -177,6 +187,8 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         if (!enableCheckpoint) return createMsg().setParam(RESULT, true);
         String sessionId = msg.getStringParam("sessionId", "");
         String userId = msg.getStringParam("userId", null);
+        TLMsg deny = denyIfNotOwner(sessionId, userId);
+        if (deny != null) return deny;
         closeStoppedRounds(loadRoundData(sessionId, userId),
                 msg.getStringParam("roundId", ""));
         storeRound(buildRoundData(msg, SESSION_STATE_STOPPED));

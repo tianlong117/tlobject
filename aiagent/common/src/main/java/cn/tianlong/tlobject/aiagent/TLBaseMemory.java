@@ -365,7 +365,10 @@ public abstract class TLBaseMemory extends TLBaseModule
                     putLog("summary dropped after purge (session=" + sessionId + ")", LogLevel.DEBUG);
                     return false;
                 }
-                storeSummaryEntry(sEntry);
+                if (!storeSummaryEntry(sEntry)) {
+                    putLog("summary store failed, buffer kept (session=" + sessionId + ")", LogLevel.WARN);
+                    return false;
+                }
                 synchronized (summaryBuffer) {
                     List<String> buffer = summaryBuffer.get(sessionId);
                     if (buffer != null) {
@@ -502,10 +505,11 @@ public abstract class TLBaseMemory extends TLBaseModule
      * <p>只有开启 summaryEnabled 才会被调用；走到这里说明子类忘了 override——摘要会生成但不落盘。
      * 不改成 abstract：短记忆模块本来就不需要摘要实现，强制实现会制造无意义空方法。
      */
-    protected void storeSummaryEntry(TLMemoryEntry entry) {
+    protected boolean storeSummaryEntry(TLMemoryEntry entry) {
         if (summaryEnabled)
             putLog("storeSummaryEntry not overridden in " + getClass().getName()
                     + "; summary entry will not be persisted", LogLevel.WARN);
+        return false;
     }
 
     // ======================== 历史碎片补批（开启摘要后, 后台一次性增量） ========================
@@ -548,7 +552,11 @@ public abstract class TLBaseMemory extends TLBaseModule
                         }
                         synchronized (summaryLock) {
                             if (epoch != summaryEpoch.get()) return;
-                            storeSummaryEntry(createSeedSummaryEntry(userId, summary));
+                            TLMemoryEntry seedEntry = createSeedSummaryEntry(userId, summary);
+                            if (!storeSummaryEntry(seedEntry)) {
+                                putLog("summary seed store failed, remaining kept for retry (user=" + userId + ")", LogLevel.WARN);
+                                return;
+                            }
                         }
                     }
                     putLog("Summary seed done for user: " + userId + " fragments=" + fragments.size(), LogLevel.INFO);

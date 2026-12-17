@@ -78,6 +78,7 @@ public class TLAppAuthFailClosedSelfTest implements TLAiAgentParamString {
     static class BehaviorAuth extends TLAppAuthModule {
         final boolean passNull;      // auth 模块放行返回 null（TLAuthModule 正常通过约定）
         final boolean missingMarker; // auth 模块缺失：框架标记 IGNOREMODULEISNULL=false
+        boolean storageError = false;
         BehaviorAuth(String name, boolean passNull, boolean missingMarker) {
             super(name);
             this.passNull = passNull;
@@ -87,8 +88,10 @@ public class TLAppAuthFailClosedSelfTest implements TLAiAgentParamString {
         @Override public void putLog(String content, LogLevel logLevel, String tag) { }
         @Override public TLMsg putMsg(String moduleName, TLMsg msg) {
             if ("userMod".equals(moduleName)) {
-                return createMsg().setParam(RESULT, true)
+                TLMsg r = createMsg().setParam(RESULT, true)
                         .setParam("userid", "u1").setParam("role", "member").setParam("group", "0");
+                if (storageError) r.setParam("storageError", true);
+                return r;
             }
             if (missingMarker) return createMsg().setParam(IGNOREMODULEISNULL, false);
             return null;
@@ -135,5 +138,9 @@ public class TLAppAuthFailClosedSelfTest implements TLAiAgentParamString {
         // 框架缺失模块标记 IGNOREMODULEISNULL=false → 不可用，fail-closed 拒绝
         checkBehavior("授权模块缺失标记 → fail-closed 拒绝",
                 new BehaviorAuth("authMissing", false, true), 0);
+        // 用户存储故障（getUserInfo 返回降级身份 + storageError=true）→ 视为不可用，fail-closed 拒绝
+        BehaviorAuth storageFail = new BehaviorAuth("authStorageErr", true, false);
+        storageFail.storageError = true;
+        checkBehavior("用户 storageError=true → fail-closed 拒绝（不按降级身份放行）", storageFail, 0);
     }
 }

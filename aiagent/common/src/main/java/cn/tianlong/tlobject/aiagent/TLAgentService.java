@@ -380,6 +380,10 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         String userId = msg.getStringParam("userId", "console_user");
         boolean resume = msg.parseBoolean("resume", false);
 
+        // 会话属主校验：自定义 sessionId 可能指向他人已存在的会话（写路径同按属主守卫）。
+        TLMsg denyOwner = denyForeignSession(msg, sessionId, userId);
+        if (denyOwner != null) return denyOwner;
+
         TLMsg chatMsg = createMsg()
                 .setAction(AGENT_CHAT)
                 .setSystemParam(AI_P_SESSIONID, sessionId)
@@ -416,6 +420,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 if (loaded.containsParam(AI_P_APPROVAL_ID)) {
                     chatMsg.setParam(AI_P_APPROVAL_ID, loaded.getStringParam(AI_P_APPROVAL_ID, ""));
                 }
+            } else if (isOwnershipDenied(loaded)) {
+                // 属主拒绝/查询故障：不能静默降级成普通 chat 继续执行
+                return fail(loaded.getStringParam("error", "无权访问该会话"));
             }
         }
 
@@ -468,6 +475,8 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         boolean resume = msg.parseBoolean("resume", false);
 
         if (streamTarget == null) return fail("streamTarget 参数必填");
+        TLMsg denyOwner = denyForeignSession(msg, sessionId, userId);
+        if (denyOwner != null) return denyOwner;
 
         String agent = targetAgent(msg);
         TLMsg streamMsg = createMsg()
@@ -509,6 +518,8 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 if (loaded.containsParam(AI_P_APPROVAL_ID)) {
                     streamMsg.setParam(AI_P_APPROVAL_ID, loaded.getStringParam(AI_P_APPROVAL_ID, ""));
                 }
+            } else if (isOwnershipDenied(loaded)) {
+                return fail(loaded.getStringParam("error", "无权访问该会话"));
             }
         }
         // 与非流式 doChat 对齐：model/temperature 是请求级参数，流式路径漏传会让
@@ -525,12 +536,18 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     /** 停止对话 */
     private TLMsg doStopChat(Object fromWho, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, "default");
+        String userId = msg.getStringParam("userId", null);
+        // 属主校验：/api/command 直转 stopChat 不能绕过 webui 层校验去打断他人会话
+        TLMsg denyOwner = denyForeignSession(msg, sessionId, userId);
+        if (denyOwner != null) return denyOwner;
         // 级联停止
         putSafe(M_AGENTMONITOR, createMsg().setAction("stopByRoot")
                 .setParam("rootSessionId", sessionId));
         // 主 agent 停止
-        putSafe(targetAgent(msg), createMsg().setAction(AGENT_STOPCHAT)
-                .setParam(AI_P_SESSIONID, sessionId));
+        TLMsg stop = createMsg().setAction(AGENT_STOPCHAT)
+                .setParam(AI_P_SESSIONID, sessionId);
+        if (userId != null && !userId.isEmpty()) stop.setParam("userId", userId);
+        putSafe(targetAgent(msg), stop);
         return ok("已发送停止信号");
     }
 
@@ -540,6 +557,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         String text = msg.getStringParam("steerText", "");
         String userId = msg.getStringParam("userId", "console_user");
         String loginId = msg.getStringParam("loginId", "");
+        // 属主校验：/api/command 直转 steerChat 不能向他人会话注入插话
+        TLMsg denyOwner = denyForeignSession(msg, sessionId, userId);
+        if (denyOwner != null) return denyOwner;
         TLMsg steerMsg = createMsg().setAction(AGENT_STEERCHAT)
                 .setParam(AI_P_SESSIONID, sessionId)
                 .setParam("steerText", text)
@@ -1614,6 +1634,45 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 .setAction("sessionOwner")
                 .setParam(AI_P_SESSIONID, sessionId));
         return r != null ? r : fail("sessionManager 无响应");
+    }
+
+    /**
+     * 会话属主校验（chat/chatStream 入口）：显式 sessionId 若已存在且属于他人、无有效属主
+     * 或属主查询故障 → 拒绝；不存在（新会话）/本人/无 userId 内部调用/会话管理器不支持属主
+     * 查询（文件版按用户目录天然隔离）→ 放行。
+     */
+    private TLMsg denyForeignSession(TLMsg msg, String sessionId, String userId) {
+        if (sessionId == null || sessionId.isEmpty() || userId == null || userId.isEmpty())
+            return null;
+        String sm = targetSessionManager(msg);
+        if (sm == null || sm.isEmpty()) return null;
+        TLMsg q;
+        try {
+            q = putSafe(sm, createMsg().setAction("sessionOwner")
+                    .setParam(AI_P_SESSIONID, sessionId));
+        } catch (Exception e) {
+            putLog("会话归属校验失败: " + sessionId + " " + e, LogLevel.WARN);
+            return fail("会话归属校验失败，请稍后重试");
+        }
+        if (q == null) return null;
+        if (Boolean.FALSE.equals(q.getParam(IGNOREMODULEISNULL))) return null;   // 未配置会话管理器
+        if (q.parseBoolean("error", false))
+            return fail("会话归属校验失败，请稍后重试");
+        if (q.parseBoolean("found", false)) {
+            String owner = q.getStringParam("owner", "");
+            if (owner == null || owner.isEmpty())
+                return fail("会话无有效属主，拒绝访问: " + sessionId);
+            if (!owner.equals(userId))
+                return fail("无权访问该会话: " + sessionId);
+        }
+        return null;
+    }
+
+    /** loadSession 等返回的失败是否属于属主拒绝/归属查询故障（不能降级为普通 chat 继续）。 */
+    private static boolean isOwnershipDenied(TLMsg r) {
+        if (r == null) return false;
+        String err = r.getStringParam("error", "");
+        return err.contains("无权访问") || err.contains("拒绝访问");
     }
 
     /** 删除会话：清 agent 内存上下文 + 删除 sessionManager 记录（DB/文件） */

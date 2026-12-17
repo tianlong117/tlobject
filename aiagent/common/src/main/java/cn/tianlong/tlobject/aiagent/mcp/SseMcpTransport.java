@@ -33,6 +33,8 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
      */
     private volatile String sessionId;
     private volatile boolean connected = false;
+    /** 当前在途同步请求的 Call：disconnect 时主动 cancel，打断阻塞中的读（readTimeoutMs=0 时必需） */
+    private volatile Call activeCall;
 
     /** 单次响应读超时（毫秒，0=不限） */
     private static final long DEFAULT_READ_TIMEOUT_MS = 120_000L;
@@ -110,6 +112,8 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
     public void disconnect() {
         connected = false;
         sessionId = null;
+        Call call = activeCall;
+        if (call != null) call.cancel();   // 同步 OkHttp 读不响应线程 interrupt，必须 cancel Call
         log("MCP SSE transport disconnected", LogLevel.DEBUG);
     }
 
@@ -157,7 +161,9 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
 
     private String executeRequest(Request request, String expectedId)
             throws IOException, McpJsonRpc.McpRpcException {
-        try (Response response = httpClient.newCall(request).execute()) {
+        Call call = httpClient.newCall(request);
+        activeCall = call;
+        try (Response response = call.execute()) {
             // 保存 session ID
             String respSessionId = response.header("Mcp-Session-Id");
             if (respSessionId != null && !respSessionId.isEmpty()) {
@@ -180,6 +186,8 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
                 // 普通 JSON 响应
                 return response.body() != null ? response.body().string() : "";
             }
+        } finally {
+            if (activeCall == call) activeCall = null;
         }
     }
 

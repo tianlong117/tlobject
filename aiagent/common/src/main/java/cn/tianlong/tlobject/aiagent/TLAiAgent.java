@@ -187,8 +187,18 @@ public class TLAiAgent extends TLBaseModule
      * 在持锁并锁内确认空闲后清理（purge 等锁期间有新轮开始则保留并返回 still_running）。
      */
     private final Map<String, java.util.concurrent.atomic.AtomicInteger> sessionRunCounts = new ConcurrentHashMap<>();
-    /** 会话级互斥锁（轮次开始/结束 vs 注入写入互斥；空闲清理见 clear/purgeSessionRuntime） */
+    /**
+     * 会话级互斥锁（轮次开始/结束 vs 注入写入互斥；空闲清理见 clear/purgeSessionRuntime）。
+     * 条目带使用计数：acquire 在表锁内登记使用者在先，清理仅当没有其他使用者/等待者（users<=1）
+     * 才摘除，避免"线程已拿到旧锁对象、清理摘掉 map 条目、新线程建新锁"的双锁竞态。
+     */
+    private static final class SessionLockEntry {
+        final Object monitor = new Object();
+        int users;
+    }
     private final Map<String, Object> sessionRoundLocks = new ConcurrentHashMap<>();
+    /** 会话锁获取/释放/摘除的表级锁（短临界区，不包裹业务逻辑） */
+    private final Object sessionLockTable = new Object();
     /** 待注入父会话的任务结果（父会话忙时排队，轮末 flush）；key=父会话 sessionId */
     private final Map<String, List<TLMsg>> pendingTaskInjections = new ConcurrentHashMap<>();
 
@@ -203,9 +213,35 @@ public class TLAiAgent extends TLBaseModule
     /** 注入轮 roundId 唯一序号（防同毫秒两条互相覆盖） */
     private final java.util.concurrent.atomic.AtomicLong injectSeq = new java.util.concurrent.atomic.AtomicLong();
 
-    /** 会话锁对象（按会话共享；clearSessionRuntime/purgeSessionRuntime 在持锁确认空闲后清理） */
-    private Object sessionLock(String sessionId) {
-        return sessionRoundLocks.computeIfAbsent(sessionId, k -> new Object());
+    /** 获取会话锁条目：在表锁内登记使用者（先登记后等 monitor，清理方看到 users>1 不会摘锁） */
+    private SessionLockEntry acquireSessionLock(String sessionId) {
+        synchronized (sessionLockTable) {
+            Object cur = sessionRoundLocks.get(sessionId);
+            SessionLockEntry e;
+            if (cur instanceof SessionLockEntry) {
+                e = (SessionLockEntry) cur;
+            } else {
+                // 兼容外部/测试直接往 map 里放的占位对象：替换为受管锁条目
+                e = new SessionLockEntry();
+                sessionRoundLocks.put(sessionId, e);
+            }
+            e.users++;
+            return e;
+        }
+    }
+
+    private void releaseSessionLock(String sessionId, SessionLockEntry e) {
+        synchronized (sessionLockTable) {
+            if (e.users > 0) e.users--;
+        }
+    }
+
+    /** 持 e.monitor 且确认空闲后尝试摘除：仍有等待者/使用者（users>1）时保留，避免出现两把锁 */
+    private void removeSessionLockIfUnused(String sessionId, SessionLockEntry e) {
+        synchronized (sessionLockTable) {
+            if (e.users <= 1)   // 只剩当前持有者
+                sessionRoundLocks.remove(sessionId, e);
+        }
     }
 
     /** 当前会话是否仍有活着的 worker 线程（仅看 chatThreads 登记的线程） */
@@ -216,9 +252,14 @@ public class TLAiAgent extends TLBaseModule
 
     /** 轮次开始：计数 +1（持锁——与注入的"空闲判定+写入"原子化） */
     private void sessionRoundBegin(String sessionId) {
-        synchronized (sessionLock(sessionId)) {
-            sessionRunCounts.computeIfAbsent(sessionId,
-                    k -> new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();
+        SessionLockEntry e = acquireSessionLock(sessionId);
+        try {
+            synchronized (e.monitor) {
+                sessionRunCounts.computeIfAbsent(sessionId,
+                        k -> new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();
+            }
+        } finally {
+            releaseSessionLock(sessionId, e);
         }
     }
 
@@ -228,15 +269,20 @@ public class TLAiAgent extends TLBaseModule
      * 该会话的 per-session 状态（roundId/forwardMap 等）本就会错乱，计数残留偏大（fail-safe 方向）。
      */
     private void sessionRoundEnd(String sessionId) {
-        synchronized (sessionLock(sessionId)) {
-            java.util.concurrent.atomic.AtomicInteger c = sessionRunCounts.get(sessionId);
-            if (c != null && c.decrementAndGet() <= 0) {
-                sessionRunCounts.remove(sessionId);
+        SessionLockEntry e = acquireSessionLock(sessionId);
+        try {
+            synchronized (e.monitor) {
+                java.util.concurrent.atomic.AtomicInteger c = sessionRunCounts.get(sessionId);
+                if (c != null && c.decrementAndGet() <= 0) {
+                    sessionRunCounts.remove(sessionId);
+                }
+                // 只在真正归零时 flush：count>0 说明同会话还有在跑轮次（上层已防，但这里保持 fail-safe）
+                if (getSessionRunCount(sessionId) == 0) {
+                    flushPendingInjections(sessionId);
+                }
             }
-            // 只在真正归零时 flush：count>0 说明同会话还有在跑轮次（上层已防，但这里保持 fail-safe）
-            if (getSessionRunCount(sessionId) == 0) {
-                flushPendingInjections(sessionId);
-            }
+        } finally {
+            releaseSessionLock(sessionId, e);
         }
     }
 
@@ -266,19 +312,24 @@ public class TLAiAgent extends TLBaseModule
                 .setParam("name", msg.getStringParam("name", msg.getStringParam("taskId", "")))
                 .setParam("text", msg.getStringParam("text", ""))
                 .setParam("userId", msg.getStringParam(AI_P_USERID, "default"));
-        synchronized (sessionLock(sessionId)) {
-            if (getSessionRunCount(sessionId) == 0) {
-                doInjectTaskResult(sessionId, item);
-                return createMsg().setParam(RESULT, true).setParam("injected", true);
+        SessionLockEntry e = acquireSessionLock(sessionId);
+        try {
+            synchronized (e.monitor) {
+                if (getSessionRunCount(sessionId) == 0) {
+                    doInjectTaskResult(sessionId, item);
+                    return createMsg().setParam(RESULT, true).setParam("injected", true);
+                }
+                // 所有增删都在会话锁内，无须 COW；每会话上限 50，超限丢最旧
+                List<TLMsg> q = pendingTaskInjections.computeIfAbsent(sessionId, k -> new ArrayList<>());
+                if (q.size() >= 50) {
+                    q.remove(0);
+                    putLog("注入队列超限，丢弃最旧一条: sessionId=" + sessionId, LogLevel.WARN);
+                }
+                q.add(item);
+                return createMsg().setParam(RESULT, true).setParam("queued", true);
             }
-            // 所有增删都在会话锁内，无须 COW；每会话上限 50，超限丢最旧
-            List<TLMsg> q = pendingTaskInjections.computeIfAbsent(sessionId, k -> new ArrayList<>());
-            if (q.size() >= 50) {
-                q.remove(0);
-                putLog("注入队列超限，丢弃最旧一条: sessionId=" + sessionId, LogLevel.WARN);
-            }
-            q.add(item);
-            return createMsg().setParam(RESULT, true).setParam("queued", true);
+        } finally {
+            releaseSessionLock(sessionId, e);
         }
     }
 
@@ -339,16 +390,21 @@ public class TLAiAgent extends TLBaseModule
         SteerMessage item = new SteerMessage(steerId, text.trim(),
                 msg.getStringParam(AI_P_USERID, "default"),
                 msg.getStringParam("loginId", ""));
-        synchronized (sessionLock(sessionId)) {
-            if (getSessionRunCount(sessionId) == 0)
-                return createMsg().setParam(RESULT, true).setParam("accepted", false)
-                        .setParam("errorCode", "not_running");
-            List<SteerMessage> q = pendingSteering.computeIfAbsent(sessionId, k -> new ArrayList<>());
-            if (q.size() >= STEER_QUEUE_MAX) {
-                q.remove(0);
-                putLog("插话队列超限，丢弃最旧一条: sessionId=" + sessionId, LogLevel.WARN);
+        SessionLockEntry steerLock = acquireSessionLock(sessionId);
+        try {
+            synchronized (steerLock.monitor) {
+                if (getSessionRunCount(sessionId) == 0)
+                    return createMsg().setParam(RESULT, true).setParam("accepted", false)
+                            .setParam("errorCode", "not_running");
+                List<SteerMessage> q = pendingSteering.computeIfAbsent(sessionId, k -> new ArrayList<>());
+                if (q.size() >= STEER_QUEUE_MAX) {
+                    q.remove(0);
+                    putLog("插话队列超限，丢弃最旧一条: sessionId=" + sessionId, LogLevel.WARN);
+                }
+                q.add(item);
             }
-            q.add(item);
+        } finally {
+            releaseSessionLock(sessionId, steerLock);
         }
         putLog("Steering queued: sessionId=" + sessionId + " steerId=" + steerId, LogLevel.INFO);
         return createMsg().setParam(RESULT, true).setParam("accepted", true).setParam("steerId", steerId);
@@ -356,9 +412,14 @@ public class TLAiAgent extends TLBaseModule
 
     /** ChatTurn 安全点取走全部插话（持会话锁，与 runCount 变更互斥）。 */
     List<SteerMessage> drainSteering(String sessionId) {
-        synchronized (sessionLock(sessionId)) {
-            List<SteerMessage> q = pendingSteering.remove(sessionId);
-            return q == null ? new ArrayList<>() : q;
+        SessionLockEntry e = acquireSessionLock(sessionId);
+        try {
+            synchronized (e.monitor) {
+                List<SteerMessage> q = pendingSteering.remove(sessionId);
+                return q == null ? new ArrayList<>() : q;
+            }
+        } finally {
+            releaseSessionLock(sessionId, e);
         }
     }
 
@@ -1306,7 +1367,10 @@ public class TLAiAgent extends TLBaseModule
         //    组/工作流派生 sid 的非流式调用只能等 interrupt——interrupt 打不断 OkHttp 阻塞读，
         //    停止要等到本次 HTTP 返回/超时。
         if (llmProvider != null) {
-            putMsg(llmProvider, createMsg().setAction(LLM_CANCEL).setParam(AI_P_SESSIONID, sid));
+            TLMsg cancelMsg = createMsg().setAction(LLM_CANCEL).setParam(AI_P_SESSIONID, sid);
+            String cancelUid = msg.getStringParam("userId", msg.getStringParam(AI_P_USERID, null));
+            if (cancelUid != null && !cancelUid.isEmpty()) cancelMsg.setParam("userId", cancelUid);
+            putMsg(llmProvider, cancelMsg);
         }
         // 2) C：杀掉该会话 worker 线程派生的外部进程
         Thread worker = chatThreads.get(sid);
@@ -1437,18 +1501,23 @@ public class TLAiAgent extends TLBaseModule
         // 线程登记与取消标志取引用必须和 sessionRoundBegin 同用一把会话锁：
         // clearSessionRuntime 的"判空闲 + 清 map"只有与这些状态变更互斥，才不会在两步
         // 之间把新轮的运行态删掉（count/锁对象被删 → 同会话两把锁，轮次互斥失效）。
-        synchronized (sessionLock(sessionId)) {
-            winner = chatThreads.compute(sessionId, (k, cur) ->
-                    (cur == null || !cur.isAlive()) ? me : cur);
-            if (winner == me) {
-                // 取消标志：异步入口（preBegan）已由 chatStream 在提交 worker 前复位，
-                // 这里再复位会抹掉该窗口内到达的 /stop（worker 启动晚于入口返回，interrupt
-                // 因 chatThreads 尚未登记而落空）。同步入口在拿到锁之后才复位——忙拒绝的
-                // 并发请求不能清掉正在运行轮次的停止信号。
-                ctx.cancelled = cancelFlags.computeIfAbsent(sessionId,
-                        k -> new java.util.concurrent.atomic.AtomicBoolean());
-                if (!ctx.preBegan) ctx.cancelled.set(false);
+        SessionLockEntry prepLock = acquireSessionLock(sessionId);
+        try {
+            synchronized (prepLock.monitor) {
+                winner = chatThreads.compute(sessionId, (k, cur) ->
+                        (cur == null || !cur.isAlive()) ? me : cur);
+                if (winner == me) {
+                    // 取消标志：异步入口（preBegan）已由 chatStream 在提交 worker 前复位，
+                    // 这里再复位会抹掉该窗口内到达的 /stop（worker 启动晚于入口返回，interrupt
+                    // 因 chatThreads 尚未登记而落空）。同步入口在拿到锁之后才复位——忙拒绝的
+                    // 并发请求不能清掉正在运行轮次的停止信号。
+                    ctx.cancelled = cancelFlags.computeIfAbsent(sessionId,
+                            k -> new java.util.concurrent.atomic.AtomicBoolean());
+                    if (!ctx.preBegan) ctx.cancelled.set(false);
+                }
             }
+        } finally {
+            releaseSessionLock(sessionId, prepLock);
         }
         if (winner != me) {
             ctx.terminalResult = createMsg().setParam(RESULT, false)
@@ -2740,12 +2809,17 @@ public class TLAiAgent extends TLBaseModule
         // 仅空闲会话可复位取消标志：同会话已有在跑轮次时，并发到达的 chatStream（稍后会被
         // 忙拒绝）不能清掉运行轮的 /stop 信号；保持入口复位以守住 stop-before-start 窗口
         // （worker 的 preBegan 不再二次复位）。
-        synchronized (sessionLock(sessionId)) {
-            if (getSessionRunCount(sessionId) == 0 && !hasActiveChatThread(sessionId)
-                    && !chatThreads.containsKey(sessionId)) {
-                cancelFlags.computeIfAbsent(sessionId,
-                        k -> new java.util.concurrent.atomic.AtomicBoolean()).set(false);
+        SessionLockEntry streamLock = acquireSessionLock(sessionId);
+        try {
+            synchronized (streamLock.monitor) {
+                if (getSessionRunCount(sessionId) == 0 && !hasActiveChatThread(sessionId)
+                        && !chatThreads.containsKey(sessionId)) {
+                    cancelFlags.computeIfAbsent(sessionId,
+                            k -> new java.util.concurrent.atomic.AtomicBoolean()).set(false);
+                }
             }
+        } finally {
+            releaseSessionLock(sessionId, streamLock);
         }
 
         // 兜底目标 "caller"：同名模块不存在时由 ForwardStreamSink.forward 的
@@ -2981,20 +3055,25 @@ public class TLAiAgent extends TLBaseModule
         if (sessionId.isEmpty())
             return createMsg().setParam(RESULT, false).setParam("error", "missing sessionId");
         boolean cleared = false;
-        synchronized (sessionLock(sessionId)) {
-            if (getSessionRunCount(sessionId) > 0 || chatThreads.containsKey(sessionId))
-                return createMsg().setParam(RESULT, false)
-                        .setParam("error", "busy").setParam(AI_P_SESSIONID, sessionId);
-            if (cancelFlags.remove(sessionId) != null) cleared = true;
-            if (sessionTokenUsage.remove(sessionId) != null) cleared = true;
-            if (pendingTaskInjections.remove(sessionId) != null) cleared = true;
-            if (pendingSteering.remove(sessionId) != null) cleared = true;
-            if (streamHandles.remove(sessionId) != null) cleared = true;
-            if (sessionRunCounts.remove(sessionId) != null) cleared = true;
-            // 锁对象在持锁且确认空闲后清理：并发方若已先取到旧对象，其后续操作会重新
-            // sessionLock() 取新对象，begin/end 仍在同一对象上互斥；空闲判定本身已在锁内。
-            // 不计入 cleared：它是内部同步对象，不是用户可见的"有残留状态"。
-            sessionRoundLocks.remove(sessionId);
+        SessionLockEntry e = acquireSessionLock(sessionId);
+        try {
+            synchronized (e.monitor) {
+                if (getSessionRunCount(sessionId) > 0 || chatThreads.containsKey(sessionId))
+                    return createMsg().setParam(RESULT, false)
+                            .setParam("error", "busy").setParam(AI_P_SESSIONID, sessionId);
+                if (cancelFlags.remove(sessionId) != null) cleared = true;
+                if (sessionTokenUsage.remove(sessionId) != null) cleared = true;
+                if (pendingTaskInjections.remove(sessionId) != null) cleared = true;
+                if (pendingSteering.remove(sessionId) != null) cleared = true;
+                if (streamHandles.remove(sessionId) != null) cleared = true;
+                if (sessionRunCounts.remove(sessionId) != null) cleared = true;
+                // 锁条目在持锁且确认空闲、且没有其他使用者/等待者时才摘除（acquire 先登记 users）：
+                // 已在旧锁上等待的线程继续使用旧锁，新线程不会拿到另一把新锁。
+                // 不计入 cleared：它是内部同步对象，不是用户可见的"有残留状态"。
+                removeSessionLockIfUnused(sessionId, e);
+            }
+        } finally {
+            releaseSessionLock(sessionId, e);
         }
         if (llmProvider != null) {
             try { llmProvider.clearSessionCacheStats(sessionId); } catch (Exception ignored) { }
@@ -3064,28 +3143,32 @@ public class TLAiAgent extends TLBaseModule
             boolean any = false;
             boolean stillActive = false;
             // 与 sessionRoundBegin/End、clearSessionRuntime 同锁：计数与状态删除原子完成
-            // （摘登记/清 map 与并发 begin 不再交错，锁对象可随空闲清理，见方法尾部）。
-            synchronized (sessionLock(sid)) {
-                // 等待期间可能已有新一轮开始（sessionRoundBegin 抢到锁先于 purge）：锁内复查，
-                // 不能删掉新轮的计数/锁/运行态（否则同会话出现两把锁且任务注入覆盖）
-                if (getSessionRunCount(sid) > 0 || hasActiveChatThread(sid)) {
-                    stillActive = true;
-                } else {
-                    if (cancelFlags.remove(sid) != null) any = true;
-                    if (sessionTokenUsage.remove(sid) != null) any = true;
-                    if (pendingTaskInjections.remove(sid) != null) any = true;
-                    if (pendingSteering.remove(sid) != null) any = true;
-                    if (streamHandles.remove(sid) != null) any = true;
-                    Thread th = chatThreads.get(sid);
-                    if (th != null && !th.isAlive()) {
-                        chatThreads.remove(sid);
-                        any = true;
+            // （摘登记/清 map 与并发 begin 不再交错，锁条目仅在无其他使用者时摘除）。
+            SessionLockEntry e = acquireSessionLock(sid);
+            try {
+                synchronized (e.monitor) {
+                    // 等待期间可能已有新一轮开始（sessionRoundBegin 抢到锁先于 purge）：锁内复查，
+                    // 不能删掉新轮的计数/锁/运行态（否则同会话出现两把锁且任务注入覆盖）
+                    if (getSessionRunCount(sid) > 0 || hasActiveChatThread(sid)) {
+                        stillActive = true;
+                    } else {
+                        if (cancelFlags.remove(sid) != null) any = true;
+                        if (sessionTokenUsage.remove(sid) != null) any = true;
+                        if (pendingTaskInjections.remove(sid) != null) any = true;
+                        if (pendingSteering.remove(sid) != null) any = true;
+                        if (streamHandles.remove(sid) != null) any = true;
+                        Thread th = chatThreads.get(sid);
+                        if (th != null && !th.isAlive()) {
+                            chatThreads.remove(sid);
+                            any = true;
+                        }
+                        if (sessionRunCounts.remove(sid) != null) any = true;
+                        // 锁条目仅在没有其他使用者/等待者时摘除（不计入 any）
+                        removeSessionLockIfUnused(sid, e);
                     }
-                    if (sessionRunCounts.remove(sid) != null) any = true;
-                    // 判空闲+清理在同一把锁内（见 clearSessionRuntime）：锁对象在持锁确认
-                    // 空闲后清理，不会与并发 sessionRoundBegin 形成两把锁（不计入 any）。
-                    sessionRoundLocks.remove(sid);
                 }
+            } finally {
+                releaseSessionLock(sid, e);
             }
             if (stillActive) {
                 reappeared.add(sid);

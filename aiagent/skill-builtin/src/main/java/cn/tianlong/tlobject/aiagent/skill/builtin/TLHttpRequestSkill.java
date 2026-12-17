@@ -73,11 +73,12 @@ public class TLHttpRequestSkill extends TLBaseSkill {
             skillDescription = "Send HTTP requests to fetch web content or call APIs. Supports GET and POST methods with custom headers and body.";
 
         if (params != null && params.get("maxResponseKB") != null) {
-            try { maxResponseKB = Integer.parseInt(params.get("maxResponseKB").trim()); }
+            // 负值钳到 0：负上限会让读取/截断行为异常（maxBodyChars 负值曾导致 substring 越界异常逃逸）
+            try { maxResponseKB = Math.max(0, Integer.parseInt(params.get("maxResponseKB").trim())); }
             catch (NumberFormatException ignored) {}
         }
         if (params != null && params.get("maxBodyChars") != null) {
-            try { maxBodyChars = Integer.parseInt(params.get("maxBodyChars").trim()); }
+            try { maxBodyChars = Math.max(0, Integer.parseInt(params.get("maxBodyChars").trim())); }
             catch (NumberFormatException ignored) {}
         }
         if (params != null && params.get("allowPrivateNetwork") != null)

@@ -476,7 +476,15 @@ public class JavaWordEngine {
 
     // ================= 文件生命周期 =================
 
+    /** 单文档读取上限：整文件读入内存 + POI 解析会放大数倍，超限直接拒绝防 OOM */
+    private static final long MAX_DOC_BYTES = 100L * 1024 * 1024;
+
     private XWPFDocument open(Path p) throws IOException {
+        long size = Files.size(p);
+        if (size > MAX_DOC_BYTES) {
+            throw new IOException("document too large (" + size + " bytes, limit "
+                    + MAX_DOC_BYTES + "): " + p);
+        }
         try {
             return new XWPFDocument(new ByteArrayInputStream(Files.readAllBytes(p)));
         } catch (org.apache.poi.openxml4j.exceptions.NotOfficeXmlFileException e) {

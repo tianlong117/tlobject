@@ -29,6 +29,10 @@ public class TLAttachmentStore extends TLBaseModule implements TLAiAgentParamStr
 
     private String dataBasePath = "./data/";
     private int maxImageMB = 32;
+    /** 图片最大像素数（防小体积解压炸弹：超限在注册/落盘前拒绝，默认 64MP，<=0 不限） */
+    private long maxImagePixels = 64_000_000L;
+    /** 本地元数据抽取（文本/PDF）单文件读取上限：只影响元数据，超限跳过不读全文 */
+    private static final long META_READ_MAX_BYTES = 16L * 1024 * 1024;
     private int retentionDays = 7;
     private int storeMaxMB = 500;
 
@@ -43,6 +47,10 @@ public class TLAttachmentStore extends TLBaseModule implements TLAiAgentParamStr
             maxImageMB = intParam("maxImageMB", maxImageMB);
             retentionDays = intParam("attachmentRetentionDays", retentionDays);
             storeMaxMB = intParam("attachmentStoreMaxMB", storeMaxMB);
+            if (params.get("maxImagePixels") != null) {
+                try { maxImagePixels = Long.parseLong(params.get("maxImagePixels").trim()); }
+                catch (NumberFormatException ignored) {}
+            }
         }
     }
 
@@ -122,6 +130,7 @@ public class TLAttachmentStore extends TLBaseModule implements TLAiAgentParamStr
         String mime = sn != null ? (String) sn.get("mime") : guessMime(f.getName());
         long limit = (long) maxImageMB * 1024 * 1024;
         if (sn != null && f.length() > limit) return fail("图片超过 " + maxImageMB + "MB: " + name);
+        if (sn != null && exceedsPixels(sn)) return fail("图片尺寸过大（像素超限）: " + name);
 
         TLAttachmentRef ref = sn != null
                 ? TLAttachmentRef.forImage(f.getAbsolutePath(), name, mime, origin)
@@ -144,15 +153,20 @@ public class TLAttachmentStore extends TLBaseModule implements TLAiAgentParamStr
         String name = msg.getStringParam("name", "image");
         String origin = msg.getStringParam("origin", "api");
         if (b64.isEmpty()) return fail("base64 为空");
-        byte[] bytes;
-        try { bytes = Base64.getDecoder().decode(stripDataUrl(b64)); }
-        catch (IllegalArgumentException e) { return fail("base64 解码失败"); }
+        String raw = stripDataUrl(b64);
         long limit = (long) maxImageMB * 1024 * 1024;
+        // 解码前按 Base64 长度估算解码后字节上界：超限直接拒绝，避免为超大 payload 分配解码 buffer
+        long maxEncodedLen = ((limit + 2) / 3) * 4 + 4;
+        if (raw.length() > maxEncodedLen) return fail("图片超过 " + maxImageMB + "MB");
+        byte[] bytes;
+        try { bytes = Base64.getDecoder().decode(raw); }
+        catch (IllegalArgumentException e) { return fail("base64 解码失败"); }
         if (bytes.length > limit) return fail("图片超过 " + maxImageMB + "MB");
         try {
             String hash = sha256(bytes);
             Map<String, Object> sn = sniffBytes(bytes);
             if (sn == null) return fail("不是支持的图片格式（PNG/JPEG/GIF/WebP）");
+            if (exceedsPixels(sn)) return fail("图片尺寸过大（像素超限）");
             String ext = extFor((String) sn.get("mime"));
             File dir = new File(userRoot(userId), "attachments/auto/" + hash.substring(0, 2));
             File f = new File(dir, hash + "." + ext);
@@ -189,7 +203,42 @@ public class TLAttachmentStore extends TLBaseModule implements TLAiAgentParamStr
         catch (IOException e) { return null; }
     }
 
-    /** 魔数嗅探：PNG/JPEG/GIF/WebP；返回 {mime,width,height}，非图片返回 null。尺寸读不到时为 0 */
+    private boolean exceedsPixels(Map<String, Object> sn) {
+        if (maxImagePixels <= 0 || sn == null) return false;
+        Object w = sn.get("width"), h = sn.get("height");
+        if (!(w instanceof Number) || !(h instanceof Number)) return false;
+        long px = ((Number) w).longValue() * ((Number) h).longValue();
+        return px > maxImagePixels;
+    }
+
+    /** 只读图片头拿宽高（ImageReader.getWidth/getHeight 不解码像素），读不到返回 {0,0} */
+    private static int[] readDimensions(Object input) {
+        javax.imageio.stream.ImageInputStream iis = null;
+        try {
+            iis = input instanceof File
+                    ? ImageIO.createImageInputStream(input)
+                    : ImageIO.createImageInputStream(new java.io.ByteArrayInputStream((byte[]) input));
+            if (iis == null) return new int[]{0, 0};
+            java.util.Iterator<javax.imageio.ImageReader> it = ImageIO.getImageReaders(iis);
+            if (!it.hasNext()) return new int[]{0, 0};
+            javax.imageio.ImageReader reader = it.next();
+            try {
+                reader.setInput(iis, true, true);
+                return new int[]{reader.getWidth(0), reader.getHeight(0)};
+            } finally {
+                reader.dispose();
+            }
+        } catch (Exception e) {
+            return new int[]{0, 0};
+        } finally {
+            if (iis != null) {
+                try { iis.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    /** 魔数嗅探：PNG/JPEG/GIF/WebP；返回 {mime,width,height}，非图片返回 null。尺寸读不到时为 0。
+     *  宽高只读图片头，不做整图像素解码（避免大图/解压炸弹在嗅探阶段分配巨量内存） */
     public static Map<String, Object> sniff(File f) {
         try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
             byte[] head = new byte[16];
@@ -197,13 +246,9 @@ public class TLAttachmentStore extends TLBaseModule implements TLAiAgentParamStr
             if (n < 12) return null;
             String mime = magicMime(head);
             if (mime == null) return null;
-            int w = 0, h = 0;
-            try {
-                BufferedImage img = ImageIO.read(f);   // JDK 内置：PNG/JPEG/GIF 可读，WebP 不可
-                if (img != null) { w = img.getWidth(); h = img.getHeight(); }
-            } catch (Exception ignored) {}
+            int[] wh = readDimensions(f);
             Map<String, Object> m = new LinkedHashMap<>();
-            m.put("mime", mime); m.put("width", w); m.put("height", h);
+            m.put("mime", mime); m.put("width", wh[0]); m.put("height", wh[1]);
             return m;
         } catch (IOException e) {
             return null;
@@ -215,13 +260,9 @@ public class TLAttachmentStore extends TLBaseModule implements TLAiAgentParamStr
         byte[] head = Arrays.copyOf(b, 16);
         String mime = magicMime(head);
         if (mime == null) return null;
-        int w = 0, h = 0;
-        try {
-            BufferedImage img = ImageIO.read(new java.io.ByteArrayInputStream(b));
-            if (img != null) { w = img.getWidth(); h = img.getHeight(); }
-        } catch (Exception ignored) {}
+        int[] wh = readDimensions(b);
         Map<String, Object> m = new LinkedHashMap<>();
-        m.put("mime", mime); m.put("width", w); m.put("height", h);
+        m.put("mime", mime); m.put("width", wh[0]); m.put("height", wh[1]);
         return m;
     }
 
@@ -248,7 +289,7 @@ public class TLAttachmentStore extends TLBaseModule implements TLAiAgentParamStr
             boolean textish = (mime != null && mime.startsWith("text/"))
                     || lower.endsWith(".csv") || lower.endsWith(".txt") || lower.endsWith(".md")
                     || lower.endsWith(".json") || lower.endsWith(".log") || lower.endsWith(".tsv");
-            if (textish && f.length() < 256L * 1024 * 1024) {
+            if (textish && f.length() <= META_READ_MAX_BYTES) {
                 String content = new String(Files.readAllBytes(f.toPath()), "UTF-8");
                 Map<String, Object> m = new LinkedHashMap<>();
                 m.put("chars", content.length());
@@ -263,6 +304,8 @@ public class TLAttachmentStore extends TLBaseModule implements TLAiAgentParamStr
                 return m;
             }
             if (lower.endsWith(".pdf")) {
+                // 元数据只是粗估页数：超大 PDF 直接跳过，不能整文件 readAllBytes + 再复制成 String
+                if (f.length() > META_READ_MAX_BYTES) return null;
                 byte[] all = Files.readAllBytes(f.toPath());
                 String s = new String(all, "ISO-8859-1");
                 int pages = 0, idx = 0;

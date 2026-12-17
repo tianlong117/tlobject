@@ -31,6 +31,22 @@ public class TLLlmProviderNonStreamCancelTagSelfTest implements TLAiAgentParamSt
         Request noSid = p.buildCompletionRequest("{}", new TLMsg());
         check("无 sessionId 时不打 tag（避免误杀全局）", noSid.tag() == null);
 
+        // 带 userId：tag 区分 (sessionId,userId)，同 sessionId 不同用户互不误取消
+        Request taggedUser = p.buildCompletionRequest("{}",
+                new TLMsg().setParam(AI_P_SESSIONID, "sess-42").setParam("userId", "u1"));
+        Object utag = taggedUser.tag();
+        check("带 userId 时 tag 含 sessionId+userId",
+                utag != null && "sess-42|u1".equals(utag.toString()));
+        check("取消匹配：同用户命中、异用户不命中",
+                TLLlmProvider.matchesRequestTag(utag, "sess-42", "u1")
+                        && !TLLlmProvider.matchesRequestTag(utag, "sess-42", "u2")
+                        && !TLLlmProvider.matchesRequestTag(utag, "other", "u1"));
+        check("取消方未带 userId 退化为按 sessionId 匹配",
+                TLLlmProvider.matchesRequestTag(utag, "sess-42", null));
+        check("旧的无 userId tag 兼容按 sessionId 匹配",
+                TLLlmProvider.matchesRequestTag(tag, "sess-42", "u1")
+                        && !TLLlmProvider.matchesRequestTag(tag, "sess-other", "u1"));
+
         System.out.println("[TLLlmProviderNonStreamCancelTagSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

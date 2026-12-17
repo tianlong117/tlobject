@@ -79,9 +79,10 @@ public class TLBaseMemorySummaryAsyncSelfTest implements TLAiAgentParamString {
         }
 
         @Override
-        protected void storeSummaryEntry(TLMemoryEntry entry) {
+        protected boolean storeSummaryEntry(TLMemoryEntry entry) {
             lastValue = String.valueOf(entry.getValue());
             stored.countDown();
+            return true;
         }
     }
 

@@ -192,6 +192,15 @@ public class TLAppAuthModule extends TLBaseModule {
             TLMsg result = putMsg(userModule, q);
             if (result == null) return null;
             if (Boolean.FALSE.equals(result.getParam(IGNOREMODULEISNULL))) return null;
+            // 用户模块发生 StorageException 时返回降级身份（defaultRole + storageError=true）：
+            // 这是"用户信息不可用"，不能当作正常身份送给授权模块（failClosedOnError 必须拒绝）
+            Object storageErr = result.getParam("storageError");
+            if (Boolean.TRUE.equals(storageErr)
+                    || (storageErr != null && "true".equalsIgnoreCase(String.valueOf(storageErr)))) {
+                putLog("resolveUserInfo: user storage error for " + userId + ", treat as unavailable",
+                        LogLevel.WARN, "appAuth");
+                return null;
+            }
             // 确保有 userid 字段
             if (result.getParam("userid") == null)
                 result.setParam("userid", userId);

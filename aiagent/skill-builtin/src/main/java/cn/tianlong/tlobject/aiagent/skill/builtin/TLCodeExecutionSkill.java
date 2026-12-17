@@ -409,6 +409,12 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
             if (state.compareAndSet(0, 2)) jsLeaked.incrementAndGet();
             f.cancel(true);
             throw e;
+        } catch (InterruptedException e) {
+            // /stop 中断：与超时同口径——取消 Future 并登记泄漏（eval 不响应中断时线程仍存活），
+            // 否则泄漏计数与并发上限可被反复中断绕过
+            if (state.compareAndSet(0, 2)) jsLeaked.incrementAndGet();
+            f.cancel(true);
+            throw e;
         } finally {
             ex.shutdownNow();
             JS_SLOTS.release();
@@ -456,6 +462,10 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
             return createMsg().setParam(RESULT, false)
                     .setParam(AI_P_SKILLOUTPUT, "JavaScript execution timeout ("
                             + JS_TIMEOUT_SECONDS + "s)");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return createMsg().setParam(RESULT, false)
+                    .setParam(AI_P_SKILLOUTPUT, "JavaScript execution interrupted");
         } catch (java.util.concurrent.ExecutionException e) {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
             return createMsg().setParam(RESULT, false)

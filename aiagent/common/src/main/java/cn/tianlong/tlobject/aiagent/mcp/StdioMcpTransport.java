@@ -49,6 +49,8 @@ public class StdioMcpTransport implements McpTransport, TLAiAgentParamString {
     private Thread stderrThread;
     /** stderr 线程写、send 的异常路径读：必须用线程安全的 StringBuffer */
     private final StringBuffer stderrBuffer = new StringBuffer();
+    /** 只保留 stderr 尾部窗口（字符数）：持续输出日志的 MCP Server 不能让缓冲区无限增长 */
+    private static final int STDERR_MAX_CHARS = 64 * 1024;
     private volatile boolean connected = false;
 
     /** 日志回调 */
@@ -114,7 +116,7 @@ public class StdioMcpTransport implements McpTransport, TLAiAgentParamString {
                     new InputStreamReader(stderrProcess.getErrorStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = errReader.readLine()) != null) {
-                    stderrBuffer.append(line).append("\n");
+                    appendStderrTail(stderrBuffer, line);
                     // 用 WARN 级别确保可见
                     log("[MCP stderr] " + line, LogLevel.WARN);
                 }
@@ -159,7 +161,7 @@ public class StdioMcpTransport implements McpTransport, TLAiAgentParamString {
         for (int i = 0; i < 100; i++) {
             String response = readLineWithTimeout();
             if (response == null) {
-                throw new IOException(eofDiagnosis(process, stderrBuffer));
+                throw new IOException(eofDiagnosis(process, stderrSnapshot()));
             }
             String id = jsonRpc.idOf(response);
             if (id == null) {
@@ -195,11 +197,26 @@ public class StdioMcpTransport implements McpTransport, TLAiAgentParamString {
         return "MCP process exited with code " + exitCode + ". stderr: " + stderrTail;
     }
 
+    private String stderrSnapshot() {
+        synchronized (stderrBuffer) {
+            return stderrBuffer.toString();
+        }
+    }
+
+    /** 追加一行 stderr 并保留尾部窗口（超过 STDERR_MAX_CHARS 从头部裁剪） */
+    static void appendStderrTail(StringBuffer buf, String line) {
+        synchronized (buf) {
+            buf.append(line).append("\n");
+            int overflow = buf.length() - STDERR_MAX_CHARS;
+            if (overflow > 0) buf.delete(0, overflow);
+        }
+    }
+
     private void checkProcessAlive() throws IOException {
         if (process != null && !process.isAlive()) {
             int exitCode = process.exitValue();
-            String stderrTail = stderrBuffer.length() > 0
-                    ? stderrBuffer.toString().trim() : "(no stderr)";
+            String snap = stderrSnapshot();
+            String stderrTail = snap.length() > 0 ? snap.trim() : "(no stderr)";
             throw new IOException("MCP process already exited, code=" + exitCode
                     + ", stderr: " + stderrTail);
         }

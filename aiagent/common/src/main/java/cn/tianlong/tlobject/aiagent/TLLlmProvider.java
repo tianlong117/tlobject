@@ -62,6 +62,8 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
     protected String promptCachingBeta = "prompt-caching-2024-07-31";
     /** 会话级缓存统计: sessionId -> {cacheCreationTokens, cacheHitTokens, cacheMissTokens} */
     private final Map<String, long[]> sessionCacheStats = new ConcurrentHashMap<>();
+    /** 同步 execute() 的在途 Call（OkHttp dispatcher.runningCalls() 只含 async calls），供 cancel 遍历 */
+    private final java.util.Set<Call> activeSyncCalls = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     // ======================== 启动自检 ========================
     /** 启动时自行检查 API Key / 连通性（默认 false） */
@@ -288,8 +290,10 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
                 (List<TLFunctionDefinition>) msg.getListParam(AI_P_FUNCTIONDEFS, null);
 
         String jsonBody = buildRequestBody(msg, messages, tools, true);
+        String reqSessionId = msg.getStringParam(AI_P_SESSIONID, "default");
+        String reqUserId = msg.getStringParam("userId", msg.getStringParam(AI_P_USERID, null));
         Request request = buildHttpRequest(getCompletionsPath(), jsonBody, null,
-                msg.getStringParam(AI_P_SESSIONID, "default"));
+                reqSessionId, reqUserId);
 
         String resultFor = msg.getStringParam(RESULTFOR, fromWho.toString());
         String resultAction = msg.getStringParam(RESULTACTION, "onStreamChunk");
@@ -317,6 +321,7 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
         // 一个会话按停止会把其他会话正在进行的 LLM 调用一起打断（对方那轮被记为"已中断"）。
         // 请求在构建时用 sessionId 打了 tag（见 buildRequest）。
         String sessionId = msg.getStringParam(AI_P_SESSIONID, null);
+        String userId = msg.getStringParam("userId", msg.getStringParam(AI_P_USERID, null));
         // 缺失 sessionId 时不能退化成"取消全部"：Provider 跨会话/跨 agent 共享，
         // 一个漏传参数的调用会把所有在途 LLM 请求一起打断。
         if (sessionId == null || sessionId.isEmpty()) {
@@ -325,13 +330,21 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
         }
         int cancelled = 0;
         for (Call call : okHttpClient.dispatcher().queuedCalls()) {
-            if (sessionId.equals(call.request().tag())) {
+            if (matchesRequestTag(call.request().tag(), sessionId, userId)) {
                 call.cancel();
                 cancelled++;
             }
         }
         for (Call call : okHttpClient.dispatcher().runningCalls()) {
-            if (sessionId.equals(call.request().tag())) {
+            if (matchesRequestTag(call.request().tag(), sessionId, userId)) {
+                call.cancel();
+                cancelled++;
+            }
+        }
+        // 同步 execute() 的调用不在 dispatcher.runningCalls（OkHttp 只暴露 async calls），
+        // 必须单独遍历；否则非流式 completion 阻塞在读时 /stop 取消不到
+        for (Call call : activeSyncCalls) {
+            if (matchesRequestTag(call.request().tag(), sessionId, userId)) {
                 call.cancel();
                 cancelled++;
             }
@@ -339,6 +352,44 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
         if (cancelled == 0)
             putLog("cancel: 本会话无在途请求 session=" + sessionId, LogLevel.DEBUG);
         return createMsg().setParam(RESULT, true);
+    }
+
+    /**
+     * 请求 tag：带 userId 时用 {@link SessionUserTag}（按 sessionId+userId 精确匹配，防同
+     * sessionId 跨用户误取消）；无 userId 时沿用 sessionId 字符串（兼容旧行为/无身份调用）。
+     */
+    static final class SessionUserTag {
+        final String sessionId;
+        final String userId;
+        SessionUserTag(String sessionId, String userId) {
+            this.sessionId = sessionId;
+            this.userId = userId;
+        }
+        @Override public String toString() {
+            return sessionId + "|" + userId;
+        }
+    }
+
+    private static Object buildRequestTag(String sessionId, String userId) {
+        if (sessionId == null) return null;
+        if (userId == null || userId.isEmpty()) return sessionId;
+        return new SessionUserTag(sessionId, userId);
+    }
+
+    /**
+     * 取消匹配：取消方带 userId 时要求请求 tag 也带同一 userId（旧的无 userId tag 按 sessionId
+     * 兼容）；取消方未带 userId（内部/控制台调用）退化为按 sessionId 匹配。
+     */
+    static boolean matchesRequestTag(Object tag, String sessionId, String userId) {
+        if (tag == null) return false;
+        if (tag instanceof String) return sessionId.equals(tag);
+        if (tag instanceof SessionUserTag) {
+            SessionUserTag t = (SessionUserTag) tag;
+            if (!sessionId.equals(t.sessionId)) return false;
+            if (userId != null && !userId.isEmpty()) return userId.equals(t.userId);
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -405,11 +456,17 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
 
     protected Request buildCompletionRequest(String jsonBody, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, null);
-        return buildHttpRequest(getCompletionsPath(), jsonBody, null, sessionId);
+        String userId = msg.getStringParam("userId", msg.getStringParam(AI_P_USERID, null));
+        return buildHttpRequest(getCompletionsPath(), jsonBody, null, sessionId, userId);
     }
 
     protected Request buildHttpRequest(String path, String jsonBody, Map<String, String> extraHeaders,
                                        String sessionId) {
+        return buildHttpRequest(path, jsonBody, extraHeaders, sessionId, null);
+    }
+
+    protected Request buildHttpRequest(String path, String jsonBody, Map<String, String> extraHeaders,
+                                       String sessionId, String userId) {
         String url = joinBaseUrl(apiBaseUrl, path);
 
         MediaType mediaType = MediaType.parse("application/json; charset=utf-8");
@@ -418,9 +475,10 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
         Request.Builder builder = new Request.Builder()
                 .url(url)
                 .post(body);
-        // 打上会话标记：cancel 时据此只取消本会话的请求，避免跨会话误杀（provider 是跨会话共享的）
-        if (sessionId != null)
-            builder.tag(sessionId);
+        // 打上会话/用户标记：cancel 时据此只取消本会话（同用户）的请求，避免跨会话/跨用户误杀
+        Object tag = buildRequestTag(sessionId, userId);
+        if (tag != null)
+            builder.tag(tag);
 
         // 基础认证头
         Map<String, String> allHeaders = buildHeaders();
@@ -464,6 +522,7 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
         while (attempt <= maxRetries) {
             attempt++;
             Call call = okHttpClient.newCall(request);
+            activeSyncCalls.add(call);
             try (Response response = call.execute()) {
                 String responseBody = response.body() != null ? response.body().string() : "";
                 int statusCode = response.code();
@@ -523,6 +582,8 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
                         return createMsg().setParam(RESULT, false).setParam(AI_P_CANCELLED, true);
                     }
                 }
+            } finally {
+                activeSyncCalls.remove(call);
             }
         }
 

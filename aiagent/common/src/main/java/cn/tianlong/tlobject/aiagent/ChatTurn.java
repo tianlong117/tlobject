@@ -625,6 +625,7 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 .setParam(AI_P_TEMPERATURE, seed.temperature)
                 .setParam(AI_P_MAXTOKENS, seed.maxTokens)
                 .setParam(AI_P_SESSIONID, seed.sessionId)
+                .setParam("userId", seed.userId)
                 .setParam(AI_P_ROUNDID, seed.roundId);
         llmMsg.setSource(seed.agentName);
         if (!seed.intentCacheEnabled) llmMsg.setParam(AI_P_NOCACHE, true);
@@ -659,7 +660,8 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             TLMsg done = handle.await();
             if (done != null && done.parseBoolean("timedOut", false)) {
                 putMsg(deps.llmProvider, createMsg().setAction(LLM_CANCEL)
-                        .setParam(AI_P_SESSIONID, seed.sessionId));
+                        .setParam(AI_P_SESSIONID, seed.sessionId)
+                        .setParam("userId", seed.userId));
             }
             return done;
         } catch (InterruptedException e) {

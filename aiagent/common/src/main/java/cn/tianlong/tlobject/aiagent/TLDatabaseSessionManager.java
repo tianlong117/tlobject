@@ -72,6 +72,11 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
         try {
             String sessionId = (String) roundData.getOrDefault("sessionId", "");
             String roundId   = (String) roundData.getOrDefault("roundId", "");
+            Object uidObj = roundData.get("userId");
+            String roundUserId = uidObj == null ? "" : String.valueOf(uidObj);
+            // 有 userId 的写操作带 user_id 条件（纵深防御：入口/会话管理器已守卫属主，
+            // SQL 层再兜一层，防止知道 sessionId 就能删/改他人轮次与会话汇总）
+            boolean scopedUser = !roundUserId.isEmpty();
             String messagesJson = gson.toJson(roundData.get("messages"));
             String pendingTcJson = roundData.containsKey("pendingToolCall")
                     ? gson.toJson(roundData.get("pendingToolCall")) : null;
@@ -86,6 +91,7 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
                 delP = new LinkedHashMap<>();
                 delP.put("session_id", sessionId);
                 delP.put("round_id", roundId);
+                if (scopedUser) delP.put("user_id", roundUserId);
             }
 
             LinkedHashMap<String, Object> params = new LinkedHashMap<>();
@@ -107,7 +113,8 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
             if (delP != null) {
                 ArrayList<TLMsg> tx = new ArrayList<>(2);
                 tx.add(createMsg().setAction(DB_DELETE)
-                        .setParam(DB_P_SQL, "delete from [table] where session_id=? and round_id=?")
+                        .setParam(DB_P_SQL, "delete from [table] where session_id=? and round_id=?"
+                                + (scopedUser ? " and user_id=?" : ""))
                         .setParam(DB_P_PARAMS, delP));
                 tx.add(insertRoundMsg);
                 checkStoreResult(putMsg(roundsTable, createMsg()
@@ -126,9 +133,11 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
                 upParams.put("msg_count", msgCount);
                 upParams.put("last_active", System.currentTimeMillis());
                 upParams.put("__sid", sessionId);
+                if (scopedUser) upParams.put("__uid", roundUserId);
                 checkStoreResult(putMsg(sessTable, createMsg().setAction(DB_UPDATE)
                         .setParam(DB_P_SQL, "update [table] set state=?,agent_name=?,"
-                                + "user_message=?,msg_count=?,last_active=? where session_id=?")
+                                + "user_message=?,msg_count=?,last_active=? where session_id=?"
+                                + (scopedUser ? " and user_id=?" : ""))
                         .setParam(DB_P_PARAMS, upParams)), "update session");
 
                 // 新会话：INSERT OR IGNORE（已存在则 UPDATE 已完成，INSERT 静默跳过）
@@ -368,13 +377,16 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
     protected void deleteSessionData(String sessionId, String userId) {
         LinkedHashMap<String, Object> p = new LinkedHashMap<>();
         p.put("session_id", sessionId);
+        boolean scopedUser = userId != null && !userId.isEmpty();
+        if (scopedUser) p.put("user_id", userId);
+        String sql = "delete from [table] where session_id=?" + (scopedUser ? " and user_id=?" : "");
         if (roundsTable != null)
             putMsg(roundsTable, createMsg().setAction(DB_DELETE)
-                    .setParam(DB_P_SQL, "delete from [table] where session_id=?")
+                    .setParam(DB_P_SQL, sql)
                     .setParam(DB_P_PARAMS, new LinkedHashMap<>(p)));
         if (sessTable != null)
             putMsg(sessTable, createMsg().setAction(DB_DELETE)
-                    .setParam(DB_P_SQL, "delete from [table] where session_id=?")
+                    .setParam(DB_P_SQL, sql)
                     .setParam(DB_P_PARAMS, p));
         // 内存序号缓存同步清掉：删除后以同 id 重建会话时从 1 重新起算，
         // 否则 queryMaxRoundSeq=0 与缓存旧值不一致，seq 从旧 max+1 起跳
