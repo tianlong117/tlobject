@@ -62,6 +62,8 @@ public abstract class TLBaseModule extends TLBaseObject {
     protected TLModuleConfig mconfig;
     protected boolean destroy = true;       //工厂发出销毁命令时，返回的销毁标志
     protected volatile boolean shutdownable = true;  //是否允许关闭，默认允许
+    /** 是否已成功执行 init（start 或 runInit 动作）。防重复 init 造成资源/initMsg 双份副作用 */
+    protected volatile boolean initialized = false;
     /** 由 runActionWithFixedDelay/putMsgWithFixedDelay 创建并纳入模块生命周期管理的调度器 */
     protected final List<ScheduledExecutorService> scheduledServices = new CopyOnWriteArrayList<>();
     private static final AtomicInteger SCHEDULED_SERVICE_SEQ = new AtomicInteger();
@@ -102,12 +104,20 @@ public abstract class TLBaseModule extends TLBaseObject {
         this.configFile =configFile ;
     }
     public void setFactory(TLObjectFactory moduleFactory) {
+        TLObjectFactory oldFactory = this.moduleFactory;
         this.moduleFactory = moduleFactory;
+        if (oldFactory != null && oldFactory != moduleFactory) {
+            // 切换/清空工厂时移除旧工厂的本地注册条目，避免残留引用与旧名误路由
+            modules.remove(oldFactory.getName(), oldFactory);
+            modules.remove(MODULEFACTORY, oldFactory);
+        }
         if(moduleFactory==null)
             return;
         registFactory(moduleFactory);
     }
     private void  registFactory(TLObjectFactory factory){
+        if (factory == null)
+            return;
         String factoryName =factory.getName();
         modules.put(factoryName, factory);
 
@@ -161,6 +171,7 @@ public abstract class TLBaseModule extends TLBaseObject {
         TLBaseModule initModule = init();
         if(initModule ==null)
             return null ;
+        initialized = true;
         runInitMsg();
         Long startUseTime =System.currentTimeMillis()-startTime ;
         Long factoryTime=0L;
@@ -275,6 +286,10 @@ public abstract class TLBaseModule extends TLBaseObject {
             beforeMsgTable = mconfig.getBeforeMsgTable();
             afterMsgTable = mconfig.getAfterMsgTable();
             startMsgTable=mconfig.getStartMsgTable();
+            // 参数合并优先级（既有设计，保持不变）：start 参数（工厂 cparams 或直接调用 start 传入的 Map）
+            // 为底，模块 own 配置文件 <params> 覆盖其上。注意 start() 直接持有调用方传入的 Map 引用，
+            // 后续 putAll/setParam 会改写该 Map——工厂路径每次 getModuleParam 都新建 HashMap，不受影响；
+            // 直接传自有 Map 调用 start() 的调用方需知悉。
             if (params == null || params.isEmpty())
                 params = mconfig.getParams();
             else {
@@ -442,57 +457,71 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
 
     protected  void splitActionsArray(ConcurrentHashMap<String,ArrayList<TLMsg>> msgTableList){
-        HashMap<String,ArrayList<TLMsg>> tmpMsgList =new HashMap<>() ;
-        ArrayList<String> multiKeys =new ArrayList<>() ;
-        for(String action : msgTableList.keySet())
-        {
-
-            if(action.indexOf(";") !=-1)
+        // 与 addMsg 用同一把表级锁协调（addMsg 先锁表再锁列表，这里保持同序防死锁）：
+        // reloadConfig 重新展开期间并发 addBeforeMsg/addAfterMsg 不会把新加钩子丢进被替换的旧列表
+        synchronized (msgTableList) {
+            HashMap<String,ArrayList<TLMsg>> tmpMsgList =new HashMap<>() ;
+            ArrayList<String> multiKeys =new ArrayList<>() ;
+            for(String action : msgTableList.keySet())
             {
-                multiKeys.add(action);
-                String[] actionArray =TLDataUtils.splitStrToArray(action,";");
-                if(actionArray ==null )
-                    continue;
-                for(int i=0 ; i<actionArray.length ; i ++)
+
+                if(action.indexOf(";") !=-1)
                 {
-                    String actionUnit = actionArray[i];
-                    if(actionUnit ==null || actionUnit.isEmpty())
+                    multiKeys.add(action);
+                    String[] actionArray =TLDataUtils.splitStrToArray(action,";");
+                    if(actionArray ==null )
                         continue;
-                    ArrayList<TLMsg> msgListCopy =new ArrayList<>() ;
                     ArrayList<TLMsg> msgList =msgTableList.get(action);
-                    for(TLMsg msg :msgList)
-                    {
-                        TLMsg nmsg = new TLMsg() ;
-                        nmsg.copyFromWithChain(msg);
-                        msgListCopy.add(nmsg) ;
+                    if (msgList == null)
+                        continue;
+                    ArrayList<TLMsg> templateSnapshot;
+                    synchronized (msgList) {
+                        templateSnapshot = new ArrayList<>(msgList);
                     }
-                    if(tmpMsgList.containsKey(actionUnit))
+                    for(int i=0 ; i<actionArray.length ; i ++)
                     {
-                        ArrayList<TLMsg> actionMsgList =tmpMsgList.get(actionUnit);
-                        msgListCopy.addAll(actionMsgList);
+                        String actionUnit = actionArray[i];
+                        if(actionUnit ==null || actionUnit.isEmpty())
+                            continue;
+                        ArrayList<TLMsg> msgListCopy =new ArrayList<>() ;
+                        for(TLMsg msg :templateSnapshot)
+                        {
+                            TLMsg nmsg = new TLMsg() ;
+                            nmsg.copyFromWithChain(msg);
+                            msgListCopy.add(nmsg) ;
+                        }
+                        if(tmpMsgList.containsKey(actionUnit))
+                        {
+                            ArrayList<TLMsg> actionMsgList =tmpMsgList.get(actionUnit);
+                            msgListCopy.addAll(actionMsgList);
+                        }
+                        // 无论是否与之前的多键条目重叠，都要写回合并后的列表，否则新组消息被丢弃
+                        tmpMsgList.put(actionUnit, msgListCopy);
                     }
-                    // 无论是否与之前的多键条目重叠，都要写回合并后的列表，否则新组消息被丢弃
-                    tmpMsgList.put(actionUnit, msgListCopy);
                 }
             }
-        }
-        // 展开后移除多键原条目：beforeMsgTable/afterMsgTable 按 action 精确查表，原键永远命不中，
-        // 留着只会让本方法在 configure()/reloadConfig() 二次调用时把同一批 msg 再展开一遍
-        for(String action : multiKeys)
-            msgTableList.remove(action);
-        if(tmpMsgList.isEmpty())
-            return;
-        for(String action : tmpMsgList.keySet())
-        {
-            ArrayList<TLMsg> msgList =tmpMsgList.get(action);
-            if (msgTableList.containsKey(action))
+            // 展开后移除多键原条目：beforeMsgTable/afterMsgTable 按 action 精确查表，原键永远命不中，
+            // 留着只会让本方法在 configure()/reloadConfig() 二次调用时把同一批 msg 再展开一遍
+            for(String action : multiKeys)
+                msgTableList.remove(action);
+            if(tmpMsgList.isEmpty())
+                return;
+            for(String action : tmpMsgList.keySet())
             {
-                ArrayList<TLMsg> actionMsgList = msgTableList.get(action);
-                msgList.addAll(actionMsgList);
-                msgTableList.put(action, msgList);   // 合并结果必须写回，否则展开出来的 msg 被静默丢弃
+                ArrayList<TLMsg> msgList =tmpMsgList.get(action);
+                if (msgTableList.containsKey(action))
+                {
+                    ArrayList<TLMsg> actionMsgList = msgTableList.get(action);
+                    if (actionMsgList != null) {
+                        synchronized (actionMsgList) {
+                            msgList.addAll(new ArrayList<>(actionMsgList));
+                        }
+                    }
+                    msgTableList.put(action, msgList);   // 合并结果必须写回，否则展开出来的 msg 被静默丢弃
+                }
+               else
+                   msgTableList.put(action, msgList);
             }
-           else
-               msgTableList.put(action, msgList);
         }
     }
     // 初始化 PARAMSFROMMSG 参数
@@ -523,7 +552,11 @@ public abstract class TLBaseModule extends TLBaseObject {
 
     private void setParamsFromMsg(ConcurrentHashMap<String, ArrayList<TLMsg>> msgHashMap){
         for(ArrayList<TLMsg> msgList :msgHashMap.values()){
-              setParamsFromMsg(msgList);
+            ArrayList<TLMsg> snapshot;
+            synchronized (msgList) {
+                snapshot = new ArrayList<>(msgList);
+            }
+            setParamsFromMsg(snapshot);
         }
     }
     protected Field getField(String fieldName){
@@ -617,6 +650,25 @@ public abstract class TLBaseModule extends TLBaseObject {
         }
     }
 
+    /**
+     * runInit 消息动作：与 start() 同口径校验 init() 是否失败，并保证 init/initMsg 只执行一次
+     * （运行中模块再收 runInit 不会重复建线程/重放 initMsg）。失败返回 RESULT=false。
+     */
+    private TLMsg runInitAction(Object fromWho, TLMsg msg) {
+        if (initialized) {
+            putLog(name + " 已初始化，忽略重复 runInit", LogLevel.WARN, "runInit");
+            return createMsg().setParam(RESULT, true).setParam("alreadyInitialized", true);
+        }
+        TLBaseModule initModule = init();
+        if (initModule == null) {
+            putLog(name + " init 失败，跳过 runInitMsg", LogLevel.ERROR, "runInit");
+            return createMsg().setParam(RESULT, false).setParam("error", "init failed");
+        }
+        initialized = true;
+        runInitMsg();
+        return createMsg().setParam(RESULT, true);
+    }
+
     public void runStartMsg() {
         if (startMsgTable != null)
         {
@@ -643,6 +695,11 @@ public abstract class TLBaseModule extends TLBaseObject {
             TLMsg msgListReturnMsg = doMsgList(msgList, msg, actionReturnMsg);
             if (!ifDoNextMsg(msgListReturnMsg))
                 return msgListReturnMsg;
+            // 与 before 的 selectReturnMsg 对齐：通配 after 钩子默认只做善后（如 clearAndForward
+            // 返回空消息），不能无条件拿它覆盖 action 结果；仅显式 RESULTFORNEXTMSG=true 时替换
+            if (msgListReturnMsg != null
+                    && TLDataUtils.parseBoolean(msgListReturnMsg.getSystemParam(RESULTFORNEXTMSG), false))
+                actionReturnMsg = msgListReturnMsg;
         }
         msgList = afterMsgTable.get(action);
         if (msgList != null && !msgList.isEmpty())
@@ -705,11 +762,21 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
 
     protected TLMsg doMsgList(ArrayList<TLMsg> msgList, TLMsg msg, TLMsg actionReturnMsg) {
+        if (msgList == null)
+            return null;
+        // 快照遍历：before/after/msgTable 的值是 ArrayList，运行期 addBeforeMsg/addAfterMsg/addMsgTable
+        // 会在其它线程修改（写端在 addMsg 里同步）；边遍历边改会丢更新或下标越界
+        ArrayList<TLMsg> list;
+        synchronized (msgList) {
+            list = new ArrayList<>(msgList);
+        }
         TLMsg returnMsg = null;
-        int msgListSize = msgList.size();
+        int msgListSize = list.size();
         for (int i = 0; i <  msgListSize; i++)
         {
-            TLMsg msgInMsgList = msgList.get(i);
+            TLMsg msgInMsgList = list.get(i);
+            if (msgInMsgList == null)
+                continue;
             TLMsg cmsg ;
             String msgTableUserType = (String) msgInMsgList.getSystemParam(MSGTABLEUSETYPE);
             String[] paramKeys = resolveParamsFromMsg(msgInMsgList);
@@ -778,7 +845,15 @@ public abstract class TLBaseModule extends TLBaseObject {
     @SuppressWarnings("unchecked")
     protected TLMsg doMsgListParallel(ArrayList<TLMsg> msgList, TLMsg msg, int waitTime) {
         List<TLMsg> parallelMsgs = new ArrayList<>();
-        for (TLMsg template : msgList) {
+        if (msgList == null)
+            return null;
+        ArrayList<TLMsg> snapshot;
+        synchronized (msgList) {
+            snapshot = new ArrayList<>(msgList);
+        }
+        for (TLMsg template : snapshot) {
+            if (template == null)
+                continue;
             TLMsg step = new TLMsg();
             step.copyFromWithChain(template);
             // 从原始消息注入参数，遵循 MSGTABLEONLY 外的 copyMsgFromMsgTable 语义
@@ -954,7 +1029,11 @@ public abstract class TLBaseModule extends TLBaseObject {
         else {
             putLog("exception handler unavailable (no moduleFactory), module:" + name,
                     LogLevel.WARN, "exception");
-            return createMsg().setParam(EXCEPTIONHANDLER_P_MSG, msg);
+            // 无工厂/无异常处理器时不能只返回空消息（调用方会把异常当正常结果）；
+            // 带 RESULT=false + error 返回，调用方可按失败处理（含异常文本）
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "模块执行异常: " + exception)
+                    .setParam(EXCEPTIONHANDLER_P_MSG, msg);
         }
         if(returnMsg ==null) {
             if(moduleFactory != null)
@@ -997,11 +1076,17 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
     protected TLMsg invokeActionInThreadAndWait(String action ,TLBaseModule fromWho ,TLMsg msg)
     {
+        if (msg == null || fromWho == null) {
+            putLog(name + " invokeActionInThreadAndWait 缺少参数: msg/fromWho 为空",
+                    LogLevel.WARN, "invokeActionInThreadAndWait");
+            return null;
+        }
         TLMsg thMsg =createMsg().setAction("runActionInThread").setParam(MSG_P_ACTION,action)
                 .setParam("dmsg",msg) .setWaitFlag(false);
         thMsg.setSystemParam(INTHREADPOOL,msg.getSystemParam(INTHREADPOOL,true));
         thMsg.setSystemParam(THREADPOOLNAME,msg.getSystemParam(THREADPOOLNAME));
-        thMsg.setWaitFlag(false);
+        // TASKWAITTIME=0 = 一直等到任务结束（调用方可用线程 interrupt 打断 await）。
+        // 需要超时上限的调用方应改用 putMsgByThread(msg, waitTime)。
         thMsg.setSystemParam(TASKWAITTIME,0);
         return  fromWho.putMsg(this,thMsg);
     }
@@ -1086,8 +1171,9 @@ public abstract class TLBaseModule extends TLBaseObject {
                     // 每次执行使用消息副本：避免 getMsg/putMsg/业务方法改写同一消息导致后续周期脏状态
                     TLMsg runMsg = template == null ? null : new TLMsg().copyFromWithChain(template);
                     invokeAction( taskAction, fromWho, runMsg);
-                } catch (Exception e) {
-                   putLog(e, LogLevel.ERROR, "runActionWithFixedDelay");
+                } catch (Throwable t) {
+                    // Error 逃逸会让 scheduleWithFixedDelay 静默终止后续周期，必须一并兜住
+                    logScheduledError("runActionWithFixedDelay", t);
                 }
             };
         };
@@ -1107,8 +1193,8 @@ public abstract class TLBaseModule extends TLBaseObject {
                 try {
                     TLMsg runMsg = template == null ? null : new TLMsg().copyFromWithChain(template);
                     putMsg(toWho,runMsg);
-                } catch (Exception e) {
-                    putLog(e, LogLevel.ERROR, "putMsgWithFixedDelay");
+                } catch (Throwable t) {
+                    logScheduledError("putMsgWithFixedDelay", t);
                 }
             };
         };
@@ -1128,6 +1214,16 @@ public abstract class TLBaseModule extends TLBaseObject {
         });
         scheduledServices.add(service);
         return service;
+    }
+
+    private void logScheduledError(String tag, Throwable t) {
+        try {
+            if (t instanceof Exception)
+                putLog((Exception) t, LogLevel.ERROR, tag);
+            else
+                putLog(tag + " 周期任务抛出 Error，已拦截以保持后续调度: " + t, LogLevel.ERROR, tag);
+        } catch (Throwable ignored) {
+        }
     }
 
     protected void shutdownScheduledServices() {
@@ -1177,8 +1273,7 @@ public abstract class TLBaseModule extends TLBaseObject {
                 returnMsg = setParam(fromWho, msg);
                 break;
             case MODULE_INITACTION:
-                init();
-                runInitMsg();
+                returnMsg = runInitAction(fromWho, msg);
                 break;
             case ADDMODULE:
                 returnMsg = addModule(fromWho, msg);
@@ -1190,36 +1285,11 @@ public abstract class TLBaseModule extends TLBaseObject {
                 returnMsg = resetModule(fromWho, msg);
                 break;
             case GETMODULES:
-                returnMsg = createMsg().setParam("modules", modules);
+                // 返回模块表快照：旧实现把内部活 Map 直接放进消息参数，外部可随意改写模块表
+                returnMsg = createMsg().setParam("modules", new HashMap<>(modules));
                 break;
             case MODULE_ADDMSGTABLE:
-                if (msgTable == null)
-                    msgTable = new ConcurrentHashMap<>();
-                if(!msg.isNull("msgTable"))
-                    msgTable= (ConcurrentHashMap<String, HashMap<String, Object>>) msg.getParam("msgTable");
-                else {
-                    // 运行时动态加 msgTable 条目（适配新容器类型）
-                    String msgId = msg.getStringParam("msgId", null);
-                    if (msgId != null && !msgId.isEmpty() && !msg.isNull("msg")) {
-                        HashMap<String, Object> entry = msgTable.get(msgId);
-                        ArrayList<TLMsg> msglist = null;
-                        if (entry != null)
-                            msglist = (ArrayList<TLMsg>) entry.get("msglist");
-                        if (msglist == null) {
-                            if (entry == null) {
-                                entry = new HashMap<>();
-                                msgTable.put(msgId, entry);
-                            }
-                            msglist = new ArrayList<>();
-                            entry.put("msglist", msglist);
-                        }
-                        if (msg.getParam("msg") instanceof TLMsg) {
-                            msglist.add((TLMsg) msg.getParam("msg"));
-                        } else if (msg.getParam("msg") instanceof ArrayList) {
-                            msglist.addAll((ArrayList) msg.getParam("msg"));
-                        }
-                    }
-                }
+                returnMsg = addMsgTableFromMsg(fromWho, msg);
                 break;
             case MODULE_ADDINITMSG:
                 addInitMsg(msg);
@@ -1275,13 +1345,8 @@ public abstract class TLBaseModule extends TLBaseObject {
         Object  time =msg.getParam(MODULE_P_SLEEPTIME);
         if(time ==null)
             return;
-        int ms;
-        if(time instanceof  String)
-            ms =Integer.parseInt((String) time);
-        else if(time instanceof Number)
-            ms =((Number) time).intValue();
-        else
-            return ;
+        // 非数字/非法字符串按 0 处理（不抛 NumberFormatException 进异常处理链），与框架其它宽容解析一致
+        int ms = TLDataUtils.getIntParam(time, 0);
         if (ms <= 0)
             return;
         try {
@@ -1520,7 +1585,10 @@ public abstract class TLBaseModule extends TLBaseObject {
 
     protected TLMsg destroy(Object fromWho, TLMsg msg) {
         while (!shutdownable) {
-            try { Thread.sleep(1000); } catch (InterruptedException e) { break; }
+            try { Thread.sleep(1000); } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
         }
         shutdownScheduledServices();
         return createMsg().setParam("destroy", destroy);
@@ -1545,11 +1613,25 @@ public abstract class TLBaseModule extends TLBaseObject {
         String mconfigFile = msg.getStringParam(MODULE_CONFIGFILE, null);
         boolean toFactory = msg.parseBoolean(HOTLOAD_P_TOFACTORY, false);
         boolean persist = msg.parseBoolean(HOTLOAD_P_PERSIST, true);
-        HashMap<String, String> moduleParams = (HashMap<String, String>) msg.getParam(MODULE_PARAMS);
+        // 不再裸强转 HashMap<String,String>：传 Map/HashMap<String,Object> 时旧实现直接 CCE
+        HashMap<String, String> moduleParams = new HashMap<>();
+        Object paramsObj = msg.getParam(MODULE_PARAMS);
+        if (paramsObj instanceof Map) {
+            for (Object key : ((Map<?, ?>) paramsObj).keySet()) {
+                if (key == null)
+                    continue;
+                Object value = ((Map<?, ?>) paramsObj).get(key);
+                moduleParams.put(String.valueOf(key), value == null ? null : String.valueOf(value));
+            }
+        } else if (paramsObj != null) {
+            putLog(name + " hotLoadModule: params 参数不是 Map（"
+                    + paramsObj.getClass().getName() + "），已忽略", LogLevel.WARN, MODULE_HOTLOADMODULE);
+        }
 
-        if (moduleName == null || (classFile == null && sameClassAs == null)) {
+        if (moduleName == null || moduleName.isEmpty() || (classFile == null && sameClassAs == null)) {
             putLog("moduleName and classFile or sameClassAs required", LogLevel.ERROR, MODULE_HOTLOADMODULE);
-            return null;
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "moduleName and classFile or sameClassAs required");
         }
 
         // 1. 写入 modulesClass（声明处已初始化，CHM.put 线程安全）
@@ -1580,7 +1662,9 @@ public abstract class TLBaseModule extends TLBaseObject {
 
         if (module == null) {
             putLog("create module failed " + moduleName, LogLevel.ERROR, MODULE_HOTLOADMODULE);
-            return null;
+            // 失败返回错误消息而非 null：调用方对返回值 getParam 不会 NPE
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "create module failed: " + moduleName);
         }
 
         // 4. 持久化到配置文件
@@ -1605,9 +1689,9 @@ public abstract class TLBaseModule extends TLBaseObject {
         boolean fromFactory = msg.parseBoolean(HOTUNLOAD_P_FROMFACTORY, true);
         boolean persist = msg.parseBoolean(HOTLOAD_P_PERSIST, true);
 
-        if (moduleName == null) {
+        if (moduleName == null || moduleName.isEmpty()) {
             putLog("moduleName required", LogLevel.ERROR, MODULE_HOTUNLOADMODULE);
-            return null;
+            return createMsg().setParam(RESULT, false).setParam("error", "moduleName required");
         }
 
         // 0. 先取实例并执行可等待、可失败的销毁：只删注册会让线程池/定时任务/连接继续运行
@@ -1714,7 +1798,12 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
 
     protected TLMsg msgTransfer(Object fromWho, TLMsg msg) {
-        TLMsg transMsg = (TLMsg) msg.getParam("domsg");
+        Object domsg = msg == null ? null : msg.getParam("domsg");
+        if (!(domsg instanceof TLMsg)) {
+            putLog("msgTransfer 缺少 domsg 参数", LogLevel.WARN, "msgTransfer");
+            return null;
+        }
+        TLMsg transMsg = (TLMsg) domsg;
         String destination = transMsg.getDestination();
         putLog("trans msg:"+destination, LogLevel.TRACE, "msgTransfer");
         return putMsg(destination, transMsg);//消息目的非本类则直接转走
@@ -1767,10 +1856,82 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
 
     protected void addInitMsg(TLMsg msg) {
+        if (msg == null)
+            return;
+        Object initMsg = msg.getParam("msg");
+        if (!(initMsg instanceof TLMsg)) {
+            putLog(name + " addInitMsg 缺少 msg 参数或类型不是 TLMsg", LogLevel.WARN, "addInitMsg");
+            return;
+        }
+        if (initialized)
+            putLog(name + " 已启动，运行期新增的 initMsg 不会被执行（仅 start 前生效）",
+                    LogLevel.WARN, "addInitMsg");
         // 配置里没有 <initMsg> 时 initMsgTable 为 null（与 ADDBEFOREMSG 分支同款判空）
         if (initMsgTable == null)
             initMsgTable = new ArrayList<>();
-        initMsgTable.add((TLMsg) msg.getParam("msg"));
+        initMsgTable.add((TLMsg) initMsg);
+    }
+
+    /**
+     * addMsgTable 消息动作：动态增加 msgTable 路由。
+     * - 带 msgTable 参数：按条目合并（旧实现整表替换，会丢弃已配置路由；动作名即 add），
+     *   接受任意 Map 实现（旧实现强转 ConcurrentHashMap，传 HashMap 必 CCE）；
+     * - 带 msgId + msg：在表级锁内原子追加（旧实现 check-then-act 且列表非线程安全）。
+     */
+    @SuppressWarnings("unchecked")
+    private TLMsg addMsgTableFromMsg(Object fromWho, TLMsg msg) {
+        if (msgTable == null)
+            msgTable = new ConcurrentHashMap<>();
+        Object tableObj = msg.getParam("msgTable");
+        if (tableObj != null) {
+            if (!(tableObj instanceof Map)) {
+                putLog(name + " addMsgTable: msgTable 参数不是 Map: " + tableObj.getClass().getName(),
+                        LogLevel.ERROR, "addMsgTable");
+                return createMsg().setParam(RESULT, false).setParam("error", "msgTable must be a Map");
+            }
+            Map<?, ?> incoming = (Map<?, ?>) tableObj;
+            int merged = 0;
+            synchronized (msgTable) {
+                for (Map.Entry<?, ?> e : incoming.entrySet()) {
+                    if (!(e.getKey() instanceof String) || !(e.getValue() instanceof Map))
+                        continue;
+                    HashMap<String, Object> entry = new HashMap<>();
+                    for (Map.Entry<?, ?> inner : ((Map<?, ?>) e.getValue()).entrySet()) {
+                        if (inner.getKey() != null)
+                            entry.put(String.valueOf(inner.getKey()), inner.getValue());
+                    }
+                    msgTable.put((String) e.getKey(), entry);
+                    merged++;
+                }
+            }
+            return createMsg().setParam(RESULT, true).setParam("mergedCount", merged);
+        }
+        String msgId = msg.getStringParam("msgId", null);
+        Object m = msg.getParam("msg");
+        if (msgId == null || msgId.isEmpty() || !(m instanceof TLMsg || m instanceof ArrayList)) {
+            putLog(name + " addMsgTable: 需要 msgId + msg(TLMsg/ArrayList)", LogLevel.WARN, "addMsgTable");
+            return createMsg().setParam(RESULT, false).setParam("error", "msgId and msg required");
+        }
+        synchronized (msgTable) {
+            HashMap<String, Object> oldEntry = msgTable.get(msgId);
+            HashMap<String, Object> newEntry = oldEntry == null ? new HashMap<>() : new HashMap<>(oldEntry);
+            ArrayList<TLMsg> msglist;
+            if (oldEntry != null && oldEntry.get("msglist") instanceof ArrayList)
+                msglist = (ArrayList<TLMsg>) oldEntry.get("msglist");
+            else {
+                msglist = new ArrayList<>();
+                newEntry.put("msglist", msglist);
+            }
+            synchronized (msglist) {
+                if (m instanceof TLMsg)
+                    msglist.add((TLMsg) m);
+                else
+                    msglist.addAll((ArrayList<TLMsg>) m);
+            }
+            // CHM.put 原子发布完整 entry（entry 发布后不再原地修改）
+            msgTable.put(msgId, newEntry);
+        }
+        return createMsg().setParam(RESULT, true);
     }
 
     protected void addMsgTable(Map<String, ArrayList<TLMsg>> tableVar, String tag, TLMsg msg) {
@@ -1802,18 +1963,24 @@ public abstract class TLBaseModule extends TLBaseObject {
             return;
         if (tableVar == null)
             tableVar = new ConcurrentHashMap<>();
-        ArrayList<TLMsg> msgList = tableVar.get(key);
-        if (msgList == null) {
-            msgList = new ArrayList<TLMsg>();
-            tableVar.put(key, msgList);
+        // 表级锁（与 splitActionsArray 同锁）：get-or-create 原子，并发 add 不会各自建表互相覆盖；
+        // 列表写入在列表锁内，与 doMsgList 的遍历快照互斥
+        synchronized (tableVar) {
+            ArrayList<TLMsg> msgList = tableVar.get(key);
+            if (msgList == null) {
+                msgList = new ArrayList<TLMsg>();
+                tableVar.put(key, msgList);
+            }
+            synchronized (msgList) {
+                // position 对"表已存在"同样生效（TLMsgLog.startLogOnRun 用 position=0 把日志监听
+                // 插到最前）；旧实现只在首次建表时看 position，后续 addBeforeMsg/addAfterMsg 全部退化成追加。
+                // 越界（如 position=3 而表为空）退化为追加，避免 IndexOutOfBoundsException。
+                if (position < 0 || position >= msgList.size())
+                    msgList.add(msg);
+                else
+                    msgList.add(position, msg);
+            }
         }
-        // position 对"表已存在"同样生效（TLMsgLog.startLogOnRun 用 position=0 把日志监听
-        // 插到最前）；旧实现只在首次建表时看 position，后续 addBeforeMsg/addAfterMsg 全部退化成追加。
-        // 越界（如 position=3 而表为空）退化为追加，避免 IndexOutOfBoundsException。
-        if (position < 0 || position >= msgList.size())
-            msgList.add(msg);
-        else
-            msgList.add(position, msg);
     }
 
     private void  addModuleClass(Object fromWho, TLMsg msg) {
@@ -1823,8 +1990,14 @@ public abstract class TLBaseModule extends TLBaseObject {
         modulesClass.putAll(addModulesClass);
     }
     private TLMsg addModule(Object fromWho, TLMsg msg) {
-        String moduleName = (String) msg.getParam(MODULENAME);
+        String moduleName = msg.getStringParam(MODULENAME, null);
         Object module = msg.getParam(INSTANCE );
+        // modules 是 ConcurrentHashMap：key 为 null 的 containsKey、value 为 null 的 put 都会 NPE
+        if (moduleName == null || moduleName.isEmpty() || module == null) {
+            putLog(name + " addModule 缺少参数: moduleName=" + moduleName + ", instance=" + module,
+                    LogLevel.WARN, "addModule");
+            return createMsg().setParam(RESULT, false).setParam("error", "moduleName/instance required");
+        }
         if (!modules.containsKey(moduleName)) {
             modules.put(moduleName, module);
             putLog(name + "增加模块:" + moduleName, LogLevel.DEBUG);
@@ -1834,8 +2007,13 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
 
     protected TLMsg resetModule(Object fromWho, TLMsg msg) {
-        String moduleName = (String) msg.getParam(MODULENAME);
+        String moduleName = msg.getStringParam(MODULENAME, null);
         Object module = msg.getParam(INSTANCE );
+        if (moduleName == null || moduleName.isEmpty() || module == null) {
+            putLog(name + " resetModule 缺少参数: moduleName=" + moduleName + ", instance=" + module,
+                    LogLevel.WARN, "resetModule");
+            return createMsg().setParam(RESULT, false).setParam("error", "moduleName/instance required");
+        }
         if (modules.containsKey(moduleName)) {
             modules.put(moduleName, module);
             putLog(name + "重新设置模块:" + moduleName, LogLevel.DEBUG);
@@ -1927,10 +2105,48 @@ public abstract class TLBaseModule extends TLBaseObject {
                 return putMsg(moduleName,msg);
             else
             {
-                msg.setWaitFlag(false);
-                msg.setSystemParam(TASKWAITTIME,waitTime);
-                return putMsg(moduleName,msg);
+                return putMsgWithTempWait(moduleName, msg, waitTime);
             }
+    }
+
+    /** 临时设置 waitFlag=false + TASKWAITTIME 后发送，返回后恢复调用方消息原状态，
+     *  避免复用同一消息时第二次起静默走等待路径 */
+    private TLMsg putMsgWithTempWait(String moduleName, TLMsg msg, int waitTime) {
+        if (msg == null)
+            return null;
+        Boolean oldWait = msg.getWaitFlag();
+        boolean hadWaitTime = !msg.systemParamIsNull(TASKWAITTIME);
+        Object oldWaitTime = msg.getSystemParam(TASKWAITTIME);
+        msg.setWaitFlag(false);
+        msg.setSystemParam(TASKWAITTIME, waitTime);
+        try {
+            return putMsg(moduleName, msg);
+        } finally {
+            msg.setWaitFlag(oldWait);
+            if (hadWaitTime)
+                msg.setSystemParam(TASKWAITTIME, oldWaitTime);
+            else
+                msg.removeSystemParam(TASKWAITTIME);
+        }
+    }
+
+    private TLMsg putMsgWithTempWait(IObject module, TLMsg msg, int waitTime) {
+        if (msg == null || module == null)
+            return null;
+        Boolean oldWait = msg.getWaitFlag();
+        boolean hadWaitTime = !msg.systemParamIsNull(TASKWAITTIME);
+        Object oldWaitTime = msg.getSystemParam(TASKWAITTIME);
+        msg.setWaitFlag(false);
+        msg.setSystemParam(TASKWAITTIME, waitTime);
+        try {
+            return putMsg(module, msg);
+        } finally {
+            msg.setWaitFlag(oldWait);
+            if (hadWaitTime)
+                msg.setSystemParam(TASKWAITTIME, oldWaitTime);
+            else
+                msg.removeSystemParam(TASKWAITTIME);
+        }
     }
 
     public TLMsg putMsgInThreadAndWaitReturn(String moduleName, TLMsg msg) {
@@ -1939,11 +2155,13 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
 
     public TLMsg putMsgInThreadAndWaitReturn(IObject module, TLMsg msg) {
-           msg.setWaitFlag(false)
-              .setSystemParam(TASKWAITTIME,0)   ;
-           return putMsg(module,msg);
+           return putMsgWithTempWait(module, msg, 0);
     }
 
+    /**
+     * 并发发送多条消息并等待结果。RESULT 为按入参顺序对应的结果列表，
+     * 超时/提交失败项为 null（需要过滤 null 时用 3 参版本）。
+     */
     public   TLMsg putMsgGroupByThread(List<TLMsg> msgList, int waitTime){
         int msgNumber =msgList.size() ;
         ArrayList<ThreadTask> threadTaskList = new ArrayList<>(msgNumber) ;
@@ -1952,8 +2170,20 @@ public abstract class TLBaseModule extends TLBaseObject {
         for(int j=0 ; j < msgList.size() ; j++)
         {
             TLMsg msg = msgList.get(j);
-            msg.setWaitFlag(false);
-            TLMsg returnMsg= putMsg(msg);
+            TLMsg returnMsg = null;
+            if (msg != null) {
+                Boolean oldWait = msg.getWaitFlag();
+                try {
+                    msg.setWaitFlag(false);
+                    returnMsg = putMsg(msg);
+                } catch (Exception e) {
+                    // 单条提交异常不再中断整批：记为未完成项，已提交的任务照常等待/回收
+                    putLog(e, LogLevel.ERROR, "putMsgGroupByThread");
+                    returnMsg = null;
+                } finally {
+                    msg.setWaitFlag(oldWait);
+                }
+            }
             Object taskObj = returnMsg == null ? null : returnMsg.getParam(THREADPOOL_TASK);
             if(taskObj instanceof ThreadTask)
             {
@@ -2008,8 +2238,16 @@ public abstract class TLBaseModule extends TLBaseObject {
      * @return 消息返回结果
      */
     public TLMsg putMsgByThread(TLMsg msg, int waitTime) {
-        msg.setWaitFlag(false);
-        TLMsg returnMsg = putMsg(msg);
+        if (msg == null)
+            return createMsg().setParam(TASKRESULTTIMEOUT, true);
+        Boolean oldWait = msg.getWaitFlag();
+        TLMsg returnMsg;
+        try {
+            msg.setWaitFlag(false);
+            returnMsg = putMsg(msg);
+        } finally {
+            msg.setWaitFlag(oldWait);
+        }
         if (returnMsg == null)
             return createMsg().setParam(TASKRESULTTIMEOUT, true);
         Object taskObj = returnMsg.getParam(THREADPOOL_TASK);
@@ -2226,11 +2464,15 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
     //只创建模块实例，不运行。不存储在工厂和本地
     protected Object getObject(String moduleName) {
+        if (moduleFactory == null)
+            return null;
         TLMsg msg = createMsg().setAction(FACTORY_GETMODULE)
                 .setParam(MODULE_IFONLYCREATE, true)
                 .setParam(FACTORY_P_MODULENAME, moduleName)
                 .setParam(FACTORY_P_NEWMODULENAME, moduleName);
         TLMsg returnMsg = putMsg(moduleFactory, msg);
+        if (returnMsg == null)
+            return null;
         Object module = returnMsg.getParam(FACTORY_R_MODULEINSTANCE);
         return module;
     }
@@ -2376,6 +2618,8 @@ public abstract class TLBaseModule extends TLBaseObject {
                 msg.setParam(MODULE_PARAMS, moduleParam);
             }
             TLMsg returnMsg = putMsg(moduleFactory, msg);
+            if (returnMsg == null)
+                return null;
             Object module = returnMsg.getParam(FACTORY_R_MODULEINSTANCE);
             if (ifSaveModule ==true && module != null)
                 modules.put(newModuleName, module);
@@ -2402,7 +2646,9 @@ public abstract class TLBaseModule extends TLBaseObject {
             return null;
         TLMsg returnMsg = putMsg(moduleFactory, createMsg()
                 .setAction("getModuleInFactory").setParam(FACTORY_P_MODULENAME, moduleName));
-        return returnMsg.getParam(FACTORY_R_MODULEINSTANCE);    }
+        // 工厂在 necessary 模块创建失败等路径会返回 null，不能直接解引用
+        return returnMsg == null ? null : returnMsg.getParam(FACTORY_R_MODULEINSTANCE);
+    }
 
     /**
      * 读取字符串参数：null/空白视为未配置返回 null，否则返回 trim 后的值。
@@ -2423,10 +2669,14 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
 
     protected void registInfactory(TLObjectFactory factory) {
+        if (factory == null)
+            return;
         putMsg(factory, createMsg().setAction(FACTORY_REGISTINFACTORY)
                 .setParam(FACTORY_P_MODULENAME, name).setParam(INSTANCE, this));    }
 
     protected void registInfactory(String moduleName, Object instance) {
+        if (moduleFactory == null)
+            return;
         putMsg(moduleFactory, createMsg().setAction(FACTORY_REGISTINFACTORY)
                 .setParam(FACTORY_P_MODULENAME, moduleName).setParam(INSTANCE, instance));
     }
