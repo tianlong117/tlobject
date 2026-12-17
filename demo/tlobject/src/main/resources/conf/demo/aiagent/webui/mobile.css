@@ -58,7 +58,8 @@ body.mobile .sess-menu button { min-height: 44px; }
 /* ---------- 聊天区满宽 ---------- */
 body.mobile #chatPane { margin-right: 0; border-right: none; }
 body.mobile #msgList { padding: 12px 10px; overscroll-behavior: contain; }
-body.mobile .msg { max-width: 92%; font-size: 15px; }
+body.mobile .msg { font-size: 15px; }
+body.mobile .msg.user { max-width: 92%; }
 body.mobile .msg.tool-result,
 body.mobile .tool-progress,
 body.mobile .workflow-progress,
@@ -76,9 +77,12 @@ body.mobile .chat-input {
   padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
 }
 body.mobile .chat-input textarea { font-size: 16px; padding: 8px 10px; }
+body.mobile .chat-toolbar { gap: 6px 8px; }
 body.mobile .chat-btns { gap: 6px; }
 body.mobile .chat-btns button { min-height: 42px; padding: 8px 14px; }
-body.mobile #bgToggleWrap { font-size: 11px; }
+body.mobile #attachBtn { min-height: 42px; padding: 4px 10px; }
+body.mobile #autoBtn { min-height: 42px; padding: 6px 10px; }
+body.mobile #bgToggleWrap { font-size: 11px; min-height: 42px; }
 body.mobile input, body.mobile textarea, body.mobile select { font-size: 16px; }
 
 /* ---------- 任务清单 / 上传条 ---------- */

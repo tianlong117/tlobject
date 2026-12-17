@@ -53,7 +53,7 @@
     title.className = 'more-title';
     title.textContent = '更多功能';
     more.appendChild(title);
-    ['tasksBtn', 'bgTasksBtn', 'wfBtn', 'autoBtn', 'permBtn', 'inboxBtn',
+    ['tasksBtn', 'bgTasksBtn', 'wfBtn', 'permBtn', 'inboxBtn',
      'manageBtn', 'debugBtn', 'settingsBtn'].forEach(function (id) {
       var el = document.getElementById(id);
       if (el) more.appendChild(el);
