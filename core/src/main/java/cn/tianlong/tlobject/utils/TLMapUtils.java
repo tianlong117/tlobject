@@ -116,11 +116,17 @@ public class TLMapUtils {
     public static Integer parseInteger(Map map,String param ,int defaultValue)
     {
         Object value  =getValue( map, param ,defaultValue);
-        if (value instanceof Integer )
-            return (int)value;
-        else if(value instanceof String )
-            return Integer.parseInt((String)value) ;
-        else
-            return defaultValue ;
+        // 与 getLongValue 同口径：Gson 反序列化的数字都是 Double，必须按 Number 处理
+        if (value instanceof Number)
+            return ((Number) value).intValue();
+        if (value instanceof String) {
+            String text = ((String) value).trim();
+            if (!text.isEmpty()) {
+                try {
+                    return Integer.parseInt(text);
+                } catch (NumberFormatException ignored) { }
+            }
+        }
+        return defaultValue ;
     }
 }

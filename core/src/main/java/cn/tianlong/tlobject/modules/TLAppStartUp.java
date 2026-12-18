@@ -34,7 +34,8 @@ public class TLAppStartUp extends TLBaseModule {
     }
     @Override
     protected Object setConfig() {
-        myConfig config = new myConfig(configFile,moduleFactory.getConfigDir());
+        String configDir = moduleFactory != null ? moduleFactory.getConfigDir() : "";
+        myConfig config = new myConfig(configFile,configDir);
         mconfig = config;
         super.setConfig();
         appModules = config.getTables();
@@ -108,15 +109,15 @@ public class TLAppStartUp extends TLBaseModule {
         String appName = null;
         String configdir = "/";
         String factoryConfigFile = null;
-        if (args == null || args.length != 4)
+        if (args == null || args.length < 1 || args.length > 4)
         {
             println("参数不能为空,或者数量不匹配");
             return null ;
         }
         configdir = args[0];
-        factoryConfigFile = args[1];
-        configFile = args[2];
-        appName = args[3];
+        factoryConfigFile = args.length > 1 ? args[1] : null;
+        configFile = args.length > 2 ? args[2] : null;
+        appName = args.length > 3 ? args[3] : null;
         HashMap<String,Object> argsMap =new HashMap<>() ;
         argsMap.put("appName",appName);
         argsMap.put("configPath",configdir);
@@ -232,13 +233,17 @@ public class TLAppStartUp extends TLBaseModule {
         if(startMethod !=null)
         {
             try {
-                String[] s = null;
+                // 传空数组而非 null：子应用 main/startModule 里对 args.length 的访问不再 NPE
+                String[] s = new String[0];
                 myfactory= (TLObjectFactory) startMethod.invoke(null, (Object)s);
             } catch (IllegalAccessException e) {
-                putLog(this.appName+"加载模块，main方法非法运行"+startUpclass,LogLevel.DEBUG,"addAppModules");
+                putLog(this.appName+"加载模块，main方法非法运行"+startUpclass+" "+e,LogLevel.ERROR,"addAppModules");
                 return null;
             } catch (InvocationTargetException e) {
-                putLog(this.appName+"加载模块，main方法运行错误"+startUpclass,LogLevel.DEBUG,"addAppModules");
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                putLog(this.appName+"加载模块，main方法运行错误"+startUpclass+" "+cause,LogLevel.ERROR,"addAppModules");
+                if (cause instanceof Exception)
+                    putLog((Exception) cause, LogLevel.ERROR, "addAppModules");
                 return null;
             }
             return myfactory ;
@@ -252,25 +257,41 @@ public class TLAppStartUp extends TLBaseModule {
             return null;
         }
         try {
-            String[] s = null;
+            String[] s = new String[0];
             mainMethod.invoke(null, (Object)s);
         } catch (IllegalAccessException e) {
-            putLog(this.appName+"加载模块，main方法非法运行"+startUpclass,LogLevel.DEBUG,"addAppModules");
+            putLog(this.appName+"加载模块，main方法非法运行"+startUpclass+" "+e,LogLevel.ERROR,"addAppModules");
             return null;
         } catch (InvocationTargetException e) {
-            putLog(this.appName+"加载模块，main方法运行错误"+startUpclass,LogLevel.DEBUG,"addAppModules");
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            putLog(this.appName+"加载模块，main方法运行错误"+startUpclass+" "+cause,LogLevel.ERROR,"addAppModules");
+            if (cause instanceof Exception)
+                putLog((Exception) cause, LogLevel.ERROR, "addAppModules");
             return null;
         }
         try {
-            Field field =startUpClazz.getDeclaredField("appFactory");
-            try {
-                myfactory = (TLObjectFactory) field.get(startUpClazz) ;
-            } catch (IllegalAccessException e) {
-                putLog(this.appName+"加载模块，app工厂获得错误"+startUpclass,LogLevel.DEBUG,"addAppModules");
+            // 沿父类链查找 appFactory：子类（如 sonstartup）未重复声明该静态字段时也能取到
+            Field field = null;
+            for (Class<?> c = startUpClazz; c != null; c = c.getSuperclass()) {
+                try {
+                    field = c.getDeclaredField("appFactory");
+                    break;
+                } catch (NoSuchFieldException ignored) { }
+            }
+            if (field == null) {
+                putLog(this.appName+"加载模块，app工厂获得错误"+startUpclass+"（未声明 appFactory 字段）",
+                        LogLevel.ERROR,"addAppModules");
                 return null;
             }
-        } catch (NoSuchFieldException e) {
-            putLog(this.appName+"加载模块，app工厂获得错误"+startUpclass,LogLevel.DEBUG,"addAppModules");
+            field.setAccessible(true);
+            try {
+                myfactory = (TLObjectFactory) field.get(null) ;
+            } catch (IllegalAccessException e) {
+                putLog(this.appName+"加载模块，app工厂获得错误"+startUpclass+" "+e,LogLevel.ERROR,"addAppModules");
+                return null;
+            }
+        } catch (SecurityException e) {
+            putLog(this.appName+"加载模块，app工厂获得错误"+startUpclass+" "+e,LogLevel.ERROR,"addAppModules");
             return null;
         }
         return myfactory ;
@@ -330,7 +351,7 @@ public class TLAppStartUp extends TLBaseModule {
                     appModules = getHashMap(xpp, "appModules", "app");
                 }
             } catch (Throwable t) {
-
+                putLog("TLAppStartUp 配置解析异常: " + t, LogLevel.ERROR, "myConfig");
             }
         }
 

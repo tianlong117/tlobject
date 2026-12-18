@@ -110,10 +110,10 @@ public class TLMsgUtils {
         return clientJsonType ;
     }
     /**
-     * 字符串转换为TLMsg。字符串格式a=方法:d=目的w=是否异步:m=消息id:参数名=参数值
+     * 字符串转换为TLMsg。字符串格式 a=方法;d=目的;w=是否等待(true 同步/false 异步);m=消息id;参数名=参数值
      *
      * @param string
-     * @return
+     * @return 永不返回 null（空/非法输入返回空消息，是否视为错误由调用方判定）
      */
     public static TLMsg strToMsg(String string) {
         TLMsg cmdMsg = new TLMsg();
@@ -289,13 +289,10 @@ public class TLMsgUtils {
         } catch (IOException e) {
             e.printStackTrace();
         }
-        try {
-            FileOutputStream fos = new FileOutputStream(file);
-            ObjectOutputStream oos = new ObjectOutputStream(fos);
+        try (FileOutputStream fos = new FileOutputStream(file);
+             ObjectOutputStream oos = new ObjectOutputStream(fos)) {
             oos.writeObject(msg);
             oos.flush();
-            oos.close();
-            fos.close();
         } catch (FileNotFoundException e) {
             e.printStackTrace();
         } catch (IOException e) {
@@ -324,34 +321,17 @@ public class TLMsgUtils {
     }
     public static <T> T cloneMsg(T src) throws RuntimeException {
         ByteArrayOutputStream memoryBuffer = new ByteArrayOutputStream();
-        ObjectOutputStream out = null;
-        ObjectInputStream in = null;
-        T dist = null;
-        try {
-            out = new ObjectOutputStream(memoryBuffer);
+        try (ObjectOutputStream out = new ObjectOutputStream(memoryBuffer)) {
             out.writeObject(src);
             out.flush();
-            in = new ObjectInputStream(new ByteArrayInputStream(memoryBuffer.toByteArray()));
-            dist = (T) in.readObject();
         } catch (Exception e) {
             throw new RuntimeException(e);
-        } finally {
-            if (out != null)
-                try {
-                    out.close();
-                    out = null;
-                } catch (IOException e) {
-                    throw new RuntimeException(e);
-                }
-            if (in != null)
-                try {
-                    in.close();
-                    in = null;
-                } catch (IOException e) {
-                    throw new RuntimeException(e);
-                }
         }
-        return dist;
+        try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(memoryBuffer.toByteArray()))) {
+            return (T) in.readObject();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
     }
 
     public static LinkedTreeMap<String, Object> jsonStrToMap(String jstr) {
@@ -372,28 +352,44 @@ public class TLMsgUtils {
         if (map == null)
             return null;
         TLMsg msg = new TLMsg();
-        String msgid = (String) map.get(MSG_P_MSGID);
+        // 外部 WebSocket 输入：所有字段做类型检查，畸形 JSON 字段不能 CCE 打在接收线程上
+        Object msgidObj = map.get(MSG_P_MSGID);
+        String msgid = msgidObj instanceof String ? (String) msgidObj : null;
         if (msgid != null && !msgid.isEmpty())
             msg.setMsgId(msgid);
         // action 与 msgId 独立解码：两者可同时存在，不能因有 msgId 就丢掉 action（往返语义可逆）
-        String action = (String) map.get(MSG_P_ACTION);
+        Object actionObj = map.get(MSG_P_ACTION);
+        String action = actionObj instanceof String ? (String) actionObj : null;
         if (action != null && !action.isEmpty())
             msg.setAction(action);
-        String destination = (String) map.get(MSG_P_DESTINATION);
-        if(destination ==null)
-               destination = (String) map.get(MSG_P_MODULE);
+        Object destObj = map.get(MSG_P_DESTINATION);
+        String destination = destObj instanceof String ? (String) destObj : null;
+        if(destination ==null) {
+            Object moduleObj = map.get(MSG_P_MODULE);
+            destination = moduleObj instanceof String ? (String) moduleObj : null;
+        }
         if (destination != null && !destination.isEmpty())
              msg.setDestination(destination);
-        if(map.get(MSG_P_SYSTEMARGS)!=null )
+        Object sysObj = map.get(MSG_P_SYSTEMARGS);
+        if(sysObj != null )
         {
-            LinkedTreeMap<String, Object> systemArgs = (LinkedTreeMap<String, Object>) map.get(MSG_P_SYSTEMARGS);
-            msg.addSystemArgs(systemArgs);
+            if (sysObj instanceof Map) {
+                for (Map.Entry<?, ?> e : ((Map<?, ?>) sysObj).entrySet()) {
+                    if (e.getKey() != null)
+                        msg.setSystemParam(String.valueOf(e.getKey()), e.getValue());
+                }
+            }
             map.remove(MSG_P_SYSTEMARGS);
         }
-        if(map.get(MSG_P_PARAMS)!=null )
+        Object paramsObj = map.get(MSG_P_PARAMS);
+        if(paramsObj != null )
         {
-            LinkedTreeMap<String, Object> datas = (LinkedTreeMap<String, Object>) map.get(MSG_P_PARAMS);
-            msg.addArgs(datas);
+            if (paramsObj instanceof Map) {
+                for (Map.Entry<?, ?> e : ((Map<?, ?>) paramsObj).entrySet()) {
+                    if (e.getKey() != null)
+                        msg.setParam(String.valueOf(e.getKey()), e.getValue());
+                }
+            }
         }
         else {
             // 路由字段已提取到消息属性，不能作为普通参数混进 args
@@ -527,6 +523,8 @@ public class TLMsgUtils {
     }
 
     public static byte msgidToCode(String msgid) {
+        if (msgid == null)
+            return 1;
         byte msgidCode ;
         switch (msgid) {
             case WEBSOCKET_V_BINARYRECEIVEFILEMSGID:
@@ -633,7 +631,14 @@ public class TLMsgUtils {
      */
     @SuppressWarnings("unchecked")
     public static String msgToSimpleStr(TLMsg msg) {
+        return msgToSimpleStr(msg, Collections.newSetFromMap(new IdentityHashMap<TLMsg, Boolean>()));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static String msgToSimpleStr(TLMsg msg, Set<TLMsg> visited) {
         if (msg == null) return "";
+        // 嵌套 TLMsg 互相引用时防 StackOverflow（与 msgToStr 同款 IdentityHashMap 环检测）
+        if (!visited.add(msg)) return "[循环引用消息]";
         Map<String, Object> args = msg.getArgs();
         if (args != null && !args.isEmpty()) {
             StringBuilder sb = new StringBuilder();
@@ -651,21 +656,22 @@ public class TLMsgUtils {
                         if (allMsg) {
                             for (int i = 0; i < list.size(); i++) {
                                 if (i > 0) sb.append("\n  ");
-                                sb.append(msgToSimpleStr((TLMsg) list.get(i)));
+                                sb.append(msgToSimpleStr((TLMsg) list.get(i), visited));
                             }
                         } else {
                             sb.append(list.toString());
                         }
                     }
                 } else if (v instanceof TLMsg) {
-                    sb.append(msgToSimpleStr((TLMsg) v));
+                    sb.append(msgToSimpleStr((TLMsg) v, visited));
                 } else {
                     sb.append(v);
                 }
             }
             return sb.toString();
         }
-        return msg.toString();
+        // 无参数消息返回动作名（旧实现返回无意义的 TLMsg@hash）
+        return msg.getAction() != null ? ("action: " + msg.getAction()) : "";
     }
 
     /**

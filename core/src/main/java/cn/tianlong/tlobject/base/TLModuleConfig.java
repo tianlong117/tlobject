@@ -11,6 +11,7 @@ import java.io.*;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -40,6 +41,9 @@ public  class TLModuleConfig extends TLBaseModule {
     protected TLModuleConfig parentConfig;
     /** 本配置对象自身的真实路径（include 链比较用，懒计算） */
     protected String includeRealPath;
+    /** 分段提取（parseParamFromConfig）模式：include 文件只累计被查询的那一段，不改本对象已有配置 */
+    private String extractParamName;
+    private Object extractIncludeResult;
     public TLModuleConfig(String configFile ,String configDir) {
         this.configFile = configFile;
         this.configDir = configDir ;
@@ -180,10 +184,14 @@ public  class TLModuleConfig extends TLBaseModule {
         // paramName 非 null 是按段提取（parseParamFromConfig），不能清掉已有模块配置
         if (paramName == null)
             resetParseState();
+        extractParamName = paramName;
+        extractIncludeResult = null;
         InputStream xmlData= setFileInputStream(file);
         try {
             return parseconfig(xmlData,paramName);
         } finally {
+            extractParamName = null;
+            extractIncludeResult = null;
             if (xmlData != null) {
                 try { xmlData.close(); } catch (IOException ignored) {}
             }
@@ -231,7 +239,7 @@ public  class TLModuleConfig extends TLBaseModule {
                 if (xpp.getEventType() == XmlPullParser.START_TAG)
                 {
                     String tagName = xpp.getName();
-                    if(paramName !=null && !tagName.equals(paramName))
+                    if(paramName !=null && !tagName.equals(paramName) && !tagName.equals("include"))
                     {
                         xpp.next();
                         continue;
@@ -359,6 +367,11 @@ public  class TLModuleConfig extends TLBaseModule {
                         }
                     }
                     else if (tagName.equals("include")) {
+                       if ("include".equals(paramName)) {
+                           // 查询 include 段不应执行 include（否则查询动作产生配置合并副作用）
+                           xpp.next();
+                           continue;
+                       }
                        include(xpp,"include");
                     }
                     else
@@ -367,7 +380,7 @@ public  class TLModuleConfig extends TLBaseModule {
                         returnObj= moduleConfig(xpp,paramName) ;
                     }
                     if(paramName !=null && tagName.equals(paramName))
-                        return  returnObj ;
+                        return mergeExtractResult(returnObj);
                 }
                xpp.next();
             }
@@ -387,7 +400,68 @@ public  class TLModuleConfig extends TLBaseModule {
             throwable.printStackTrace();
             putLog("解析配置错误:"+configFile,LogLevel.ERROR);
         }
+        if (extractParamName != null)
+            return extractIncludeResult;
         return null ;
+    }
+
+    /** 分段提取模式下从已解析的 include 配置里取被查询段的值 */
+    private Object sectionValueForExtract(TLModuleConfig cfg, String name) {
+        if (cfg == null || name == null)
+            return null;
+        switch (name) {
+            case "params": return cfg.getParams();
+            case "initMsg": return cfg.getInitMsg();
+            case "startMsg": return cfg.getStartMsgTable();
+            case "msgTable": return cfg.getMsgTable();
+            case "beforeMsgTable": return cfg.getBeforeMsgTable();
+            case "afterMsgTable": return cfg.getAfterMsgTable();
+            case "modules": return cfg.getModulesClass();
+            case "modulesParams": return cfg.getModulesParams();
+            case "paramsModules": return cfg.getParamsModules();
+            default: return null;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void accumulateIncluded(String name, TLModuleConfig cfg) {
+        Object val = sectionValueForExtract(cfg, name);
+        if (val == null)
+            return;
+        if (extractIncludeResult == null) {
+            extractIncludeResult = val;
+            return;
+        }
+        if (extractIncludeResult instanceof Map && val instanceof Map) {
+            Map merged = new HashMap((Map) extractIncludeResult);
+            merged.putAll((Map) val);
+            extractIncludeResult = merged;
+        } else if (extractIncludeResult instanceof List && val instanceof List) {
+            List merged = new ArrayList((List) extractIncludeResult);
+            merged.addAll((List) val);
+            extractIncludeResult = merged;
+        }
+    }
+
+    /** 合并 include 累计结果与本文件同名段（本文件后出现，覆盖/追加到 include 结果上） */
+    @SuppressWarnings("unchecked")
+    private Object mergeExtractResult(Object local) {
+        Object inc = extractIncludeResult;
+        if (inc == null)
+            return local;
+        if (local == null)
+            return inc;
+        if (inc instanceof Map && local instanceof Map) {
+            Map merged = new HashMap((Map) inc);
+            merged.putAll((Map) local);
+            return merged;
+        }
+        if (inc instanceof List && local instanceof List) {
+            List merged = new ArrayList((List) inc);
+            merged.addAll((List) local);
+            return merged;
+        }
+        return local;
     }
 
     protected Object moduleConfig(XmlPullParser xpp, String paramName) {
@@ -476,6 +550,22 @@ public  class TLModuleConfig extends TLBaseModule {
         }
         if(includeConfig ==null)
             return;
+        if (extractParamName != null) {
+            // 分段提取模式：只累计被查询段到 extractIncludeResult，不改本对象已有配置字段
+            boolean allowed = units == null;
+            if (!allowed) {
+                for (String u : units) {
+                    String[] arr = u.split(":");
+                    if (arr[0].trim().equals(extractParamName)) {
+                        allowed = true;
+                        break;
+                    }
+                }
+            }
+            if (allowed)
+                accumulateIncluded(extractParamName, includeConfig);
+            return;
+        }
         if(units ==null || units.length==0)
             includeParams(includeConfig,sysunits);
         else
@@ -652,7 +742,12 @@ public  class TLModuleConfig extends TLBaseModule {
                 if (findex != null && sonMap != null) {
                     if (hashMap == null)
                         hashMap = new HashMap<>();
+                    if (hashMap.containsKey(findex))
+                        putLog("配置重复定义 <" + tag + " name=\"" + findex + "\">，后者覆盖前者",
+                                LogLevel.WARN, "parseConfig");
                     hashMap.put(findex, sonMap);
+                } else if (sonMap != null) {
+                    putLog("配置 <" + tag + "> 缺少 name 属性，已忽略", LogLevel.WARN, "parseConfig");
                 }
             }
             if (xpp.getEventType() == XmlPullParser.START_TAG) {
@@ -706,6 +801,8 @@ public  class TLModuleConfig extends TLBaseModule {
                     entry.put("msglist", msglist);
                     if (params != null)
                         entry.putAll(params);
+                    if (msgTable.containsKey(msgid))
+                        putLog("msgTable 重复 msgid \"" + msgid + "\"，后者覆盖前者", LogLevel.WARN, "parseConfig");
                     msgTable.put(msgid, entry);
                 }
                 params = null;

@@ -5,6 +5,7 @@ import cn.tianlong.tlobject.base.TLBaseModule;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
 import cn.tianlong.tlobject.base.MyUncheckedExceptionhandler;
+import cn.tianlong.tlobject.utils.TLDataUtils;
 
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -61,9 +62,12 @@ public class TLSessionData extends TLBaseSessionData {
     private void restart(Object fromWho, TLMsg msg) {
         Throwable e = (Throwable) msg.getParam("throwable");
         putLog("发生异常，sessiondata模块重启",LogLevel.ERROR);
-        if (e != null)
-            putLog(e.getMessage() + e.getCause(), LogLevel.ERROR);
-        else
+        if (e != null) {
+            if (e instanceof Exception)
+                putLog((Exception) e, LogLevel.ERROR, "restart");
+            else
+                putLog("sessiondata 重启异常: " + e, LogLevel.ERROR, "restart");
+        } else
             putLog("restart without exception info", LogLevel.ERROR, "restart");
         putMsg(this,createMsg().setAction("checkTask")
                 .setSystemParam(IFTASKDEAMON,true)
@@ -119,10 +123,21 @@ public class TLSessionData extends TLBaseSessionData {
         }
         return null;
     }
+    /** 解析检查周期（秒）：缺省/非法值（非数字/<=0）回落默认，不再 NPE/NFE 逃出任务 */
+    protected int resolveDelaySeconds(int defaultDelay) {
+        Object delayObj = params == null ? null : params.get("delay");
+        if (delayObj == null)
+            return defaultDelay;
+        int parsed = TLDataUtils.getIntParam(delayObj, -1);
+        if (parsed > 0)
+            return parsed;
+        putLog("checkTask: 非法 delay 配置: " + delayObj + "，使用默认 " + defaultDelay + " 秒",
+                LogLevel.WARN, "checkTask");
+        return defaultDelay;
+    }
+
     protected void checkTask() {
-        int delay=30;
-        if(params.get("delay")!=null)
-            delay= Integer.parseInt(params.get("delay"));
+        int delay = resolveDelaySeconds(30);
         while (true){
             try {
                 Thread.sleep(delay*1000);
@@ -134,6 +149,12 @@ public class TLSessionData extends TLBaseSessionData {
                 Thread.currentThread().interrupt();
                 putLog("session check interrupted, exit",LogLevel.DEBUG,"exception1");
                 break;
+            } catch (Throwable t) {
+                // 单轮检查异常不能逃出循环打崩/关停会话清理任务
+                if (t instanceof Exception)
+                    putLog((Exception) t, LogLevel.ERROR, "checkTask");
+                else
+                    putLog("checkTask 异常: " + t, LogLevel.ERROR, "checkTask");
             }
         }
     }

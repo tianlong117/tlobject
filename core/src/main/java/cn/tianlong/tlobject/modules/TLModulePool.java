@@ -1,6 +1,7 @@
 package cn.tianlong.tlobject.modules;
 
 import cn.tianlong.tlobject.base.*;
+import cn.tianlong.tlobject.utils.TLDataUtils;
 
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -40,11 +41,11 @@ public   class TLModulePool extends TLBaseModule {
             if ( params.get("autoInit") != null)
                 autoInit = Boolean.parseBoolean(params.get("autoInit"));
             if ( params.get("initNumbs") != null)
-                initNumbs = Integer.parseInt(params.get("initNumbs"));
+                initNumbs = TLDataUtils.getIntParam(params.get("initNumbs"), initNumbs);
             if (params.get("maxNumbs") != null)
-                maxNumbs = Integer.parseInt(params.get("maxNumbs"));
+                maxNumbs = TLDataUtils.getIntParam(params.get("maxNumbs"), maxNumbs);
             if ( params.get("waitTime") != null)
-                waitTime = Integer.parseInt(params.get("waitTime"));
+                waitTime = TLDataUtils.getIntParam(params.get("waitTime"), waitTime);
             if ( params.get("moduleName") != null)
                 moduleName = params.get("moduleName");
         }
@@ -106,9 +107,15 @@ public   class TLModulePool extends TLBaseModule {
     }
 
     private TLMsg doMsgUsePool(Object fromWho, TLMsg msg) {
-        TLMsg domsg = (TLMsg) msg.getParam(MSG);
+        Object domsgObj = msg == null ? null : msg.getParam(MSG);
+        if (!(domsgObj instanceof TLMsg)) {
+            putLog(name + " doMsgUsePool 缺少 msg 参数（TLMsg）", LogLevel.WARN, "doMsgUsePool");
+            return createMsg().setParam(RESULT, false).setParam("error", "msg required");
+        }
+        TLMsg domsg = (TLMsg) domsgObj;
         TLMsg returnMsg =getModuleInPool(fromWho,null);
-        IObject module = (IObject) returnMsg.getParam(MODULEPOOL_P_MODULE);
+        Object moduleObj = returnMsg == null ? null : returnMsg.getParam(MODULEPOOL_P_MODULE);
+        IObject module = moduleObj instanceof IObject ? (IObject) moduleObj : null;
         if(module ==null)
             return null ;
         try {

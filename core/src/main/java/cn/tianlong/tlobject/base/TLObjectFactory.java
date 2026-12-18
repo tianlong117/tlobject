@@ -13,9 +13,11 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 创建日期：2018/4/5 on 8:47
@@ -43,6 +45,10 @@ public class TLObjectFactory extends TLBaseModule {
     protected  String  classPath ;
     protected ClassLoader classLoader;
     protected final ConcurrentHashMap<String, Object> moduleLocks = new ConcurrentHashMap<>();
+    /** 当前线程正在创建/启动的模块名栈：A.init→getModule(B)→B.init→getModule(A) 检测循环并快速失败，防 StackOverflow */
+    private final ThreadLocal<LinkedHashSet<String>> creatingModules = ThreadLocal.withInitial(LinkedHashSet::new);
+    /** shutdown 重入守卫：并发 shutdown 只执行一次销毁流程 */
+    private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     /** 已完成 runStartMsg 的单例实例（对象身份）：保证单例只启动一次且启动完成前不对外可见 */
     private final Set<Object> startedSingletons = Collections.synchronizedSet(
             Collections.newSetFromMap(new IdentityHashMap<>()));
@@ -115,6 +121,21 @@ public class TLObjectFactory extends TLBaseModule {
             if(params ==null)
                 params = new HashMap<>();
             params.putAll(addparams);
+        }
+        // 附加配置里的 factoryBoot / commonParams 同样生效（此前只并了 modules/modulesParams/params，
+        // 这两段在附加配置里白写且无任何提示）
+        HashMap<String, String> addCommon = config.getCommonParams();
+        if (addCommon != null && !addCommon.isEmpty()) {
+            if (commonParams == null)
+                commonParams = new HashMap<>();
+            commonParams.putAll(addCommon);
+        }
+        ArrayList<TLMsg> addBoot = config.getFactoryBoot();
+        if (addBoot != null && !addBoot.isEmpty()) {
+            if (factoryBoot == null)
+                factoryBoot = new ArrayList<>();
+            factoryBoot.addAll(addBoot);
+            setMsgTableUseType(factoryBoot, MSGTABLEONLY);
         }
       }
     @Override
@@ -324,10 +345,14 @@ public class TLObjectFactory extends TLBaseModule {
     }
 
     public void shutdown() {
+        if (!shuttingDown.compareAndSet(false, true)) {
+            putLog("shutdown 已在进行中，忽略重复调用", LogLevel.WARN, "shutdown");
+            return;
+        }
         System.out.println("start shutdown...");
         // 等待工厂自身允许关闭（模块可通过 setshutdown 消息控制）
         while (!shutdownable) {
-            try { Thread.sleep(1000); } catch (InterruptedException e) { break; }
+            try { Thread.sleep(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
         }
         putLog("start shutdown...", LogLevel.DEBUG, "shutdown");
         // 销毁子工厂
@@ -347,8 +372,12 @@ public class TLObjectFactory extends TLBaseModule {
     }
 
     public void shutdown(int status) {
+        if (!shuttingDown.compareAndSet(false, true)) {
+            putLog("shutdown 已在进行中，忽略重复调用", LogLevel.WARN, "shutdown");
+            return;
+        }
         while (!shutdownable) {
-            try { Thread.sleep(1000); } catch (InterruptedException e) { break; }
+            try { Thread.sleep(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
         }
         putLog("app shutdown... ", LogLevel.INFO);
         for (TLBaseModule factory : factorys.values()) {
@@ -462,7 +491,12 @@ public class TLObjectFactory extends TLBaseModule {
     }
 
     private TLMsg getModuleParam(Object fromWho, TLMsg msg) {
-        String moduleName = (String) msg.getParam(MODULENAME);
+        Object nameObj = msg == null ? null : msg.getParam(MODULENAME);
+        String moduleName = nameObj == null ? null : String.valueOf(nameObj).trim();
+        if (moduleName == null || moduleName.isEmpty()) {
+            putLog(name + " getModuleParam 缺少 moduleName 参数", LogLevel.WARN, "getModuleParam");
+            return createMsg().setParam(RESULT, false).setParam("error", "moduleName required");
+        }
         HashMap<String, String> moduleParamMap =getModuleParam(moduleName, (HashMap<String, String>) null);
         return createMsg().setArgs(moduleParamMap);
     }
@@ -591,14 +625,17 @@ public class TLObjectFactory extends TLBaseModule {
                     putLog("reload 旧模块销毁失败: " + moduleName + " " + t, LogLevel.WARN);
                 }
             }
-            TLMsg resetmsg = createMsg().setAction(RESETMODULE).setParam(MODULENAME, moduleName)
-                    .setParam(INSTANCE, module);
             for (Map.Entry<String, Object> entry : modules.entrySet()) {
                 if (entry.getKey().equals(name) || entry.getKey().equals(SESSIONDATAMODULE))
                     continue;
                 Object moduleObj = entry.getValue();
-                if (moduleObj instanceof TLBaseModule)
+                if (moduleObj instanceof TLBaseModule) {
+                    // 每模块一份独立消息：putMsg 会就地改写 previous/nowObject/destination，
+                    // 复用同一实例会让后一个模块看到前一个模块的上下文（与 destroyModule 同口径）
+                    TLMsg resetmsg = createMsg().setAction(RESETMODULE).setParam(MODULENAME, moduleName)
+                            .setParam(INSTANCE, module);
                     putMsg((IObject) moduleObj, resetmsg);
+                }
             }
             putLog(moduleName + "  模块重新加载", LogLevel.WARN);
         }
@@ -670,11 +707,25 @@ public class TLObjectFactory extends TLBaseModule {
         return moduleName.substring(0,position);
     }
     private String getFactoryName(String moduleName){
+        if (moduleName == null)
+            return null;
         String factory=null;
         int position =moduleName.indexOf("@");
         if(position !=-1 )
            factory =moduleName.substring(position+1);
         return factory ;
+    }
+    /** 当前线程创建栈检测到模块循环依赖：记录调用链并返回空实例，不再无限递归到 StackOverflow */
+    private TLMsg getModuleCycleError(String newModuleName) {
+        LinkedHashSet<String> stack = creatingModules.get();
+        StringBuilder chain = new StringBuilder();
+        for (String s : stack) {
+            if (chain.length() > 0) chain.append(" -> ");
+            chain.append(s);
+        }
+        chain.append(" -> ").append(newModuleName);
+        putLog("检测到模块循环依赖，拒绝递归创建: " + chain, LogLevel.ERROR, "getModule");
+        return createMsg().setParam(FACTORY_R_MODULEINSTANCE, null).setParam(FACTORY_P_MODULENAME, newModuleName);
     }
     public  String getConfigRealPath_old(String uconfigFile,String defaultConfigPath){
         String realPath = null;
@@ -779,7 +830,11 @@ public class TLObjectFactory extends TLBaseModule {
         if (path == null || path.isEmpty())
             return false;
         char first = path.charAt(0);
-        return first == '/' || first == '\\' || path.indexOf(':') >= 0;
+        if (first == '/' || first == '\\')
+            return true;
+        // Windows 盘符（C:\ 或 C:/）；不能把任意含冒号的相对路径（jdbc:sqlite:... 等）当绝对路径
+        return path.length() >= 2 && Character.isLetter(first) && path.charAt(1) == ':'
+                && (path.length() == 2 || path.charAt(2) == '/' || path.charAt(2) == '\\');
     }
     private TLMsg getModuleFromOtherFactory(String factoryName , TLMsg msg){
         if(factoryName.equals(FACTORY_P_PARENTFACTORY) && parentFactory !=null)
@@ -947,9 +1002,19 @@ public class TLObjectFactory extends TLBaseModule {
         if (moduleConfigFile != null && !moduleConfigFile.isEmpty())
                moduleConfigFile =getConfigRealPath(moduleConfigFile) ;
         Object module;
-        if (singleton == false)
-            module = createModule(newModuleName, classFilename, moduleConfigFile, cparams);
-        else {
+        if (singleton == false) {
+            LinkedHashSet<String> creating = creatingModules.get();
+            if (creating.contains(newModuleName))
+                return getModuleCycleError(newModuleName);
+            creating.add(newModuleName);
+            try {
+                module = createModule(newModuleName, classFilename, moduleConfigFile, cparams);
+            } finally {
+                creating.remove(newModuleName);
+                if (creating.isEmpty())
+                    creatingModules.remove();
+            }
+        } else {
             if (myClassforName(classFilename) == null)
                 return createMsg().setParam(FACTORY_R_MODULEINSTANCE, null).setParam(FACTORY_P_MODULENAME, newModuleName);
             // 锁覆盖 创建→放入 modules→runStartMsg→标记完成：并发首次获取只启动一次，
@@ -959,22 +1024,32 @@ public class TLObjectFactory extends TLBaseModule {
                 synchronized (lock) {
                     module = modules.get(newModuleName);
                     if (module == null) {
-                        module = createModule(newModuleName, classFilename, moduleConfigFile, cparams);
-                        if (module != null) {
-                            modules.put(newModuleName, module);
-                            if (module instanceof TLBaseModule) {
-                                startingSingletons.put(newModuleName, Thread.currentThread());
-                                try {
-                                    ((TLBaseModule) module).runStartMsg();
-                                } catch (RuntimeException | Error ex) {
-                                    // 启动失败：撤回半成品，不能把未启动完成的实例留在工厂
-                                    modules.remove(newModuleName, module);
-                                    throw ex;
-                                } finally {
-                                    startingSingletons.remove(newModuleName, Thread.currentThread());
+                        LinkedHashSet<String> creating = creatingModules.get();
+                        if (creating.contains(newModuleName))
+                            return getModuleCycleError(newModuleName);
+                        creating.add(newModuleName);
+                        try {
+                            module = createModule(newModuleName, classFilename, moduleConfigFile, cparams);
+                            if (module != null) {
+                                modules.put(newModuleName, module);
+                                if (module instanceof TLBaseModule) {
+                                    startingSingletons.put(newModuleName, Thread.currentThread());
+                                    try {
+                                        ((TLBaseModule) module).runStartMsg();
+                                    } catch (RuntimeException | Error ex) {
+                                        // 启动失败：撤回半成品，不能把未启动完成的实例留在工厂
+                                        modules.remove(newModuleName, module);
+                                        throw ex;
+                                    } finally {
+                                        startingSingletons.remove(newModuleName, Thread.currentThread());
+                                    }
                                 }
+                                startedSingletons.add(module);
                             }
-                            startedSingletons.add(module);
+                        } finally {
+                            creating.remove(newModuleName);
+                            if (creating.isEmpty())
+                                creatingModules.remove();
                         }
                     } else if (module instanceof TLBaseModule && !startedSingletons.contains(module)
                             && startingSingletons.get(newModuleName) != Thread.currentThread()) {
@@ -1015,6 +1090,8 @@ public class TLObjectFactory extends TLBaseModule {
     }
 
     public   HashMap<String, String> getModuleParam(String moduleName,HashMap<String, String> moduleConfig){
+        if (moduleName == null)
+            return new HashMap<>();
         if (moduleConfig == null)
             moduleConfig = modulesClass.get(moduleName);
         HashMap<String, String> cparams = new HashMap<>();

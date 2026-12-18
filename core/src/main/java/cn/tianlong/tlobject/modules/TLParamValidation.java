@@ -25,26 +25,26 @@ public class TLParamValidation extends TLBaseModule {
     /** 数字 */
     private static final String V_NUMBER="^([+-]?)\\d*\\.?\\d+$";
 
-    /**正数 */
-    private static final String V_POSITIVE_NUMBER="^[1-9]\\d*|0$";
+    /** 非负整数（0 或正整数，保留既有匹配口径） */
+    private static final String V_POSITIVE_NUMBER="^(?:[1-9]\\d*|0)$";
 
     /** 负数 */
-    private static final String V_NEGATINE_NUMBER="^-[1-9]\\d*|0$";
+    private static final String V_NEGATINE_NUMBER="^-[1-9]\\d*$";
 
     /** 浮点数 */
     private static final String V_FLOAT="^([+-]?)\\d*\\.\\d+$";
 
     /** 正浮点数 */
-    private static final String V_POSTTIVE_FLOAT="^[1-9]\\d*\\.\\d*|0\\.\\d*[1-9]\\d*$";
+    private static final String V_POSTTIVE_FLOAT="^(?:[1-9]\\d*\\.\\d*|0\\.\\d*[1-9]\\d*)$";
 
     /** 负浮点数 */
     private static final String V_NEGATIVE_FLOAT="^-([1-9]\\d*\\.\\d*|0\\.\\d*[1-9]\\d*)$";
 
     /** 非负浮点数（正浮点数 + 0） */
-    private static final String V_UNPOSITIVE_FLOAT="^[1-9]\\d*\\.\\d*|0\\.\\d*[1-9]\\d*|0?.0+|0$";
+    private static final String V_UNPOSITIVE_FLOAT="^(?:[1-9]\\d*\\.\\d*|0\\.\\d*[1-9]\\d*|0?.0+|0)$";
 
     /** 非正浮点数（负浮点数 + 0） */
-    private static final String V_UN_NEGATIVE_FLOAT="^(-([1-9]\\d*\\.\\d*|0\\.\\d*[1-9]\\d*))|0?.0+|0$";
+    private static final String V_UN_NEGATIVE_FLOAT="^(?:-(?:[1-9]\\d*\\.\\d*|0\\.\\d*[1-9]\\d*)|0?.0+|0)$";
 
     /** 邮件 */
     private static final String V_EMAIL="^\\w+((-\\w+)|(\\.\\w+))*\\@[A-Za-z0-9]+((\\.|-)[A-Za-z0-9]+)*\\.[A-Za-z0-9]+$";
@@ -104,10 +104,10 @@ public class TLParamValidation extends TLBaseModule {
     private static final String V_IDCARD ="^(\\d{15}$|^\\d{18}$|^\\d{17}(\\d|X|x))$";
 
     /**验证密码(数字和英文同时存在)*/
-    private static final String V_PASSWORD_REG="[A-Za-z]+[0-9]";
+    private static final String V_PASSWORD_REG="^(?=.*[A-Za-z])(?=.*\\d)[A-Za-z\\d]+$";
 
     /**验证密码长度(6-18位)*/
-    private static final String V_PASSWORD_LENGTH="^\\d{6,18}$";
+    private static final String V_PASSWORD_LENGTH="^.{6,18}$";
 
     /**验证两位数*/
     private static final String V_TWO＿POINT="^[0-9]+(\\.[0-9]{2})?$";
@@ -142,7 +142,8 @@ public class TLParamValidation extends TLBaseModule {
     }
     @Override
     protected Object setConfig(){
-        myConfig config=new myConfig(configFile,moduleFactory.getConfigDir());
+        String configDir = moduleFactory != null ? moduleFactory.getConfigDir() : "";
+        myConfig config=new myConfig(configFile,configDir);
         mconfig=config;
         super.setConfig();
         paramsTable =config.getParamsTable();
@@ -238,7 +239,7 @@ public class TLParamValidation extends TLBaseModule {
            HashMap<String,String> result = validateParam(paramName,value,validattionMsgList);
            if(result !=null )
            {
-               String noPassAction = (String) msg.getParam("noPassAction");
+               String noPassAction = TLDataUtils.parseString(msg.getParam("noPassAction"), null);
                if(noPassAction !=null && !noPassAction.isEmpty())
                {
                    TLMsg emsg =createMsg().setAction(noPassAction).setArgs(result);
@@ -253,10 +254,39 @@ public class TLParamValidation extends TLBaseModule {
     }
 
     protected TLMsg noPassValidate(HashMap<String,String> result) {
-        if(failureMsgid !=null)
+        if(failureMsgid !=null) {
+            Object entryObj = msgTable == null ? null : msgTable.get(failureMsgid);
+            boolean hasRoute = entryObj instanceof Map
+                    && ((Map<?, ?>) entryObj).get("msglist") instanceof List
+                    && !((List<?>) ((Map<?, ?>) entryObj).get("msglist")).isEmpty();
+            if (!hasRoute) {
+                // failureMsgid 配了但没路由：getMsg 返回 null 会被钩子语义当成"通过"（fail-open）
+                putLog("failureMsgid 未配置 msgTable 路由: " + failureMsgid + "，改为直接拦截该消息",
+                        LogLevel.ERROR, "validate");
+                return createMsg().setArgs(result).setSystemParam(MODULE_DONEXTMSG,false);
+            }
             return getMsg(this,createMsg().setMsgId(failureMsgid).setArgs(result));
+        }
         else
             return  createMsg().setArgs(result).setSystemParam(MODULE_DONEXTMSG,false);
+    }
+
+    private static ArrayList<String> toValidationList(Object obj) {
+        if (obj == null)
+            return null;
+        if (obj instanceof Collection) {
+            ArrayList<String> list = new ArrayList<>();
+            for (Object item : (Collection<?>) obj) {
+                if (item != null)
+                    list.add(String.valueOf(item));
+            }
+            return list;
+        }
+        if (obj instanceof String)
+            return TLDataUtils.splitStrToList((String) obj, ";");
+        ArrayList<String> list = new ArrayList<>();
+        list.add(String.valueOf(obj));
+        return list;
     }
 
     protected HashMap<String,String> validateParam(String paramName, String value, ArrayList<TLMsg> validationMsgList) {
@@ -264,14 +294,14 @@ public class TLParamValidation extends TLBaseModule {
         for(int i=0; i<validationMsgList.size();i++)
         {
             TLMsg rmsg =validationMsgList.get(i);
-            ArrayList<String> validations= (ArrayList<String>) rmsg.getParam("validations");
+            ArrayList<String> validations = toValidationList(rmsg.getParam("validations"));
             TLMsg returnMsg ;
             if(validations !=null && validations.size()>0)
             {
                 String failureMethod  =validateParamByMethods(value,validations,rmsg.getArgs());
                 if(failureMethod !=null)
                 {
-                    String errorMessage = ( rmsg.getParam("errorMessage")!=null)?(String) rmsg.getParam("errorMessage"):null;
+                    String errorMessage = TLDataUtils.parseString(rmsg.getParam("errorMessage"), null);
                     HashMap<String,String> result =new HashMap<>();
                     result.put("method",failureMethod);
                     result.put("paramName",paramName);
@@ -284,10 +314,11 @@ public class TLParamValidation extends TLBaseModule {
             {
                 TLMsg cmsg = new TLMsg().copyFrom(rmsg).setParam(paramName,value);
                 returnMsg =getMsg(this,cmsg);
-                if(!ifDoNextMsg( returnMsg) )
+                if(returnMsg != null && !ifDoNextMsg( returnMsg) )
                 {
                     String failureMethod =(rmsg.getAction() !=null)?rmsg.getAction() :rmsg.getMsgId();
-                    String errorMessage = ( returnMsg.getParam("errorMessage")!=null)?(String) returnMsg.getParam("errorMessage"):(String) cmsg.getParam("errorMessage");
+                    String errorMessage = TLDataUtils.parseString(returnMsg.getParam("errorMessage"),
+                            TLDataUtils.parseString(cmsg.getParam("errorMessage"), null));
                     HashMap<String,String> result =new HashMap<>();
                     result.put("method",failureMethod);
                     result.put("paramName",paramName);
@@ -378,13 +409,15 @@ public class TLParamValidation extends TLBaseModule {
      */
     public static Map<String,String> validate2_Length(String value, Map<String,Object> conditon){
         HashMap <String,String> result =new HashMap<>();
+        if (conditon == null)
+            return null;
         // 条件值可能来自 XML（String）或代码（Integer），统一走 parseInt，避免 CCE
         int maxLength = TLDataUtils.parseInt(conditon.get("maxLength"), 0);
         int minLength = TLDataUtils.parseInt(conditon.get("minLength"), 0);
         int length = value == null ? 0 : value.length();
         if ( maxLength >0 && length > maxLength)
         {
-            result.put("maxLenght","超过最大长度:"+maxLength);
+            result.put("maxLength","超过最大长度:"+maxLength);
             return result ;
         }
         if ( minLength >0 && length < minLength)
@@ -743,7 +776,7 @@ public class TLParamValidation extends TLBaseModule {
                 }
 
             } catch (Throwable t) {
-
+                putLog("TLParamValidation 配置解析异常: " + t, LogLevel.ERROR, "myConfig");
             }
         }
 

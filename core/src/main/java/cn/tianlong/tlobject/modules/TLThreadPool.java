@@ -1,6 +1,7 @@
 package cn.tianlong.tlobject.modules;
 
 import cn.tianlong.tlobject.base.*;
+import cn.tianlong.tlobject.utils.TLDataUtils;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -31,12 +32,27 @@ public class TLThreadPool extends TLBaseModule {
 
     @Override
     protected void setModuleParams() {
-        if (params != null && params.get(THREADPOOL_P_POOLSIZE) != null)
-            poolSize = Integer.parseInt(params.get(THREADPOOL_P_POOLSIZE));
-        if (params != null && params.get(THREADPOOL_P_POOLTYPE) != null)
-            poolType = params.get(THREADPOOL_P_POOLTYPE);
-        if (params != null && params.get("shutdownTimeout") != null)
-            shutdownTimeout = Integer.parseInt(params.get("shutdownTimeout"));
+        if (params != null) {
+            Object ps = params.get(THREADPOOL_P_POOLSIZE);
+            if (ps != null) {
+                int v = TLDataUtils.getIntParam(ps, -1);
+                if (v > 0)
+                    poolSize = v;
+                else
+                    putLog("非法 poolSize 配置: " + ps + "，使用默认 " + poolSize, LogLevel.WARN, "setModuleParams");
+            }
+            if (params.get(THREADPOOL_P_POOLTYPE) != null)
+                poolType = params.get(THREADPOOL_P_POOLTYPE);
+            Object st = params.get("shutdownTimeout");
+            if (st != null) {
+                int v = TLDataUtils.getIntParam(st, -1);
+                if (v >= 0)
+                    shutdownTimeout = v;
+                else
+                    putLog("非法 shutdownTimeout 配置: " + st + "，使用默认 " + shutdownTimeout,
+                            LogLevel.WARN, "setModuleParams");
+            }
+        }
     }
     @Override
     protected TLBaseModule init() {
@@ -79,20 +95,29 @@ public class TLThreadPool extends TLBaseModule {
     }
 
     protected TLMsg execute(Object fromWho, TLMsg msg) {
-        TLMsg  dmsg = (TLMsg) msg.getParam(THREADPOOL_P_TASKMSG,TLMsg.class);
-        IObject toWho = (IObject) msg.getParam(THREADPOOL_P_TASKMODULE,IObject.class);
+        Object dmsgObj = msg == null ? null : msg.getParam(THREADPOOL_P_TASKMSG);
+        if (!(dmsgObj instanceof TLMsg)) {
+            putLog("thread pool execute: 缺少 TASKMSG 参数，丢弃", LogLevel.WARN, "execute");
+            return null;
+        }
+        TLMsg dmsg = (TLMsg) dmsgObj;
+        Object toWhoObj = msg.getParam(THREADPOOL_P_TASKMODULE);
+        IObject toWho = toWhoObj instanceof IObject ? (IObject) toWhoObj : null;
         if(toWho ==null )
         {
            String destination =dmsg.getDestination();
-            if(destination !=null && !destination.isEmpty())
-                toWho= (IObject) getModule(destination);
+            if(destination !=null && !destination.isEmpty()) {
+                Object m = getModule(destination);
+                toWho = m instanceof IObject ? (IObject) m : null;
+            }
             else
                 return null ;
         }
         if(toWho ==null)
             return null ;
-        ThreadTask threadTask = new ThreadTask(this, toWho, dmsg, (IObject) fromWho);
-        putLog("start thread task,source:"+((IObject) fromWho).getName()+" action:"+dmsg.getAction(),LogLevel.DEBUG);
+        IObject sender = fromWho instanceof IObject ? (IObject) fromWho : this;
+        ThreadTask threadTask = new ThreadTask(this, toWho, dmsg, sender);
+        putLog("start thread task,source:"+sender.getName()+" action:"+dmsg.getAction(),LogLevel.DEBUG);
         try {
             threadPool.execute(threadTask);
         } catch (java.util.concurrent.RejectedExecutionException e) {

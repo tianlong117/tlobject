@@ -1,6 +1,7 @@
 package cn.tianlong.tlobject.modules;
 
 import cn.tianlong.tlobject.base.*;
+import cn.tianlong.tlobject.utils.TLDataUtils;
 import org.xmlpull.v1.XmlPullParser;
 
 import java.util.Arrays;
@@ -33,7 +34,8 @@ public  class TLModuleMonitor extends TLBaseModule {
 
    @Override
     protected Object setConfig(){
-        myConfig config=new myConfig(configFile,moduleFactory.getConfigDir());;
+        String configDir = moduleFactory != null ? moduleFactory.getConfigDir() : "";
+        myConfig config=new myConfig(configFile,configDir);
         mconfig=config;
         super.setConfig();
         moduleSetting =config.getModuleSetting();
@@ -68,6 +70,8 @@ public  class TLModuleMonitor extends TLBaseModule {
                 monitorModules=null;
 
         }
+        // 重载/重配时先清空：已从 moduleSetting 删除的模块不能保留旧检查规则
+        modulesForCheck.clear();
         if(moduleSetting ==null || moduleSetting.isEmpty())
             return;
         for(String module: moduleSetting.keySet()){
@@ -134,7 +138,11 @@ public  class TLModuleMonitor extends TLBaseModule {
     protected TLMsg actionStart(Object fromWho, TLMsg msg) {
         if(ifStartMonitor ==false)
             return null ;
-        String moduleName = (String) msg.getParam(MODULENAME);
+        if (msg == null || !(msg.getParam(MSG) instanceof TLMsg)) {
+            putLog("actionStart: 缺少 MSG 参数，跳过监控", LogLevel.WARN, "actionStart");
+            return null;
+        }
+        String moduleName = TLDataUtils.parseString(msg.getParam(MODULENAME), null);
         TLMsg mmsg = (TLMsg) msg.getParam(MSG);
         String action =mmsg.getAction();
         String msgid = mmsg.getMsgId();
@@ -156,9 +164,13 @@ public  class TLModuleMonitor extends TLBaseModule {
     protected TLMsg actionEnd(Object fromWho, TLMsg msg) {
         if(ifStartMonitor ==false || msg==null)
             return null ;
-        String moduleName = (String) msg.getParam(MODULENAME);
+        if (!(msg.getParam(MSG) instanceof TLMsg)) {
+            putLog("actionEnd: 缺少 MSG 参数，跳过监控", LogLevel.WARN, "actionEnd");
+            return null;
+        }
+        String moduleName = TLDataUtils.parseString(msg.getParam(MODULENAME), null);
         TLMsg mmsg = (TLMsg) msg.getParam(MSG);
-        TLMsg returnMsg = (TLMsg) msg.getParam(RETURNMSG);
+        TLMsg returnMsg = msg.getParam(RETURNMSG) instanceof TLMsg ? (TLMsg) msg.getParam(RETURNMSG) : null;
 
         String action =mmsg.getAction();
         String msgid = mmsg.getMsgId();
@@ -243,7 +255,7 @@ public  class TLModuleMonitor extends TLBaseModule {
                 }
 
             } catch (Throwable t) {
-
+                putLog("TLModuleMonitor 配置解析异常: " + t, LogLevel.ERROR, "myConfig");
             }
         }
 

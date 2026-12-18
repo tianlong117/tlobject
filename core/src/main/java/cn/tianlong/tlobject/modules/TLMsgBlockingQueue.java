@@ -125,7 +125,11 @@ public   class TLMsgBlockingQueue extends TLBaseModule {
             putLog("beforeModuleAction: missing DOWITHMSG, skip", LogLevel.WARN, "beforeModuleAction");
             return null;
         }
-        addMsgInQueue( qmsg.setDestination(msg.getPrevious()),true);
+        // 用副本入队：不能就地改写原业务消息的 destination（调用方后续复用会带着被改的目的地）
+        TLMsg enqueue = new TLMsg();
+        enqueue.copyFromWithChain(qmsg);
+        enqueue.setDestination(msg.getPrevious());
+        addMsgInQueue( enqueue, true);
         return createMsg().setParam(MODULE_DONEXTMSG ,false);
     }
 
@@ -186,9 +190,13 @@ public   class TLMsgBlockingQueue extends TLBaseModule {
         }
     }
     private TLMsg addMsgInQueue(Object fromWho, TLMsg msg) {
-        TLMsg domsg=(TLMsg) msg.getParam(MSG);
+        Object domsgObj = msg == null ? null : msg.getParam(MSG);
+        if (!(domsgObj instanceof TLMsg)) {
+            putLog(name + " addMsgInQueue 缺少 msg 参数（TLMsg），拒绝入队", LogLevel.WARN, "add");
+            return createMsg().setParam(RESULT, false).setParam("error", "msg required");
+        }
         Boolean ifWait =msg.parseBoolean("ifWait",true) ;
-        return addMsgInQueue(domsg,ifWait) ;
+        return addMsgInQueue((TLMsg) domsgObj,ifWait) ;
     }
     private TLMsg addMsgInQueue( TLMsg domsg, Boolean ifWait)
     {

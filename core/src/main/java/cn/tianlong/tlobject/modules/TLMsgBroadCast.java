@@ -20,6 +20,8 @@ import java.util.concurrent.ConcurrentHashMap;
 public class TLMsgBroadCast extends TLBaseModule {
     protected String threadPool ;
     protected ConcurrentHashMap<String,ArrayList<TLMsg>> receivers= new ConcurrentHashMap<>();
+    /** 本模块登记的本地接收者对象（RECEIVEACTION 路径）：卸载时只清自己放进去的条目，不误删真实模块 */
+    protected ConcurrentHashMap<String,IObject> localReceivers = new ConcurrentHashMap<>();
     protected ConcurrentHashMap<String,TLMsg> lastBroadcastMsg = new ConcurrentHashMap <>();
     public TLMsgBroadCast(String name ){
         super(name);
@@ -73,7 +75,9 @@ public class TLMsgBroadCast extends TLBaseModule {
             receiver=((IObject)fromWho).getName();
         if(receiver ==null || receiver.isEmpty())      // ConcurrentHashMap 禁 null key
             return;
-        modules.remove(receiver);
+        IObject local = localReceivers.remove(receiver);
+        if (local != null && modules.get(receiver) == local)
+            modules.remove(receiver);
         String messageType = (String) msg.getParam(MSGBROADCAST_P_MESSAGETYPE);
         if(messageType !=null){
             ArrayList<TLMsg> msgList =receivers.get(messageType);
@@ -120,7 +124,12 @@ public class TLMsgBroadCast extends TLBaseModule {
             putLog("broadCastMsg broadcasting, receiver:" + bmsg.getDestination()+ "  messageType:" + messageType , LogLevel.DEBUG, "broadcast");
             if(threadPool !=null)
                 bmsg.setSystemParam(INTHREADPOOL,true).setSystemParam(THREADPOOLNAME,threadPool) ;
-            putMsg(this,bmsg);
+            // 单个接收者模块不存在不能打停整个应用（旧实现 putMsg -> shutdown(-1)）
+            bmsg.setSystemParam(IGNOREMODULEISNULL, true);
+            TLMsg br = putMsg(this,bmsg);
+            if (br != null && Boolean.FALSE.equals(br.getParam(IGNOREMODULEISNULL)))
+                putLog("broadcast: 接收者模块不存在，已跳过: " + bmsg.getDestination(),
+                        LogLevel.WARN, "broadcast");
         }
     }
 
@@ -156,6 +165,7 @@ public class TLMsgBroadCast extends TLBaseModule {
                     return createMsg().setParam(RESULT,false);
             }
             modules.put(receiver,receiverObj);
+            localReceivers.put(receiver,receiverObj);
             receiverMsg =createMsg().setDestination(receiver).setAction(receiveAction);
         }
         else
@@ -166,7 +176,11 @@ public class TLMsgBroadCast extends TLBaseModule {
             receiver =receiverMsg.getDestination();
             if(receiver ==null || receiver.isEmpty())     // 无 destination 无法登记，且 CHM 禁 null key
                 return createMsg().setParam(RESULT,false);
-            modules.remove(receiver);
+            // RECEIVEMSG 路径接收者由工厂/本地现有路由解析；这里只解除本模块之前放进去的本地缓存，
+            // 不能 modules.remove(receiver) 误删同名真实模块（旧实现两条路径不对称且会误删）
+            IObject local = localReceivers.remove(receiver);
+            if (local != null && modules.get(receiver) == local)
+                modules.remove(receiver);
         }
         ArrayList<TLMsg> msgList =receivers.get(messageType);
         if(msgList==null)
@@ -195,6 +209,7 @@ public class TLMsgBroadCast extends TLBaseModule {
             bmsg.setWaitFlag(false);
             if (threadPool != null)
                 bmsg.setSystemParam(INTHREADPOOL,true).setSystemParam(THREADPOOLNAME,threadPool);
+            bmsg.setSystemParam(IGNOREMODULEISNULL, true);
             putMsg(this,bmsg);
             // 返回副本：直接返回缓存实例会让调用方的修改污染后续登记的补发消息
             return createMsg().copyFrom(mmsg);

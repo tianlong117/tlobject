@@ -180,8 +180,15 @@ public   class TLReUsedModulePool extends TLBaseModule {
     protected TLMsg makePool(Object fromWho, TLMsg msg) {
         if(!modulePool.isEmpty())
             return createMsg().setParam(RESULT,false) ;
-        moduleInPool = (String) msg.getParam(MODULENAME);
-        setPoolParam(msg.getArgs());
+        Object nameObj = msg == null ? null : msg.getParam(MODULENAME);
+        String moduleName = nameObj == null ? null : String.valueOf(nameObj).trim();
+        if (moduleName == null || moduleName.isEmpty()) {
+            putLog(name + " makePool 缺少 moduleName 参数", LogLevel.WARN, "makePool");
+            return createMsg().setParam(RESULT, false).setParam("error", "moduleName required");
+        }
+        moduleInPool = moduleName;
+        if (msg.getArgs() != null)
+            setPoolParam(msg.getArgs());
         makePool(initModuleNumbs, moduleInPool);
         return createMsg().setParam(RESULT,true) ;
     }
@@ -200,19 +207,49 @@ public   class TLReUsedModulePool extends TLBaseModule {
         return createMsg().setParam(RESULT,false);
     }
     public Object  getModuleByIndex(String user){
+        if (user == null)
+            return null;
         if(ifReachMaxUser())
             return null;
+        // 原子占位：ifReachMaxUser 检查与加计数非原子，并发下会突破 maxUserNumber；CAS 失败则重试/拒绝
+        while (true) {
+            int current = nowUseingModulesSize.get();
+            if (maxUserNumber > 0 && current >= maxUserNumber)
+                return null;
+            if (nowUseingModulesSize.compareAndSet(current, current + 1)) {
+                nowUserNumber = current + 1;
+                break;
+            }
+        }
         int hashCode = user.hashCode() & Integer.MAX_VALUE;   // 防止hashcode负值
         int moduleNumber = modulePool.size();
-        if(moduleNumber ==0)
+        if(moduleNumber ==0) {
+            releaseSlot();
             return null ;
+        }
         int serverPos = hashCode % moduleNumber;
-        nowUserNumber= nowUseingModulesSize.incrementAndGet();
+        Object module;
+        try {
+            module = modulePool.get(serverPos);
+        } catch (IndexOutOfBoundsException e) {
+            // 与 shutdownModule 并发收缩池：读到的 size 与 get 时不一致，不能把异常抛给调用方
+            releaseSlot();
+            return null;
+        }
+        if (module == null) {
+            releaseSlot();
+            return null;
+        }
         putLog("模块使用，user:"+user+".当前使用数量:" + nowUserNumber,LogLevel.DEBUG,"getModuleByIndex");
-        return modulePool.get(serverPos);
+        return module;
+    }
+    private void releaseSlot() {
+        int left = nowUseingModulesSize.updateAndGet(x -> x > 0 ? x - 1 : 0);
+        nowUserNumber = left;
     }
     public void useModuleOver(){
-        nowUserNumber= nowUseingModulesSize.decrementAndGet();
+        int left = nowUseingModulesSize.updateAndGet(x -> x > 0 ? x - 1 : 0);
+        nowUserNumber = left;
         putLog("回收模块，当前使用数量:" + nowUserNumber,LogLevel.DEBUG,"getModuleInPool");
     }
     public Object  getModuleInPool(String user){

@@ -118,6 +118,18 @@ public class TLAuthModule extends TLBaseModule {
         return this;
     }
 
+    /**
+     * reloadConfig 只跑 configure() 不跑 init()：configure 已把 policies 原文换成新配置内容，
+     * 但鉴权实际使用的 compiled 表 policiesSet 还停留在首次 init 的结果（新策略不生效、已删策略继续生效、
+     * parent 链不再重新合并）。这里重编译，保持原策略链语义。
+     */
+    @Override
+    protected void reConfig() {
+        policiesSet.clear();
+        if (policies != null)
+            makePolicy();
+    }
+
     @Override
     protected void initProperty() {
         super.initProperty();
@@ -342,7 +354,8 @@ public class TLAuthModule extends TLBaseModule {
 
     @Override
     protected Object setConfig() {
-        myConfig config = new myConfig(configFile, moduleFactory.getConfigDir());
+        String configDir = moduleFactory != null ? moduleFactory.getConfigDir() : "";
+        myConfig config = new myConfig(configFile, configDir);
         mconfig = config;
         super.setConfig();
         Map configAuthModules = config.getAuthModules();
@@ -396,14 +409,18 @@ public class TLAuthModule extends TLBaseModule {
                 returnMsg = authForModule(fromWho, msg);
                 break;
             case AUTH_SETPOLICY:
+            case "setPolicy":
                 setProliy(fromWho, msg);
                 break;
             case AUTH_DELETEPOLICY:
+            case "deletePolicy":
                 deleteProliy(fromWho, msg);
                 break;
             case AUTH_GETPOLICY:
+            case "getPolicy":
                 returnMsg = getProliy(fromWho, msg);
                 break;
+            case "addPolicy":
             case "addProliy":
                 addProliy(fromWho, msg);
                 break;
@@ -535,14 +552,14 @@ public class TLAuthModule extends TLBaseModule {
         if (policyResult != null) {
             sendAudit("deny", policyResult, null, "authTag", null, policyName, msg);
             if (auditModule == null || auditModule.isEmpty()) {
-                String checkModule = ((IObject) fromWho).getName();
+                String checkModule = fromWho instanceof IObject ? ((IObject) fromWho).getName() : String.valueOf(fromWho);
                 StringBuilder logBuffer = new StringBuilder().append("模块: ").append(checkModule)
-                        .append(AUTH_P_POLICYNAME).append((String) msg.getParam(AUTH_P_POLICYNAME))
-                        .append(AUTH_P_TAG).append((String) msg.getParam(AUTH_P_TAG));
+                        .append(AUTH_P_POLICYNAME).append(TLDataUtils.parseString(msg.getParam(AUTH_P_POLICYNAME), ""))
+                        .append(AUTH_P_TAG).append(TLDataUtils.parseString(msg.getParam(AUTH_P_TAG), ""));
                 logBuffer.append("访问拒绝");
                 putLog(logBuffer.toString(), LogLevel.DEBUG, "auth");
             }
-            String denyMsgId = getDenyMsg(null, null, (String) msg.getParam(AUTH_P_TAG), policy);
+            String denyMsgId = getDenyMsg(null, null, TLDataUtils.parseString(msg.getParam(AUTH_P_TAG), null), policy);
             if (denyMsgId != null && !denyMsgId.isEmpty())
                 putMsg(this, createMsg().setMsgId(denyMsgId).setParam("type", policyResult[0])
                         .setParam("value", policyResult[1]));
@@ -749,7 +766,7 @@ public class TLAuthModule extends TLBaseModule {
     }
 
     protected String getDenyMsg(String checkModule, String checkMsgid, String tag, HashMap<String, Object> policy) {
-        String denyMsgId = (String) policy.get("denyMsg");
+        String denyMsgId = policy == null ? null : TLDataUtils.parseString(policy.get("denyMsg"), null);
         if (denyMsgId != null && !denyMsgId.isEmpty())
             return denyMsgId;
         if (checkModule != null && authModules != null) {
@@ -976,6 +993,17 @@ public class TLAuthModule extends TLBaseModule {
     // ======================== 辅助检查 ========================
 
     protected String checkRefusedUser(String refusedUserMsg, String userid) {
+        // 路由缺失（msgId 未在 msgTable 配置 / msglist 为空）时 checkMsgId 返回 null，
+        // 旧实现会把它当作"通过"→黑名单静默失效；此处缺路由按 fail-closed 拒绝并告警。
+        Object entryObj = msgTable == null ? null : msgTable.get(refusedUserMsg);
+        boolean hasRoute = entryObj instanceof Map
+                && ((Map<?, ?>) entryObj).get("msglist") instanceof List
+                && !((List<?>) ((Map<?, ?>) entryObj).get("msglist")).isEmpty();
+        if (!hasRoute) {
+            putLog("refusedUserMsg 未配置 msgTable 路由: " + refusedUserMsg
+                    + "，拒绝用户检查 fail-closed 拒绝 userid=" + userid, LogLevel.ERROR, "auth");
+            return userid;
+        }
         TLMsg rmsg = createMsg().setMsgId(refusedUserMsg).setParam("userid", userid);
         TLMsg resultMsg = getMsg(this, rmsg);
         if (resultMsg != null)
@@ -1000,7 +1028,7 @@ public class TLAuthModule extends TLBaseModule {
 
         // 优先：从消息中直接获取 clientIP
         if (stateMsg != null) {
-            ip = (String) stateMsg.getParam(AUTH_P_CLIENTIP);
+            ip = TLDataUtils.parseString(stateMsg.getParam(AUTH_P_CLIENTIP), null);
         }
 
         // 回退：通过反射从 servletRequest 模块获取（兼容 Web 环境）

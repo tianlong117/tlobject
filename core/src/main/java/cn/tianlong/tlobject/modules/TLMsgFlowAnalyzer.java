@@ -128,7 +128,8 @@ public class TLMsgFlowAnalyzer extends TLBaseModule {
         List<FlowRecord> records = new ArrayList<>();
 
         File dir = new File(checkpointDir);
-        File[] files = dir.listFiles((d, name) -> name.endsWith(".history.jsonl"));
+        File[] files = dir.listFiles((d, name) -> name.endsWith(".history.jsonl")
+                && !name.matches(".*\\.\\d{8}-\\d{6}\\.history\\.jsonl$"));
         if (files == null || files.length == 0) {
             return createMsg().setParam(RESULT, false)
                     .setParam("message", "No history files found in " + checkpointDir);
@@ -183,7 +184,7 @@ public class TLMsgFlowAnalyzer extends TLBaseModule {
      */
     @SuppressWarnings("unchecked")
     public TLMsg generateDiagram(Object fromWho, TLMsg msg) {
-        List<FlowRecord> records = (List<FlowRecord>) msg.getListParam(FLOW_P_FLOWRECORDS, null);
+        List<FlowRecord> records = flowRecordsFromMsg(msg);
         if (records == null || records.isEmpty()) {
             return createMsg().setParam(RESULT, false)
                     .setParam("message", "No flow records. Run analyzeFlow first.");
@@ -207,7 +208,7 @@ public class TLMsgFlowAnalyzer extends TLBaseModule {
         }
 
         for (String p : participants) {
-            sb.append("    participant ").append(p).append("\n");
+            sb.append("    participant ").append(mermaidEscape(p)).append("\n");
         }
         sb.append("\n");
 
@@ -219,8 +220,8 @@ public class TLMsgFlowAnalyzer extends TLBaseModule {
         for (FlowRecord r : records) {
             // detailed: 每条消息前加时间 Note
             if (isDetailed) {
-                sb.append("    Note over ").append(r.to != null ? r.to : r.from)
-                        .append(": seq=").append(r.seq).append(" ").append(r.time).append("\n");
+                sb.append("    Note over ").append(mermaidEscape(r.to != null ? r.to : r.from))
+                        .append(": seq=").append(r.seq).append(" ").append(mermaidEscape(r.time)).append("\n");
             } else {
                 // normal/simple: 按秒分组加 Note（time 可能缺失，按空串分组）
                 String time = r.time == null ? "" : r.time;
@@ -233,8 +234,8 @@ public class TLMsgFlowAnalyzer extends TLBaseModule {
                     String last = first;
                     Iterator<String> it = participants.iterator();
                     while (it.hasNext()) last = it.next();
-                    sb.append("    Note over ").append(first).append(",").append(last)
-                            .append(": === ").append(datePart).append(" ===\n");
+                    sb.append("    Note over ").append(mermaidEscape(first)).append(",").append(mermaidEscape(last))
+                            .append(": === ").append(mermaidEscape(datePart)).append(" ===\n");
                 }
             }
 
@@ -243,11 +244,11 @@ public class TLMsgFlowAnalyzer extends TLBaseModule {
 
             // description
             if (!isSimple && r.description != null && !r.description.isEmpty()) {
-                label.append("\"").append(r.description).append("\" ");
+                label.append("\"").append(mermaidEscape(r.description)).append("\" ");
             }
 
             // action
-            label.append(r.action != null ? r.action : "(no action)");
+            label.append(r.action != null ? mermaidEscape(r.action) : "(no action)");
 
             // args
             if (!isSimple && r.args != null && !r.args.isEmpty()) {
@@ -255,7 +256,8 @@ public class TLMsgFlowAnalyzer extends TLBaseModule {
                 boolean first = true;
                 for (Map.Entry<String, Object> e : r.args.entrySet()) {
                     if (!first) label.append(", ");
-                    label.append(e.getKey()).append("=").append(e.getValue());
+                    label.append(mermaidEscape(String.valueOf(e.getKey()))).append("=")
+                            .append(mermaidEscape(String.valueOf(e.getValue())));
                     first = false;
                 }
                 label.append(")");
@@ -263,37 +265,37 @@ public class TLMsgFlowAnalyzer extends TLBaseModule {
 
             // msgId
             if (!isSimple && r.msgId != null && !r.msgId.isEmpty()) {
-                label.append(" [msgId=").append(r.msgId).append("]");
+                label.append(" [msgId=").append(mermaidEscape(r.msgId)).append("]");
             }
 
             // 4. 主箭头
             String from = r.from != null && !r.from.isEmpty() ? r.from : "?";
             String to = r.to != null && !r.to.isEmpty() ? r.to : "?";
-            sb.append("    ").append(from).append("->>").append(to)
+            sb.append("    ").append(mermaidEscape(from)).append("->>").append(mermaidEscape(to))
                     .append(": ").append(label).append("\n");
 
             // 5. detailed: 附加信息 Note
             if (isDetailed) {
                 if (r.msgId != null && !r.msgId.isEmpty()) {
-                    sb.append("    Note right of ").append(to)
-                            .append(": msgId=").append(r.msgId).append("\n");
+                    sb.append("    Note right of ").append(mermaidEscape(to))
+                            .append(": msgId=").append(mermaidEscape(r.msgId)).append("\n");
                 }
                 if (r.hasNextMsg) {
-                    sb.append("    Note right of ").append(to)
+                    sb.append("    Note right of ").append(mermaidEscape(to))
                             .append(": ⤏ nextMsg 链\n");
                 }
                 if (r.source != null && !r.source.isEmpty()
                         && !r.source.equals(r.from)) {
-                    sb.append("    Note left of ").append(from)
-                            .append(": source=").append(r.source).append("\n");
+                    sb.append("    Note left of ").append(mermaidEscape(from))
+                            .append(": source=").append(mermaidEscape(r.source)).append("\n");
                 }
             }
 
             // 6. normal/detailed: destination 路由转发
             if (!isSimple && r.destination != null && !r.destination.isEmpty()
                     && !r.destination.equals(r.to)) {
-                sb.append("    ").append(r.to).append("-->>").append(r.destination)
-                        .append(": 转发 ").append(r.action).append("\n");
+                sb.append("    ").append(mermaidEscape(r.to)).append("-->>").append(mermaidEscape(r.destination))
+                        .append(": 转发 ").append(mermaidEscape(r.action)).append("\n");
             }
         }
 
@@ -371,7 +373,7 @@ public class TLMsgFlowAnalyzer extends TLBaseModule {
         if (!analyzeResult.parseBoolean(RESULT, false)) {
             return analyzeResult;
         }
-        List<FlowRecord> records = (List<FlowRecord>) analyzeResult.getListParam(FLOW_P_FLOWRECORDS, null);
+        List<FlowRecord> records = flowRecordsFromMsg(analyzeResult);
         if (records == null || records.isEmpty()) {
             return createMsg().setParam(RESULT, false)
                     .setParam("message", "No flow records found");
@@ -413,7 +415,7 @@ public class TLMsgFlowAnalyzer extends TLBaseModule {
      */
     @SuppressWarnings("unchecked")
     public TLMsg saveHtml(Object fromWho, TLMsg msg) {
-        List<FlowRecord> records = (List<FlowRecord>) msg.getListParam(FLOW_P_FLOWRECORDS, null);
+        List<FlowRecord> records = flowRecordsFromMsg(msg);
         if (records == null || records.isEmpty()) {
             return createMsg().setParam(RESULT, false)
                     .setParam("message", "No flow records. Run analyzeFlow first.");
@@ -506,6 +508,7 @@ public class TLMsgFlowAnalyzer extends TLBaseModule {
             Integer toI = participantIdx.get(r.to);
             if (fromI == null) fromI = toI;
             if (toI == null) toI = fromI;
+            if (fromI == null || toI == null) continue;   // 缺 from/to 的损坏记录不画（避免拆箱 NPE）
 
             int x1 = pX[fromI];
             int x2 = pX[toI];
@@ -615,6 +618,35 @@ public class TLMsgFlowAnalyzer extends TLBaseModule {
         }
     }
 
+    /** 从消息参数取 FlowRecord 列表；元素是 JSON 反序列化的 Map 时转成 FlowRecord，脏元素跳过不 CCE */
+    @SuppressWarnings("unchecked")
+    private List<FlowRecord> flowRecordsFromMsg(TLMsg msg) {
+        Object obj = msg == null ? null : msg.getParam(FLOW_P_FLOWRECORDS);
+        if (!(obj instanceof List))
+            return null;
+        List<FlowRecord> out = new ArrayList<>();
+        for (Object item : (List<?>) obj) {
+            if (item instanceof FlowRecord) {
+                out.add((FlowRecord) item);
+            } else if (item instanceof Map) {
+                try {
+                    FlowRecord r = gson.fromJson(gson.toJson(item), FlowRecord.class);
+                    if (r != null) out.add(r);
+                } catch (Exception e) {
+                    putLog("flowRecords 元素转换失败: " + e.getMessage(), LogLevel.WARN, "flowAnalyzer");
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Mermaid 文本转义：换行/引号/分号会破坏时序图语法，替换为安全字符 */
+    private static String mermaidEscape(String s) {
+        if (s == null) return "";
+        return s.replace("\r", " ").replace("\n", " ")
+                .replace("\"", "'").replace(";", "，");
+    }
+
     /** XML 转义 */
     private String escapeXml(String s) {
         if (s == null) return "";
@@ -634,7 +666,7 @@ public class TLMsgFlowAnalyzer extends TLBaseModule {
         if (!analyzeResult.parseBoolean(RESULT, false)) {
             return analyzeResult;
         }
-        List<FlowRecord> records = (List<FlowRecord>) analyzeResult.getListParam(FLOW_P_FLOWRECORDS, null);
+        List<FlowRecord> records = flowRecordsFromMsg(analyzeResult);
         if (records == null || records.isEmpty()) {
             return createMsg().setParam(RESULT, false)
                     .setParam("message", "No flow records found");

@@ -114,11 +114,44 @@ public class TLMsgTaskConsole extends TLMsgScanner {
     // ======================== 控制台入口 ========================
 
     private void console(Object fromWho, TLMsg msg) {
-        if (msgTaskModule == null) {
+        if (msgTaskModule == null || msgTaskModule.isEmpty()) {
             System.err.println("错误: msgTaskModule 未配置");
             return;
         }
         execMsg(msg);
+    }
+
+    /** 发往任务引擎：设置 IGNOREMODULEISNULL，模块拼错/不可创建时不再触发框架 shutdown(-1) */
+    private TLMsg sendToTaskModule(TLMsg msg) {
+        if (msgTaskModule == null || msgTaskModule.isEmpty()) {
+            System.err.println("错误: msgTaskModule 未配置");
+            return createMsg().setParam(RESULT, false).setParam("error", "msgTaskModule not configured");
+        }
+        msg.setSystemParam(IGNOREMODULEISNULL, true);
+        TLMsg r = putMsg(msgTaskModule, msg);
+        if (r != null && Boolean.FALSE.equals(r.getParam(IGNOREMODULEISNULL))) {
+            putLog(name + " msgTaskModule 模块不可用: " + msgTaskModule, LogLevel.WARN, "msgTaskConsole");
+        }
+        return r;
+    }
+
+    /** 缓存里没有该任务时向引擎重新拉取一次（任务可能被外部创建/删除，旧缓存会永远判不存在） */
+    @SuppressWarnings("unchecked")
+    private void refreshTaskCacheIfMissing(String taskId) {
+        if (taskMsgTable != null && taskMsgTable.containsKey(taskId))
+            return;
+        if (msgTaskModule == null || msgTaskModule.isEmpty())
+            return;
+        TLMsg r = sendToTaskModule(createMsg().setAction("getTasks"));
+        Object tasksObj = r == null ? null : r.getParam("tasks");
+        if (tasksObj instanceof Map) {
+            Map<String, TLMsg> cache = new HashMap<>();
+            for (Object key : ((Map<?, ?>) tasksObj).keySet()) {
+                if (key != null)
+                    cache.put(String.valueOf(key), createMsg());
+            }
+            taskMsgTable = cache;
+        }
     }
 
     /**
@@ -170,7 +203,7 @@ public class TLMsgTaskConsole extends TLMsgScanner {
     private boolean execCmd(String cmd) {
         // 处理带参数的命令：如 "start task1"
         if (cmd.contains(" ")) {
-            String[] parts = cmd.split(" ");
+            String[] parts = cmd.trim().split("\\s+");
             if (parts.length != 2) {
                 System.out.println("需要参数: all 或 taskId");
                 return false;
@@ -219,7 +252,7 @@ public class TLMsgTaskConsole extends TLMsgScanner {
         if (!"all".equals(taskId)) {
             msg.setParam("taskId", taskId);
         }
-        putMsg(msgTaskModule, msg);
+        sendToTaskModule(msg);
         System.out.println("✅ 已发送启动命令: " + taskId);
     }
 
@@ -229,7 +262,7 @@ public class TLMsgTaskConsole extends TLMsgScanner {
         if (!"all".equals(taskId)) {
             msg.setParam("taskId", taskId);
         }
-        putMsg(msgTaskModule, msg);
+        sendToTaskModule(msg);
         System.out.println("✅ 已发送停止命令: " + taskId);
     }
 
@@ -239,7 +272,7 @@ public class TLMsgTaskConsole extends TLMsgScanner {
         if (!"all".equals(taskId)) {
             msg.setParam("taskId", taskId);
         }
-        putMsg(msgTaskModule, msg);
+        sendToTaskModule(msg);
         System.out.println("✅ 已发送重启命令: " + taskId);
     }
 
@@ -253,7 +286,7 @@ public class TLMsgTaskConsole extends TLMsgScanner {
                 msg.setParam("taskId", target);
             }
         }
-        putMsg(msgTaskModule, msg);
+        sendToTaskModule(msg);
         System.out.println("✅ 已发送关闭命令: " + target);
     }
 
@@ -261,7 +294,11 @@ public class TLMsgTaskConsole extends TLMsgScanner {
 
     private boolean setTaskStatus(TLMsg msg) {
         String taskId = (String) msg.getParam("t");
-        if (taskId == null || taskMsgTable == null || !taskMsgTable.containsKey(taskId)) {
+        if (taskId == null) {
+            return false;
+        }
+        refreshTaskCacheIfMissing(taskId);
+        if (taskMsgTable == null || !taskMsgTable.containsKey(taskId)) {
             return false;
         }
 
@@ -288,7 +325,7 @@ public class TLMsgTaskConsole extends TLMsgScanner {
             }
         }
 
-        putMsg(msgTaskModule, statusMsg);
+        sendToTaskModule(statusMsg);
         System.out.println("✅ 已发送状态设置: taskId=" + taskId + ", status=" + status);
         return true;
     }
@@ -305,9 +342,13 @@ public class TLMsgTaskConsole extends TLMsgScanner {
         }
         System.out.println("========== 任务列表 ==========");
 
-        TLMsg returnMsg = putMsg(msgTaskModule, createMsg().setAction("getTasks"));
+        TLMsg returnMsg = sendToTaskModule(createMsg().setAction("getTasks"));
         if (returnMsg == null) {
             System.out.println("错误: msgTaskModule 无响应");
+            return;
+        }
+        if (Boolean.FALSE.equals(returnMsg.getParam(IGNOREMODULEISNULL))) {
+            System.out.println("错误: msgTaskModule 不可用: " + msgTaskModule);
             return;
         }
 
@@ -409,6 +450,7 @@ public class TLMsgTaskConsole extends TLMsgScanner {
 
     private boolean checkTaskId(String target) {
         if ("all".equals(target)) return true;
+        refreshTaskCacheIfMissing(target);
         if (taskMsgTable == null || !taskMsgTable.containsKey(target)) {
             System.out.println("错误: 任务不存在: " + target);
             System.out.println("提示: 使用 list 查看所有任务");
@@ -419,6 +461,7 @@ public class TLMsgTaskConsole extends TLMsgScanner {
 
     private boolean shutdownCheck(String target) {
         if ("all".equals(target) || "pool".equals(target)) return true;
+        refreshTaskCacheIfMissing(target);
         if (taskMsgTable == null || !taskMsgTable.containsKey(target)) {
             System.out.println("错误: 任务不存在: " + target);
             System.out.println("提示: 使用 list 查看所有任务");

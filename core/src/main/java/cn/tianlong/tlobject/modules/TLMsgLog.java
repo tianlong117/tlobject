@@ -4,7 +4,10 @@ import cn.tianlong.tlobject.base.*;
 
 import java.time.LocalDate;
 import java.time.LocalTime;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.Set;
 
 /**
  * 创建日期：2018/4/23 on 21:00
@@ -62,12 +65,25 @@ public  class TLMsgLog extends TLBaseModule {
     }
 
     protected TLMsg addLogModule(Object fromWho, TLMsg msg) {
+        Object typeObj = msg == null ? null : msg.getParam("type");
+        Object logModuleObj = msg == null ? null : msg.getParam("logModule");
+        Object mactionObj = msg == null ? null : msg.getParam("maction");
+        if (!(typeObj instanceof String) || ((String) typeObj).isEmpty()
+                || !(logModuleObj instanceof String) || ((String) logModuleObj).isEmpty()
+                || mactionObj == null) {
+            putLog(name + " addLogModule 缺少参数或类型错误（type/logModule 需为 String，maction 必填）",
+                    LogLevel.WARN, "addLogModule");
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "type/logModule/maction required");
+        }
+        String type = (String) typeObj;
+        String logModule = (String) logModuleObj;
         TLMsg logmsg=new TLMsg().setDestination(name)
                 .setAction("startLog");
-        TLMsg addmsg=createMsg().setAction((String) msg.getParam("type")).setParam("action",msg.getParam("maction"))
+        TLMsg addmsg=createMsg().setAction(type).setParam("action",mactionObj)
                 .setParam("msg",logmsg);   //动态添加aftertable
-        putMsg((String) msg.getParam("logModule"),addmsg);
-        putLog("监听 :"+(String) msg.getParam("logModule")+"->"+msg.getParam("maction"),LogLevel.DEBUG);
+        putMsg(logModule,addmsg);
+        putLog("监听 :"+logModule+"->"+mactionObj,LogLevel.DEBUG);
         return addmsg;
     }
     protected TLMsg startLog(Object fromWho, TLMsg msg) {
@@ -86,8 +102,15 @@ public  class TLMsgLog extends TLBaseModule {
         return null;
     }
     private String msgToStr(TLMsg msg){
+        return msgToStr(msg, Collections.newSetFromMap(new IdentityHashMap<TLMsg, Boolean>()));
+    }
+
+    private String msgToStr(TLMsg msg, Set<TLMsg> visited){
         if(msg ==null ||(msg instanceof  TLMsg)==false)
             return "";
+        // args 里嵌套 TLMsg 互相引用时防无限递归 StackOverflow（与 TLMsgUtils.msgToStr 同口径）
+        if (!visited.add(msg))
+            return "[循环引用消息]";
         StringBuffer logBuffer = new StringBuffer();
         logBuffer.append(" 当前对象: ");
         logBuffer.append(msg.getNowObject());
@@ -117,7 +140,7 @@ public  class TLMsgLog extends TLBaseModule {
             else if(args.get(key) instanceof  TLMsg) {
                 logBuffer.append(key);
                 logBuffer.append(":参数消息 ");
-                logBuffer.append(msgToStr((TLMsg) args.get(key)));
+                logBuffer.append(msgToStr((TLMsg) args.get(key), visited));
             }
             else {
                 logBuffer.append(key);

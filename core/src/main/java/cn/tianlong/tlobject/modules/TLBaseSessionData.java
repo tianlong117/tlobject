@@ -28,7 +28,9 @@ public abstract class TLBaseSessionData extends TLBaseModule {
     @Override
     public TLMsg getMsg(Object fromWho, TLMsg msg) {
         TLMsg returnMsg;
-        switch (msg.getAction()) {
+        // 只带 msgId / 无 action 的消息交给基类（checkMsgId/defaultAction），switch(null) 会 NPE
+        String action = msg.getAction() == null ? "" : msg.getAction();
+        switch (action) {
             case "get":
                 returnMsg=getSessionData( fromWho,  msg);
                 break;

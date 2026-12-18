@@ -97,7 +97,8 @@ public class TLMsgScanner extends TLBaseModule {
 
     @Override
     protected Object setConfig() {
-        myConfig config = new myConfig(configFile, moduleFactory.getConfigDir());
+        String configDir = moduleFactory != null ? moduleFactory.getConfigDir() : "";
+        myConfig config = new myConfig(configFile, configDir);
         mconfig = config;
         super.setConfig();
         msgToModules = config.getMsgToModules();
@@ -199,14 +200,25 @@ public class TLMsgScanner extends TLBaseModule {
                 // 尝试解析为命令
                 TLMsg cmdMsg = parseCommand(input);
                 if (cmdMsg != null) {
-                    putMsg(this, cmdMsg);
+                    // 与自由格式路径同口径：配置了 msgToModules 白名单时同样校验，
+                    // 且目标模块必须存在/可创建（此前快捷命令绕过两条检查，拼错模块会 shutdown(-1)）
+                    if (!validateMessage(cmdMsg)) {
+                        System.out.println("❌ 命令未通过白名单校验: " + input);
+                        continue;
+                    }
+                    IObject module = resolveTargetModule(cmdMsg.getDestination());
+                    if (module == null) {
+                        System.out.println("❌ 模块未实例化: " + cmdMsg.getDestination());
+                    } else {
+                        putMsg(module, cmdMsg);
+                    }
                     continue;
                 }
 
                 // 尝试解析为自由格式消息
                 TLMsg inputMsg = parseInput(input);
                 if (inputMsg != null && validateMessage(inputMsg)) {
-                    IObject module = (IObject) getModuleFromFactory(inputMsg.getDestination());
+                    IObject module = resolveTargetModule(inputMsg.getDestination());
                     if (module == null) {
                         System.out.println("❌ 模块未实例化: " + inputMsg.getDestination());
                     } else {
@@ -469,6 +481,16 @@ public class TLMsgScanner extends TLBaseModule {
         return msg;
     }
 
+    /** 解析并尽量创建目标模块；缺模块/创建失败返回 null（不触发 putMsg 的全局 shutdown） */
+    private IObject resolveTargetModule(String destination) {
+        if (destination == null || destination.isEmpty())
+            return null;
+        Object m = getModuleFromFactory(destination);
+        if (!(m instanceof IObject))
+            m = getModuleInFactory(destination);
+        return m instanceof IObject ? (IObject) m : null;
+    }
+
     /**
      * 校验消息是否允许发送到目标模块
      */
@@ -476,6 +498,10 @@ public class TLMsgScanner extends TLBaseModule {
         String module = msg.getDestination();
         if (module == null || module.isEmpty()) {
             return false;
+        }
+        // 未配置 msgToModules 白名单：不限制模块（避免 NPE；快捷命令/自由格式同口径）
+        if (msgToModules == null || msgToModules.isEmpty()) {
+            return true;
         }
 
         HashMap<String, String> moduleConfig = msgToModules.get(module);

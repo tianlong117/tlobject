@@ -309,14 +309,21 @@ public class TLCheckpointModule extends TLBaseModule {
     /**
      * 启动时扫描已有历史文件，恢复各模块的 seq 计数器。
      */
+    /** 活跃历史文件（排除 rotateHistoryFile 生成的 module.yyyyMMdd-HHmmss.history.jsonl 备份） */
+    private static boolean isActiveHistoryFile(String name) {
+        return name != null && name.endsWith(".history.jsonl")
+                && !name.matches(".*\\.\\d{8}-\\d{6}\\.history\\.jsonl$");
+    }
+
     private void initSeqCounters() {
         File dir = new File(checkpointDir);
-        File[] files = dir.listFiles((d, name) -> name.endsWith(".history.jsonl"));
+        File[] files = dir.listFiles((d, name) -> isActiveHistoryFile(name));
         if (files == null) return;
         for (File file : files) {
             String moduleName = file.getName().replace(".history.jsonl", "");
             int lastSeq = 0;
-            try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
                     // 行格式: {"seq":N,...} ，用简单的字符串匹配提取 seq
@@ -449,7 +456,7 @@ public class TLCheckpointModule extends TLBaseModule {
     public TLMsg getGlobalHistory(Object fromWho, TLMsg msg) {
         List<Map<String, Object>> allRecords = new ArrayList<>();
         File dir = new File(checkpointDir);
-        File[] files = dir.listFiles((d, name) -> name.endsWith(".history.jsonl"));
+        File[] files = dir.listFiles((d, name) -> isActiveHistoryFile(name));
         if (files != null) {
             for (File file : files) {
                 try (BufferedReader reader = Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8)) {
@@ -465,10 +472,13 @@ public class TLCheckpointModule extends TLBaseModule {
                 }
             }
         }
-        // 按时间排序
+        // 按时间排序：缺 time 字段的行 parseHistoryRecord 会放入 null 值，
+        // getOrDefault 此时返回 null（key 存在）→ compareTo NPE，这里显式判空
         allRecords.sort((a, b) -> {
-            String ta = (String) a.getOrDefault("time", "");
-            String tb = (String) b.getOrDefault("time", "");
+            Object taObj = a.get("time");
+            Object tbObj = b.get("time");
+            String ta = taObj == null ? "" : String.valueOf(taObj);
+            String tb = tbObj == null ? "" : String.valueOf(tbObj);
             return ta.compareTo(tb);
         });
         return createMsg().setParam(RESULT, allRecords);

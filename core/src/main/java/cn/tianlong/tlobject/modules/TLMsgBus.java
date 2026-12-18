@@ -36,7 +36,15 @@ public class TLMsgBus extends TLBaseModule {
     @Override
     public TLMsg getMsg(Object fromWho, TLMsg msg) {
         TLMsg returnMsg=null;
-        switch (msg.getAction()) {
+        String action = msg.getAction();
+        if (action == null) {
+            // 只带 msgId（或无 action）的消息走基类 checkMsgId/defaultAction，不能 switch(null) NPE；
+            // 带 destination 的无 action 事件仍按总线广播处理
+            if (msg.getDestination() == null || msg.getDestination().isEmpty())
+                return super.getMsg(fromWho, msg);
+            return onBus(fromWho, msg);
+        }
+        switch (action) {
             case "registBus":
                 returnMsg = registBus( fromWho,  msg);
                 break;
@@ -59,23 +67,26 @@ public class TLMsgBus extends TLBaseModule {
         String destination = (String) msg.getParam("destination");
         Object object = msg.getParam("object");
         if (destination == null) return createMsg().setParam(RESULT, false);   // ConcurrentHashMap 禁 null key
+        boolean removed = false;
         synchronized (receivers) {
             CopyOnWriteArrayList<Object> list = receivers.get(destination);
             if (list == null) return createMsg().setParam(RESULT, false);
             if (object == null) {
                 // 旧调用方式：未指定 object，移除该 destination 全部订阅
                 receivers.remove(destination);
+                removed = true;
             } else {
                 for (int i = 0; i < list.size(); i++) {
                     if (sameSubscriber(list.get(i), object)) {
                         list.remove(i);
+                        removed = true;
                         break;
                     }
                 }
                 if (list.isEmpty()) receivers.remove(destination);
             }
         }
-        return createMsg().setParam(RESULT, true);
+        return createMsg().setParam(RESULT, removed);
     }
 
     /** 订阅者同一性：对象按身份；String 订阅者按内容（与注销语义一致，避免 == / equals 混用） */
@@ -114,6 +125,13 @@ public class TLMsgBus extends TLBaseModule {
         String destination = (String) msg.getParam("destination");
         Object object=msg.getParam("object");
         if (object == null || destination == null) return createMsg().setParam(RESULT, false);   // ConcurrentHashMap 禁 null key
+        // 只接受 String 模块名或 IObject 实例：其它类型在 onBus 里 (IObject) 强转会 CCE 直击发送方
+        if (!(object instanceof String) && !(object instanceof IObject)) {
+            putLog(name + " registBus: 订阅者类型不支持: " + object.getClass().getName(),
+                    LogLevel.WARN, "registBus");
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "subscriber must be String or IObject");
+        }
         // 幂等：同一订阅者重复注册不再重复投递。startMsg 重跑（如模块重载）会再发一次 registBus，
         // 不去重的话同一实例在列表里出现两次，事件会被投递两遍（审批框弹两次）。
         // regist/unregist 共用 receivers 锁：检查-添加与清空-删除必须原子，避免并发重复订阅/误删新订阅

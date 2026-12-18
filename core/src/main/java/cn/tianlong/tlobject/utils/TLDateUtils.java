@@ -10,6 +10,8 @@ public class TLDateUtils {
 
 
     public static String dateToStr(Date date,String formatStr){
+        if(date ==null)
+            return null;
         if(formatStr ==null)
             formatStr ="yyyy-MM-dd HH:mm:ss" ;
         SimpleDateFormat format = new SimpleDateFormat(formatStr);

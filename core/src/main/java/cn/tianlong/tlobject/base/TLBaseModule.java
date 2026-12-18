@@ -2350,6 +2350,11 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
 
     public TLMsg putMsg(String msgStr ,Map<String,Object>param){
+        if (msgStr == null || msgStr.trim().isEmpty()) {
+            // strToMsg 对空串返回空消息：坏输入不能静默按空消息继续发送
+            putLog("msgStr is error : " + msgStr, LogLevel.ERROR);
+            return null;
+        }
         TLMsg msg =TLMsgUtils.strToMsg(msgStr);
         if(msg ==null)
         {
@@ -2362,6 +2367,10 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
 
     public TLMsg putMsg(String msgStr ,Map<String,Object>param,Map<String,Object>sysParam){
+        if (msgStr == null || msgStr.trim().isEmpty()) {
+            putLog("msgStr is error : " + msgStr, LogLevel.ERROR);
+            return null;
+        }
         TLMsg msg =TLMsgUtils.strToMsg(msgStr);
         if(msg ==null)
         {

@@ -1,8 +1,5 @@
 package cn.tianlong.tlobject.utils;
 
-import com.google.gson.internal.LinkedTreeMap;
-
-import java.io.UnsupportedEncodingException;
 import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -165,8 +162,14 @@ public class TLDataUtils {
     }
     public static boolean getBooleanParam( Object value ,boolean defaultValue)
     {
-        if (value !=null && value  instanceof Boolean )
+        if (value instanceof Boolean)
             return (Boolean) value;
+        // XML/JSON 来源的布尔常是字符串；旧实现直接回落默认值，HTTPS 等开关会被静默当 false
+        if (value instanceof String) {
+            String text = ((String) value).trim();
+            if (!text.isEmpty())
+                return Boolean.parseBoolean(text);
+        }
         return defaultValue ;
     }
     public static byte getByteParam( Object value ,byte defaultValue)
@@ -214,68 +217,11 @@ public class TLDataUtils {
         }
         return list ;
     }
-    public static  String utf8Togb2312(String str){
-        StringBuffer sb = new StringBuffer();
-        for(int i=0; i<str.length(); i++) {
-            char c = str.charAt(i);
-            switch (c) {
-                case '+':
-                    sb.append(' ');
-                    break;
-                case '%':
-                    try {
-                        sb.append((char)Integer.parseInt(
-                                str.substring(i+1,i+3),16));
-                    }
-                    catch (NumberFormatException e) {
-                        throw new IllegalArgumentException();
-                    }
-                    i += 2;
-                    break;
-                default:
-                    sb.append(c);
-                    break;
-            }
-        }
-        // Undo conversion to external encoding
-        String result = sb.toString();
-        String res=null;
-        try{
-            byte[] inputBytes = result.getBytes("8859_1");
-            res= new String(inputBytes,"UTF-8");
-        }
-        catch(Exception e){}
-        return res;
-    }
-    public static   String utf82gbk(String str){
-        String utf8 = null;
-        try {
-            utf8 = new String(str.getBytes( "UTF-8"));
-            String unicode = new String(utf8.getBytes(),"UTF-8");
-            return new String(unicode.getBytes("GBK"));
-        } catch (UnsupportedEncodingException e) {
-            e.printStackTrace();
-        }
-        return null ;
-    }
     public static   String nullToString(String value,String defaultValue){
         if(value ==null || value.isEmpty())
             return defaultValue;
         else
             return value ;
-    }
-    public  static  ArrayList<LinkedHashMap>  treeMapToLinkMap(ArrayList<LinkedTreeMap> list){
-        ArrayList<LinkedHashMap>  newList =new ArrayList<>();
-        for(LinkedTreeMap map :list){
-            LinkedHashMap newMap =treeMapToLinkMap(map);
-            newList.add(newMap) ;
-        }
-        return newList ;
-    }
-    public  static  LinkedHashMap  treeMapToLinkMap(LinkedTreeMap map){
-        LinkedHashMap newMap = new LinkedHashMap<>();
-        newMap.putAll(map);
-        return newMap ;
     }
     public  static Map LinkMapToMap(LinkedHashMap map ,String mapTyep){
         if(mapTyep.equals("HashMap"))
@@ -467,7 +413,8 @@ public class TLDataUtils {
     public static LinkedHashMap mapSortByKey(Map map ,Boolean ifDescend){
         Set set=map.keySet();
         Object[] arr=set.toArray();
-        if (ifDescend ==false)
+        // ifDescend 可为 null：不能直接拆箱比较，null 按升序处理
+        if (!Boolean.TRUE.equals(ifDescend))
            Arrays.sort(arr);
         else
             Arrays.sort(arr, Collections.reverseOrder());
@@ -478,6 +425,8 @@ public class TLDataUtils {
         return sortMap ;
     }
     public static boolean isAlphaNumeric(String s){
+        if (s == null)
+            return false;
         Pattern p = Pattern.compile("[0-9a-zA-Z]{1,}");
         Matcher m = p.matcher(s);
         return m.matches();
@@ -497,18 +446,20 @@ public class TLDataUtils {
         if (!visiting.add(parent))
             return parent;   // 自引用/互引用（A.pid=A 或 A↔B）：不再递归展开
         Object parentId = parent.get("id");
+        List<Map> childList = new ArrayList<>();
         for (Map child : treeList) {
             if (sameId(parentId, child.get("pid"))) {
                 // 自引用（id==pid）或已在递归路径上的节点不再挂到自己/祖先下，避免循环对象图
                 if (child == parent || visiting.contains(child))
                     continue;
-                if (parent.get("child") == null) {
-                    parent.put("child",new ArrayList<>());
-                }
-                List<Map> childList = (List<Map>) parent.get("child");
                 childList.add(findChildren(child, treeList, visiting));
             }
         }
+        // 用本次结果整体替换 child（而非向已有列表追加）：同一入参 map 多次 toTree 结果幂等
+        if (!childList.isEmpty())
+            parent.put("child", childList);
+        else
+            parent.remove("child");
         return parent;
     }
 

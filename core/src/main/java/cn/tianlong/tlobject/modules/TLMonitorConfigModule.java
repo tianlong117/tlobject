@@ -2,6 +2,7 @@ package cn.tianlong.tlobject.modules;
 
 import cn.tianlong.tlobject.base.*;
 import cn.tianlong.tlobject.base.MyUncheckedExceptionhandler;
+import cn.tianlong.tlobject.utils.TLDataUtils;
 
 import java.io.File;
 import java.net.URL;
@@ -91,17 +92,31 @@ public class TLMonitorConfigModule extends TLBaseModule {
     private void restart(Object fromWho, TLMsg msg) {
         Throwable e = (Throwable) msg.getParam("throwable");
         putLog("发生异常，监听配置文件模块重启",LogLevel.ERROR);
-        if (e != null)
-            putLog(e.getMessage() + e.getCause(), LogLevel.ERROR);
-        else
+        if (e != null) {
+            if (e instanceof Exception)
+                putLog((Exception) e, LogLevel.ERROR, "restart");
+            else
+                putLog("监听配置模块重启异常: " + e, LogLevel.ERROR, "restart");
+        } else
             putLog("restart without exception info", LogLevel.ERROR, "restart");
         init();
     }
 
+    /** 解析检查周期（秒）：缺省/非法值（非数字/<=0）回落默认，不再 NPE/NFE 逃出任务 */
+    protected int resolveDelaySeconds(int defaultDelay) {
+        Object delayObj = params == null ? null : params.get("delay");
+        if (delayObj == null)
+            return defaultDelay;
+        int parsed = TLDataUtils.getIntParam(delayObj, -1);
+        if (parsed > 0)
+            return parsed;
+        putLog("checkTask: 非法 delay 配置: " + delayObj + "，使用默认 " + defaultDelay + " 秒",
+                LogLevel.WARN, "checkTask");
+        return defaultDelay;
+    }
+
     protected void checkTask() {
-        int delay=10;
-        if(params.get("delay")!=null)
-            delay= Integer.parseInt(params.get("delay"));
+        int delay = resolveDelaySeconds(10);
         int i =0 ;
         checkThread = Thread.currentThread();
         try {
@@ -121,6 +136,12 @@ public class TLMonitorConfigModule extends TLBaseModule {
                 Thread.currentThread().interrupt();
                 putLog("config monitor interrupted, exit",LogLevel.DEBUG,"exception1");
                 break;
+            } catch (Throwable t) {
+                // 单轮检查异常（IO/解析/配置）不能逃出循环打崩/关停监听任务；记录后继续下一轮
+                if (t instanceof Exception)
+                    putLog((Exception) t, LogLevel.ERROR, "checkTask");
+                else
+                    putLog("checkTask 异常: " + t, LogLevel.ERROR, "checkTask");
             }
         }
         } finally {
@@ -164,7 +185,8 @@ public class TLMonitorConfigModule extends TLBaseModule {
          if(nowTime >0)
           {
               fileLasttime.put(moduleName,nowTime);
-              putMsg(moduleName,reloadMsg);
+              // 每模块一份独立消息：复用同一 reloadMsg 实例会被 putMsg 就地改写上下文/注入系统参数
+              putMsg(moduleName, createMsg().setAction("reloadConfig"));
           }
      }
     }
