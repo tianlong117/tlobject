@@ -1608,14 +1608,24 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
         return out;
     }
 
-    /** 解析 storageRoot 为绝对路径（相对 configDir；剥离 CLASSPATH/ 前缀） */
+    /**
+     * 解析 storageRoot 为绝对路径：相对路径按进程工作目录（user.dir）解析，与 ./data、
+     * jdbc:sqlite:data/aiagent.db、./data/master_memory 等其它相对数据路径同口径。
+     * 不能相对 moduleFactory.getConfigDir()：CLASSPATH/ 部署下配置目录在 target/classes 内，
+     * 任务文件会落在 target/classes/conf/.../data 里，一次 mvn clean 就全部丢失。
+     */
     private String resolveStorageRoot() {
         String root = storageRoot;
         if (root == null || root.isEmpty()) root = "./data/";
-        if (!new File(root).isAbsolute() && moduleFactory != null && moduleFactory.getConfigDir() != null) {
-            String base = moduleFactory.getConfigDir();
-            if (base.startsWith("CLASSPATH/")) base = base.substring("CLASSPATH/".length());
-            root = base + root;
+        if (!new File(root).isAbsolute()) {
+            String cwd = System.getProperty("user.dir");
+            if (cwd != null && !cwd.isEmpty())
+                root = new File(cwd, root).getPath();
+            else if (moduleFactory != null && moduleFactory.getConfigDir() != null) {
+                String base = moduleFactory.getConfigDir();
+                if (base.startsWith("CLASSPATH/")) base = base.substring("CLASSPATH/".length());
+                root = base + root;
+            }
         }
         return root;
     }
