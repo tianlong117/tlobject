@@ -226,7 +226,8 @@ public class CoreAudit1217SelfTest {
         } catch (Throwable t) {
             threw = true;
         }
-        boolean untouched = h.initMsgTable == null;
+        // 1218 起 initMsgTable 声明处初始化恒非 null：非法调用不写入任何条目
+        boolean untouched = h.initMsgTable != null && h.initMsgTable.isEmpty();
         h.addInitMsg(new TLMsg().setParam("msg", new TLMsg().setAction("initPing")));
         check("5 addInitMsg 缺参/类型错不 NPE、不塞 null，合法调用正常加入",
                 !threw && untouched && h.initMsgTable != null && h.initMsgTable.size() == 1
