@@ -41,6 +41,8 @@ public class StdioMcpTransport implements McpTransport, TLAiAgentParamString {
 
     private final String command;
     private final String[] args;
+    /** 额外注入子进程的环境变量（模板固定 env + 个人 MCP 用户凭据）；null/空 = 继承父进程 */
+    private final Map<String, String> extraEnv;
     private final McpJsonRpc jsonRpc;
 
     private Process process;
@@ -82,8 +84,15 @@ public class StdioMcpTransport implements McpTransport, TLAiAgentParamString {
      */
     public StdioMcpTransport(String command, String[] args, long readTimeoutMs,
                              McpTransport.LogCallback logCallback) {
+        this(command, args, readTimeoutMs, logCallback, null);
+    }
+
+    /** 带额外环境变量（模板参数 + 用户凭据）；env 只做覆盖，不清除继承环境。 */
+    public StdioMcpTransport(String command, String[] args, long readTimeoutMs,
+                             McpTransport.LogCallback logCallback, Map<String, String> env) {
         this.command = command;
         this.args = args != null ? args.clone() : new String[0];
+        this.extraEnv = env == null || env.isEmpty() ? null : new java.util.LinkedHashMap<>(env);
         this.jsonRpc = new McpJsonRpc();
         this.readTimeoutMs = Math.max(0L, readTimeoutMs);
         this.logCallback = logCallback;
@@ -97,6 +106,12 @@ public class StdioMcpTransport implements McpTransport, TLAiAgentParamString {
 
         ProcessBuilder pb = new ProcessBuilder(cmdArray);
         pb.redirectErrorStream(false);
+        if (extraEnv != null) {
+            for (Map.Entry<String, String> e : extraEnv.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null)
+                    pb.environment().put(e.getKey(), e.getValue());
+            }
+        }
 
         log("Starting MCP stdio process: " + String.join(" ", cmdArray), LogLevel.DEBUG);
         process = pb.start();

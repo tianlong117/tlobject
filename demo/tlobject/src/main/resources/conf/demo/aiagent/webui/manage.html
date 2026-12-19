@@ -76,6 +76,12 @@
           <label class="m-check-line"><input id="mRegLoginCaptcha" type="checkbox" checked> 登录/注册需要验证码</label>
           <button id="mRegSave" class="m-primary" type="button">保存设置</button>
         </div>
+        <div class="m-toolbar">
+          <label class="m-check-line" title="关闭时保持现有全局工具行为；开启后用户可在设置面板管理自己的工具集">
+            <input id="mRegUserPersonalization" type="checkbox"> 开启用户个性化工具集</label>
+          <span id="mRegPersonalizationInfo" class="m-muted"></span>
+          <button id="mRegPersonalizationReset" class="m-secondary" type="button">恢复配置默认</button>
+        </div>
         <div id="mRegNotice" class="m-notice hidden"></div>
         <div class="m-title">
           <h2>待审核用户</h2>

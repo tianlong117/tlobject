@@ -523,7 +523,7 @@ header button.ghost.on { color: var(--accent-text); border-color: var(--accent);
   color: var(--text); font-size: 13px; cursor: pointer;
 }
 .btn-row button:hover, .row button:hover, details.mini button:hover { background: var(--bg-hover); }
-.btn-row button.primary, .row button.primary { background: var(--btn-primary-bg); border-color: var(--btn-primary-border); color: var(--btn-primary-text); }
+.btn-row button.primary, .row button.primary, details.mini button.primary { background: var(--btn-primary-bg); border-color: var(--btn-primary-border); color: var(--btn-primary-text); }
 .row { display: flex; gap: 6px; margin-bottom: 8px; }
 .row input, details.mini input {
   flex: 1; min-width: 0; background: var(--bg-input); border: 1px solid var(--border); color: var(--text);
@@ -552,6 +552,41 @@ table.tbl tr.cur td { background: var(--bg-current); }
 }
 #agentsBox .cell-sub { margin-top: 2px; font-size: 11px; color: var(--text-faint); word-break: break-all; }
 body.mobile #agentsBox table.tbl td:nth-child(2) { white-space: normal; word-break: break-all; }
+/* 我的工具（用户个性化）面板：列表复用 Agent/Skill 的 .tbl 视觉，窄面板可横向滚动 */
+#personalToolsBox { overflow-x: auto; }
+#personalToolsBox .pt-title { font-size: 13px; font-weight: 600; color: var(--text-strong); margin: 12px 0 4px; }
+#personalToolsBox .pt-title:first-child { margin-top: 2px; }
+#personalToolsBox table.tbl { table-layout: fixed; width: 100%; }
+#personalToolsBox table.tbl th { white-space: nowrap; }
+#personalToolsBox table.tbl td { word-break: normal; overflow: hidden; text-overflow: ellipsis; }
+#personalToolsBox table.pt-public th:nth-child(1), #personalToolsBox table.pt-public td:nth-child(1) { width: 12%; text-align: center; }
+#personalToolsBox table.pt-public th:nth-child(2), #personalToolsBox table.pt-public td:nth-child(2) { width: 30%; }
+#personalToolsBox table.pt-public th:nth-child(3), #personalToolsBox table.pt-public td:nth-child(3) { width: 42%; }
+#personalToolsBox table.pt-public th:nth-child(4), #personalToolsBox table.pt-public td:nth-child(4) { width: 16%; }
+#personalToolsBox table.pt-assets th:nth-child(1), #personalToolsBox table.pt-assets td:nth-child(1) { width: 32%; }
+#personalToolsBox table.pt-assets th:nth-child(2), #personalToolsBox table.pt-assets td:nth-child(2) { width: 29%; }
+#personalToolsBox table.pt-assets th:nth-child(3), #personalToolsBox table.pt-assets td:nth-child(3) { width: 22%; }
+#personalToolsBox table.pt-assets th:nth-child(4), #personalToolsBox table.pt-assets td:nth-child(4) { width: 17%; }
+#personalToolsBox table.pt-public td:nth-child(2),
+#personalToolsBox table.pt-public td:nth-child(3),
+#personalToolsBox table.pt-public td:nth-child(4),
+#personalToolsBox table.pt-assets td:nth-child(1),
+#personalToolsBox table.pt-assets td:nth-child(2),
+#personalToolsBox table.pt-assets td:nth-child(3) { white-space: nowrap; }
+#personalToolsBox table.pt-assets td:nth-child(4) button { margin-right: 0; padding: 2px 6px; white-space: nowrap; }
+#personalToolsBox .cell-sub { margin-top: 2px; font-size: 11px; color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+body.mobile #personalToolsBox table.pt-public td:nth-child(2),
+body.mobile #personalToolsBox table.pt-public td:nth-child(3),
+body.mobile #personalToolsBox table.pt-assets td:nth-child(1),
+body.mobile #personalToolsBox table.pt-assets td:nth-child(2) { white-space: normal; overflow: visible; text-overflow: clip; }
+#personalToolsBox details.mini > .box > input,
+#personalToolsBox details.mini > .box > select,
+#personalToolsBox details.mini > .box > textarea { width: 100%; box-sizing: border-box; margin-bottom: 6px; }
+#personalToolsBox details.mini select,
+#personalToolsBox details.mini textarea {
+  background: var(--bg-input); border: 1px solid var(--border); color: var(--text);
+  padding: 6px 8px; border-radius: 6px; font-size: 13px;
+}
 /* 后台任务明细行（每行「查看」展开）：结果/错误/快照全文，限高滚动 */
 .bg-detail td { background: var(--bg-pane); }
 .bg-detail .sess-meta { white-space: normal; }   /* 头部元信息/【部分输出】标注允许折行（sess-meta 默认单行省略） */

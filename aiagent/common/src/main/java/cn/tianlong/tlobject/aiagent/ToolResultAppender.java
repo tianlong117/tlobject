@@ -4,13 +4,17 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.BiConsumer;
 
 /**
  * 工具结果写入：按 toolCallId 配对、图片攒批注入、流式实时事件。
  * Phase 1 从 TLAiAgent.appendToolResults/appendToolResult 原样搬入。
  */
 final class ToolResultAppender implements TLAiAgentParamString {
+
+    /** 工具完成事件回调：toolName（LLM 函数名）/ toolDisplayName（人读名）/ 剥离图片后的输出 */
+    interface ToolEventSink {
+        void accept(String toolName, String toolDisplayName, String output);
+    }
 
     private final AttachmentPipeline attachments;
 
@@ -29,7 +33,7 @@ final class ToolResultAppender implements TLAiAgentParamString {
                    List<TLToolExecutor.ToolTask> tasks,
                    List<TLToolExecutor.ToolResult> results,
                    String sessionId, String userId,
-                   BiConsumer<String, String> toolEventSink) {
+                   ToolEventSink toolEventSink) {
         if (results == null) return;
         // 以 toolCallId 配对，index 只作兜底：results 一旦缺项，按 index 会把后面的工具名
         // 串到错误的结果上（tool_call_id 正确、name 错误），污染下一轮请求。
@@ -47,11 +51,13 @@ final class ToolResultAppender implements TLAiAgentParamString {
             TLToolExecutor.ToolTask task = r.toolCallId != null ? taskById.get(r.toolCallId) : null;
             if (task == null && tasks != null && i < tasks.size()) task = tasks.get(i);
             String toolName = task != null ? task.functionName : r.toolCallId;
-            appendOne(history, toolName, r, sessionId, userId, pendingImages);
+            String toolDisplayName = task != null ? task.resolveDisplayName() : toolName;
+            appendOne(history, toolName, toolDisplayName, r, sessionId, userId, pendingImages);
             // 无论附件管线是否成功提取，UI 侧一律剥掉图片数据：宁可界面看不到图，
             // 也不能把 base64 塞进聊天 DOM（用户要求 + 长工具循环的上下文/DOM 负担）
             if (toolEventSink != null)
-                toolEventSink.accept(toolName, attachments.stripImageKeys(r.output));
+                toolEventSink.accept(toolName, toolDisplayName,
+                        attachments.stripImageKeys(r.output));
         }
         attachments.flushToolImages(history, pendingImages);
     }
@@ -63,11 +69,25 @@ final class ToolResultAppender implements TLAiAgentParamString {
     void appendOne(List<TLConversationHistory> history, String toolName,
                    TLToolExecutor.ToolResult r, String sessionId, String userId,
                    List<TLAttachmentRef> pendingImages) {
+        appendOne(history, toolName, null, r, sessionId, userId, pendingImages);
+    }
+
+    void appendOne(List<TLConversationHistory> history, String toolName,
+                   String toolDisplayName, TLToolExecutor.ToolResult r,
+                   String sessionId, String userId,
+                   List<TLAttachmentRef> pendingImages) {
         String uid = userId != null ? userId : sessionId;
         AttachmentPipeline.ToolImageBundle bundle =
                 attachments.extractAndStrip(r.output, uid, history);
         String msgToolName = toolName != null && !toolName.isEmpty() ? toolName : r.toolCallId;
-        history.add(new TLConversationHistory(r.toolCallId, msgToolName, bundle.text()));
+        TLConversationHistory th = new TLConversationHistory(r.toolCallId, msgToolName, bundle.text());
+        if (toolDisplayName != null && !toolDisplayName.trim().isEmpty()
+                && !toolDisplayName.trim().equals(msgToolName)) {
+            Map<String, Object> meta = new HashMap<>();
+            meta.put("toolDisplayName", toolDisplayName.trim());
+            th.setMetadata(meta);
+        }
+        history.add(th);
         if (!bundle.images().isEmpty()) pendingImages.addAll(bundle.images());
     }
 }

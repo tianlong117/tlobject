@@ -78,6 +78,11 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             "purgeUser", "purgeUserLocal", "purgeUserSessions", "purgeSessions",
             "approvalPurgeUser", "purgeUserData", "adminPurgeUser",
             "sessionOwner");   // 会话属主查询只供 webui 内部 claim/stop 校验，不对外暴露
+    /** 全局写操作/管理动作：普通用户不允许经 /api/command 调用（须管理员） */
+    private static final java.util.Set<String> GLOBAL_ADMIN_ACTIONS = java.util.Set.of(
+            "install", "uninstall", "reload", "reloadModuleConfig",
+            "mcpInstall", "mcpRemove", "setParam",
+            "personalizationSetEnabled", "personalToolImportSkill", "personalToolReview");
     /** 是否订阅工具实时进度（false = 不注册总线订阅） */
     private boolean subscribeToolProgress = true;
     /** 是否订阅工作流节点进度（false = 不注册总线订阅） */
@@ -128,7 +133,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             "profile", "profileUpdate", "changePassword", "avatar",
             "users", "usersCreate", "usersUpdate", "usersDelete", "usersResetPassword",
             "usersPurge",
-            "registerSettings", "registerSettingsUpdate");
+            "registerSettings", "registerSettingsUpdate",
+            "personalizationSettings", "personalizationSettingsUpdate");
     /** 需要 CSRF 防护的状态变更 web action（读接口/SSE 不在内）。 */
     private static final java.util.Set<String> CSRF_PROTECTED_ACTIONS = java.util.Set.of(
             "login", "logout", "register",
@@ -138,6 +144,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             "usersCreate", "usersUpdate", "usersDelete", "usersResetPassword",
             "usersPurge",
             "registerSettingsUpdate",
+            "personalizationSettingsUpdate",
             "setCurrentSession", "inboxAdd", "inboxRead", "inboxDelete");
     /** userId:sessionId → 单轮流式分发中心（替代旧 streamWriters 单通道） */
     private final Map<String, TLWebStreamHub> streamHubs = new ConcurrentHashMap<>();
@@ -328,6 +335,10 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
                 return doRegisterSettings();
             case "registerSettingsUpdate":
                 return doRegisterSettingsUpdate(msg);
+            case "personalizationSettings":
+                return doPersonalizationSettings();
+            case "personalizationSettingsUpdate":
+                return doPersonalizationSettingsUpdate(msg);
             case "command":
                 return doCommand(msg);
             case "chat":
@@ -461,6 +472,11 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         if (action == null || action.isEmpty()) return failMap("缺少 action");
         // 内部管理 action 不许经普通命令通道转发（防越权清用户数据）
         if (INTERNAL_ADMIN_ACTIONS.contains(action)) return failMap("不支持的命令");
+        // 全局安装/卸载/参数修改/个性化管理动作：仅管理员可调用
+        if (GLOBAL_ADMIN_ACTIONS.contains(action)) {
+            if (userId == null || userId.isEmpty()) return failMap("未登录");
+            if (!isAdmin(userId)) return failMap("需要管理员权限");
+        }
         // 会话占用声明（webui 自身逻辑，不转发 agentService）：
         // 无 owner / 同 login → 登记占用；被其他 login 占用且未 force → occupied；force → 踢旧 + 转移
         if ("claimSession".equals(action)) {
@@ -969,6 +985,9 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         out.put("allowRegister", policy.get("allowRegister"));
         out.put("registerNeedApproval", policy.get("registerNeedApproval"));
         out.put("loginCaptcha", policy.get("loginCaptcha"));
+        Map<String, Object> personalPolicy = personalizationPolicyForUi();
+        out.put("userPersonalization", Boolean.TRUE.equals(personalPolicy.get("enabled")));
+        out.put("personalizationPolicy", personalPolicy);
         if (userId != null) {
             out.put("userId", userId);
             out.put("csrfToken", ensureCsrfToken(getRequest().getSession(true)));
@@ -1396,6 +1415,43 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             return createMsg().setParam(RESULT, true);
         }
         return createMsg().setParam(RESULT, false).setParam("error", "unknown_phase");
+    }
+
+    // ======================== 个性化功能开关（管理员） ========================
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> personalizationPolicyForUi() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("enabled", false);
+        if (serviceModule == null || serviceModule.isEmpty()) return out;
+        try {
+            TLMsg r = putMsg(serviceModule, createMsg().setAction("personalizationPolicy")
+                    .setSystemParam(IGNOREMODULEISNULL, true));
+            if (r != null && r.parseBoolean("success", false)) {
+                Object data = r.getParam("data");
+                if (data instanceof Map) out.putAll((Map<String, Object>) data);
+            }
+        } catch (Exception e) {
+            putLog("personalizationPolicyForUi failed: " + e, LogLevel.WARN);
+        }
+        return out;
+    }
+
+    private TLMsg doPersonalizationSettings() {
+        String uid = currentUserId();
+        if (uid == null) return notLogin();
+        if (!isAdmin(uid)) return outJson(failMap("需要管理员权限"), 403);
+        return outJson(handleCommand(uid, "personalizationPolicy", new LinkedHashMap<>()), null);
+    }
+
+    private TLMsg doPersonalizationSettingsUpdate(TLMsg msg) {
+        String uid = currentUserId();
+        if (uid == null) return notLogin();
+        if (!isAdmin(uid)) return outJson(failMap("需要管理员权限"), 403);
+        Map<String, Object> p = new LinkedHashMap<>();
+        if (msg.containsParam("enabled")) p.put("enabled", msg.getParam("enabled"));
+        if (msg.containsParam("reset")) p.put("reset", msg.getParam("reset"));
+        return outJson(handleCommand(uid, "personalizationSetEnabled", p), null);
     }
 
     // ======================== 注册管理（管理员） ========================
@@ -2379,6 +2435,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         if (msg.containsParam("toolEvent")) {
             evt.put("toolEvent", true);
             evt.put("toolName", msg.getStringParam("toolName", ""));
+            evt.put("toolDisplayName", msg.getStringParam("toolDisplayName", ""));
             evt.put("toolOutput", msg.getStringParam("toolOutput", ""));
         }
         // 过程旁白（工具轮执行前）：前端渲染为持久的"正在…"过程气泡；
@@ -2511,6 +2568,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         evt.put("userId", userId);
         evt.put("toolCallId", msg.getStringParam("toolCallId", ""));
         evt.put("toolName", msg.getStringParam("toolName", ""));
+        evt.put("toolDisplayName", msg.getStringParam("toolDisplayName", ""));
         evt.put("moduleName", msg.getStringParam("moduleName", ""));
         evt.put("index", msg.getIntParam("index", 0));
         evt.put("total", msg.getIntParam("total", 0));
@@ -2541,12 +2599,15 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         evt.put("type", WORKFLOW_PROGRESS_TOPIC);
         evt.put("source", msg.getStringParam("source", "workflow"));
         evt.put("groupName", msg.getStringParam("groupName", ""));
+        evt.put("groupDisplayName", msg.getStringParam("groupDisplayName", ""));
         evt.put("groupFamilyName", msg.getStringParam("groupFamilyName", ""));
         evt.put("attempt", msg.getIntParam("attempt", 1));
         evt.put("workflowName", msg.getStringParam("workflowName", ""));
+        evt.put("workflowDisplayName", msg.getStringParam("workflowDisplayName", ""));
         evt.put("workflowFamilyName", msg.getStringParam("workflowFamilyName", ""));
         evt.put("runId", msg.getStringParam("runId", ""));
         evt.put("nodeId", msg.getStringParam("nodeId", ""));
+        evt.put("nodeDisplayName", msg.getStringParam("nodeDisplayName", ""));
         evt.put("nodeType", msg.getStringParam("nodeType", ""));
         evt.put("status", msg.getStringParam("status", ""));
         evt.put("durationMs", msg.getLongParam("durationMs", 0L));
@@ -2985,9 +3046,11 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         evt.put("type", WORKFLOW_APPROVAL_TOPIC);
         evt.put("source", msg.getStringParam("source", "workflow"));
         evt.put("workflowName", msg.getStringParam("workflowName", ""));
+        evt.put("workflowDisplayName", msg.getStringParam("workflowDisplayName", ""));
         evt.put("workflowFamilyName", msg.getStringParam("workflowFamilyName", ""));
         evt.put("threadId", msg.getStringParam("threadId", ""));
         evt.put("nodeId", msg.getStringParam("nodeId", ""));
+        evt.put("nodeDisplayName", msg.getStringParam("nodeDisplayName", ""));
         evt.put("pauseReason", msg.getStringParam("pauseReason", ""));
         evt.put("approvalMessage", msg.getStringParam("approvalMessage", ""));
         Object approvalContext = msg.getParam("approvalContext");
@@ -3119,6 +3182,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
                     m.put("files", toJsonable(meta.get("files")));
                 if (meta.containsKey("deletedFiles"))
                     m.put("deletedFiles", toJsonable(meta.get("deletedFiles")));
+                if (meta.containsKey("toolDisplayName"))
+                    m.put("displayName", toJsonable(meta.get("toolDisplayName")));
             }
             if (ch.isAssistantWithToolCalls()) {
                 // 工具轮中间说明：前端渲染为过程旁白，不参与终答/下载框路径归集。

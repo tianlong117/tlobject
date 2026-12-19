@@ -18,7 +18,8 @@ const state = {
     allowRegister: true, registerNeedApproval: false, loginCaptcha: true,
     available: true, persisted: false,
     updatedAt: 0, updatedBy: '',
-    pending: [], total: 0, page: 1, pageSize: 20
+    pending: [], total: 0, page: 1, pageSize: 20,
+    userPersonalization: false, personalizationSource: 'default'
   },
   isAdmin: false,
   csrfToken: null    // 会话级 CSRF token（/api/session 返回；状态变更请求随 X-CSRF-Token 发送）
@@ -77,7 +78,7 @@ function switchView(view) {
   const regView = $('#registrationView');
   if (regView) regView.classList.toggle('hidden', view !== 'registration');
   if (view === 'users') loadUsers();
-  if (view === 'registration') { loadRegisterSettings(); loadPendingUsers(); }
+  if (view === 'registration') { loadRegisterSettings(); loadPersonalizationSettings(); loadPendingUsers(); }
 }
 
 function bindUserEvents() {
@@ -108,6 +109,10 @@ function bindUserEvents() {
   // 注册管理（元素判空：旧缓存 HTML 缺新面板时不影响其余功能）
   const regSave = $('#mRegSave');
   if (regSave) regSave.onclick = saveRegisterSettings;
+  const pzCheck = $('#mRegUserPersonalization');
+  if (pzCheck) pzCheck.onchange = () => savePersonalizationSettings(pzCheck.checked);
+  const pzReset = $('#mRegPersonalizationReset');
+  if (pzReset) pzReset.onclick = () => resetPersonalizationSettings();
   const pendingRefresh = $('#mPendingRefresh');
   if (pendingRefresh) pendingRefresh.onclick = () => loadPendingUsers();
   const pendingPrev = $('#mPendingPrev');
@@ -853,6 +858,50 @@ function formatPurgeCounts(c) {
   if (c.tasks) p.push('任务 ' + n(c.tasks.recordsRemoved));
   if (c.files) p.push('文件 ' + n(c.files.filesDeleted));
   return p.join('，');
+}
+
+// ======================== 用户个性化开关（管理员） ========================
+async function loadPersonalizationSettings() {
+  if (!state.isAdmin) return;
+  const box = $('#mRegUserPersonalization');
+  const info = $('#mRegPersonalizationInfo');
+  if (!box) return;
+  try {
+    const r = await apiJson('/api/personalizationSettings', {});
+    if (!r.success) throw new Error(r.error || '加载失败');
+    const d = r.data || {};
+    const enabled = !!d.enabled;
+    box.checked = enabled;
+    const src = d.source === 'db' ? '管理页覆盖' : (d.source === 'config' ? '配置文件默认' : '默认关闭');
+    const cfg = (d.configDefault === undefined || d.configDefault === null) ? '未配置' : String(!!d.configDefault);
+    if (info) info.textContent = '当前：' + (enabled ? '开启' : '关闭') + '（' + src + '；配置文件默认=' + cfg + '）';
+  } catch (e) {
+    if (info) info.textContent = '加载失败：' + e.message;
+  }
+}
+
+async function savePersonalizationSettings(enabled) {
+  try {
+    const r = await apiJson('/api/personalizationSettingsUpdate', { enabled: !!enabled });
+    if (!r.success) throw new Error(r.error || '保存失败');
+    regNotice('用户个性化已' + (enabled ? '开启' : '关闭'));
+    await loadPersonalizationSettings();
+  } catch (e) {
+    regNotice('保存用户个性化开关失败：' + e.message, true);
+    await loadPersonalizationSettings();
+  }
+}
+
+async function resetPersonalizationSettings() {
+  try {
+    const r = await apiJson('/api/personalizationSettingsUpdate', { reset: true });
+    if (!r.success) throw new Error(r.error || '恢复失败');
+    regNotice('已恢复控制中心配置默认值');
+    await loadPersonalizationSettings();
+  } catch (e) {
+    regNotice('恢复失败：' + e.message, true);
+    await loadPersonalizationSettings();
+  }
 }
 
 // ======================== 注册管理 ========================

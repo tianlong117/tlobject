@@ -199,6 +199,32 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
             case AGENT_CHECKPROVIDER:
                 returnMsg = createMsg().setParam(RESULT, checkProvider());
                 break;
+            case LLM_GETDEFAULTMODEL:
+                returnMsg = createMsg().setParam(RESULT, true)
+                        .setParam(AI_P_MODEL, defaultModel == null ? "" : defaultModel);
+                break;
+            case LLM_SETPROVIDERPARAMS:
+                if (msg.containsParam(AI_P_APIKEY))
+                    apiKey = msg.getStringParam(AI_P_APIKEY, apiKey);
+                if (msg.containsParam(AI_P_APIBASEURL))
+                    apiBaseUrl = msg.getStringParam(AI_P_APIBASEURL, apiBaseUrl);
+                if (msg.containsParam(AI_P_MODEL))
+                    defaultModel = msg.getStringParam(AI_P_MODEL, defaultModel);
+                returnMsg = createMsg().setParam(RESULT, true);
+                break;
+            case LLM_GETSESSIONCACHESTATS: {
+                String sid = msg.getStringParam(AI_P_SESSIONID, "default");
+                long[] st = getSessionCacheStats(sid);
+                returnMsg = createMsg().setParam(RESULT, true)
+                        .setParam(AI_P_CACHECREATIONTOKENS, (int) st[0])
+                        .setParam(AI_P_CACHEHITTOKENS, (int) st[1])
+                        .setParam(AI_P_CACHEMISSTOKENS, (int) st[2]);
+                break;
+            }
+            case LLM_CLEARSESSIONCACHESTATS:
+                clearSessionCacheStats(msg.getStringParam(AI_P_SESSIONID, "default"));
+                returnMsg = createMsg().setParam(RESULT, true);
+                break;
             default:
                 returnMsg = null;
         }

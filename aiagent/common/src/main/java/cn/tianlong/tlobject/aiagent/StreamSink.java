@@ -20,6 +20,14 @@ interface StreamSink {
     void onToolEvent(String toolName, String output);
 
     /**
+     * 带人读显示名的工具完成事件（toolDisplayName 为空时回退 toolName）。
+     * default 委托旧 2 参方法，兼容既有测试 sink。
+     */
+    default void onToolEvent(String toolName, String toolDisplayName, String output) {
+        onToolEvent(toolName, output);
+    }
+
+    /**
      * 过程旁白：工具轮执行前给 UI 的一句话说明。
      * default no-op，保证既有测试 sink 与外部实现源码兼容。
      *

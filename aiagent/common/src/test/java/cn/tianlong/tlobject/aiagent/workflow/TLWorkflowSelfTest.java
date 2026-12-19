@@ -111,7 +111,10 @@ public class TLWorkflowSelfTest implements TLParamString, TLAiAgentParamString {
                 .setSystemParam("userId", "u1")
                 .setSystemParam(AI_P_ROUNDID, "r1");
         Map<String, TLWorkflowNode> nodes = new LinkedHashMap<>();
-        nodes.put("poetA", new TLWorkflowNode("poetA", TLWorkflowNodeType.AGENT));
+        TLWorkflowNode poetA = new TLWorkflowNode("poetA", TLWorkflowNodeType.AGENT);
+        poetA.getParams().put("displayName", "浪漫诗人");
+        nodes.put("poetA", poetA);
+        wf.setModuleDisplayName("poetB", "现实诗人");
 
         TLWorkflowEngine.NodeProgressListener publisher =
                 (TLWorkflowEngine.NodeProgressListener) newPublisher(wf, input, nodes, "run-1");
@@ -133,10 +136,27 @@ public class TLWorkflowSelfTest implements TLParamString, TLAiAgentParamString {
                 && "r1".equals(evt.getStringParam("roundId", ""))
                 && evt.getIntParam("totalNodes", 0) == 1
                 && "wf-progress-publisher".equals(evt.getStringParam("workflowName", "")));
+        check("事件带人读名称（工作流/节点）", evt != null
+                && "诗歌创作评审工作流".equals(evt.getStringParam("workflowDisplayName", ""))
+                && "浪漫诗人".equals(evt.getStringParam("nodeDisplayName", "")));
+
+        publisher.onNodeStatus("poetB", "RUNNING", 0L, "type=AGENT");
+        TLMsg cfgEvt = wf.bus.events.size() >= 2 ? wf.bus.events.get(1) : null;
+        check("节点 displayName 可从 <modules> 配置解析",
+                cfgEvt != null && "poetB".equals(cfgEvt.getStringParam("nodeId", ""))
+                        && "现实诗人".equals(cfgEvt.getStringParam("nodeDisplayName", "")));
 
         publisher.onNodeStatus("_workflow", "DONE", 12L, "");
-        check("工作流事件 nodeType=WORKFLOW", wf.bus.events.size() == 2
-                && "WORKFLOW".equals(wf.bus.events.get(1).getStringParam("nodeType", "")));
+        TLMsg wfEvt = wf.bus.events.size() >= 3 ? wf.bus.events.get(2) : null;
+        check("工作流事件 nodeType=WORKFLOW", wfEvt != null
+                && "WORKFLOW".equals(wfEvt.getStringParam("nodeType", ""))
+                && "诗歌创作评审工作流".equals(wfEvt.getStringParam("nodeDisplayName", "")));
+
+        publisher.onNodeStatus("plainNode", "RUNNING", 0L, "");
+        TLMsg plainEvt = wf.bus.events.size() >= 4 ? wf.bus.events.get(3) : null;
+        check("未配置 displayName 回落节点 id",
+                plainEvt != null
+                        && "plainNode".equals(plainEvt.getStringParam("nodeDisplayName", "")));
     }
 
     /** 反射构造私有内部类（publisher 是运行期快照，不暴露成生产 API） */
@@ -156,6 +176,13 @@ public class TLWorkflowSelfTest implements TLParamString, TLAiAgentParamString {
     private static final class TestWorkflow extends TLAgentWorkflow {
         final FakeBus bus = new FakeBus();
         TestWorkflow(String name) { super(name); }
+        @Override public String getDisplayName() { return "诗歌创作评审工作流"; }
+        void setModuleDisplayName(String name, String displayName) {
+            HashMap<String, String> cfg = new HashMap<>();
+            cfg.put("name", name);
+            cfg.put("displayName", displayName);
+            modulesClass.put(name, cfg);
+        }
         @Override protected Object getModuleInFactory(String moduleName) {
             return "msgBus".equals(moduleName) ? bus : null;
         }

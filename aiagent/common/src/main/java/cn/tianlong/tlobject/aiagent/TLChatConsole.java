@@ -270,11 +270,17 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
     private TLMsg onWorkflowApprovalEvent(TLMsg msg) {
         String evtUser = msg.getStringParam("userId", "");
         if (!userId.equals(evtUser)) return null;
-        String wf = msg.getStringParam("workflowName", "workflow");
-        String node = msg.getStringParam("nodeId", "");
+        String wfRaw = msg.getStringParam("workflowName", "workflow");
+        String wfDisplay = msg.getStringParam("workflowDisplayName", "");
+        String wf = wfDisplay != null && !wfDisplay.trim().isEmpty()
+                ? wfDisplay.trim() : wfRaw;
+        String nodeRaw = msg.getStringParam("nodeId", "");
+        String nodeDisplay = msg.getStringParam("nodeDisplayName", "");
+        String node = nodeDisplay != null && !nodeDisplay.trim().isEmpty()
+                ? nodeDisplay.trim() : nodeRaw;
         String tid = msg.getStringParam("threadId", "");
         String family = msg.getStringParam("workflowFamilyName", "");
-        String module = family.isEmpty() ? wf : family;
+        String module = family.isEmpty() ? wfRaw : family;
         StringBuilder text = new StringBuilder("⚖ 工作流「" + wf + "」在审批节点「" + node
                 + "」等待批准\n"
                 + "   批准: /wf approve " + tid + " " + module + "\n"
@@ -388,7 +394,10 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
     String formatToolProgress(TLMsg msg) {
         int index = msg.getIntParam("index", 0);
         int total = msg.getIntParam("total", 0);
-        String tool = msg.getStringParam("toolName", "tool");
+        String tool = msg.getStringParam("toolDisplayName", "");
+        if (tool == null || tool.trim().isEmpty())
+            tool = msg.getStringParam("toolName", "tool");
+        tool = tool.trim();
         String status = msg.getStringParam("status", "");
         long ms = msg.getLongParam("durationMs", 0L);
         String tag = "[" + Math.min(index + 1, total) + "/" + total + "] " + tool;
@@ -449,8 +458,17 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
         if (TLAgentGroupProgressPublisher.SOURCE_GROUP
                 .equals(msg.getStringParam("source", "")))
             return formatGroupProgress(msg);
-        String wf = msg.getStringParam("workflowName", "workflow");
+        String wf = msg.getStringParam("workflowDisplayName", "");
+        if (wf == null || wf.trim().isEmpty())
+            wf = msg.getStringParam("workflowName", "workflow");
+        wf = wf == null ? "workflow" : wf.trim();
         String nodeId = msg.getStringParam("nodeId", "");
+        String nodeLabel = msg.getStringParam("nodeDisplayName", "");
+        if (nodeLabel == null || nodeLabel.trim().isEmpty()
+                || nodeLabel.trim().equals(nodeId))
+            nodeLabel = nodeId;
+        else
+            nodeLabel = nodeLabel.trim();
         String status = msg.getStringParam("status", "");
         long ms = msg.getLongParam("durationMs", 0L);
         int total = msg.getIntParam("totalNodes", 0);
@@ -472,7 +490,7 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
             return "  ⇄ [" + wf + "] " + label;
         }
 
-        String tag = "[" + wf + "] " + nodeId;
+        String tag = "[" + wf + "] " + nodeLabel;
         if (status.startsWith("FAILED:")) {
             String strategy = status.substring("FAILED:".length());
             if ("retry(exhausted)".equals(strategy)) strategy = "重试耗尽";
@@ -495,9 +513,16 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
     }
 
     String formatGroupProgress(TLMsg msg) {
-        String group = msg.getStringParam("groupName",
-                msg.getStringParam("workflowName", "group"));
+        String group = msg.getStringParam("groupDisplayName", "");
+        if (group == null || group.trim().isEmpty())
+            group = msg.getStringParam("groupName",
+                    msg.getStringParam("workflowName", "group"));
+        group = group == null ? "group" : group.trim();
         String nodeId = msg.getStringParam("nodeId", "");
+        String rawNodeLabel = msg.getStringParam("nodeDisplayName", "");
+        boolean hasNodeDisplay = rawNodeLabel != null && !rawNodeLabel.trim().isEmpty()
+                && !rawNodeLabel.trim().equals(nodeId);
+        String nodeLabel = hasNodeDisplay ? rawNodeLabel.trim() : nodeId;
         String status = msg.getStringParam("status", "");
         String nodeType = msg.getStringParam("nodeType", "");
         long ms = msg.getLongParam("durationMs", 0L);
@@ -537,7 +562,9 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
         }
 
         String tag = "[" + group + "] "
-                + ("SUPERVISOR".equals(nodeType) ? "监理 " : "") + nodeId;
+                + ("SUPERVISOR".equals(nodeType)
+                        ? (hasNodeDisplay ? nodeLabel : "监理 " + nodeId)
+                        : nodeLabel);
         String attemptText = attempt > 1 ? "（第" + attempt + "次）" : "";
         if (status.startsWith("FAILED:")) {
             String reason = status.substring("FAILED:".length());

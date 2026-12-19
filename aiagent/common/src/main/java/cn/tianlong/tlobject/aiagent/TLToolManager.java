@@ -155,6 +155,15 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
     @SuppressWarnings("unchecked")
     @Override
     protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
+        // 通用生命周期消息：绑定所属 agent，必须在 owner 未绑定前允许到达
+        if (msg != null && AGENT_TOOLMANAGER_ATTACHOWNER.equals(msg.getAction())) {
+            Object o = msg.getParam("owner");
+            if (o instanceof TLAiAgent) {
+                attachOwner((TLAiAgent) o);
+                return createMsg().setParam(RESULT, true);
+            }
+            return createMsg().setParam(RESULT, false).setParam("error", "attachOwner requires owner");
+        }
         if (owner == null) {
             return createMsg().setParam(RESULT, false).setParam("error", "toolManager not attached");
         }
@@ -1267,6 +1276,7 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
                                 tc.getId(), null, SKILL_EXECUTE, new LinkedHashMap<>());
                         valFailTask.precomputedOutput = "Validation error: " + validationError;
                         valFailTask.functionName = functionName;   // 追踪锚点可对应到具体工具
+                        valFailTask.displayName = displayNameOf(fn.module, functionName);
                         tasks.add(valFailTask);
                         continue;
                     }
@@ -1288,16 +1298,28 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
             task.timeoutMs = fn.timeoutMs;
             // 审批规则按 LLM 函数名匹配（如 file_operation:delete），模块名是部署实现细节
             task.functionName = functionName;
+            task.displayName = displayNameOf(fn.module, functionName);
             if (MCP_CALLTOOL.equals(action)) {
                 task.nativeName = fn.nativeName;
             }
             // msgTool: 用 fn.name (msgId) 覆写 moduleName，使 doToolExec 的 AI_P_TOOLNAME 传出正确的 msgId
             if ("msgTool".equals(fn.type)) {
                 task.moduleName = fn.name;
+                task.displayName = fn.name;
             }
             tasks.add(task);
         }
         return tasks;
+    }
+
+    /** 工具人读显示名：模块配置 displayName 优先，未配置回落函数名（不展示内部模块名） */
+    private static String displayNameOf(TLBaseModule module, String fallback) {
+        if (module != null) {
+            String dn = module.getDisplayName();
+            if (dn != null && !dn.trim().isEmpty() && !dn.trim().equals(module.getName()))
+                return dn.trim();
+        }
+        return fallback;
     }
 
     // ======================== 定时任务回调转发 ========================

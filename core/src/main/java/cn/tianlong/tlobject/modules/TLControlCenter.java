@@ -26,7 +26,11 @@ public class TLControlCenter extends TLBaseModule {
     public static final String PARAM_RELOADABLE = "reloadableModules";
     public static final String PARAM_VIEWABLE = "viewableModules";
     public static final String PARAM_AUDIT_LIMIT = "auditLimit";
+    public static final String PARAM_USER_PERSONALIZATION = "userPersonalization";
     public static final int DEFAULT_AUDIT_LIMIT = 200;
+
+    /** 用户个性化功能开关的配置文件值；null = 配置未设置（由上层决定默认值） */
+    protected volatile Boolean userPersonalizationConfig;
 
     /** 内部私有注册表（familyName = 控制中心:moduleRegistry） */
     protected Object registryModule;
@@ -77,7 +81,7 @@ public class TLControlCenter extends TLBaseModule {
      * 没有配置文件（测试/编程式构造）时回退到 params。
      */
     protected void parseWhitelists() {
-        String r = null, v = null;
+        String r = null, v = null, up = null;
         boolean authoritative = false;
         if (configFile != null && !configFile.isEmpty()) {
             try {
@@ -90,6 +94,7 @@ public class TLControlCenter extends TLBaseModule {
                     if (fileParams != null) {
                         r = fileParams.get(PARAM_RELOADABLE);
                         v = fileParams.get(PARAM_VIEWABLE);
+                        up = fileParams.get(PARAM_USER_PERSONALIZATION);
                     }
                     authoritative = true;   // 文件解析成功：删掉的键不沿用旧值
                 }
@@ -101,9 +106,32 @@ public class TLControlCenter extends TLBaseModule {
             if (params == null) return;
             r = params.get(PARAM_RELOADABLE);
             v = params.get(PARAM_VIEWABLE);
+            up = params.get(PARAM_USER_PERSONALIZATION);
         }
         reloadableModules = normalizeWhitelist(r, PARAM_RELOADABLE);
         viewableModules = normalizeWhitelist(v, PARAM_VIEWABLE);
+        userPersonalizationConfig = parseStrictBoolean(up);
+    }
+
+    /** 严格布尔解析：true/false（忽略大小写）；未配置/空串/非法返回 null（非法记 WARN）。 */
+    private Boolean parseStrictBoolean(String value) {
+        if (value == null) return null;
+        String s = value.trim();
+        if (s.isEmpty()) return null;
+        if ("true".equalsIgnoreCase(s)) return Boolean.TRUE;
+        if ("false".equalsIgnoreCase(s)) return Boolean.FALSE;
+        putLog(PARAM_USER_PERSONALIZATION + " 配置非法（必须 true/false）: " + value,
+                LogLevel.WARN);
+        return null;
+    }
+
+    /** 功能策略查询：返回配置文件中 userPersonalization 的默认值（未配置时 configured=false）。 */
+    protected TLMsg featurePolicy() {
+        Boolean v = userPersonalizationConfig;
+        TLMsg m = createMsg().setParam("success", true)
+                .setParam("configured", v != null);
+        if (v != null) m.setParam(PARAM_USER_PERSONALIZATION, v.booleanValue());
+        return m;
     }
 
     private String normalizeWhitelist(String value, String key) {
@@ -188,6 +216,8 @@ public class TLControlCenter extends TLBaseModule {
                 return paramsView(msg);
             case "auditList":
                 return auditList(msg);
+            case "featurePolicy":
+                return featurePolicy();
             default:
                 return null;
         }

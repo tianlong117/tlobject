@@ -37,14 +37,17 @@ public class TLAiAgent extends TLBaseModule
     /** 默认长期记忆存储模块名 */
     protected String defaultMemoryStore = M_LONGTERMMEMORY;
 
-    /** 当前活跃的Provider实例引用 */
-    protected TLLlmProvider llmProvider;
+    /** 当前活跃的Provider模块引用（通用模块类型，经消息协议使用，不约束具体实现类） */
+    protected TLBaseModule llmProvider;
 
-    /** 工具执行模块（工厂共享单例，盲执行解析好的 ToolTask） */
-    protected TLToolExecutor toolExecutor;
+    /** 工具执行模块（工厂共享单例，盲执行解析好的 ToolTask；通用模块类型） */
+    protected TLBaseModule toolExecutor;
 
-    /** 函数表管理模块（每 agent 私有实例，负责 function 注册/热加载/toolDefs 构建） */
-    protected TLToolManager toolManager;
+    /** 工具管理器（每 agent 私有实例；通用模块类型，经消息协议交互，不约束具体实现类） */
+    protected TLBaseModule toolManager;
+
+    /** 工具管理器实现（sameClassAs 注册名或含 '.' 的全类名）；默认通用 toolManager */
+    protected String toolManagerClass = "toolManager";
 
     /** 上下文模块名 */
     protected String contextModuleName = M_AICONTEXT;
@@ -609,9 +612,15 @@ public class TLAiAgent extends TLBaseModule
         }
 
         public void onToolEvent(String toolName, String output) {
+            onToolEvent(toolName, null, output);
+        }
+
+        @Override
+        public void onToolEvent(String toolName, String toolDisplayName, String output) {
             if (output == null) return;
             forward(createMsg().setParam("toolEvent", true)
                     .setParam("toolName", toolName != null ? toolName : "tool")
+                    .setParam("toolDisplayName", toolDisplayName != null ? toolDisplayName : "")
                     .setParam("toolOutput", output)
                     .setParam(AI_P_SESSIONID, sessionId));
         }
@@ -729,6 +738,8 @@ public class TLAiAgent extends TLBaseModule
             defaultMemoryStore = getParamNonEmpty("defaultMemoryStore", defaultMemoryStore);
             contextModuleName = getParamNonEmpty("contextModuleName", contextModuleName);
             approvalModuleName = getParamNonEmpty("approvalModule", approvalModuleName);
+            String tmClass = getParamNonEmpty("toolManagerClass", getParamNonEmpty("toolManager", toolManagerClass));
+            if (tmClass != null) toolManagerClass = tmClass;
             agentDescription = getParamNonEmpty("description", agentDescription);
             agentMdPath = getParamNonEmpty("agentMd", agentMdPath);
             if (params.get("maxToolCallIterations") != null) {
@@ -1016,7 +1027,10 @@ public class TLAiAgent extends TLBaseModule
         // 工具执行模块：工厂共享单例。审批为全局公共门禁（执行器自身配置 approvalModule），
         // 会话/用户隔离由每次执行的 TODOOLEXECUTE 消息携带的 sessionId/userId 保证
         try {
-            toolExecutor = (TLToolExecutor) getModule("toolExecutor");
+            Object te = getModule("toolExecutor");
+            if (te instanceof TLBaseModule) toolExecutor = (TLBaseModule) te;
+            else if (te != null)
+                putLog("toolExecutor 不是基础模块实例: " + te.getClass().getName(), LogLevel.WARN);
         } catch (Exception e) {
             putLog("Failed to init toolExecutor: " + e.toString(), LogLevel.WARN);
         }
@@ -1066,26 +1080,26 @@ public class TLAiAgent extends TLBaseModule
                 borrowMsg.setSystemParam(IGNOREMODULEISNULL, true);
                 TLMsg refResult = putMsg(ownerName, borrowMsg);
                 Object ref = refResult != null ? refResult.getParam("provider") : null;
-                if (ref instanceof TLLlmProvider) {
-                    llmProvider = (TLLlmProvider) ref;
+                if (ref instanceof TLBaseModule) {
+                    llmProvider = (TLBaseModule) ref;
                     putLog("LLM Provider borrowed: " + defaultLlmProvider, LogLevel.DEBUG);
                     return;
                 }
                 // borrow 失败 → fallback 用冒号后的名字自建
                 putLog("Failed to borrow: " + defaultLlmProvider + ", fallback to create " + provName, LogLevel.WARN);
-                TLBaseModule module = (TLBaseModule) getModule(provName);
-                if (module instanceof TLLlmProvider) {
-                    llmProvider = (TLLlmProvider) module;
+                Object modFallback = getModule(provName);
+                if (modFallback instanceof TLBaseModule) {
+                    llmProvider = (TLBaseModule) modFallback;
                 }
                 return;
             }
             // 无冒号 → 直接取
-            TLBaseModule module = (TLBaseModule) getModule(defaultLlmProvider);
-            if (module instanceof TLLlmProvider) {
-                llmProvider = (TLLlmProvider) module;
+            Object modObj = getModule(defaultLlmProvider);
+            if (modObj instanceof TLBaseModule) {
+                llmProvider = (TLBaseModule) modObj;
                 putLog("LLM Provider resolved: " + defaultLlmProvider, LogLevel.DEBUG);
             } else {
-                putLog("Provider not TLLlmProvider: " + defaultLlmProvider, LogLevel.ERROR);
+                putLog("Provider not a module: " + defaultLlmProvider, LogLevel.ERROR);
             }
         } catch (Exception e) {
             putLog("Failed to resolve provider: " + e.toString(), LogLevel.ERROR);
@@ -1098,15 +1112,26 @@ public class TLAiAgent extends TLBaseModule
     private void initToolManager() {
         try {
             HashMap<String, String> frCfg = new HashMap<>();
-            frCfg.put(MODULE_SameClassAs, "toolManager");
+            String cls = toolManagerClass == null || toolManagerClass.trim().isEmpty()
+                    ? "toolManager" : toolManagerClass.trim();
+            if (cls.contains(".")) frCfg.put(MODULE_CLASSFILE, cls);
+            else frCfg.put(MODULE_SameClassAs, cls);
             if (configFile != null && !configFile.isEmpty()) {
                 frCfg.put(MODULE_CONFIGFILE, configFile);
             }
             modulesClass.put("toolManager", frCfg);
             modulesParams.put("toolManager", new HashMap<>(frCfg));
-            toolManager = (TLToolManager) getMyModule("toolManager");
-            toolManager.attachOwner(this);
-            putLog("Private toolManager initialized", LogLevel.DEBUG);
+            Object tm = getMyModule("toolManager");
+            if (!(tm instanceof TLBaseModule)) {
+                toolManager = null;
+                putLog("工具管理器初始化失败（不是基础模块）: " + cls, LogLevel.ERROR);
+                return;
+            }
+            toolManager = (TLBaseModule) tm;
+            // 以消息方式绑定 owner；基础模块实现（不关心该消息的）可安全忽略
+            putMsg(toolManager, createMsg().setAction(AGENT_TOOLMANAGER_ATTACHOWNER)
+                    .setParam("owner", this));
+            putLog("Private toolManager initialized: " + cls, LogLevel.DEBUG);
         } catch (Exception e) {
             putLog("Failed to init toolManager: " + e.toString(), LogLevel.WARN);
         }
@@ -1130,10 +1155,10 @@ public class TLAiAgent extends TLBaseModule
                     if (embName != null && config.getProviders() != null) {
                         HashMap<String, String> embCfg = config.getProviders().get(embName);
                         if (embCfg != null) {
-                            TLBaseModule embM = (TLBaseModule) getModule(embName);
-                            if (embM instanceof TLLlmProvider)
+                            Object embObj = getModule(embName);
+                            if (embObj instanceof TLBaseModule)
                                 putMsg(memory, createMsg().setAction("setEmbeddingProvider")
-                                        .setParam("provider", embM));
+                                        .setParam("provider", embObj));
                         }
                     }
                 }
@@ -1241,6 +1266,11 @@ public class TLAiAgent extends TLBaseModule
             case AGENT_RELOADAGENT:
             case AGENT_LISTAGENTS:
                 // 工具管理内脏：薄转发给私有 toolManager，外部消息协议不变
+                returnMsg = forwardToToolManager(msg);
+                break;
+            case AGENT_GETPUBLICTOOLCATALOG:
+            case AGENT_GETTOOLCATALOG:
+                // 公共/当前工具目录查询：同样由已配置的工具管理器处理（通用管理器可不实现）
                 returnMsg = forwardToToolManager(msg);
                 break;
             case AGENT_GETDESCRIPTION:
@@ -1471,7 +1501,7 @@ public class TLAiAgent extends TLBaseModule
         }
         // getStringParam 对 present-but-empty 返回空串：空 model 会让请求体 model="" 直接 400，
         // 空 reasoningMode 会绕过下面的 "off" 判定。空值一律按"未配置"回落默认。
-        ctx.model = nonEmpty(msg.getStringParam(AI_P_MODEL, ""), llmProvider.getDefaultModel());
+        ctx.model = nonEmpty(msg.getStringParam(AI_P_MODEL, ""), providerDefaultModel());
         ctx.temperature = msg.getDoubleParam(AI_P_TEMPERATURE, defaultTemperature);
         ctx.maxTokens = msg.getIntParam(AI_P_MAXTOKENS, defaultMaxTokens);
         ctx.reasoningMode = nonEmpty(msg.getStringParam(AI_P_REASONING_MODE, ""), reasoningMode);
@@ -1586,7 +1616,12 @@ public class TLAiAgent extends TLBaseModule
 
         // 黑盒消息接口之一：向工具模块索取 LLM 函数定义列表。
         // putMsg 在异常/模块不可用时可能返回 null——空工具集也比 NPE 收尾好。
-        TLMsg frDefsMsg = putMsg(toolManager, createMsg().setAction(AGENT_GETFUNCTIONDEFS));
+        TLMsg frDefsMsg = putMsg(toolManager, createMsg().setAction(AGENT_GETFUNCTIONDEFS)
+                .setParam("userId", ctx.userId)
+                .setParam(AI_P_SESSIONID, sessionId)
+                .setParam("rootSessionId", ctx.rootSid)
+                .setParam(AI_P_ROUNDID, ctx.roundId)
+                .setParam("agentName", name));
         if (frDefsMsg == null)
             putLog("AGENT_GETFUNCTIONDEFS returned null, proceed without tools", LogLevel.WARN);
         ctx.toolDefs = frDefsMsg != null
@@ -1868,7 +1903,12 @@ public class TLAiAgent extends TLBaseModule
                     history.add(new TLConversationHistory(
                             TLConversationHistory.Role.assistant, singleTc));
                     TLMsg frResolveMsg = putMsg(toolManager, createMsg().setAction(AGENT_RESOLVETOOLCALLS)
-                            .setParam(AI_P_TOOLCALLS, singleTc));
+                            .setParam(AI_P_TOOLCALLS, singleTc)
+                            .setParam("userId", ctx.userId)
+                            .setParam(AI_P_SESSIONID, sessionId)
+                            .setParam("rootSessionId", ctx.rootSid)
+                            .setParam(AI_P_ROUNDID, ctx.roundId)
+                            .setParam("agentName", name));
                     if (frResolveMsg == null)
                         putLog("Approval resume resolveToolCalls returned null", LogLevel.WARN);
                     List<TLToolExecutor.ToolTask> singleTask = frResolveMsg != null
@@ -2673,7 +2713,7 @@ public class TLAiAgent extends TLBaseModule
                 .setParam(AI_P_CACHEMISSTOKENS, (int) tk[5])
                 .setParam(AI_P_ROUNDID, rid);
         if (llmProvider != null) {
-            long[] sessionCache = llmProvider.getSessionCacheStats(sid);
+            long[] sessionCache = providerSessionCacheStats(sid);
             ret.setParam(AI_P_CACHECREATIONTOKENS_TOTAL, (int) sessionCache[0])
                     .setParam(AI_P_CACHEHITTOKENS_TOTAL, (int) sessionCache[1])
                     .setParam(AI_P_CACHEMISSTOKENS_TOTAL, (int) sessionCache[2]);
@@ -2921,6 +2961,7 @@ public class TLAiAgent extends TLBaseModule
                     .setParam("rootSessionId", String.valueOf(msg.getSystemParam("rootSessionId", "")))
                     .setParam("toolCallId", msg.getStringParam("toolCallId", ""))
                     .setParam("toolName", msg.getStringParam("toolName", ""))
+                    .setParam("toolDisplayName", msg.getStringParam("toolDisplayName", ""))
                     .setParam("moduleName", msg.getStringParam("moduleName", ""))
                     .setParam("index", msg.getIntParam("index", 0))
                     .setParam("total", msg.getIntParam("total", 0))
@@ -3017,7 +3058,7 @@ public class TLAiAgent extends TLBaseModule
                 .setParam(AI_P_SESSIONID, sessionId);
         // 清除缓存统计
         if (llmProvider != null) {
-            llmProvider.clearSessionCacheStats(sessionId);
+            providerClearSessionCacheStats(sessionId);
         }
         return putMsg(contextModuleName, ctxMsg);
     }
@@ -3076,7 +3117,7 @@ public class TLAiAgent extends TLBaseModule
             releaseSessionLock(sessionId, e);
         }
         if (llmProvider != null) {
-            try { llmProvider.clearSessionCacheStats(sessionId); } catch (Exception ignored) { }
+            try { providerClearSessionCacheStats(sessionId); } catch (Exception ignored) { }
         }
         return createMsg().setParam(RESULT, true)
                 .setParam(AI_P_SESSIONID, sessionId).setParam("cleared", cleared);
@@ -3175,7 +3216,7 @@ public class TLAiAgent extends TLBaseModule
                 continue;
             }
             if (llmProvider != null) {
-                try { llmProvider.clearSessionCacheStats(sid); } catch (Exception ignored) { }
+                try { providerClearSessionCacheStats(sid); } catch (Exception ignored) { }
             }
             putMsg(contextModuleName, createMsg().setAction(CONTEXT_CLEAR)
                     .setParam(AI_P_SESSIONID, sid));
@@ -3484,22 +3525,27 @@ public class TLAiAgent extends TLBaseModule
         }
         // getModule 有创建副作用：取一次即可，instanceof 与强转用同一个实例
         Object providerModule = getModule(providerName);
-        TLBaseModule module = providerModule instanceof TLLlmProvider
-                ? (TLBaseModule) providerModule : null;
-        if (module instanceof TLLlmProvider) {
-            llmProvider = (TLLlmProvider) module;
+        if (providerModule instanceof TLBaseModule) {
+            TLBaseModule module = (TLBaseModule) providerModule;
+            llmProvider = module;
             defaultLlmProvider = providerName;
 
-            // 从providersConfig注入参数
+            // 从providersConfig注入参数（消息方式，不直接依赖具体 Provider 类）
             if (providersConfig != null) {
                 HashMap<String, String> pConf = providersConfig.get(providerName);
                 if (pConf != null) {
-                    if (pConf.get("apiKey") != null)
-                        llmProvider.setApiKey(pConf.get("apiKey"));
-                    if (pConf.get("apiBaseUrl") != null)
-                        llmProvider.setApiBaseUrl(pConf.get("apiBaseUrl"));
-                    if (pConf.get("defaultModel") != null)
-                        llmProvider.setDefaultModel(pConf.get("defaultModel"));
+                    TLMsg cfgMsg = createMsg().setAction(LLM_SETPROVIDERPARAMS);
+                    boolean any = false;
+                    if (pConf.get("apiKey") != null) {
+                        cfgMsg.setParam(AI_P_APIKEY, pConf.get("apiKey")); any = true;
+                    }
+                    if (pConf.get("apiBaseUrl") != null) {
+                        cfgMsg.setParam(AI_P_APIBASEURL, pConf.get("apiBaseUrl")); any = true;
+                    }
+                    if (pConf.get("defaultModel") != null) {
+                        cfgMsg.setParam(AI_P_MODEL, pConf.get("defaultModel")); any = true;
+                    }
+                    if (any) putMsg(module, cfgMsg);
                 }
             }
 
@@ -4443,7 +4489,7 @@ public class TLAiAgent extends TLBaseModule
         if (llmProvider == null) {
             return createMsg().setParam(RESULT, false).setParam("error", "No LLM Provider configured");
         }
-        long[] stats = llmProvider.getSessionCacheStats(sessionId);
+        long[] stats = providerSessionCacheStats(sessionId);
         long totalHitMiss = stats[1] + stats[2];
         double hitRate = totalHitMiss > 0 ? (100.0 * stats[1] / totalHitMiss) : 0.0;
         return createMsg().setParam(RESULT, true)
@@ -4456,6 +4502,58 @@ public class TLAiAgent extends TLBaseModule
 
     // persistSession / persistSessionWithApproval / loadSessionCheckpoint / deleteSessionFile
     // / autoResumeCheckpoints / sanitizeFileName / getSessionStorePath 已移到 TLSessionManager
+
+    // ======================== Provider 消息辅助（不直接依赖具体 Provider 类） ========================
+
+    /** 询问当前 Provider 默认模型；无响应/未实现回退 agent 配置默认模型。 */
+    private String providerDefaultModel() {
+        if (llmProvider == null) return defaultModel;
+        try {
+            TLMsg r = putMsg(llmProvider, createMsg().setAction(LLM_GETDEFAULTMODEL));
+            if (r != null && r.parseBoolean(RESULT, false)) {
+                String m = r.getStringParam(AI_P_MODEL, null);
+                if (m != null && !m.trim().isEmpty()) return m.trim();
+            }
+        } catch (Exception ignored) { }
+        return defaultModel;
+    }
+
+    String providerDefaultModelInternal() { return providerDefaultModel(); }
+
+    private long[] providerSessionCacheStats(String sessionId) {
+        long[] zero = new long[]{0L, 0L, 0L};
+        if (llmProvider == null) return zero;
+        try {
+            TLMsg r = putMsg(llmProvider, createMsg().setAction(LLM_GETSESSIONCACHESTATS)
+                    .setParam(AI_P_SESSIONID, sessionId));
+            if (r == null) return zero;
+            return new long[]{
+                    r.getLongParam(AI_P_CACHECREATIONTOKENS, 0L),
+                    r.getLongParam(AI_P_CACHEHITTOKENS, 0L),
+                    r.getLongParam(AI_P_CACHEMISSTOKENS, 0L)};
+        } catch (Exception e) {
+            return zero;
+        }
+    }
+
+    private void providerClearSessionCacheStats(String sessionId) {
+        if (llmProvider == null) return;
+        try {
+            putMsg(llmProvider, createMsg().setAction(LLM_CLEARSESSIONCACHESTATS)
+                    .setParam(AI_P_SESSIONID, sessionId));
+        } catch (Exception ignored) { }
+    }
+
+    // ======================== 包内访问器（通用受限子轮次 runner 使用，无个性化语义） ========================
+
+    TLBaseModule getLlmProviderInternal() { return llmProvider; }
+    TLBaseModule getToolExecutorInternal() { return toolExecutor; }
+    AttachmentPipeline attachmentPipelineInternal() { return attachments; }
+    ToolResultAppender toolResultAppenderInternal() { return toolResultAppender; }
+    boolean isSessionCancelledInternal(String sid) {
+        java.util.concurrent.atomic.AtomicBoolean cf = cancelFlags.get(sid);
+        return (cf != null && cf.get()) || Thread.currentThread().isInterrupted();
+    }
 
     // ======================== 内部配置解析类 ========================
 

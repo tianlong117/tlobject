@@ -165,6 +165,35 @@
   updated_by VARCHAR(64) DEFAULT ''
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"/>
 
+        <!-- 用户个性化个人工具资产表（个人 Agent/Skill/MCP 元数据；secret 列存凭据不对外返回） -->
+        <table name="aiUserAssets_mysql" dbtable="ai_user_assets" dbserver="dbserver1" statup="false"
+               ifCreate="create"
+               createSql="CREATE TABLE IF NOT EXISTS ai_user_assets (
+  asset_id VARCHAR(64) PRIMARY KEY,
+  user_id VARCHAR(64) NOT NULL,
+  kind VARCHAR(16) NOT NULL,
+  name VARCHAR(128) DEFAULT '',
+  function_name VARCHAR(64) NOT NULL,
+  description TEXT,
+  definition MEDIUMTEXT,
+  secret MEDIUMTEXT,
+  version BIGINT DEFAULT 1,
+  status VARCHAR(16) DEFAULT 'active',
+  created_at BIGINT DEFAULT 0,
+  updated_at BIGINT DEFAULT 0
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"/>
+
+        <!-- 用户个性化公共工具偏好表（用户启用/停用公共工具） -->
+        <table name="aiUserToolPrefs_mysql" dbtable="ai_user_tool_prefs" dbserver="dbserver1" statup="false"
+               ifCreate="create"
+               createSql="CREATE TABLE IF NOT EXISTS ai_user_tool_prefs (
+  pref_key VARCHAR(160) PRIMARY KEY,
+  user_id VARCHAR(64) NOT NULL,
+  asset_id VARCHAR(191) NOT NULL,
+  enabled TINYINT DEFAULT 1,
+  updated_at BIGINT DEFAULT 0
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"/>
+
         <table name="aiMemory_mysql" dbtable="ai_memory" dbserver="dbserver1" statup="false"
                ifCreate="create"
                createSql="CREATE TABLE `ai_memory` (
@@ -226,6 +255,35 @@
   setting_value TEXT DEFAULT '',
   updated_at INTEGER DEFAULT 0,
   updated_by TEXT DEFAULT ''
+);"/>
+
+        <!-- 用户个性化个人工具资产表（个人 Agent/Skill/MCP 元数据；secret 列存凭据不对外返回） -->
+        <table name="aiUserAssets" dbtable="ai_user_assets" dbserver="sqliteServer" statup="true"
+               ifCreate="create"
+               createSql="CREATE TABLE IF NOT EXISTS ai_user_assets (
+  asset_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  name TEXT DEFAULT '',
+  function_name TEXT NOT NULL,
+  description TEXT,
+  definition TEXT,
+  secret TEXT,
+  version INTEGER DEFAULT 1,
+  status TEXT DEFAULT 'active',
+  created_at INTEGER DEFAULT 0,
+  updated_at INTEGER DEFAULT 0
+);"/>
+
+        <!-- 用户个性化公共工具偏好表（用户启用/停用公共工具） -->
+        <table name="aiUserToolPrefs" dbtable="ai_user_tool_prefs" dbserver="sqliteServer" statup="true"
+               ifCreate="create"
+               createSql="CREATE TABLE IF NOT EXISTS ai_user_tool_prefs (
+  pref_key TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  asset_id TEXT NOT NULL,
+  enabled INTEGER DEFAULT 1,
+  updated_at INTEGER DEFAULT 0
 );"/>
 
         <table name="aiMemory" dbtable="ai_memory" dbserver="sqliteServer" statup="true"

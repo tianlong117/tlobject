@@ -84,6 +84,34 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         public long timeoutMs = 0;
         /** 预设输出（非 null 时 ToolExecutor 直接返回，不执行。用于 error/clarification 等已处理的 tool） */
         public String precomputedOutput;
+        /** 通用执行提示：工具管理器要求本任务执行前强制审批（ruleId 隔离授权，description 展示） */
+        public boolean requiresApproval;
+        public String approvalRuleId;
+        public String approvalDescription;
+        /** 通用执行提示：工具管理器已完成本任务授权（按模块名的通用授权钩子跳过本任务） */
+        public boolean authExempt;
+        /** 人读显示名（供进度/结果卡片展示）；未设置时按 module.displayName → functionName 回退 */
+        public String displayName;
+        /** 人读显示名解析：显式 displayName > 模块配置 displayName > 函数名 */
+        public String resolveDisplayName() {
+            if (displayName != null) {
+                String s = displayName.trim();
+                if (!s.isEmpty()) return s;
+            }
+            if (module != null) {
+                try {
+                    String dn = module.getDisplayName();
+                    if (dn != null && !dn.trim().isEmpty()
+                            && !dn.trim().equals(module.getName()))
+                        return dn.trim();
+                } catch (Throwable ignored) {}
+            }
+            if (functionName != null && !functionName.trim().isEmpty())
+                return functionName.trim();
+            if (moduleName != null && !moduleName.trim().isEmpty())
+                return moduleName.trim();
+            return "";
+        }
 
         public ToolTask() {}
         /** userId 不经 ToolTask 携带——一批任务同一用户，执行/授权都从 TODOOLEXECUTE 消息读取 */
@@ -738,6 +766,7 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                     .setParam("roundId", st.roundId)
                     .setParam("toolCallId", task.toolCallId)
                     .setParam("toolName", toolName)
+                    .setParam("toolDisplayName", task.resolveDisplayName())
                     .setParam("moduleName", task.moduleName != null ? task.moduleName : "")
                     .setParam("index", idx)
                     .setParam("total", st.total)
@@ -962,6 +991,18 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
 
             TLMsg approvalResult = null;
             if (!preApprovedStatic) {
+                Map<String, Object> approvalExtra = null;
+                if (task.requiresApproval) {
+                    approvalExtra = new LinkedHashMap<>();
+                    approvalExtra.put(AI_P_APPROVAL_FORCE, true);
+                    approvalExtra.put(AI_P_APPROVAL_RULEID,
+                            task.approvalRuleId != null && !task.approvalRuleId.isEmpty()
+                                    ? task.approvalRuleId : approvalToolName);
+                    approvalExtra.put("operation", "*");
+                    approvalExtra.put("description",
+                            task.approvalDescription != null && !task.approvalDescription.isEmpty()
+                                    ? task.approvalDescription : "工具执行需要审批: " + approvalToolName);
+                }
                 state.approvalWaiters.incrementAndGet();
                 try {
                     approvalResult = checkApprovalGate(task.toolCallId, task.args, approvalToolName,
@@ -970,7 +1011,7 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                             String.valueOf(msg.getSystemParam(AI_P_ROUNDID, "")),
                             String.valueOf(msg.getSystemParam("rootSessionId",
                                     String.valueOf(msg.getSystemParam(AI_P_SESSIONID, "default")))),
-                            null);
+                            approvalExtra);
                 } finally {
                     state.approvalWaiters.decrementAndGet();
                 }

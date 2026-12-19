@@ -17,6 +17,8 @@ const state = {
   allowRegister: true,   // /api/session 返回；false=管理员关闭了自助注册（登录页隐藏注册页签）
   registerNeedApproval: false,  // 注册后需管理员审核（注册页签展示提示，注册成功不自动登录）
   loginCaptcha: false,   // /api/session 返回；true=登录/注册需要图片验证码
+  isAdmin: false,        // 当前登录用户是否管理员（/api/session 返回）
+  userPersonalization: false,  // 用户个性化工具集是否开启（/api/session + personalizationPolicy）
   pendingAbandonSessionId: null,  // 断点弹框「放弃/丢弃」目标会话（pending_approval 或普通 checkpoint，见 promptCheckpoint）
   pendingAbandonIsApproval: false // 目标断点是否待批：true=abandonApproval（撤销审批），false=discardCheckpoint（仅丢弃断点）
 };
@@ -426,11 +428,13 @@ async function initSession() {
     state.allowRegister = r.allowRegister !== false;
     state.registerNeedApproval = !!r.registerNeedApproval;
     state.loginCaptcha = r.loginCaptcha === true;
+    state.userPersonalization = r.userPersonalization === true;
     applyRegisterPolicy();
     // 验证码由 showLogin 统一刷新（登录页显示时），避免 init+showLogin 连发两次图请求造成码/图错位
     if (r.loggedIn) {
       state.userId = r.userId;
       state.profile = r.user || null;
+      state.isAdmin = !!r.isAdmin;
       state.csrfToken = r.csrfToken || null;
       const prevUser = localStorage.getItem('tlweb_userid');
       const prevSid = localStorage.getItem('tlweb_session');
@@ -527,6 +531,7 @@ async function doLogin() {
     const r = await apiJson('/api/login', loginBody);
     state.userId = r.userId;
     state.profile = r;
+    state.isAdmin = !!r.isAdmin;
     state.csrfToken = r.csrfToken || null;
     // 换用户登录：重置会话与上传状态，避免沿用上一用户的 sessionId / 文件名
     const prevUser = localStorage.getItem('tlweb_userid');
@@ -574,6 +579,7 @@ async function enterChat() {
   showView('chat');
   openEvents();
   refreshInboxBadge();      // 登录即拉未读数（离线期间的任务结果会在消息箱提示）
+  initPersonalizationUi();  // 查询个性化开关（开启时动态注入「我的工具」Tab）
   // 自动运行开关态不必在此显式刷：上面 switchSessionView 已收口（同 sid，重复发请求）
   await autoResumeLast();   // 先接续最近活跃会话并渲染历史
   promptCheckpoint();       // 再检测断点会话 → 弹窗提示（如命令行启动时的 ⚠ 提示）
@@ -906,7 +912,9 @@ function applyToolProgress(evt) {
   row.className = 'tp-row ' + (terminal
       ? ((evt.status === 'done' || evt.status === 'skipped') ? 'tp-done' : 'tp-error')
       : 'tp-running');
-  row.textContent = icon + ' ' + (evt.toolName || 'tool') + ' ' + text
+  row.title = evt.toolName || 'tool';
+  const toolLabel = evt.toolDisplayName || evt.toolName || 'tool';
+  row.textContent = icon + ' ' + toolLabel + ' ' + text
       + (dur ? ' ' + dur : '') + msg;
   if (panel._head) panel._head.textContent = '工具执行 ' + panel._done + '/' + panel._total;
   scrollChat(v.box);
@@ -1028,7 +1036,12 @@ function applyWorkflowProgress(evt) {
       const error = evt.status && (evt.status.startsWith('FAILED:')
           || evt.status === 'INTERRUPTED' || evt.status === 'WORKFLOW_TIMEOUT');
       row.className = 'tp-row ' + (terminal ? (error ? 'tp-error' : 'tp-done') : 'tp-running');
-      const label = (isGroup && evt.nodeType === 'SUPERVISOR') ? '监理 ' + nodeId : nodeId;
+      row.title = nodeId;
+      const customNodeName = evt.nodeDisplayName && evt.nodeDisplayName !== nodeId
+          ? evt.nodeDisplayName : '';
+      const label = customNodeName
+          ? customNodeName
+          : ((isGroup && evt.nodeType === 'SUPERVISOR') ? '监理 ' + nodeId : nodeId);
       const statusText = (isGroup && evt.nodeType === 'SUPERVISOR' && evt.status === 'RUNNING')
           ? '审核中（第' + attempt + '轮）'
           : workflowStatusText(evt.status);
@@ -1041,13 +1054,15 @@ function applyWorkflowProgress(evt) {
   }
 
   if (panel._head) {
-    let head = (isGroup ? '⇄ Agent 组 ' : '⇄ 工作流 ')
-        + (evt.groupName || evt.workflowName || 'workflow');
+    const rawHeadName = evt.groupName || evt.workflowName || 'workflow';
+    const headName = evt.groupDisplayName || evt.workflowDisplayName || rawHeadName;
+    let head = (isGroup ? '⇄ Agent 组 ' : '⇄ 工作流 ') + headName;
     if (panel._total > 0) head += ' · ' + panel._done + '/' + panel._total;
     const wfText = { DONE: '完成', PARTIAL: '部分完成', FAILED: '失败',
       INTERRUPTED: '已中断', WORKFLOW_TIMEOUT: '超时', CYCLE_DETECTED: '检测到环' }[panel._wfStatus];
     if (wfText) head += ' · ' + wfText;
     panel._head.textContent = head;
+    panel._head.title = rawHeadName;
   }
   scrollChat(v.box);
 }
@@ -1060,12 +1075,14 @@ function clearWorkflowProgress(sid) {
   v.workflowPanels = null;
 }
 
-function renderToolResult(toolName, output, box) {
+function renderToolResult(toolName, output, box, toolDisplayName) {
   const d = document.createElement('div');
   d.className = 'msg tool-result';
   const title = document.createElement('div');
   title.className = 'tool-title';
-  title.textContent = '🔧 ' + (toolName || '工具') + ' 完成';
+  const label = (toolDisplayName && String(toolDisplayName).trim()) || toolName || '工具';
+  title.textContent = '🔧 ' + label + ' 完成';
+  if (toolName) title.title = toolName;
   d.appendChild(title);
   const det = document.createElement('details');
   det.className = 'tool-detail';
@@ -1156,7 +1173,7 @@ function applyStreamEvt(holder, evt, st) {
     applyAnswerChunk(holder, evt.chunk);
   }
   if (evt.toolEvent) {
-    renderToolResult(evt.toolName, evt.toolOutput, holder.box);
+    renderToolResult(evt.toolName, evt.toolOutput, holder.box, evt.toolDisplayName);
     keepAnswerLast(holder);
   }
   if (evt.narration) applyNarration(holder, evt);
@@ -1995,6 +2012,7 @@ function showTab(tabId) {
   document.querySelectorAll('#tabBar button').forEach(b => b.classList.toggle('active', b.dataset.tab === tabId));
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === tabId));
   if (tabId === 'tab-config') loadReloadables();   // 配置 Tab：切到时自动拉可重载模块名单
+  if (tabId === 'tab-personal') loadPersonalTools();
 }
 /** 切换功能组：Tab 栏只显示该组的 Tab，并回到该组第一个 Tab（设置=Agent/Skill，调试=追踪） */
 function setPanelGroup(group) {
@@ -2884,8 +2902,10 @@ function showWorkflowApproval(evt) {
   // 审批要能被看到：结果查看弹框（#paramModal 在 DOM 里排在审批浮层之后）先收起
   const pm = $('#paramModal');
   if (pm && !pm.classList.contains('hidden')) pm.classList.add('hidden');
-  const name = evt.workflowName || 'workflow';
-  const node = evt.nodeId || '?';
+  const name = evt.workflowDisplayName || evt.workflowName || 'workflow';
+  const rawNodeId = evt.nodeId || '?';
+  const node = (evt.nodeDisplayName && evt.nodeDisplayName !== rawNodeId)
+      ? evt.nodeDisplayName : rawNodeId;
   const isApprovalNode = evt.pauseReason === 'APPROVAL_REQUIRED';
   const hint = evt.approvalMessage ? '（' + evt.approvalMessage + '）' : '';
   $('#wfApprovalDesc').textContent =
@@ -3336,7 +3356,7 @@ function renderHistoryInto(sid, history, opts) {
     }
     if (!h.content && !hasAtts) return;
     if (h.role === 'tool') {   // 工具结果消息（截图不渲染）；文件名/内容仅展示
-      renderToolResult(h.name || 'tool', h.content);   // 回放也显示工具名（toJsonable 已带 name）
+      renderToolResult(h.name || 'tool', h.content, null, h.displayName);   // 回放优先人读名，缺省回落 name
       return;
     }
     const isToolImage = h.role === 'user'
@@ -3786,6 +3806,336 @@ function attachModuleCellTitles(box, rows) {
     }
     if (tds[1] && r.summary) tds[1].title = r.summary;
   });
+}
+
+// ======================== 面板：我的工具（用户个性化） ========================
+async function initPersonalizationUi() {
+  try {
+    const r = await apiCommand('personalizationPolicy', {});
+    const enabled = !!(r && r.success && r.data && r.data.enabled);
+    state.userPersonalization = enabled;
+    if (enabled) ensurePersonalTab(); else removePersonalTab();
+  } catch (e) {
+    state.userPersonalization = false;
+    removePersonalTab();
+  }
+}
+function ensurePersonalTab() {
+  if ($('#tab-personal')) return;
+  const tabBar = $('#tabBar');
+  const pane = $('#panelPane');
+  if (!tabBar || !pane) return;
+  const btn = document.createElement('button');
+  btn.dataset.tab = 'tab-personal';
+  btn.dataset.group = 'settings';
+  btn.textContent = '我的工具';
+  const cfgBtn = tabBar.querySelector('button[data-tab="tab-config"]');
+  if (cfgBtn && cfgBtn.nextSibling) tabBar.insertBefore(btn, cfgBtn.nextSibling);
+  else tabBar.appendChild(btn);
+  const sec = document.createElement('section');
+  sec.id = 'tab-personal';
+  sec.className = 'tab-panel';
+  const box = document.createElement('div');
+  box.id = 'personalToolsBox';
+  box.className = 'box';
+  sec.appendChild(box);
+  pane.appendChild(sec);
+  if (panelGroup !== 'settings') btn.classList.add('hidden');
+}
+function removePersonalTab() {
+  const b = $('#tabBar button[data-tab="tab-personal"]');
+  if (b) b.remove();
+  const s = $('#tab-personal');
+  if (s) s.remove();
+}
+function ptEl(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function ptInput(placeholder, value) {
+  const i = document.createElement('input');
+  i.placeholder = placeholder || '';
+  if (value) i.value = value;
+  return i;
+}
+/** 个人工具面板表格：与 Agent/Skill 列表同款 .tbl（单元格支持 Node / 纯文本 / {text,sub}） */
+function ptTable(cls, headers) {
+  const table = document.createElement('table');
+  table.className = 'tbl ' + (cls || '');
+  const tr = document.createElement('tr');
+  headers.forEach(h => {
+    const th = document.createElement('th');
+    th.textContent = h;
+    tr.appendChild(th);
+  });
+  table.appendChild(tr);
+  return table;
+}
+function ptRow(table, cells) {
+  const tr = document.createElement('tr');
+  cells.forEach(v => {
+    const td = document.createElement('td');
+    if (v instanceof Node) {
+      td.appendChild(v);
+    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      td.appendChild(document.createTextNode(v.text == null ? '' : String(v.text)));
+      if (v.sub) {
+        const sub = document.createElement('div');
+        sub.className = 'cell-sub';
+        sub.textContent = String(v.sub);
+        td.appendChild(sub);
+      }
+    } else {
+      td.textContent = v == null ? '' : String(v);
+    }
+    tr.appendChild(td);
+  });
+  table.appendChild(tr);
+  return tr;
+}
+function ptParseEnv(text) {
+  const out = {};
+  String(text || '').split(/\r?\n/).forEach(line => {
+    const i = line.indexOf('=');
+    if (i > 0) out[line.slice(0, i).trim()] = line.slice(i + 1);
+  });
+  return out;
+}
+function ptReadFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    const rd = new FileReader();
+    rd.onload = () => {
+      const s = String(rd.result || '');
+      const i = s.indexOf(',');
+      resolve(i >= 0 ? s.slice(i + 1) : s);
+    };
+    rd.onerror = () => reject(new Error('读取文件失败'));
+    rd.readAsDataURL(file);
+  });
+}
+async function loadPersonalTools() {
+  const box = $('#personalToolsBox');
+  if (!box) return;
+  box.innerHTML = '<div class="empty">加载中...</div>';
+  try {
+    const r = await apiCommand('personalTools', {});
+    if (!r.success) {
+      box.innerHTML = '<div class="fail-msg">✗ ' + esc(r.error || r.message || '加载失败') + '</div>';
+      return;
+    }
+    const d = r.data || {};
+    box.innerHTML = '';
+    if (!d.enabled) {
+      box.appendChild(ptEl('div', 'empty', '用户个性化未启用（管理员可在管理页开启）'));
+      return;
+    }
+    renderPersonalTools(box, d);
+  } catch (e) {
+    box.innerHTML = '<div class="fail-msg">✗ ' + esc(e.message) + '</div>';
+  }
+}
+function renderPersonalTools(box, d) {
+  // 公共工具开关：与 Agent/Skill 列表同款表格（启用 / 名称 / 说明 / 状态）
+  box.appendChild(ptEl('div', 'pt-title', '公共工具（关闭只影响自己）'));
+  const publicTools = d.publicTools || [];
+  if (!publicTools.length) {
+    box.appendChild(ptEl('div', 'empty', '（暂无公共工具）'));
+  } else {
+    const pubTable = ptTable('pt-public', ['启用', '名称', '说明', '状态']);
+    publicTools.forEach(t => {
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = !!t.enabled;
+      cb.disabled = !!t.mandatory;
+      cb.title = t.mandatory ? '必选工具，不能关闭' : '关闭只影响自己';
+      cb.onchange = async () => {
+        try {
+          const r = await apiCommand('personalToolToggle', { assetId: t.assetId, enabled: cb.checked });
+          if (!r.success) { toast(r.error || r.message || '保存失败', 'err'); cb.checked = !cb.checked; }
+          else loadPersonalTools();
+        } catch (e) { toast(e.message, 'err'); }
+      };
+      const rawName = String(t.name || '');
+      const display = String(t.displayName || '').trim();
+      const nameCell = display && display !== rawName
+        ? { text: display, sub: rawName } : rawName;
+      const desc = String(t.description || '').trim();
+      const tr = ptRow(pubTable, [
+        cb,
+        nameCell,
+        desc,
+        t.mandatory ? '必选' : '可选'
+      ]);
+      const tds = tr.children;
+      if (tds[1]) tds[1].title = display && display !== rawName
+        ? (display + '  ' + rawName) : rawName;
+      if (tds[2]) tds[2].title = desc;
+    });
+    box.appendChild(pubTable);
+  }
+
+  // 我的工具列表：名称/函数名两行、说明省略、类型/状态/操作列（同 Agent 列表视觉）
+  box.appendChild(ptEl('div', 'pt-title', '我的工具'));
+  const assets = d.assets || [];
+  if (!assets.length) {
+    box.appendChild(ptEl('div', 'empty', '（还没有个人工具）'));
+  } else {
+    const assetTable = ptTable('pt-assets',
+      ['名称 / 函数名', '说明', '状态 / 类型', '操作']);
+    const kindLabel = { agent: 'Agent', skill: 'Skill', mcp: 'MCP' };
+    const statusLabel = { active: '启用', pending: '待审核', disabled: '已停用' };
+    assets.forEach(a => {
+      const name = String(a.name || a.functionName || '?');
+      const fn = String(a.functionName || '');
+      const desc = String(a.description || '').trim();
+      const kind = kindLabel[String(a.kind || '')] || String(a.kind || '—');
+      const st = statusLabel[String(a.status || '')] || String(a.status || '—');
+      const del = ptEl('button', 'del', '删除');
+      del.title = '删除: ' + name;
+      del.onclick = async () => {
+        if (!confirm('确认删除个人工具 ' + name + ' ?')) return;
+        try {
+          const r = await apiCommand('personalToolDelete', { assetId: a.assetId });
+          toast(r.success ? '已删除' : (r.error || r.message || '删除失败'), r.success ? 'ok' : 'err');
+          if (r.success) loadPersonalTools();
+        } catch (e) { toast(e.message, 'err'); }
+      };
+      const tr = ptRow(assetTable, [
+        fn && fn !== name ? { text: name, sub: fn } : name,
+        desc,
+        { text: st, sub: kind },
+        del
+      ]);
+      const tds = tr.children;
+      if (tds[0]) tds[0].title = (fn && fn !== name) ? (name + '  ' + fn) : name;
+      if (tds[1]) tds[1].title = desc;
+      if (tds[2]) tds[2].title = kind + ' · ' + st + ' · v'
+        + (a.version != null ? a.version : 0)
+        + (a.assetId ? ' · ' + a.assetId : '');
+    });
+    box.appendChild(assetTable);
+  }
+
+  // 新增个人 Agent
+  const ag = document.createElement('details'); ag.className = 'mini';
+  ag.innerHTML = '<summary>新增个人 Agent</summary>';
+  const agBox = ptEl('div', 'box'); ag.appendChild(agBox);
+  const agName = ptInput('名称（如 日报助手）');
+  const agFn = ptInput('函数名（可选，字母数字下划线）');
+  const agDesc = ptInput('描述（LLM 据此决定何时调用）');
+  const agInstr = ptInput('指令（System 提示词，只能叠加）');
+  const agTools = ptInput('可用工具（逗号分隔，如 pubToolA,my_translate）');
+  [agName, agFn, agDesc, agInstr, agTools].forEach(i => agBox.appendChild(i));
+  const agSave = ptEl('button', 'primary', '保存个人 Agent');
+  agSave.onclick = async () => {
+    const tools = agTools.value.split(/[,;\s]+/).filter(Boolean);
+    try {
+      const r = await apiCommand('personalToolSaveAgent', {
+        name: agName.value.trim(), functionName: agFn.value.trim(),
+        description: agDesc.value.trim(), instruction: agInstr.value.trim(), tools
+      });
+      toast(r.success ? '已保存' : (r.error || r.message || '保存失败'), r.success ? 'ok' : 'err');
+      if (r.success) loadPersonalTools();
+    } catch (e) { toast(e.message, 'err'); }
+  };
+  agBox.appendChild(agSave);
+  box.appendChild(ag);
+
+  // 新增个人 MCP
+  const mc = document.createElement('details'); mc.className = 'mini';
+  mc.innerHTML = '<summary>新增个人 MCP</summary>';
+  const mcBox = ptEl('div', 'box'); mc.appendChild(mcBox);
+  const mcName = ptInput('名称');
+  const mcFn = ptInput('函数名（工具名前缀）');
+  const mcDesc = ptInput('描述');
+  const mcTransport = document.createElement('select');
+  [['stdio', 'stdio（管理员预审模板）'], ['sse', '远程 URL (http/https)']].forEach(([v, t]) => {
+    const o = document.createElement('option'); o.value = v; o.textContent = t; mcTransport.appendChild(o);
+  });
+  const mcTmpl = ptInput('模板 ID（stdio，如 filesystem）');
+  const mcUrl = ptInput('远程 URL（sse）');
+  const mcArgs = ptInput('附加参数（模板允许时）');
+  const mcEnv = document.createElement('textarea');
+  mcEnv.rows = 2; mcEnv.placeholder = '凭据环境变量，每行 KEY=VALUE';
+  [mcName, mcFn, mcDesc, mcTransport, mcTmpl, mcUrl, mcArgs, mcEnv].forEach(i => mcBox.appendChild(i));
+  const mcSave = ptEl('button', 'primary', '保存个人 MCP');
+  mcSave.onclick = async () => {
+    const transport = mcTransport.value;
+    const payload = {
+      name: mcName.value.trim(), functionName: mcFn.value.trim(),
+      description: mcDesc.value.trim(), transport
+    };
+    if (transport === 'stdio') {
+      payload.templateId = mcTmpl.value.trim();
+      if (mcArgs.value.trim()) payload.args = mcArgs.value.trim();
+      const env = ptParseEnv(mcEnv.value);
+      if (Object.keys(env).length) payload.env = env;
+    } else {
+      payload.url = mcUrl.value.trim();
+    }
+    try {
+      const r = await apiCommand('personalToolSaveMcp', payload);
+      toast(r.success ? '已保存' : (r.error || r.message || '保存失败'), r.success ? 'ok' : 'err');
+      if (r.success) loadPersonalTools();
+    } catch (e) { toast(e.message, 'err'); }
+  };
+  mcBox.appendChild(mcSave);
+  box.appendChild(mc);
+
+  // 上传个人 Skill（zip：SKILL.md + scripts/）
+  const sk = document.createElement('details'); sk.className = 'mini';
+  sk.innerHTML = '<summary>上传个人 Skill（zip）</summary>';
+  const skBox = ptEl('div', 'box'); sk.appendChild(skBox);
+  const skFn = ptInput('函数名（如 my_translate）');
+  const skDesc = ptInput('描述（可选，默认读 SKILL.md frontmatter）');
+  const skFile = document.createElement('input');
+  skFile.type = 'file'; skFile.accept = '.zip';
+  [skFn, skDesc, skFile].forEach(i => skBox.appendChild(i));
+  const skSave = ptEl('button', 'primary', '上传并保存');
+  skSave.onclick = async () => {
+    const f = skFile.files && skFile.files[0];
+    if (!f) { toast('请选择 zip 文件', 'err'); return; }
+    if (f.size > 6 * 1024 * 1024) { toast('zip 过大（上限约 5MB）', 'err'); return; }
+    try {
+      const b64 = await ptReadFileBase64(f);
+      const r = await apiCommand('personalToolUploadSkill', {
+        functionName: skFn.value.trim(), description: skDesc.value.trim(), zipBase64: b64
+      });
+      toast(r.success ? '已保存' : (r.error || r.message || '保存失败'), r.success ? 'ok' : 'err');
+      if (r.success) loadPersonalTools();
+    } catch (e) { toast(e.message, 'err'); }
+  };
+  skBox.appendChild(skSave);
+  box.appendChild(sk);
+
+  // 管理员：为用户导入 Skill
+  if (state.isAdmin) {
+    const im = document.createElement('details'); im.className = 'mini';
+    im.innerHTML = '<summary>管理员：为用户导入 Skill</summary>';
+    const imBox = ptEl('div', 'box'); im.appendChild(imBox);
+    const imUser = ptInput('目标用户 userId（如 tianlong）');
+    const imFn = ptInput('函数名');
+    const imFile = document.createElement('input');
+    imFile.type = 'file'; imFile.accept = '.zip';
+    [imUser, imFn, imFile].forEach(i => imBox.appendChild(i));
+    const imSave = ptEl('button', 'primary', '导入');
+    imSave.onclick = async () => {
+      const f = imFile.files && imFile.files[0];
+      if (!imUser.value.trim()) { toast('请填写目标用户', 'err'); return; }
+      if (!f) { toast('请选择 zip 文件', 'err'); return; }
+      try {
+        const b64 = await ptReadFileBase64(f);
+        const r = await apiCommand('personalToolImportSkill', {
+          targetUserId: imUser.value.trim(), functionName: imFn.value.trim(), zipBase64: b64
+        });
+        toast(r.success ? '已导入' : (r.error || r.message || '导入失败'), r.success ? 'ok' : 'err');
+      } catch (e) { toast(e.message, 'err'); }
+    };
+    imBox.appendChild(imSave);
+    box.appendChild(im);
+  }
 }
 
 // ======================== 面板：配置重载 ========================

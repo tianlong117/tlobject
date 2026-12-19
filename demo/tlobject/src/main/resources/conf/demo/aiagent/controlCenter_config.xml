@@ -6,6 +6,8 @@
         <!-- 可查看配置文件/运行参数的模块白名单（/config /params）；空 = 全部禁止 -->
         <viewableModules value="outputValidator"/>
         <auditLimit value="200"/>
+        <!-- 用户个性化功能开关默认值（true/false）；管理页 ai_settings 覆盖优先 -->
+        <userPersonalization value="true"/>
     </params>
     <modules>
         <!-- 私有注册表：外部只能通过控制中心访问 -->
@@ -16,6 +18,7 @@
         <msg action="getModule" destination="moduleFactory" moduleName="dbSessionManager"/>
         <msg action="getModule" destination="moduleFactory" moduleName="myopenAiProvider"/>
         <msg action="getModule" destination="moduleFactory" moduleName="agentService"/>
+        <msg action="getModule" destination="moduleFactory" moduleName="userToolService"/>
         <msg action="getModule" destination="moduleFactory" moduleName="chatConsole"/>
         <msg action="getModule" destination="moduleFactory" moduleName="outputGuard"/>
         <msg action="getModule" destination="moduleFactory" moduleName="approvalGate"/>

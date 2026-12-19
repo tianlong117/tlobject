@@ -41,6 +41,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     /** 会话管理模块名，默认 "sessionManager" */
     private String sessionManagerName = "sessionManager";
 
+    /** 用户个性化工具服务模块名（默认 userToolService；不存在时个人接口返回未启用） */
+    private String userToolServiceName = "userToolService";
+
     /** MCP 市场注册表 */
     private final TLMcpRegistry mcpRegistry = new TLMcpRegistry(this);
 
@@ -116,6 +119,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             agentModule = getParamNonEmpty("agentModule", agentModule);
             sessionManagerName = getParamNonEmpty("sessionManager", sessionManagerName);
             approvalModule = getParamNonEmpty("approvalModule", approvalModule);
+            userToolServiceName = getParamNonEmpty("userToolService", userToolServiceName);
         }
     }
 
@@ -218,6 +222,18 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             case "param":           return doParam(fromWho, msg);
             case "configView":      return doView(msg, true);
             case "paramsView":      return doView(msg, false);
+
+            // ── 用户个性化工具集 ──
+            case "personalizationPolicy":    return doPersonalPolicy();
+            case "personalizationSetEnabled": return doPersonalSetEnabled(msg);
+            case "personalTools":            return doPersonalTools(msg);
+            case "personalToolSaveAgent":    return doPersonalSaveAgent(msg);
+            case "personalToolSaveMcp":      return doPersonalSaveMcp(msg);
+            case "personalToolUploadSkill":  return doPersonalSkill(msg, false);
+            case "personalToolImportSkill":  return doPersonalSkill(msg, true);
+            case "personalToolDelete":       return doPersonalForward(msg, "deleteAsset", "已删除");
+            case "personalToolToggle":       return doPersonalForward(msg, "setPublicToolEnabled", "已保存");
+            case "personalToolReview":       return doPersonalForward(msg, "reviewAsset", "已处理");
 
             default: return null;
         }
@@ -2680,6 +2696,179 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         TLMsg result = putSafe(targetAgent(msg), createMsg().setAction(AGENT_CHECKPROVIDER));
         boolean ok = result != null && result.parseBoolean(RESULT, false);
         return ok ? this.ok("Provider 可用") : fail("Provider 不可用");
+    }
+
+    // ======================== 用户个性化工具集 ========================
+
+    private TLMsg putToUserTool(String action, Map<String, Object> params) {
+        if (userToolServiceName == null || userToolServiceName.isEmpty()) return null;
+        TLMsg m = createMsg().setAction(action).setSystemParam(IGNOREMODULEISNULL, true);
+        if (params != null) {
+            for (Map.Entry<String, Object> e : params.entrySet()) {
+                if (e.getKey() != null) m.setParam(e.getKey(), e.getValue());
+            }
+        }
+        try {
+            return putMsg(userToolServiceName, m);
+        } catch (Exception e) {
+            putLog("userToolService call failed (" + action + "): " + e, LogLevel.WARN);
+            return null;
+        }
+    }
+
+    private boolean isUserToolMissing(TLMsg r) {
+        return r == null || (r.containsParam(IGNOREMODULEISNULL)
+                && !r.parseBoolean(IGNOREMODULEISNULL, true));
+    }
+
+    private TLMsg userToolMissing() {
+        return fail("用户工具服务未启用（模块 " + userToolServiceName + " 不存在）");
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> dataOf(TLMsg r) {
+        Map<String, Object> d = new LinkedHashMap<>();
+        if (r == null) return d;
+        Map<String, Object> args = r.getArgs();
+        if (args != null) {
+            for (Map.Entry<String, Object> e : args.entrySet()) {
+                if (e.getKey() == null) continue;
+                if (RESULT.equals(e.getKey()) || "error".equals(e.getKey())
+                        || IGNOREMODULEISNULL.equals(e.getKey())) continue;
+                d.put(e.getKey(), e.getValue());
+            }
+        }
+        return d;
+    }
+
+    private TLMsg wrapUserToolResult(TLMsg r, String okMessage) {
+        if (isUserToolMissing(r)) return userToolMissing();
+        if (!r.parseBoolean(RESULT, false))
+            return fail(r.getStringParam("error", "操作失败"));
+        return ok(okMessage, dataOf(r));
+    }
+
+    private TLMsg doPersonalPolicy() {
+        TLMsg r = putToUserTool("personalizationPolicy", null);
+        return wrapUserToolResult(r, "策略");
+    }
+
+    private TLMsg doPersonalSetEnabled(TLMsg msg) {
+        Map<String, Object> p = new LinkedHashMap<>();
+        p.put("operatorId", resolveUid(msg));
+        if (msg.containsParam("enabled")) p.put("enabled", msg.getParam("enabled"));
+        if (msg.containsParam("reset")) p.put("reset", msg.getParam("reset"));
+        TLMsg r = putToUserTool("setFeatureEnabled", p);
+        return wrapUserToolResult(r, "已更新");
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<String> publicToolNamesFromAgent(TLMsg msg) {
+        TLMsg r = putSafe(targetAgent(msg), createMsg().setAction(AGENT_GETPUBLICTOOLCATALOG));
+        if (r == null || !r.parseBoolean(RESULT, false)) return null;
+        Object c = r.getParam("catalog");
+        if (!(c instanceof List)) return null;
+        List<String> names = new ArrayList<>();
+        for (Object o : (List<?>) c) {
+            if (!(o instanceof Map)) continue;
+            Object n = ((Map<?, ?>) o).get("name");
+            if (n != null) names.add(String.valueOf(n));
+        }
+        return names;
+    }
+
+    @SuppressWarnings("unchecked")
+    private TLMsg doPersonalTools(TLMsg msg) {
+        String uid = resolveUid(msg);
+        if (uid == null || uid.isEmpty()) return fail("未登录");
+        TLMsg pol = putToUserTool("personalizationPolicy", null);
+        if (isUserToolMissing(pol)) return userToolMissing();
+        if (pol == null || !pol.parseBoolean(RESULT, false))
+            return fail(pol == null ? "策略查询失败" : pol.getStringParam("error", "策略查询失败"));
+        Map<String, Object> data = new LinkedHashMap<>(dataOf(pol));
+        if (!pol.parseBoolean("enabled", false)) {
+            data.put("enabled", false);
+            return ok("用户个性化未启用", data);
+        }
+        TLMsg catR = putSafe(targetAgent(msg), createMsg().setAction(AGENT_GETPUBLICTOOLCATALOG));
+        if (catR == null || !catR.parseBoolean(RESULT, false))
+            return fail("目标 Agent 不可用，无法读取公共工具目录");
+        Object catalog = catR.getParam("catalog");
+        Map<String, Object> decP = new LinkedHashMap<>();
+        decP.put("userId", uid);
+        decP.put("catalog", catalog);
+        TLMsg dec = putToUserTool("decoratePublicCatalog", decP);
+        if (isUserToolMissing(dec)) return userToolMissing();
+        if (dec == null || !dec.parseBoolean(RESULT, false))
+            return fail(dec == null ? "公共工具目录读取失败" : dec.getStringParam("error", "公共工具目录读取失败"));
+        TLMsg list = putToUserTool("listAssets", Map.of("userId", uid));
+        if (list == null || !list.parseBoolean(RESULT, false))
+            return fail(list == null ? "个人工具列表读取失败" : list.getStringParam("error", "个人工具列表读取失败"));
+        data.put("enabled", true);
+        data.put("publicTools", dec.getParam("tools"));
+        data.put("assets", list.getParam("assets"));
+        return ok("我的工具", data);
+    }
+
+    private void copyCommonPersonalParams(TLMsg from, Map<String, Object> to, String... keys) {
+        for (String k : keys) {
+            if (from.containsParam(k)) to.put(k, from.getParam(k));
+        }
+    }
+
+    private TLMsg doPersonalSaveAgent(TLMsg msg) {
+        String uid = resolveUid(msg);
+        if (uid == null || uid.isEmpty()) return fail("未登录");
+        Map<String, Object> p = new LinkedHashMap<>();
+        p.put("userId", uid);
+        copyCommonPersonalParams(msg, p, "assetId", "functionName", "name", "description", "instruction", "tools");
+        List<String> names = publicToolNamesFromAgent(msg);
+        if (names != null) p.put("publicToolNames", names);
+        return wrapUserToolResult(putToUserTool("saveAgent", p), "个人 Agent 已保存");
+    }
+
+    private TLMsg doPersonalSaveMcp(TLMsg msg) {
+        String uid = resolveUid(msg);
+        if (uid == null || uid.isEmpty()) return fail("未登录");
+        Map<String, Object> p = new LinkedHashMap<>();
+        p.put("userId", uid);
+        copyCommonPersonalParams(msg, p, "assetId", "functionName", "name", "description",
+                "transport", "templateId", "args", "env", "url");
+        List<String> names = publicToolNamesFromAgent(msg);
+        if (names != null) p.put("publicToolNames", names);
+        return wrapUserToolResult(putToUserTool("saveMcp", p), "个人 MCP 已保存");
+    }
+
+    private TLMsg doPersonalSkill(TLMsg msg, boolean adminImport) {
+        String uid = resolveUid(msg);
+        if (uid == null || uid.isEmpty()) return fail("未登录");
+        String targetUserId = uid;
+        if (adminImport) {
+            targetUserId = msg.getStringParam("targetUserId", "").trim();
+            if (targetUserId.isEmpty()) return fail("缺少 targetUserId（要导入到的用户）");
+        }
+        Map<String, Object> p = new LinkedHashMap<>();
+        p.put("userId", targetUserId);
+        if (adminImport) p.put("operatorId", uid);
+        copyCommonPersonalParams(msg, p, "assetId", "functionName", "description", "zipBase64", "zipBytes");
+        List<String> names = publicToolNamesFromAgent(msg);
+        if (names != null) p.put("publicToolNames", names);
+        return wrapUserToolResult(putToUserTool("saveSkillZip", p),
+                adminImport ? "已为用户导入 Skill" : "个人 Skill 已保存");
+    }
+
+    private TLMsg doPersonalForward(TLMsg msg, String serviceAction, String okMessage) {
+        String uid = resolveUid(msg);
+        if (uid == null || uid.isEmpty()) return fail("未登录");
+        Map<String, Object> p = new LinkedHashMap<>();
+        Map<String, Object> src = msg.getArgs();
+        if (src != null) {
+            for (Map.Entry<String, Object> e : src.entrySet()) {
+                if (e.getKey() != null) p.put(e.getKey(), e.getValue());
+            }
+        }
+        p.put("userId", uid);
+        return wrapUserToolResult(putToUserTool(serviceAction, p), okMessage);
     }
 
     // ======================== 运行时参数 ========================

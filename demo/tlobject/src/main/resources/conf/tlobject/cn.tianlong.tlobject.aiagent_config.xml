@@ -81,6 +81,10 @@
         <!-- 每 agent 私有函数表管理模块（TLAiAgent 经 getMyModule 自建实例，家族名=agent:toolManager） -->
         <module name="toolManager" classfile="cn.tianlong.tlobject.aiagent.TLToolManager"
                 singleton="false"/>
+        <!-- 多用户工具管理器：组合通用 toolManager（公共工具）+ userToolService（个人工具/开关/偏好）；
+             agent 配置 <toolManagerClass value="userToolManager"/> 选用 -->
+        <module name="userToolManager" classfile="cn.tianlong.tlobject.aiagent.TLUserToolManager"
+                singleton="false"/>
         <module name="skillInstallerSkill" classfile="cn.tianlong.tlobject.aiagent.skill.builtin.TLSkillInstallerSkill"
                 singleton="true"/>
         <module name="shortTermMemory" classfile="cn.tianlong.tlobject.aiagent.memory.TLShortTermMemoryModule"
@@ -95,6 +99,9 @@
                 singleton="true"/>
         <module name="streamCallback" classfile="cn.tianlong.tlobject.aiagent.TLStreamCallback" singleton="true"/>
         <module name="agentService" classfile="cn.tianlong.tlobject.aiagent.TLAgentService" singleton="true"/>
+        <!-- 用户个性化工具集服务：开关解析/公共工具偏好/个人 Agent/Skill/MCP/工具集编译 -->
+        <module name="userToolService" classfile="cn.tianlong.tlobject.aiagent.TLUserToolService"
+                singleton="true"/>
         <module name="sessionManager" classfile="cn.tianlong.tlobject.aiagent.TLSessionManager" singleton="true"/>
         <module name="dbSessionManager" classfile="cn.tianlong.tlobject.aiagent.TLDatabaseSessionManager" singleton="true"/>
         <module name="chatConsole" classfile="cn.tianlong.tlobject.aiagent.TLChatConsole" singleton="true"/>

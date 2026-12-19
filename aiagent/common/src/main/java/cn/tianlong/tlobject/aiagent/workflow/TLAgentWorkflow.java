@@ -1015,13 +1015,16 @@ public class TLAgentWorkflow extends TLBaseModule
         if (!(bus instanceof IObject)) return false;
         String sid = stringSystemParam(input, AI_P_SESSIONID);
         String root = stringSystemParam(input, "rootSessionId");
+        String pausedNodeId = String.valueOf(result.getParam("pausedNode"));
         TLMsg evt = createMsg().setAction(WORKFLOW_APPROVAL_TOPIC)
                 .setDestination(WORKFLOW_APPROVAL_TOPIC)
                 .setParam("source", "workflow")
                 .setParam("workflowName", name)
+                .setParam("workflowDisplayName", workflowDisplayLabel())
                 .setParam("workflowFamilyName", getFamilyName())
                 .setParam("threadId", threadId == null ? "" : threadId)
-                .setParam("nodeId", String.valueOf(result.getParam("pausedNode")))
+                .setParam("nodeId", pausedNodeId)
+                .setParam("nodeDisplayName", resolveNodeDisplayLabel(pausedNodeId, null))
                 .setParam("pauseReason", result.getStringParam("pauseReason", ""))
                 .setParam("approvalMessage", result.getStringParam("approvalMessage", ""))
                 .setParam("waiting", waiting)
@@ -2101,6 +2104,74 @@ public class TLAgentWorkflow extends TLBaseModule
         @Override public void cancel() { task.cancelTask(); task.interrupt(); }
     }
 
+    /** 工作流人读名称：配置 displayName，未配置回退模块名。 */
+    private String workflowDisplayLabel() {
+        String dn = trimToNull(getDisplayName());
+        if (dn == null) dn = trimToNull(getName());
+        return dn != null ? dn : "";
+    }
+
+    /**
+     * 节点人读名称：优先节点参数/已建模块/&lt;modules&gt; 配置里的 displayName，
+     * 只挂 module= 的节点回落目标模块 displayName，均未配置时回落节点 id。
+     * 仅供进度展示，不参与路由/执行。
+     */
+    private String resolveNodeDisplayLabel(String nodeId, TLWorkflowNode node) {
+        if (nodeId == null || nodeId.isEmpty()) return "";
+        if ("_workflow".equals(nodeId)) return workflowDisplayLabel();
+        if (node != null && node.getParams() != null) {
+            String dn = trimToNull(node.getParams().get(MODULE_P_DISPLAYNAME));
+            if (dn != null) return dn;
+        }
+        Object local = modules.get(nodeId);
+        if (local instanceof TLBaseModule) {
+            TLBaseModule m = (TLBaseModule) local;
+            String dn = trimToNull(m.getDisplayName());
+            if (dn != null && !dn.equals(m.getName())) return dn;
+        }
+        String configured = displayNameFromModuleConfig(nodeId);
+        if (configured != null) return configured;
+        String moduleName = node != null ? node.getModule() : null;
+        if (moduleName != null && !moduleName.isEmpty()) {
+            Object target = modules.get(moduleName);
+            if (!(target instanceof TLBaseModule)) target = getModuleInFactory(moduleName);
+            if (target instanceof TLBaseModule) {
+                TLBaseModule m = (TLBaseModule) target;
+                String dn = trimToNull(m.getDisplayName());
+                if (dn != null && !dn.equals(m.getName())) return dn;
+            }
+            configured = displayNameFromModuleConfig(moduleName);
+            if (configured != null) return configured;
+        }
+        return nodeId;
+    }
+
+    /** 从 &lt;modulesParams&gt;/&lt;modules&gt; 原始配置取 displayName（模块实例尚未创建时兜底）。 */
+    private String displayNameFromModuleConfig(String moduleName) {
+        if (moduleName == null) return null;
+        if (modulesParams != null) {
+            HashMap<String, String> p = modulesParams.get(moduleName);
+            if (p != null) {
+                String dn = trimToNull(p.get(MODULE_P_DISPLAYNAME));
+                if (dn != null) return dn;
+            }
+        }
+        if (modulesClass != null) {
+            HashMap<String, String> p = modulesClass.get(moduleName);
+            if (p != null) {
+                String dn = trimToNull(p.get(MODULE_P_DISPLAYNAME));
+                if (dn != null) return dn;
+            }
+        }
+        return null;
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null) return null;
+        value = value.trim();
+        return value.isEmpty() ? null : value;
+    }
+
     /**
      * 把引擎的节点状态发布到 msgBus（topic=workflowProgress）。
      * 每次运行一个实例：runId/input/节点表都是该次运行的快照，并发运行互不串。
@@ -2133,9 +2204,11 @@ public class TLAgentWorkflow extends TLBaseModule
                         .setAction(WORKFLOW_PROGRESS_TOPIC)
                         .setParam("source", "workflow")
                         .setParam("workflowName", getName())
+                        .setParam("workflowDisplayName", workflowDisplayLabel())
                         .setParam("workflowFamilyName", getFamilyName())
                         .setParam("runId", runId)
                         .setParam("nodeId", nodeId)
+                        .setParam("nodeDisplayName", resolveNodeDisplayLabel(nodeId, node))
                         .setParam("nodeType", node != null ? node.getType().name()
                                 : ("_workflow".equals(nodeId) ? "WORKFLOW" : ""))
                         .setParam("status", status)

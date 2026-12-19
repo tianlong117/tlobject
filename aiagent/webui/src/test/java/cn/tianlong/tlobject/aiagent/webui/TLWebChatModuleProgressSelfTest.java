@@ -30,6 +30,7 @@ public class TLWebChatModuleProgressSelfTest implements TLAiAgentParamString {
                 .setParam("executionId", "e1")
                 .setParam("toolCallId", "c1")
                 .setParam("toolName", "browser")
+                .setParam("toolDisplayName", "浏览器")
                 .setParam("index", 0)
                 .setParam("total", 1)
                 .setParam("status", TOOL_STATUS_STARTING);
@@ -49,13 +50,65 @@ public class TLWebChatModuleProgressSelfTest implements TLAiAgentParamString {
         check("事件类型正确", ch.json != null && ch.json.contains("\"type\":\"toolProgress\""));
         check("事件不含工具 output", ch.json != null && !ch.json.contains("\"output\""));
         check("工具名正确", ch.json != null && ch.json.contains("\"toolName\":\"browser\""));
+        check("工具进度透传 toolDisplayName",
+                ch.json != null && ch.json.contains("\"toolDisplayName\":\"浏览器\""));
 
+        streamToolEvent();
+        historyToolDisplayName();
         workflowProgress();
         workflowApproval();
         broadcast();
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
+    }
+
+    /** 流式工具完成事件（toolEvent）必须把 toolDisplayName 透传到 SSE（前端卡片标题用）。 */
+    @SuppressWarnings("unchecked")
+    private static void streamToolEvent() throws Exception {
+        TLWebChatModule module = new TLWebChatModule("streamToolEventSelfTest");
+        BlockingChannel ch = new BlockingChannel(0);
+        TLWebStreamHub hub = new TLWebStreamHub("u6", "s6", "", false, "hi", null,
+                4096, 2, h -> { });
+        hub.setPrimary(ch);
+        Field hf = TLWebChatModule.class.getDeclaredField("streamHubs");
+        hf.setAccessible(true);
+        Map<String, TLWebStreamHub> hubs = (Map<String, TLWebStreamHub>) hf.get(module);
+        hubs.put("u6:s6", hub);
+
+        TLMsg msg = new TLMsg()
+                .setParam(AI_P_SESSIONID, "s6")
+                .setParam(AI_P_USERID, "u6")
+                .setParam("toolEvent", true)
+                .setParam("toolName", "poemWorkflow")
+                .setParam("toolDisplayName", "诗歌创作评审工作流")
+                .setParam("toolOutput", "out");
+        Method m = TLWebChatModule.class.getDeclaredMethod("onStreamChunk", TLMsg.class);
+        m.setAccessible(true);
+        m.invoke(module, msg);
+
+        check("SSE toolEvent 透传 toolName/toolDisplayName",
+                ch.json != null && ch.json.contains("\"toolEvent\":true")
+                        && ch.json.contains("\"toolName\":\"poemWorkflow\"")
+                        && ch.json.contains("\"toolDisplayName\":\"诗歌创作评审工作流\""));
+    }
+
+    /** 历史回放：工具消息 metadata 的 toolDisplayName 映射成 JSON displayName。 */
+    private static void historyToolDisplayName() throws Exception {
+        TLWebChatModule module = new TLWebChatModule("historyToolDisplaySelfTest");
+        cn.tianlong.tlobject.aiagent.TLConversationHistory h =
+                new cn.tianlong.tlobject.aiagent.TLConversationHistory(
+                        "tc1", "poemWorkflow", "out");
+        Map<String, Object> meta = new java.util.HashMap<>();
+        meta.put("toolDisplayName", "诗歌创作评审工作流");
+        h.setMetadata(meta);
+        Method m = TLWebChatModule.class.getDeclaredMethod("toJsonable", Object.class);
+        m.setAccessible(true);
+        Object out = m.invoke(module, h);
+        check("历史工具消息 JSON 带 displayName",
+                out instanceof Map
+                        && "poemWorkflow".equals(((Map<?, ?>) out).get("name"))
+                        && "诗歌创作评审工作流".equals(((Map<?, ?>) out).get("displayName")));
     }
 
     /** 工作流节点进度：独立 writer、字段完整、不拖住引擎线程。 */
@@ -67,9 +120,11 @@ public class TLWebChatModuleProgressSelfTest implements TLAiAgentParamString {
         TLMsg evt = new TLMsg()
                 .setAction(WORKFLOW_PROGRESS_TOPIC)
                 .setParam("workflowName", "poemWorkflow")
+                .setParam("workflowDisplayName", "诗歌创作评审工作流")
                 .setParam("workflowFamilyName", "poemWorkflow")
                 .setParam("runId", "wf_1")
                 .setParam("nodeId", "poetA")
+                .setParam("nodeDisplayName", "浪漫诗人")
                 .setParam("nodeType", "AGENT")
                 .setParam("status", "RUNNING")
                 .setParam("durationMs", 0L)
@@ -98,6 +153,9 @@ public class TLWebChatModuleProgressSelfTest implements TLAiAgentParamString {
                 && ch.json.contains("\"status\":\"RUNNING\"")
                 && ch.json.contains("\"runId\":\"wf_1\"")
                 && ch.json.contains("\"totalNodes\":3"));
+        check("工作流/节点人读名称透传到 SSE JSON", ch.json != null
+                && ch.json.contains("\"workflowDisplayName\":\"诗歌创作评审工作流\"")
+                && ch.json.contains("\"nodeDisplayName\":\"浪漫诗人\""));
         // 工作流缺省值不能因组字段接入而漂移（前端按 source 分流）
         check("工作流默认 source/attempt", ch.json != null
                 && ch.json.contains("\"source\":\"workflow\"")
@@ -112,10 +170,13 @@ public class TLWebChatModuleProgressSelfTest implements TLAiAgentParamString {
                 .setAction(WORKFLOW_PROGRESS_TOPIC)
                 .setParam("source", "group")
                 .setParam("groupName", "priceTeam")
+                .setParam("groupDisplayName", "食品询价组")
                 .setParam("groupFamilyName", "app:priceTeam")
                 .setParam("workflowName", "priceTeam")
+                .setParam("workflowDisplayName", "食品询价组")
                 .setParam("runId", "g_1")
                 .setParam("nodeId", "hamburgerAgent")
+                .setParam("nodeDisplayName", "汉堡询价员")
                 .setParam("nodeType", "MEMBER")
                 .setParam("status", "DONE")
                 .setParam("durationMs", 1200L)
@@ -134,6 +195,10 @@ public class TLWebChatModuleProgressSelfTest implements TLAiAgentParamString {
                         && gch.json.contains("\"groupName\":\"priceTeam\"")
                         && gch.json.contains("\"groupFamilyName\":\"app:priceTeam\"")
                         && gch.json.contains("\"attempt\":2"));
+        check("组事件透传人读名称", gch.json != null
+                && gch.json.contains("\"groupDisplayName\":\"食品询价组\"")
+                && gch.json.contains("\"workflowDisplayName\":\"食品询价组\"")
+                && gch.json.contains("\"nodeDisplayName\":\"汉堡询价员\""));
         check("组事件不含产出",
                 gch.json != null && !gch.json.contains("\"output\""));
     }
@@ -148,9 +213,11 @@ public class TLWebChatModuleProgressSelfTest implements TLAiAgentParamString {
                 .setAction(WORKFLOW_APPROVAL_TOPIC)
                 .setParam("source", "workflow")
                 .setParam("workflowName", "poemWorkflow")
+                .setParam("workflowDisplayName", "诗歌创作评审工作流")
                 .setParam("workflowFamilyName", "aiagent_master:poemWorkflow")
                 .setParam("threadId", "wf_poem_1")
                 .setParam("nodeId", "poetc")
+                .setParam("nodeDisplayName", "终审评委")
                 .setParam("pauseReason", "INTERRUPT_BEFORE")
                 .setParam("approvalContext", List.of("【poetA】\n诗A"))
                 .setParam("sessionId", "webchat_u5_1")
@@ -178,6 +245,9 @@ public class TLWebChatModuleProgressSelfTest implements TLAiAgentParamString {
                 && ch.json.contains("\"approvalContext\"")
                 && ch.json.contains("诗A")
                 && ch.json.contains("\"workflowFamilyName\":\"aiagent_master:poemWorkflow\""));
+        check("审批事件透传人读名称", ch.json != null
+                && ch.json.contains("\"workflowDisplayName\":\"诗歌创作评审工作流\"")
+                && ch.json.contains("\"nodeDisplayName\":\"终审评委\""));
     }
 
     /** 广播：一条通道写失败不能中断其他通道；失败/已关闭的通道要被摘除 */

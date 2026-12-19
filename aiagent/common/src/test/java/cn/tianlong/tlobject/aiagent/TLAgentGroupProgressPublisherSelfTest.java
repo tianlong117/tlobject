@@ -4,7 +4,9 @@ import cn.tianlong.tlobject.base.IObject;
 import cn.tianlong.tlobject.base.TLMsg;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Agent 组进度发布器自测（runnable main，无 JUnit——仓库惯例）。
@@ -40,6 +42,11 @@ public class TLAgentGroupProgressPublisherSelfTest implements TLAiAgentParamStri
         check("source=group", "group".equals(first.getStringParam("source", "")));
         check("workflowName 兼容组名", "priceTeam".equals(first.getStringParam("workflowName", "")));
         check("groupName", "priceTeam".equals(first.getStringParam("groupName", "")));
+        check("未配 displayName 时人读名称回落组名/节点 id",
+                "priceTeam".equals(first.getStringParam("groupDisplayName", ""))
+                        && "priceTeam".equals(first.getStringParam("workflowDisplayName", ""))
+                        && "hamburgerAgent".equals(
+                                bus.events.get(1).getStringParam("nodeDisplayName", "")));
         check("整体行 _group", "_group".equals(first.getStringParam("nodeId", "")));
         check("整体 nodeType=GROUP", "GROUP".equals(first.getStringParam("nodeType", "")));
         check("totalNodes=3", first.getIntParam("totalNodes", 0) == 3);
@@ -56,6 +63,37 @@ public class TLAgentGroupProgressPublisherSelfTest implements TLAiAgentParamStri
         check("事件不含成员产出",
                 !bus.events.get(3).containsParam("output")
                         && !bus.events.get(3).containsParam(AI_P_SKILLOUTPUT));
+
+        // 自定义人读名称：组名与成员/监理 displayName 随事件透传，未配置的回退节点 id
+        RecordingBus namedBus = new RecordingBus();
+        Map<String, String> nodeNames = new HashMap<>();
+        nodeNames.put("hamburgerAgent", "汉堡询价员");
+        nodeNames.put("priceReviewer", "询价监理");
+        TLAgentGroupProgressPublisher named = new TLAgentGroupProgressPublisher(
+                namedBus, input, "priceTeam", "app:priceTeam", "run2", 2,
+                "食品询价组", nodeNames);
+        named.overall("RUNNING", "", 0);
+        named.member("hamburgerAgent", TLAgentGroupProgressPublisher.TYPE_MEMBER,
+                "DONE", 1, 100, "");
+        named.member("priceReviewer", TLAgentGroupProgressPublisher.TYPE_SUPERVISOR,
+                "RUNNING", 1, 0, "");
+        named.member("dessertAgent", TLAgentGroupProgressPublisher.TYPE_MEMBER,
+                "RUNNING", 1, 0, "");
+        check("组事件带人读名称",
+                "食品询价组".equals(namedBus.events.get(0).getStringParam("groupDisplayName", ""))
+                        && "食品询价组".equals(
+                                namedBus.events.get(0).getStringParam("workflowDisplayName", ""))
+                        && "食品询价组".equals(
+                                namedBus.events.get(0).getStringParam("nodeDisplayName", "")));
+        check("成员事件带人读名称",
+                "汉堡询价员".equals(
+                        namedBus.events.get(1).getStringParam("nodeDisplayName", "")));
+        check("监理事件带人读名称",
+                "询价监理".equals(
+                        namedBus.events.get(2).getStringParam("nodeDisplayName", "")));
+        check("未配置人读名称的成员回落节点 id",
+                "dessertAgent".equals(
+                        namedBus.events.get(3).getStringParam("nodeDisplayName", "")));
 
         // bus=null：不抛异常、无事件
         TLAgentGroupProgressPublisher nullBus = new TLAgentGroupProgressPublisher(

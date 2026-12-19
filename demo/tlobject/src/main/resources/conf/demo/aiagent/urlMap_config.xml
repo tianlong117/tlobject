@@ -65,6 +65,13 @@
         <url  value="/registerSettingsUpdate">
             <msg action="registerSettingsUpdate" destination="webui" clientType="jsonClient"/>
         </url>
+        <!-- 用户个性化工具集全局开关（管理员）：读取/保存/恢复配置默认 -->
+        <url  value="/personalizationSettings">
+            <msg action="personalizationSettings" destination="webui" clientType="jsonClient"/>
+        </url>
+        <url  value="/personalizationSettingsUpdate">
+            <msg action="personalizationSettingsUpdate" destination="webui" clientType="jsonClient"/>
+        </url>
         <url  value="/command">
             <msg action="command" destination="webui" clientType="jsonClient"/>
         </url>

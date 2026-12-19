@@ -107,6 +107,52 @@ public class TLChatConsoleWorkflowProgressSelfTest implements TLAiAgentParamStri
         check("成员重试第2次",
                 memberRetry.contains("↻") && memberRetry.contains("重试（第2次）"));
 
+        // 人读名称：事件带 displayName 时用 displayName，节点 id 仍保留在事件字段里
+        String wfNamedStart = console.formatWorkflowProgress(new TLMsg()
+                .setParam("workflowName", "poemWorkflow")
+                .setParam("workflowDisplayName", "诗歌创作评审工作流")
+                .setParam("nodeId", "_workflow")
+                .setParam("nodeDisplayName", "诗歌创作评审工作流")
+                .setParam("status", "RUNNING").setParam("totalNodes", 7));
+        check("工作流头用 displayName",
+                wfNamedStart.contains("[诗歌创作评审工作流]")
+                        && !wfNamedStart.contains("poemWorkflow"));
+
+        String nodeNamed = console.formatWorkflowProgress(new TLMsg()
+                .setParam("workflowName", "poemWorkflow")
+                .setParam("workflowDisplayName", "诗歌创作评审工作流")
+                .setParam("nodeId", "poetA")
+                .setParam("nodeDisplayName", "浪漫诗人")
+                .setParam("status", "DONE").setParam("durationMs", 3500L));
+        check("节点行用 displayName",
+                nodeNamed.contains("浪漫诗人") && nodeNamed.contains("3.5s")
+                        && !nodeNamed.contains("poetA"));
+
+        String groupNamed = console.formatWorkflowProgress(new TLMsg()
+                .setParam("source", "group")
+                .setParam("groupName", "priceTeam")
+                .setParam("groupDisplayName", "食品询价组")
+                .setParam("workflowName", "priceTeam")
+                .setParam("workflowDisplayName", "食品询价组")
+                .setParam("nodeId", "_group")
+                .setParam("nodeDisplayName", "食品询价组")
+                .setParam("nodeType", "GROUP")
+                .setParam("status", "DONE"));
+        check("组头用 displayName",
+                groupNamed.contains("[组 食品询价组]") && !groupNamed.contains("priceTeam"));
+
+        String supervisorNamed = console.formatWorkflowProgress(new TLMsg()
+                .setParam("source", "group")
+                .setParam("groupName", "priceTeam")
+                .setParam("groupDisplayName", "食品询价组")
+                .setParam("nodeId", "priceReviewer")
+                .setParam("nodeDisplayName", "询价监理")
+                .setParam("nodeType", "SUPERVISOR")
+                .setParam("status", "RUNNING").setParam("attempt", 1));
+        check("监理行用 displayName 且不重复加“监理”前缀",
+                supervisorNamed.contains("[食品询价组] 询价监理 审核中（第1轮）")
+                        && !supervisorNamed.contains("监理 询价监理"));
+
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
     }

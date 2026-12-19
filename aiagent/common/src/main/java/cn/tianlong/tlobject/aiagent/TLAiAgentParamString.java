@@ -58,6 +58,19 @@ public interface TLAiAgentParamString extends TLParamString {
     String AGENT_GETFUNCTIONDEFS = "getFunctionDefinitions";
     /** agent → 工具管理模块：把 LLM 返回的 tool_calls 解析为可执行 ToolTask 列表（黑盒消息接口之二，返回 "tasks"） */
     String AGENT_RESOLVETOOLCALLS = "resolveToolCalls";
+    /** agent → 工具管理模块：索取公共工具目录（UI/权限用，返回 catalog） */
+    String AGENT_GETTOOLCATALOG = "getToolCatalog";
+    /** 外部（agentService）→ agent：获取公共工具目录 */
+    String AGENT_GETPUBLICTOOLCATALOG = "getPublicToolCatalog";
+    /** 个人 Agent 绑定动作：适配器收到后运行声明式个人 Agent（受限对话） */
+    String PERSONAL_AGENT_EXECUTE = "personalAgentExecute";
+    /** 工具管理器通用生命周期消息：绑定所属 agent（参数 owner = TLAiAgent 实例） */
+    String AGENT_TOOLMANAGER_ATTACHOWNER = "attachOwner";
+    /** Provider 通用消息：取默认模型 / 设置参数 / 查缓存统计 / 清缓存统计（避免 Agent 直接依赖 TLLlmProvider 类型） */
+    String LLM_GETDEFAULTMODEL = "getDefaultModel";
+    String LLM_SETPROVIDERPARAMS = "setProviderParams";
+    String LLM_GETSESSIONCACHESTATS = "getSessionCacheStats";
+    String LLM_CLEARSESSIONCACHESTATS = "clearSessionCacheStats";
     /** 委托任务给子Agent */
     String AGENT_DELEGATE = "delegateToAgent";
     /** 执行 msgTool（LLM 可调用的预定义消息） */

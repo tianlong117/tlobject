@@ -258,10 +258,12 @@
         <!-- 合并点：控制节点模块（不调 LLM）；mergeFields = 字段:策略，逗号分隔。
              这里的 issues:append 是字段级合并示例（普通 agent 只回正文，实际只有正文分段合并） -->
         <module name="mergedReviews" sameClassAs="mergeNode"
+                displayName="合并评审"
                 mergeFields="issues:append"/>
 
         <!-- 审批点：自定义审批模块（继承 approvalNode，定制审批内容视图）；message 显示在审批弹框 -->
         <module name="confirmSummary"
+                displayName="确认评审"
                 classfile="cn.tianlong.java.demo.aiagent.PoemApprovalNode"
                 message="确认两位评委的评审意见，进入最终评审？"/>
     </modules>

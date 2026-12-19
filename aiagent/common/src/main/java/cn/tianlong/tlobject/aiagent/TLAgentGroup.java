@@ -718,12 +718,43 @@ public class TLAgentGroup extends TLBaseModule
                     if (m != null && !m.trim().isEmpty()) total++;
             // 无成员时 supervise 不会被调用，不把监理算进总数
             if (total > 0 && supervisorName != null) total++;
+            Map<String, String> displayNames = new HashMap<>();
+            if (memberNames != null) {
+                for (String m : memberNames) {
+                    String mn = m != null ? m.trim() : "";
+                    if (!mn.isEmpty()) displayNames.put(mn, memberDisplayLabel(mn));
+                }
+            }
+            if (supervisorName != null && !supervisorName.trim().isEmpty()) {
+                String sn = supervisorName.trim();
+                displayNames.put(sn, memberDisplayLabel(sn));
+            }
             return new TLAgentGroupProgressPublisher((IObject) bus, input, getName(), getFamilyName(),
-                    getName() + "_" + System.nanoTime(), total);
+                    getName() + "_" + System.nanoTime(), total, getDisplayName(), displayNames);
         } catch (Throwable t) {
             putLog("create group progress publisher failed: " + t, LogLevel.DEBUG);
             return null;
         }
+    }
+
+    /** 成员/监理人读名称：优先已建模块 displayName，其次 &lt;agents&gt; 配置 displayName，回落模块名。 */
+    protected String memberDisplayLabel(String memberName) {
+        if (memberName == null || memberName.trim().isEmpty()) return "";
+        String key = memberName.trim();
+        Object local = modules.get(key);
+        if (local instanceof TLBaseModule) {
+            TLBaseModule m = (TLBaseModule) local;
+            String dn = m.getDisplayName();
+            if (dn != null && !dn.trim().isEmpty() && !dn.trim().equals(m.getName()))
+                return dn.trim();
+        }
+        HashMap<String, String> cfg = modulesParams != null ? modulesParams.get(key) : null;
+        if (cfg == null && modulesClass != null) cfg = modulesClass.get(key);
+        if (cfg != null) {
+            String dn = cfg.get(MODULE_P_DISPLAYNAME);
+            if (dn != null && !dn.trim().isEmpty()) return dn.trim();
+        }
+        return key;
     }
 
     private void markMemberDone(RunContext ctx, String member, int attempt, long durationMs) {

@@ -97,6 +97,12 @@ public class TLAppAuthModule extends TLBaseModule {
             // 内建工具（无目标模块）跳过授权
             if (task.module == null || task.moduleName == null || task.moduleName.isEmpty())
                 continue;
+            // 工具管理器已自行完成授权的任务跳过按模块名的通用授权（通用任务提示，无个性化语义）
+            if (task.authExempt) {
+                putLog("authForBatch: PASS authExempt task=" + task.functionName
+                        + " module=" + task.moduleName + " userId=" + userId, LogLevel.DEBUG, "appAuth");
+                continue;
+            }
 
             // 1. 获取用户信息
             TLMsg userInfo = resolveUserInfo(userId);

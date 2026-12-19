@@ -8,6 +8,9 @@
         <!-- 人读元数据：/agents /skills 与 WebUI 列表展示；不进入 LLM 提示词 -->
         <displayName value="主控助手"/>
         <summary value="统一调度子 Agent、工具与会话的总控助手"/>
+        <!-- 工具管理器实现：默认通用 toolManager；主助手改用多用户工具管理器（内部组合通用管理器 +
+             个人工具服务）。实际是否启用用户个性化还取决于全局开关 userPersonalization。 -->
+        <toolManagerClass value="userToolManager"/>
         <!-- defaultLlmProvider: 默认LLM Provider模块名 -->
         <defaultLlmProvider value="openAiProvider"/>
         <!-- maxToolCallIterations: LLM tool-call最大迭代轮次。

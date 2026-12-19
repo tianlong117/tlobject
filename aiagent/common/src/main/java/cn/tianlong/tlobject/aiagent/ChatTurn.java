@@ -318,7 +318,12 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             emitNarration(llmResponse, toolCalls);
 
             TLMsg resolveMsg = createMsg().setAction(AGENT_RESOLVETOOLCALLS)
-                    .setParam(AI_P_TOOLCALLS, toolCalls);
+                    .setParam(AI_P_TOOLCALLS, toolCalls)
+                    .setParam("userId", seed.userId)
+                    .setParam(AI_P_SESSIONID, seed.sessionId)
+                    .setParam("rootSessionId", seed.rootSessionId)
+                    .setParam(AI_P_ROUNDID, seed.roundId)
+                    .setParam("agentName", seed.agentName);
             resolveMsg.setSource(seed.agentName);
             TLMsg frResolveMsg = putMsg(deps.toolManager, resolveMsg);
             if (frResolveMsg == null)
@@ -692,7 +697,9 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
         if (hasTodoTask(tasks)) transientSystems.clear();
         fileTracker.recordBatch(tasks, results, seed.userId);
         deps.appender.appendAll(history, tasks, results, seed.sessionId, seed.userId,
-                seed.sink == null ? null : seed.sink::onToolEvent);
+                seed.sink == null ? null
+                        : (name, displayName, output) ->
+                                seed.sink.onToolEvent(name, displayName, output));
     }
 
     /**

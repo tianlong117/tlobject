@@ -39,6 +39,9 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
     /** stdio: 命令参数（空格分隔，在 myConfig 中解析为数组） */
     private String argsString;
 
+    /** stdio: 额外环境变量（JSON 对象或 KEY=VALUE;...）；个人 MCP 用于注入模板/凭据 */
+    private Map<String, String> envVars;
+
     /** sse: MCP Server URL */
     private String url;
 
@@ -124,6 +127,8 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
                 command = params.get("command");
             if (params.get("args") != null)
                 argsString = params.get("args");
+            if (params.get("env") != null)
+                envVars = parseEnvVars(params.get("env"));
             if (params.get("url") != null)
                 url = params.get("url");
             if (params.get("description") != null)
@@ -145,6 +150,34 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
                 catch (NumberFormatException ignored) {}
             }
         }
+    }
+
+    /** 解析 env 参数：JSON 对象 {"K":"V"} 或分号分隔 K=V;K2=V2。 */
+    private Map<String, String> parseEnvVars(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return null;
+        String s = raw.trim();
+        Map<String, String> out = new LinkedHashMap<>();
+        if (s.startsWith("{")) {
+            try {
+                Map<String, Object> parsed = new Gson().fromJson(s,
+                        new TypeToken<Map<String, Object>>() {}.getType());
+                if (parsed != null) {
+                    for (Map.Entry<String, Object> e : parsed.entrySet()) {
+                        if (e.getKey() != null && e.getValue() != null)
+                            out.put(e.getKey(), String.valueOf(e.getValue()));
+                    }
+                }
+            } catch (Exception e) {
+                putLog("MCP Agent [" + name + "]: env JSON 解析失败，忽略 env", LogLevel.WARN);
+                return null;
+            }
+        } else {
+            for (String part : s.split(";")) {
+                int eq = part.indexOf('=');
+                if (eq > 0) out.put(part.substring(0, eq).trim(), part.substring(eq + 1));
+            }
+        }
+        return out.isEmpty() ? null : out;
     }
 
     /**
@@ -192,7 +225,8 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
             String[] args = parseArgs(argsString);
             // 未配置 readTimeoutMs 时 stdio 保持不限时（长任务工具不被打断）
             transport = new StdioMcpTransport(command, args,
-                    readTimeoutMs >= 0 ? readTimeoutMs : 0L, (msg, level) -> putLog(msg, level));
+                    readTimeoutMs >= 0 ? readTimeoutMs : 0L, (msg, level) -> putLog(msg, level),
+                    envVars);
         }
 
         // 连接并发现工具（惰性模式推迟到首次需要工具时，由 ensureInitialized() 触发）
@@ -429,6 +463,18 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
      */
     public boolean isInitialized() {
         return initialized;
+    }
+
+    /** 关闭传输（断开连接/杀 stdio 子进程树）；个人 MCP 删除/回收/用户清理时调用。幂等。 */
+    public void close() {
+        synchronized (this) {
+            initialized = false;
+            try {
+                if (transport != null) transport.disconnect();
+            } catch (Exception e) {
+                putLog("MCP Agent [" + agentName + "] close error: " + e, LogLevel.WARN);
+            }
+        }
     }
 
     // ======================== 内部方法 ========================
