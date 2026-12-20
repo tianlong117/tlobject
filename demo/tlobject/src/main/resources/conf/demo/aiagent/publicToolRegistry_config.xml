@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<moduleConfig>
+    <!-- 公共工具注册中心配置（TLPublicToolRegistry，工厂单例 publicToolRegistry）。
+         这里声明的 <skill> 只实例化一份，所有 agent（含子 agent）默认借用；
+         单个 agent 想关闭借用：<params><borrowPublicTools value="false"/></params>；
+         想指向别的注册中心：<params><publicToolRegistry value="另一个模块名"/></params>。
+         本文件不存在或 <skills> 为空 = 没有公共工具（不影响 agent 运行）。
+         热加载：控制台 /reloadconfig publicToolRegistry（或给注册中心发 reloadPublicTools 消息）。 -->
+    <skills>
+        <skill name="fileOperationSkill"
+               sameClassAs="fileOperationSkill"
+               statup="true"
+               skillName="file_operation"
+               displayName="文件读写"
+               summary="读取、写入、编辑、检索本地文件（含正则搜索与 glob）"
+               workspaceMode="true"
+               timeout="0"/>
+
+        <!-- 浏览器。当前为③真实浏览器接管模式（临时用于人工登录测试）：
+             agent 通过 CDP 接管本机 Chrome/Edge（专用 profile data/browser_agent_profile，
+             浏览器没开时 cdpAutoLaunch 自动拉起）。先在浏览器窗口里人工登录，agent 用同一浏览器干活。
+             测试完回到②无窗口模式：删掉下面 cdpEndpoint/cdpAutoLaunch/cdpProfileDir 三行即可
+             （②用独立的无窗口 Chromium；两套 profile 不共享登录态）。
+             cdpProfileDir 在③下必填（标签页状态文件宿主 + 浏览器专用 profile），②下不需要。
+             详见 aiagent/README.md
+             切 Java 版：把 sameClassAs="browserSkill" 改成 "browserJavaSkill"（参数同名共用；回退改回来） -->
+        <skill name="browser"
+               sameClassAs="browserJavaSkill"
+               statup="true"
+               displayName="浏览器"
+               summary="打开网页、点击并读取页面内容"
+               interpreter="python"
+               maxExecutionTime="60"
+               idleTimeoutSeconds="300"
+               maxTextChars="30000"
+               allowedScriptDir="skills/browser/scripts"
+               headless="true"
+               userDataDir="data/browser_profile"
+               cdpEndpoint="http://127.0.0.1:9222"
+               cdpAutoLaunch="true"
+               cdpProfileDir="data/browser_agent_profile"
+               skillDescription="Browser automation via Playwright (persistent browser session). Navigate to URLs, click elements, fill forms, extract page text/links/tables, and capture screenshots. Use this for ANY task involving websites: opening a URL, web search, scraping, filling forms. The browser session persists across calls — after navigate, subsequent click/type/extract act on the SAME page. Use action=navigate to open a page first, then continue with click/type/extract."/>
+    </skills>
+
+    <!-- 公共子 Agent（共享实例；所有 agent 默认借用，含各子 Agent 自身） -->
+    <agents>
+        <agent name="fileAgent"
+               sameClassAs="aiagent"
+               statup="true"
+               description="文件操作专家，读写、列表、删除文件，并支持 Word 文档（.docx）的读取、生成与修改（含表格、模板占位符填充），以及基础排版：字体/字号/加粗/斜体/对齐/行距/首行缩进/页边距、复制既有段落格式（append 的 bodyFormatFrom/headingFormatFrom/matchFormatFrom、copy_format）。也支持用 mermaid-flowchart 技能把 Markdown/文本/.mmd 生成流程图（PNG/SVG/PDF）。仅用于本地文件操作与流程图生成任务。网页下载请用 browser，通用代码执行请用 codeAgent。"/>
+    </agents>
+</moduleConfig>

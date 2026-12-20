@@ -62,6 +62,11 @@
         <!-- 每 agent 私有函数表管理模块（TLAiAgent 经 getMyModule 自建实例，家族名=agent:toolManager） -->
         <module name="toolManager" classfile="cn.tianlong.tlobject.aiagent.TLToolManager"
                 singleton="false"/>
+        <!-- 公共工具注册中心（工厂单例）：读 {name}_config.xml（默认 publicToolRegistry_config.xml），
+             公共技能只实例化一份；各 agent 默认借用（agent 参数 borrowPublicTools/publicToolRegistry）。
+             由控制中心 startMsg 拉起；未启动时 toolManager 查询为空，不影响正常运行 -->
+        <module name="publicToolRegistry" classfile="cn.tianlong.tlobject.aiagent.TLPublicToolRegistry"
+                singleton="true"/>
         <module name="skillInstallerSkill" classfile="cn.tianlong.tlobject.aiagent.skill.builtin.TLSkillInstallerSkill"
                 singleton="true"/>
         <module name="shortTermMemory" classfile="cn.tianlong.tlobject.aiagent.memory.TLShortTermMemoryModule"

@@ -622,8 +622,10 @@ public class TLUserToolService extends TLBaseModule
             String name = item.get("name") != null ? String.valueOf(item.get("name")) : "";
             String assetId = item.get("assetId") != null ? String.valueOf(item.get("assetId")) : "";
             if (hiddenTools.contains(name)) continue;
-            boolean mandatory = mandatoryTools.contains(name);
-            boolean effective = publicToolEffectiveEnabled(name, assetId, prefs);
+            Object flag = item.get("mandatory");
+            boolean itemMandatory = Boolean.TRUE.equals(flag) || "true".equalsIgnoreCase(String.valueOf(flag));
+            boolean mandatory = mandatoryTools.contains(name) || itemMandatory;
+            boolean effective = mandatory || publicToolEffectiveEnabled(name, assetId, prefs);
             Boolean pref = prefs.get(assetId);
             item.put("enabled", effective);
             item.put("mandatory", mandatory);

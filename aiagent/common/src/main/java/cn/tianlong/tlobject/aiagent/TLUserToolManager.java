@@ -4,6 +4,7 @@ import cn.tianlong.tlobject.base.TLBaseModule;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
 import cn.tianlong.tlobject.modules.LogLevel;
+import cn.tianlong.tlobject.utils.TLDataUtils;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -36,6 +37,9 @@ public class TLUserToolManager extends TLBaseModule implements TLAiAgentParamStr
     protected TLBaseModule publicManager;
     protected String userToolServiceName = "userToolService";
     protected volatile TLUserToolService userToolService;
+    /** 透传给内层通用管理器的公共工具借用参数（agent 参数 → 内层 toolManager） */
+    private boolean borrowPublicTools = true;
+    private String publicToolRegistryName;
 
     private static final int MAX_TURN_PROFILES = 512;
     private final Map<String, TLPersonalToolProfile> turnProfiles =
@@ -55,6 +59,12 @@ public class TLUserToolManager extends TLBaseModule implements TLAiAgentParamStr
         super.setModuleParams();
         String svc = getParamNonEmpty("userToolService");
         if (svc != null) userToolServiceName = svc;
+        if (params != null) {
+            if (params.get(BORROW_PUBLIC_TOOLS) != null)
+                borrowPublicTools = TLDataUtils.parseBoolean(params.get(BORROW_PUBLIC_TOOLS), true);
+            String reg = getParamNonEmpty(PUBLIC_TOOL_REGISTRY);
+            if (reg != null) publicToolRegistryName = reg;
+        }
     }
 
     @Override
@@ -77,6 +87,9 @@ public class TLUserToolManager extends TLBaseModule implements TLAiAgentParamStr
                 if (configFile != null && !configFile.isEmpty()) {
                     cfg.put(MODULE_CONFIGFILE, configFile);
                 }
+                cfg.put(BORROW_PUBLIC_TOOLS, String.valueOf(borrowPublicTools));
+                if (publicToolRegistryName != null && !publicToolRegistryName.trim().isEmpty())
+                    cfg.put(PUBLIC_TOOL_REGISTRY, publicToolRegistryName.trim());
                 modulesClass.put("publicManager", cfg);
                 modulesParams.put("publicManager", new HashMap<>(cfg));
                 Object pm = getMyModule("publicManager");
@@ -300,6 +313,7 @@ public class TLUserToolManager extends TLBaseModule implements TLAiAgentParamStr
         if (svc == null) return null;
         Map<String, Boolean> prefs = svc.loadPrefMap(userId);
         List<TLPersonalAsset> assets = svc.loadPersonalAssets(userId);
+        Set<String> borrowed = fetchBorrowedPublicToolNames();
 
         List<TLFunctionDefinition> defs = new ArrayList<>();
         Set<String> allowedPublic = new LinkedHashSet<>();
@@ -308,7 +322,8 @@ public class TLUserToolManager extends TLBaseModule implements TLAiAgentParamStr
             for (TLFunctionDefinition def : publicDefs) {
                 if (def == null || def.getName() == null) continue;
                 String fn = def.getName();
-                if (AGENT_REQUESTCLARITY.equals(fn)) {
+                // 注册中心借用的公共工具按必选处理（同 request_clarification，不受用户开关影响）
+                if (AGENT_REQUESTCLARITY.equals(fn) || borrowed.contains(fn)) {
                     defs.add(def);
                     allowedPublic.add(fn);
                     continue;
@@ -405,7 +420,7 @@ public class TLUserToolManager extends TLBaseModule implements TLAiAgentParamStr
         }
         // 个人 Agent：用当前（不含个人 Agent 的）视图作为调用者生效集，防递归
         TLPersonalToolProfile callerProfile = new TLPersonalToolProfile(
-                userId, agentName, defs, personalBindings, allowedPublic);
+                userId, agentName, defs, personalBindings, allowedPublic, borrowed);
         for (TLPersonalAsset asset : agentAssets) {
             if (asset == null || asset.functionName == null || asset.functionName.isEmpty()) continue;
             if (used.contains(asset.functionName)) {
@@ -428,7 +443,7 @@ public class TLUserToolManager extends TLBaseModule implements TLAiAgentParamStr
             personalBindings.put(asset.functionName, b);
             used.add(asset.functionName);
         }
-        return new TLPersonalToolProfile(userId, agentName, defs, personalBindings, allowedPublic);
+        return new TLPersonalToolProfile(userId, agentName, defs, personalBindings, allowedPublic, borrowed);
     }
 
     // ======================== ToolTask 解析（公共委托通用管理器） ========================
@@ -589,6 +604,7 @@ public class TLUserToolManager extends TLBaseModule implements TLAiAgentParamStr
         } catch (Throwable ignored) {}
         addNamesFromList("skills", AGENT_LISTSKILLS, tools);
         addNamesFromList("agents", AGENT_LISTAGENTS, tools);
+        Set<String> borrowed = fetchBorrowedPublicToolNames();
         List<Map<String, Object>> catalog = new ArrayList<>();
         for (Map.Entry<String, String> e : tools.entrySet()) {
             Map<String, Object> item = new LinkedHashMap<>();
@@ -600,9 +616,28 @@ public class TLUserToolManager extends TLBaseModule implements TLAiAgentParamStr
             item.put("moduleName", "");
             item.put("enabled", true);
             item.put("scope", "public");
+            if (borrowed.contains(e.getKey())) item.put("mandatory", true);
             catalog.add(item);
         }
         return createMsg().setParam(RESULT, true).setParam("catalog", catalog);
+    }
+
+    /** 查询内层通用管理器当前借用的公共工具函数名（未实现/无注册中心返回空集）。 */
+    @SuppressWarnings("unchecked")
+    private Set<String> fetchBorrowedPublicToolNames() {
+        Set<String> out = new LinkedHashSet<>();
+        if (publicManager == null) return out;
+        try {
+            TLMsg r = putMsg(publicManager, createMsg().setAction(AGENT_LISTBORROWEDTOOLS));
+            if (r == null) return out;
+            List<String> names = (List<String>) r.getParam("functionNames");
+            if (names != null) {
+                for (String n : names) {
+                    if (n != null && !n.isEmpty()) out.add(n);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
     }
 
     @SuppressWarnings("unchecked")

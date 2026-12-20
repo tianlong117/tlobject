@@ -49,6 +49,11 @@ public class TLAiAgent extends TLBaseModule
     /** 工具管理器实现（sameClassAs 注册名或含 '.' 的全类名）；默认通用 toolManager */
     protected String toolManagerClass = "toolManager";
 
+    /** 是否借用公共工具注册中心（agent 参数 borrowPublicTools，默认 true） */
+    protected boolean borrowPublicTools = true;
+    /** 公共工具注册中心模块名（agent 参数 publicToolRegistry，默认 publicToolRegistry） */
+    protected String publicToolRegistryName = "publicToolRegistry";
+
     /** 上下文模块名 */
     protected String contextModuleName = M_AICONTEXT;
 
@@ -740,6 +745,10 @@ public class TLAiAgent extends TLBaseModule
             approvalModuleName = getParamNonEmpty("approvalModule", approvalModuleName);
             String tmClass = getParamNonEmpty("toolManagerClass", getParamNonEmpty("toolManager", toolManagerClass));
             if (tmClass != null) toolManagerClass = tmClass;
+            if (params.get(BORROW_PUBLIC_TOOLS) != null)
+                borrowPublicTools = TLDataUtils.parseBoolean(params.get(BORROW_PUBLIC_TOOLS), true);
+            String pubReg = getParamNonEmpty(PUBLIC_TOOL_REGISTRY);
+            if (pubReg != null) publicToolRegistryName = pubReg;
             agentDescription = getParamNonEmpty("description", agentDescription);
             agentMdPath = getParamNonEmpty("agentMd", agentMdPath);
             if (params.get("maxToolCallIterations") != null) {
@@ -1119,6 +1128,10 @@ public class TLAiAgent extends TLBaseModule
             if (configFile != null && !configFile.isEmpty()) {
                 frCfg.put(MODULE_CONFIGFILE, configFile);
             }
+            // 公共工具借用配置（agent 参数 → 工具管理器；默认借用 publicToolRegistry）
+            frCfg.put(BORROW_PUBLIC_TOOLS, String.valueOf(borrowPublicTools));
+            if (publicToolRegistryName != null && !publicToolRegistryName.trim().isEmpty())
+                frCfg.put(PUBLIC_TOOL_REGISTRY, publicToolRegistryName.trim());
             modulesClass.put("toolManager", frCfg);
             modulesParams.put("toolManager", new HashMap<>(frCfg));
             Object tm = getMyModule("toolManager");

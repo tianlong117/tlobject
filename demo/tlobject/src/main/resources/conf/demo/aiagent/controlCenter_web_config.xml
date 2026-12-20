@@ -3,7 +3,7 @@
     <params>
         <!-- 可重载配置的模块白名单；分号分隔、不支持 *，空 = 全部禁止。
              outputValidator 由 toolExecutor 首次输出校验时懒创建，首次工具调用前 reload 会报"未运行" -->
-        <reloadableModules value="outputValidator;controlCenter;urlMap"/>
+        <reloadableModules value="outputValidator;controlCenter;urlMap;publicToolRegistry"/>
         <!-- 可查看配置文件/运行参数的模块白名单（/config /params）；空 = 全部禁止 -->
         <viewableModules value="outputValidator;controlCenter;urlMap"/>
         <auditLimit value="200"/>
@@ -27,6 +27,9 @@
         <msg action="getModule" destination="moduleFactory" moduleName="auth"/>
         <msg action="getModule" destination="moduleFactory" moduleName="dbUserModule"/>
         <msg action="getModule" destination="moduleFactory" moduleName="aiagent_master"/>
+        <!-- 公共工具注册中心：内含共享 fileAgent（借主控 Provider aiagent_master:openAiProvider），必须在 aiagent_master 之后创建；
+             各 agent 的工具管理器懒解析公共注册中心（未启动时为空，不影响本地工具） -->
+        <msg action="getModule" destination="moduleFactory" moduleName="publicToolRegistry"/>
         <!-- errorSupervisor 借主控 Provider（aiagent_master:openAiProvider），必须在其后创建 -->
         <msg action="getModule" destination="moduleFactory" moduleName="errorSupervisor"/>
         <msg action="getModule" destination="moduleFactory" moduleName="mockProvider"/>

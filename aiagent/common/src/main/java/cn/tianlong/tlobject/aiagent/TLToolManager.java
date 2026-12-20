@@ -109,12 +109,54 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
     /** 工厂 commonParams 中的控制中心名；未配置为 null（启动时解析一次） */
     private String controlCenterName;
 
+    /** 是否借用公共工具注册中心（agent 参数 borrowPublicTools，默认 true） */
+    private boolean borrowPublicTools = true;
+    /** 公共工具注册中心模块名（agent 参数 publicToolRegistry，默认 publicToolRegistry） */
+    private String publicToolRegistryName = "publicToolRegistry";
+    /** 当前解析到的注册中心引用（未启动/不存在时保持 null，后续轮次继续重试查询） */
+    private volatile TLPublicToolRegistry publicToolRegistry;
+    /** 上次构建 toolDefs 时看到的注册中心 version（用于跨 agent 缓存失效） */
+    private volatile long seenPublicRegistryVersion = Long.MIN_VALUE;
+    private boolean publicRegistryTypeWarned;
+
     @Override
     protected void setModuleParams() {
         super.setModuleParams();
         if (params != null) {
             controlCenterName = getParamNonEmpty(CONTROLCENTER_NAME);
+            if (params.get(BORROW_PUBLIC_TOOLS) != null)
+                borrowPublicTools = TLDataUtils.parseBoolean(params.get(BORROW_PUBLIC_TOOLS), true);
+            String reg = getParamNonEmpty(PUBLIC_TOOL_REGISTRY);
+            if (reg != null) publicToolRegistryName = reg;
         }
+    }
+
+    /**
+     * 解析公共工具注册中心：只取工厂中已存在的模块（getModuleInFactory，不触发创建）。
+     * 未启动/模块不存在返回 null（按无公共工具处理，不影响本工具管理器运行）；
+     * 找到后缓存引用，后续通过 version 判断是否需要重建定义缓存。
+     */
+    private TLPublicToolRegistry resolvePublicRegistry() {
+        if (!borrowPublicTools) return null;
+        TLPublicToolRegistry r = publicToolRegistry;
+        if (r != null) return r;
+        String nm = publicToolRegistryName;
+        if (nm == null || nm.trim().isEmpty()) return null;
+        try {
+            Object o = getModuleInFactory(nm.trim());
+            if (o instanceof TLPublicToolRegistry) {
+                publicToolRegistry = (TLPublicToolRegistry) o;
+                return publicToolRegistry;
+            }
+            if (o != null && !publicRegistryTypeWarned) {
+                publicRegistryTypeWarned = true;
+                putLog("模块 " + nm + " 不是公共工具注册中心（需要 TLPublicToolRegistry），已忽略",
+                        LogLevel.WARN);
+            }
+        } catch (Throwable t) {
+            putLog("查询公共工具注册中心失败: " + nm + " - " + t, LogLevel.DEBUG);
+        }
+        return null;
     }
 
     /**
@@ -201,6 +243,15 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
                         ? resolveToolCalls(toolCalls)
                         : new ArrayList<>();
                 return createMsg().setParam(RESULT, true).setParam("tasks", tasks);
+            }
+            case AGENT_LISTBORROWEDTOOLS: {
+                List<String> names = new ArrayList<>();
+                TLPublicToolRegistry reg = resolvePublicRegistry();
+                if (reg != null) {
+                    for (FunctionEntry fe : reg.getEntries())
+                        if (fe.enabled && !isSelfPublicEntry(fe)) names.add(fe.name);
+                }
+                return createMsg().setParam(RESULT, true).setParam("functionNames", names);
             }
             default: return null;
         }
@@ -745,6 +796,12 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
             // （/uninstall、/reload 传家族名末段，工具家族名按模块名生成）。两者在
             // fileOperationSkill/file_operation 这类配置下不同，必须都认。
             String fnKey = resolveFunctionKey(name, type);
+            if (fnKey == null) {
+                TLPublicToolRegistry reg = resolvePublicRegistry();
+                if (reg != null && reg.findEntry(name) != null)
+                    return createMsg().setParam(RESULT, false)
+                            .setParam("error", "公共工具由公共配置统一管理，不能在 agent 上注销: " + name);
+            }
             FunctionEntry removedFn = fnKey != null ? functions.remove(fnKey) : null;
             if (removedFn != null) {
                 String moduleName = removedFn.module instanceof TLBaseModule
@@ -810,12 +867,24 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
         return null;
     }
 
-    /** 统一列出 function。type="skill"|"agent" */
+    /** 统一列出 function。type="skill"|"agent"（合并借用的公共工具名，只读展示） */
     protected TLMsg listFunctions(Object fromWho, TLMsg msg, String type) {
         List<String> names = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
         for (FunctionEntry fe : functions.values()) {
             if (!type.equals(fe.type)) continue;
             names.add(fe.name);
+            seen.add(fe.name);
+        }
+        TLPublicToolRegistry reg = resolvePublicRegistry();
+        if (reg != null) {
+            for (FunctionEntry fe : reg.getEntries()) {
+                if (type.equals(fe.type) && fe.enabled && !isSelfPublicEntry(fe)
+                        && !seen.contains(fe.name)) {
+                    names.add(fe.name);
+                    seen.add(fe.name);
+                }
+            }
         }
         return createMsg().setParam(RESULT, true).setParam(type + "s", names);
     }
@@ -904,8 +973,14 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
             if (name.isEmpty()) return createMsg().setParam(RESULT, false).setParam("error", type + " name required");
             // 与 unregister 同：入参可能是模块名（/reload -bs 传家族名末段），按函数名或模块名都认
             String fnKey = resolveFunctionKey(name, type);
-            if (fnKey == null)
+            if (fnKey == null) {
+                TLPublicToolRegistry reg = resolvePublicRegistry();
+                if (reg != null && reg.findEntry(name) != null)
+                    return createMsg().setParam(RESULT, false)
+                            .setParam("error", "公共工具由公共配置统一管理，不能在 agent 上重载: " + name
+                                    + "（请重载公共工具注册中心）");
                 return createMsg().setParam(RESULT, false).setParam("error", type + " not found: " + name);
+            }
             FunctionEntry old = functions.get(fnKey);
             // 模块名可能与函数名不同（如 fileOperationSkill 的函数名是 file_operation），
             // 以旧实例的实际模块名为准重建；脚本 skill 的模块名即 skillDir（目录名）
@@ -1042,12 +1117,17 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
      */
     public List<TLFunctionDefinition> getFunctionDefinitions() {
         if (owner == null) return Collections.emptyList();
+        TLPublicToolRegistry reg = resolvePublicRegistry();
+        long regVersion = reg != null ? reg.getVersion() : -1L;
         List<TLFunctionDefinition> local = cachedToolDefs;
-        if (!toolDefsDirty && local != null) return local;
+        if (!toolDefsDirty && local != null && regVersion == seenPublicRegistryVersion) return local;
         functionsLock.writeLock().lock();
         try {
-            if (toolDefsDirty || cachedToolDefs == null) {
-                cachedToolDefs = Collections.unmodifiableList(rebuildFunctionDefinitions());
+            reg = resolvePublicRegistry();
+            regVersion = reg != null ? reg.getVersion() : -1L;
+            if (toolDefsDirty || cachedToolDefs == null || regVersion != seenPublicRegistryVersion) {
+                cachedToolDefs = Collections.unmodifiableList(rebuildFunctionDefinitions(reg));
+                seenPublicRegistryVersion = regVersion;
                 // MCP 探活失败时保持 dirty（下次调用重试连接；ensureInitialized 自带退避）；
                 // 惰性连接的 MCP agent 首次未连上不会把空工具集永久固化进缓存
                 toolDefsDirty = mcpProbeFailed;
@@ -1061,9 +1141,10 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
     /**
      * 从已注册functions构建function definitions列表。
      * agent 类型会先探 AGENT_GETTOOLDEFS——MCP agent 可贡献多个工具定义。
+     * 最后追加公共工具注册中心的定义（同名时本 agent 本地配置优先）。
      */
     @SuppressWarnings("unchecked")
-    private List<TLFunctionDefinition> rebuildFunctionDefinitions() {
+    private List<TLFunctionDefinition> rebuildFunctionDefinitions(TLPublicToolRegistry reg) {
         List<TLFunctionDefinition> defs = new ArrayList<>();
         boolean mcpProbeFailed = false;
 
@@ -1159,6 +1240,22 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
         for (FunctionEntry fe : newMcpEntries) functions.put(fe.name, fe);
         this.mcpProbeFailed = mcpProbeFailed;
 
+        // 公共工具注册中心：追加未与本地函数同名的定义（本地配置优先，含本地已禁用同名条目）；
+        // 指向 owner 自身的共享条目（如 fileAgent 作为公共 agent 时）隐藏，防自调用递归
+        if (reg != null) {
+            Set<String> selfNames = new HashSet<>();
+            for (FunctionEntry pe : reg.getEntries()) {
+                if (isSelfPublicEntry(pe)) selfNames.add(pe.name);
+            }
+            for (TLFunctionDefinition pd : reg.getDefinitions()) {
+                if (pd == null || pd.getName() == null || pd.getName().isEmpty()) continue;
+                String pn = pd.getName();
+                if (selfNames.contains(pn) || added.contains(pn) || functions.containsKey(pn)) continue;
+                added.add(pn);
+                defs.add(pd);
+            }
+        }
+
         return defs;
     }
 
@@ -1177,7 +1274,13 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
      * 其他 agent 不加——该参数只有工作流/组宿主认识，暴露给普通 agent 会让模型误用。
      */
     private Map<String, Object> buildAgentParamSchema(TLBaseModule module) {
-        Map<String, Object> schema = buildDelegateParamSchema();
+        return agentParamSchemaFor(module);
+    }
+
+    /** 公共注册中心建 agent 条目时复用：与本地 agents 同一份委托 schema。 */
+    static Map<String, Object> agentParamSchemaFor(TLBaseModule module) {
+        Map<String, Object> schema = new LinkedHashMap<>();
+        schema.put("task", Map.of("type", "string", "description", "要交给专业Agent处理的任务描述"));
         boolean resumable = module instanceof TLAgentWorkflow
                 || (module instanceof TLAgentGroup
                     && ((TLAgentGroup) module).isCheckpointEnabled());
@@ -1188,6 +1291,11 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
                             + "不会新建 run；不需要继续时不要传。"));
         }
         return schema;
+    }
+
+    /** 公共注册中心条目若指向 owner 自身（如共享 fileAgent 借用公共注册中心时）必须隐藏，防自调用递归。 */
+    private boolean isSelfPublicEntry(FunctionEntry fe) {
+        return fe != null && owner != null && fe.module == owner;
     }
 
     // ======================== ToolTask 解析（chat 循环 → ToolExecutor 的桥） ========================
@@ -1249,6 +1357,14 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
             }
 
             FunctionEntry fn = functions.get(functionName);
+            if (fn == null) {
+                // 本地无同名函数 → 借用公共工具注册中心解析（ToolTask 指向共享实例）
+                TLPublicToolRegistry reg = resolvePublicRegistry();
+                if (reg != null) {
+                    FunctionEntry pub = reg.getFunction(functionName);
+                    if (pub != null && !isSelfPublicEntry(pub)) fn = pub;
+                }
+            }
             if (fn == null || !fn.enabled) {
                 putLog("Function not found: " + functionName, LogLevel.WARN);
                 TLToolExecutor.ToolTask errTask = new TLToolExecutor.ToolTask(

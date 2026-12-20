@@ -53,6 +53,10 @@ public class TLPersonalAgentAdapter extends TLBaseModule implements TLAiAgentPar
         for (String t : declaredTools) {
             if (base.isToolAvailable(t)) allowed.add(t);
         }
+        // 公共工具注册中心借用来的必选公共工具：个人 Agent 自动继承（无需写入声明 tools）
+        for (String b : base.getBorrowedPublicFunctions()) {
+            if (base.isToolAvailable(b)) allowed.add(b);
+        }
         this.narrowedProfile = base.narrow(allowed);
     }
 

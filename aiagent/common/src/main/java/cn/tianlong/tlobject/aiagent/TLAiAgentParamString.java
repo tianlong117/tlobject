@@ -66,6 +66,12 @@ public interface TLAiAgentParamString extends TLParamString {
     String PERSONAL_AGENT_EXECUTE = "personalAgentExecute";
     /** 工具管理器通用生命周期消息：绑定所属 agent（参数 owner = TLAiAgent 实例） */
     String AGENT_TOOLMANAGER_ATTACHOWNER = "attachOwner";
+    /** agent 参数：是否借用公共工具注册中心（默认 true） */
+    String BORROW_PUBLIC_TOOLS = "borrowPublicTools";
+    /** agent 参数：公共工具注册中心模块名（默认 publicToolRegistry） */
+    String PUBLIC_TOOL_REGISTRY = "publicToolRegistry";
+    /** agent → 工具管理模块：列出当前借用的公共工具函数名（返回 functionNames） */
+    String AGENT_LISTBORROWEDTOOLS = "listBorrowedPublicTools";
     /** Provider 通用消息：取默认模型 / 设置参数 / 查缓存统计 / 清缓存统计（避免 Agent 直接依赖 TLLlmProvider 类型） */
     String LLM_GETDEFAULTMODEL = "getDefaultModel";
     String LLM_SETPROVIDERPARAMS = "setProviderParams";

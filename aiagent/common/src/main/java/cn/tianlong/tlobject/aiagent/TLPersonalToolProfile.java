@@ -23,11 +23,21 @@ public class TLPersonalToolProfile implements Serializable {
     private final List<TLFunctionDefinition> definitions;
     private final Map<String, TLPersonalToolBinding> personalBindings;
     private final Set<String> allowedPublicFunctions;
+    /** 公共工具注册中心借用来的必选公共工具（个人 Agent 自动继承，无需写入声明工具列表） */
+    private final Set<String> borrowedPublicFunctions;
 
     public TLPersonalToolProfile(String userId, String agentName,
                                  List<TLFunctionDefinition> definitions,
                                  Map<String, TLPersonalToolBinding> personalBindings,
                                  Set<String> allowedPublicFunctions) {
+        this(userId, agentName, definitions, personalBindings, allowedPublicFunctions, null);
+    }
+
+    public TLPersonalToolProfile(String userId, String agentName,
+                                 List<TLFunctionDefinition> definitions,
+                                 Map<String, TLPersonalToolBinding> personalBindings,
+                                 Set<String> allowedPublicFunctions,
+                                 Set<String> borrowedPublicFunctions) {
         this.userId = userId;
         this.agentName = agentName;
         this.compiledAt = System.currentTimeMillis();
@@ -40,6 +50,9 @@ public class TLPersonalToolProfile implements Serializable {
         Set<String> pub = new LinkedHashSet<>();
         if (allowedPublicFunctions != null) pub.addAll(allowedPublicFunctions);
         this.allowedPublicFunctions = Collections.unmodifiableSet(pub);
+        Set<String> borrowed = new LinkedHashSet<>();
+        if (borrowedPublicFunctions != null) borrowed.addAll(borrowedPublicFunctions);
+        this.borrowedPublicFunctions = Collections.unmodifiableSet(borrowed);
     }
 
     public List<TLFunctionDefinition> getDefinitions() {
@@ -64,6 +77,10 @@ public class TLPersonalToolProfile implements Serializable {
         return functionName != null && allowedPublicFunctions.contains(functionName);
     }
 
+    public Set<String> getBorrowedPublicFunctions() {
+        return borrowedPublicFunctions;
+    }
+
     public boolean isToolAvailable(String functionName) {
         return isPublicAllowed(functionName) || personalBindings.containsKey(functionName);
     }
@@ -75,9 +92,11 @@ public class TLPersonalToolProfile implements Serializable {
     public TLPersonalToolProfile narrow(Set<String> allowedFunctions) {
         if (allowedFunctions == null || allowedFunctions.isEmpty())
             return new TLPersonalToolProfile(userId, agentName,
-                    Collections.emptyList(), Collections.emptyMap(), Collections.emptySet());
+                    Collections.emptyList(), Collections.emptyMap(),
+                    Collections.emptySet(), Collections.emptySet());
         List<TLFunctionDefinition> outDefs = new ArrayList<>();
         Set<String> keptPublic = new LinkedHashSet<>();
+        Set<String> keptBorrowed = new LinkedHashSet<>();
         Map<String, TLPersonalToolBinding> keptPersonal = new LinkedHashMap<>();
         for (TLFunctionDefinition def : definitions) {
             if (def == null || def.getName() == null) continue;
@@ -85,10 +104,12 @@ public class TLPersonalToolProfile implements Serializable {
             if (!allowedFunctions.contains(fn) || !isToolAvailable(fn)) continue;
             outDefs.add(def);
             if (allowedPublicFunctions.contains(fn)) keptPublic.add(fn);
+            if (borrowedPublicFunctions.contains(fn)) keptBorrowed.add(fn);
             TLPersonalToolBinding b = personalBindings.get(fn);
             if (b != null) keptPersonal.put(fn, b);
         }
-        return new TLPersonalToolProfile(userId, agentName, outDefs, keptPersonal, keptPublic);
+        return new TLPersonalToolProfile(userId, agentName, outDefs, keptPersonal,
+                keptPublic, keptBorrowed);
     }
 
     /** 去掉个人 Agent 自身类工具（防止个人 Agent 递归/互相递归），公共函数保留。 */
@@ -107,7 +128,8 @@ public class TLPersonalToolProfile implements Serializable {
             if (def != null && def.getName() != null && keptNames.contains(def.getName()))
                 outDefs.add(def);
         }
-        return new TLPersonalToolProfile(userId, agentName, outDefs, keptPersonal, allowedPublicFunctions);
+        return new TLPersonalToolProfile(userId, agentName, outDefs, keptPersonal,
+                allowedPublicFunctions, borrowedPublicFunctions);
     }
 
     public int size() {

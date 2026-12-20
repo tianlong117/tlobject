@@ -23,6 +23,10 @@
         <!-- 人读元数据：控制台/WebUI 列表与 /config、/params 头部展示；不进入 LLM 提示词 -->
         <displayName value="文件操作专家"/>
         <summary value="读写检索本地文件、生成与修改 Word 文档、渲染 mermaid 流程图"/>
+        <!-- 公共工具注册中心：fileAgent 自身已是公共 agent（共享实例），关闭借用公共工具——
+             避免看到指向自己的 fileAgent 条目产生递归，也避免重复引入公共 browser/file_operation
+             （本配置已有带自定义参数的私有 fileOperationSkill/word/mermaid-flowchart） -->
+        <borrowPublicTools value="false"/>
     </params>
     <!--providers>
         <provider name="openAiProvider"

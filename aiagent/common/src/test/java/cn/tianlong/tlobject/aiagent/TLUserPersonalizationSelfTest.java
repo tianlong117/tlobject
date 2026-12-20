@@ -125,6 +125,7 @@ public class TLUserPersonalizationSelfTest implements TLAiAgentParamString {
         final List<TLFunctionDefinition> defs;
         final List<String> skills = new ArrayList<>();
         final List<String> agents = new ArrayList<>();
+        final List<String> borrowed = new ArrayList<>();
         volatile List<TLToolCall> lastResolveCalls;
 
         FakePublicManager(List<TLFunctionDefinition> defs) {
@@ -159,6 +160,8 @@ public class TLUserPersonalizationSelfTest implements TLAiAgentParamString {
                 return createMsg().setParam(RESULT, true).setParam("skills", new ArrayList<>(skills));
             if (AGENT_LISTAGENTS.equals(action))
                 return createMsg().setParam(RESULT, true).setParam("agents", new ArrayList<>(agents));
+            if (AGENT_LISTBORROWEDTOOLS.equals(action))
+                return createMsg().setParam(RESULT, true).setParam("functionNames", new ArrayList<>(borrowed));
             return null;
         }
     }
@@ -548,6 +551,34 @@ public class TLUserPersonalizationSelfTest implements TLAiAgentParamString {
                 && catalogs.stream().anyMatch(m -> "agentA".equals(m.get("name")))
                 && catalogs.stream().allMatch(m ->
                 String.valueOf(m.get("assetId")).startsWith("public:tool:")));
+
+        // 公共注册中心借用的工具按必选处理（不受用户关闭偏好影响；目录标 mandatory）
+        pm.borrowed.add("pubToolB");
+        TLPersonalToolProfile pb = mgr.compileProfile("tianlong", "aiagent_master", publicDefs(), null);
+        check("43b 注册中心借用的公共工具按必选保留（用户关闭偏好不生效）",
+                pb != null && pb.isPublicAllowed("pubToolB") && defNames(pb).contains("pubToolB"));
+        Map<String, Object> catItem = new HashMap<>();
+        catItem.put("assetId", TLUserToolManager.publicToolAssetId("pubToolB"));
+        catItem.put("name", "pubToolB");
+        catItem.put("mandatory", true);
+        TLMsg decorated = call(svc, "decoratePublicCatalog", new HashMap<>(Map.of(
+                "userId", "tianlong", "catalog", List.of(catItem))));
+        List<Map<String, Object>> decTools = decorated == null ? null
+                : (List<Map<String, Object>>) decorated.getParam("tools");
+        check("43c 目录项带 mandatory 标记时按必选（enabled=true/canDisable=false）",
+                decTools != null && decTools.size() == 1
+                        && Boolean.TRUE.equals(decTools.get(0).get("mandatory"))
+                        && Boolean.TRUE.equals(decTools.get(0).get("enabled"))
+                        && Boolean.FALSE.equals(decTools.get(0).get("canDisable")));
+        TLPersonalAgentAdapter autoBorrowAgent = pb != null && pb.getBinding("daily_report") != null
+                && pb.getBinding("daily_report").module instanceof TLPersonalAgentAdapter
+                ? (TLPersonalAgentAdapter) pb.getBinding("daily_report").module : null;
+        check("43d 个人 Agent 自动继承借用公共工具（无需写入可用工具）",
+                autoBorrowAgent != null
+                        && autoBorrowAgent.getNarrowedProfile().isPublicAllowed("pubToolB")
+                        && defNames(autoBorrowAgent.getNarrowedProfile()).contains("pubToolB")
+                        && autoBorrowAgent.getNarrowedProfile().isPublicAllowed("pubToolA"));
+        pm.borrowed.clear();
     }
 
     @SuppressWarnings("unchecked")
@@ -912,7 +943,9 @@ public class TLUserPersonalizationSelfTest implements TLAiAgentParamString {
                 + "    <module name=\"userToolService\" classfile=\"cn.tianlong.tlobject.aiagent.TLUserToolService\" singleton=\"true\"/>\n"
                 + "    <module name=\"database\" classfile=\"cn.tianlong.tlobject.aiagent.TLUserPersonalizationSelfTest$FakeDatabase\" singleton=\"true\"/>\n"
                 + "    <module name=\"testSkill\" classfile=\"cn.tianlong.tlobject.aiagent.TLUserPersonalizationSelfTest$TestBaseSkill\" singleton=\"true\"/>\n"
+                + "    <module name=\"publicToolRegistry\" classfile=\"cn.tianlong.tlobject.aiagent.TLPublicToolRegistry\" singleton=\"true\"/>\n"
                 + "    <module name=\"agent\" classfile=\"cn.tianlong.tlobject.aiagent.TLAiAgent\" singleton=\"true\" configfile=\"agent_config.xml\"/>\n"
+                + "    <module name=\"agentNoBorrow\" classfile=\"cn.tianlong.tlobject.aiagent.TLAiAgent\" singleton=\"true\" configfile=\"agent_noborrow_config.xml\"/>\n"
                 + "  </modules>\n"
                 + "</moduleConfig>\n";
         String agentXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -922,13 +955,28 @@ public class TLUserPersonalizationSelfTest implements TLAiAgentParamString {
                 + "    <skill name=\"echoSkill\" sameClassAs=\"testSkill\" statup=\"true\" skillName=\"echo_tool\" skillDescription=\"echo test\"/>\n"
                 + "  </skills>\n"
                 + "</moduleConfig>\n";
+        String agentNoBorrowXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<moduleConfig>\n"
+                + "  <params><ifLog value=\"false\"/><toolManagerClass value=\"userToolManager\"/>"
+                + "<borrowPublicTools value=\"false\"/></params>\n"
+                + "  <skills>\n"
+                + "    <skill name=\"echoSkill\" sameClassAs=\"testSkill\" statup=\"true\" skillName=\"echo_tool\" skillDescription=\"echo test\"/>\n"
+                + "  </skills>\n"
+                + "</moduleConfig>\n";
+        String publicXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<moduleConfig><skills>\n"
+                + "  <skill name=\"pubEcho\" sameClassAs=\"testSkill\" statup=\"true\" skillName=\"public_echo\" skillDescription=\"公共回声\"/>\n"
+                + "</skills></moduleConfig>\n";
         Files.write(dir.resolve("moduleFactory_config.xml"), factoryXml.getBytes(StandardCharsets.UTF_8));
         Files.write(dir.resolve("agent_config.xml"), agentXml.getBytes(StandardCharsets.UTF_8));
+        Files.write(dir.resolve("agent_noborrow_config.xml"), agentNoBorrowXml.getBytes(StandardCharsets.UTF_8));
+        Files.write(dir.resolve("publicToolRegistry_config.xml"), publicXml.getBytes(StandardCharsets.UTF_8));
         String configDir = dir.toAbsolutePath().toString() + java.io.File.separator;
         TLObjectFactory factory = new TLObjectFactory("userMgrFactory",
                 configDir + "moduleFactory_config.xml", configDir);
         factory.startFactory(null, null);
         try {
+            factory.getModule("publicToolRegistry");
             Object agent = factory.getModule("agent");
             check("76 配置 toolManagerClass=userToolManager 生效", agent instanceof TLAiAgent);
             java.lang.reflect.Field tmF = TLAiAgent.class.getDeclaredField("toolManager");
@@ -946,6 +994,25 @@ public class TLUserPersonalizationSelfTest implements TLAiAgentParamString {
                         : (List<TLFunctionDefinition>) defs.getListParam(AI_P_FUNCTIONDEFS, null);
                 check("79 开关关闭时经多用户管理器原样拿到公共工具定义", list != null
                         && list.stream().anyMatch(d -> d != null && "echo_tool".equals(d.getName())));
+                check("80 多用户管理器默认透传借用公共工具（含注册中心工具）", list != null
+                        && list.stream().anyMatch(d -> d != null && "public_echo".equals(d.getName())));
+
+                Object agentNB = factory.getModule("agentNoBorrow");
+                Object tmNB = agentNB == null ? null : tmF.get(agentNB);
+                if (tmNB instanceof TLUserToolManager) {
+                    TLUserToolManager mgrNB = (TLUserToolManager) tmNB;
+                    TLMsg defsNB = factory.putMsg(mgrNB, mgrNB.createMsg().setAction(AGENT_GETFUNCTIONDEFS)
+                            .setParam("userId", "tianlong").setParam(AI_P_SESSIONID, "s1")
+                            .setParam(AI_P_ROUNDID, "r1").setParam("agentName", "agentNoBorrow"));
+                    List<TLFunctionDefinition> listNB = defsNB == null ? null
+                            : (List<TLFunctionDefinition>) defsNB.getListParam(AI_P_FUNCTIONDEFS, null);
+                    check("81 多用户管理器透传 borrowPublicTools=false（不借公共工具）",
+                            listNB != null
+                                    && listNB.stream().anyMatch(d -> d != null && "echo_tool".equals(d.getName()))
+                                    && listNB.stream().noneMatch(d -> d != null && "public_echo".equals(d.getName())));
+                } else {
+                    check("81 多用户管理器透传 borrowPublicTools=false（不借公共工具）", false);
+                }
             }
         } finally {
             // 不调用 factory.shutdown：其内部 System.exit 会终止自测进程并跳过汇总；

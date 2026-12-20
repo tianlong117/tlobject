@@ -11,6 +11,13 @@
         <!-- 工具管理器实现：默认通用 toolManager；主助手改用多用户工具管理器（内部组合通用管理器 +
              个人工具服务）。实际是否启用用户个性化还取决于全局开关 userPersonalization。 -->
         <toolManagerClass value="userToolManager"/>
+        <!-- 公共工具借用（案例示范）：agent 级参数透传给工具管理器。
+             borrowPublicTools 默认 true（不配也借用）；publicToolRegistry 指定借用哪个注册中心模块
+             （默认 publicToolRegistry，可改成别的注册中心模块名）。公共工具由工厂单例
+             TLPublicToolRegistry 实例化一份，配置文件 publicToolRegistry_config.xml；
+             子 Agent 不配也默认借用，需要关闭时在对应 agent 的 params 里写 false。 -->
+        <borrowPublicTools value="true"/>
+        <publicToolRegistry value="publicToolRegistry"/>
         <!-- defaultLlmProvider: 默认LLM Provider模块名 -->
         <defaultLlmProvider value="openAiProvider"/>
         <!-- maxToolCallIterations: LLM tool-call最大迭代轮次。
@@ -232,10 +239,6 @@
                         "false" 启动即连接（旧行为）
            factoryShared: "true" 按模块名在工厂共享实例（同名共用一条连接，白名单取先创建者） -->
     <agents>
-        <agent name="fileAgent"
-               sameClassAs="aiagent"
-               statup="true"
-               description="文件操作专家，读写、列表、删除文件，并支持 Word 文档（.docx）的读取、生成与修改（含表格、模板占位符填充），以及基础排版：字体/字号/加粗/斜体/对齐/行距/首行缩进/页边距、复制既有段落格式（append 的 bodyFormatFrom/headingFormatFrom/matchFormatFrom、copy_format）。也支持用 mermaid-flowchart 技能把 Markdown/文本/.mmd 生成流程图（PNG/SVG/PDF）。仅用于本地文件操作与流程图生成任务。网页下载请用 browser，通用代码执行请用 codeAgent。"/>
 
         <agent name="codeAgent"
                sameClassAs="aiagent"
@@ -372,36 +375,9 @@
                skillDescription="Create and manage tasks (定时任务/后台任务). Two kinds: (1) kind=background — run a LONG task immediately without blocking the conversation (e.g. 股票分析/长报告/批量处理), results come back into this session when done; (2) default schedule — fire at a future time or repeatedly (cron/delay/one_shot), results are reported back at each fire. op=create/list/remove/update/stop. Use kind=background when a request needs long-running analysis or a long report and should not block the chat."/>
 
         <!-- ===== Computer Use / GUI Agent (可选) =====
-             依赖: pip install playwright && playwright install chromium  (browser)
-                   pip install pyautogui mss                           (desktop)
-                   实际操作：
-                   pip install playwright pyautogui mss -i https://pypi.tuna.tsinghua.edu.cn/simple
-                   python -m playwright install chromium
+             browser 已移到公共工具注册中心 publicToolRegistry_config.xml（所有 agent 默认借用）；
+             这里保留 desktop 桌面自动化（Java 版，纯 JDK Robot 零外部依赖）。
              启用: statup="true" -->
-        <!-- 浏览器。当前为③真实浏览器接管模式（临时用于人工登录测试）：
-             agent 通过 CDP 接管本机 Chrome/Edge（专用 profile data/browser_agent_profile，
-             浏览器没开时 cdpAutoLaunch 自动拉起）。先在浏览器窗口里人工登录，agent 用同一浏览器干活。
-             测试完回到②无窗口模式：删掉下面 cdpEndpoint/cdpAutoLaunch/cdpProfileDir 三行即可
-             （②用独立的无窗口 Chromium；两套 profile 不共享登录态）。
-             cdpProfileDir 在③下必填（标签页状态文件宿主 + 浏览器专用 profile），②下不需要。
-             详见 aiagent/README.md
-             切 Java 版：把 sameClassAs="browserSkill" 改成 "browserJavaSkill"（参数同名共用；回退改回来） -->
-        <skill name="browser"
-               sameClassAs="browserJavaSkill"
-               statup="true"
-               displayName="浏览器"
-               summary="打开网页、点击并读取页面内容"
-               interpreter="python"
-               maxExecutionTime="60"
-               idleTimeoutSeconds="300"
-               maxTextChars="30000"
-               allowedScriptDir="skills/browser/scripts"
-               headless="true"
-               userDataDir="data/browser_profile"
-               cdpEndpoint="http://127.0.0.1:9222"
-               cdpAutoLaunch="true"
-               cdpProfileDir="data/browser_agent_profile"
-               skillDescription="Browser automation via Playwright (persistent browser session). Navigate to URLs, click elements, fill forms, extract page text/links/tables, and capture screenshots. Use this for ANY task involving websites: opening a URL, web search, scraping, filling forms. The browser session persists across calls — after navigate, subsequent click/type/extract act on the SAME page. Use action=navigate to open a page first, then continue with click/type/extract."/>
         <!-- 桌面自动化：Java 版（纯 JDK Robot，零外部依赖；动作比 Python 版多 double_click/drag/key/
              wait/get_mouse_position/paste）。回退 Python 版 = 把 sameClassAs 改回 "scriptExecutionSkill"
              并恢复 interpreter/allowedScriptDir 两行。
