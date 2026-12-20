@@ -563,17 +563,19 @@ body.mobile #agentsBox table.tbl td:nth-child(2) { white-space: normal; word-bre
 #personalToolsBox table.pt-public th:nth-child(2), #personalToolsBox table.pt-public td:nth-child(2) { width: 30%; }
 #personalToolsBox table.pt-public th:nth-child(3), #personalToolsBox table.pt-public td:nth-child(3) { width: 42%; }
 #personalToolsBox table.pt-public th:nth-child(4), #personalToolsBox table.pt-public td:nth-child(4) { width: 16%; }
-#personalToolsBox table.pt-assets th:nth-child(1), #personalToolsBox table.pt-assets td:nth-child(1) { width: 32%; }
-#personalToolsBox table.pt-assets th:nth-child(2), #personalToolsBox table.pt-assets td:nth-child(2) { width: 29%; }
-#personalToolsBox table.pt-assets th:nth-child(3), #personalToolsBox table.pt-assets td:nth-child(3) { width: 22%; }
-#personalToolsBox table.pt-assets th:nth-child(4), #personalToolsBox table.pt-assets td:nth-child(4) { width: 17%; }
+#personalToolsBox table.pt-assets th:nth-child(1), #personalToolsBox table.pt-assets td:nth-child(1) { width: 29%; }
+#personalToolsBox table.pt-assets th:nth-child(2), #personalToolsBox table.pt-assets td:nth-child(2) { width: 25%; }
+#personalToolsBox table.pt-assets th:nth-child(3), #personalToolsBox table.pt-assets td:nth-child(3) { width: 21%; }
+#personalToolsBox table.pt-assets th:nth-child(4), #personalToolsBox table.pt-assets td:nth-child(4) { width: 25%; }
 #personalToolsBox table.pt-public td:nth-child(2),
 #personalToolsBox table.pt-public td:nth-child(3),
 #personalToolsBox table.pt-public td:nth-child(4),
 #personalToolsBox table.pt-assets td:nth-child(1),
 #personalToolsBox table.pt-assets td:nth-child(2),
 #personalToolsBox table.pt-assets td:nth-child(3) { white-space: nowrap; }
-#personalToolsBox table.pt-assets td:nth-child(4) button { margin-right: 0; padding: 2px 6px; white-space: nowrap; }
+#personalToolsBox table.pt-assets td:nth-child(4) button { margin-right: 0; padding: 2px 5px; white-space: nowrap; }
+#personalToolsBox table.pt-assets .pt-ops { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+#personalToolsBox details.mini button.cancel { margin-left: 6px; }
 #personalToolsBox .cell-sub { margin-top: 2px; font-size: 11px; color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 body.mobile #personalToolsBox table.pt-public td:nth-child(2),
 body.mobile #personalToolsBox table.pt-public td:nth-child(3),

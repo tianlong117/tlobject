@@ -353,10 +353,23 @@ public class TLUserPersonalizationSelfTest implements TLAiAgentParamString {
 
         Map<String, Object> a2 = new HashMap<>(a1);
         a2.put("assetId", dailyAssetId);
+        a2.put("name", "日报助手");
+        a2.put("description", "生成团队日报");
+        a2.put("instruction", "按模板生成团队日报");
         a2.put("tools", List.of("pubToolA", "my_translate"));
         r = call(svc, "saveAgent", a2);
-        String agentAssetId = String.valueOf(((Map<String, Object>) r.getParam("asset")).get("assetId"));
+        Map<String, Object> editedAgent = (Map<String, Object>) r.getParam("asset");
+        String agentAssetId = String.valueOf(editedAgent == null ? null : editedAgent.get("assetId"));
         check("17 个人 Agent 可引用个人 Skill", r.parseBoolean(RESULT, false));
+        TLPersonalAsset storedAgent = svc.storageGetAsset(dailyAssetId);
+        check("17b 编辑个人 Agent：资产/创建时间不变、版本递增、字段更新", editedAgent != null
+                && dailyAssetId.equals(agentAssetId)
+                && Long.valueOf(2L).equals(editedAgent.get("version"))
+                && "日报助手".equals(editedAgent.get("name"))
+                && "生成团队日报".equals(editedAgent.get("description"))
+                && storedAgent != null && savedAgent.get("createdAt") instanceof Number
+                && storedAgent.createdAt == ((Number) savedAgent.get("createdAt")).longValue()
+                && "按模板生成团队日报".equals(String.valueOf(storedAgent.definition.get("instruction"))));
 
         // 多用户工具管理器编译工具集
         TLPersonalToolProfile profile = mgr.compileProfile("tianlong", "aiagent_master", publicDefs(), null);

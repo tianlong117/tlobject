@@ -3979,6 +3979,7 @@ function renderPersonalTools(box, d) {
   // 我的工具列表：名称/函数名两行、说明省略、类型/状态/操作列（同 Agent 列表视觉）
   box.appendChild(ptEl('div', 'pt-title', '我的工具'));
   const assets = d.assets || [];
+  let openAgentEditor = null;   // 表格行「编辑」打开下方 Agent 表单（同一表单新增/编辑复用）
   if (!assets.length) {
     box.appendChild(ptEl('div', 'empty', '（还没有个人工具）'));
   } else {
@@ -3992,6 +3993,13 @@ function renderPersonalTools(box, d) {
       const desc = String(a.description || '').trim();
       const kind = kindLabel[String(a.kind || '')] || String(a.kind || '—');
       const st = statusLabel[String(a.status || '')] || String(a.status || '—');
+      const ops = ptEl('span', 'pt-ops');
+      if (String(a.kind || '') === 'agent') {
+        const edit = ptEl('button', 'edit', '编辑');
+        edit.title = '编辑个人 Agent: ' + name;
+        edit.onclick = () => { if (openAgentEditor) openAgentEditor(a); };
+        ops.appendChild(edit);
+      }
       const del = ptEl('button', 'del', '删除');
       del.title = '删除: ' + name;
       del.onclick = async () => {
@@ -4002,11 +4010,12 @@ function renderPersonalTools(box, d) {
           if (r.success) loadPersonalTools();
         } catch (e) { toast(e.message, 'err'); }
       };
+      ops.appendChild(del);
       const tr = ptRow(assetTable, [
         fn && fn !== name ? { text: name, sub: fn } : name,
         desc,
         { text: st, sub: kind },
-        del
+        ops
       ]);
       const tds = tr.children;
       if (tds[0]) tds[0].title = (fn && fn !== name) ? (name + '  ' + fn) : name;
@@ -4018,9 +4027,11 @@ function renderPersonalTools(box, d) {
     box.appendChild(assetTable);
   }
 
-  // 新增个人 Agent
-  const ag = document.createElement('details'); ag.className = 'mini';
-  ag.innerHTML = '<summary>新增个人 Agent</summary>';
+  // 新增 / 编辑个人 Agent（列表行点「编辑」复用同一表单，带 assetId 保存即更新）
+  const ag = document.createElement('details'); ag.className = 'mini pt-agent-form';
+  const agSummary = document.createElement('summary');
+  agSummary.textContent = '新增个人 Agent';
+  ag.appendChild(agSummary);
   const agBox = ptEl('div', 'box'); ag.appendChild(agBox);
   const agName = ptInput('名称（如 日报助手）');
   const agFn = ptInput('函数名（可选，字母数字下划线）');
@@ -4029,18 +4040,50 @@ function renderPersonalTools(box, d) {
   const agTools = ptInput('可用工具（逗号分隔，如 pubToolA,my_translate）');
   [agName, agFn, agDesc, agInstr, agTools].forEach(i => agBox.appendChild(i));
   const agSave = ptEl('button', 'primary', '保存个人 Agent');
+  const agCancel = ptEl('button', 'cancel', '取消编辑');
+  agCancel.style.display = 'none';
+  let editingAgentId = null;
+  const resetAgentForm = () => {
+    editingAgentId = null;
+    agName.value = ''; agFn.value = ''; agDesc.value = ''; agInstr.value = ''; agTools.value = '';
+    agSummary.textContent = '新增个人 Agent';
+    agSave.textContent = '保存个人 Agent';
+    agCancel.style.display = 'none';
+    ag.open = false;
+  };
+  openAgentEditor = (a) => {
+    editingAgentId = a.assetId || null;
+    agName.value = a.name || '';
+    agFn.value = a.functionName || '';
+    agDesc.value = a.description || '';
+    const def = (a.definition && typeof a.definition === 'object') ? a.definition : {};
+    agInstr.value = def.instruction != null ? String(def.instruction) : '';
+    agTools.value = Array.isArray(def.tools)
+      ? def.tools.join(', ') : (def.tools != null ? String(def.tools) : '');
+    agSummary.textContent = '编辑个人 Agent：' + (a.name || a.functionName || '');
+    agSave.textContent = '保存修改';
+    agCancel.style.display = '';
+    ag.open = true;
+    if (ag.scrollIntoView) ag.scrollIntoView({ block: 'nearest' });
+  };
   agSave.onclick = async () => {
+    const editing = editingAgentId;
     const tools = agTools.value.split(/[,;\s]+/).filter(Boolean);
+    const payload = {
+      name: agName.value.trim(), functionName: agFn.value.trim(),
+      description: agDesc.value.trim(), instruction: agInstr.value.trim(), tools
+    };
+    if (editing) payload.assetId = editing;
     try {
-      const r = await apiCommand('personalToolSaveAgent', {
-        name: agName.value.trim(), functionName: agFn.value.trim(),
-        description: agDesc.value.trim(), instruction: agInstr.value.trim(), tools
-      });
-      toast(r.success ? '已保存' : (r.error || r.message || '保存失败'), r.success ? 'ok' : 'err');
-      if (r.success) loadPersonalTools();
+      const r = await apiCommand('personalToolSaveAgent', payload);
+      toast(r.success ? (editing ? '已更新' : '已保存')
+        : (r.error || r.message || '保存失败'), r.success ? 'ok' : 'err');
+      if (r.success) { resetAgentForm(); loadPersonalTools(); }
     } catch (e) { toast(e.message, 'err'); }
   };
+  agCancel.onclick = () => resetAgentForm();
   agBox.appendChild(agSave);
+  agBox.appendChild(agCancel);
   box.appendChild(ag);
 
   // 新增个人 MCP
