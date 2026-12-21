@@ -155,7 +155,14 @@ public class TLMsgBroadCast extends TLBaseModule {
                     //（保留"用别名登记发送者自己"的旧用法）。此前一律登记 fromWho，
                     // 把广播投给了发送者而不是同名模块
                     Object named = getModuleInFactory(receiver);
-                    receiverObj = named instanceof IObject ? (IObject) named : (IObject) fromWho;
+                    if (named instanceof IObject) {
+                        receiverObj = (IObject) named;
+                    } else {
+                        receiverObj = (IObject) fromWho;
+                        // 具名接收者拼错时静默绑定发送者很难排查，留一条 DEBUG 线索
+                        putLog(name + " registReceiver: 具名接收者未解析到模块，回退为发送者（别名登记）: "
+                                + receiver, LogLevel.DEBUG, "registReceiver");
+                    }
                 }
                 else if(msg.getParam(MSGBROADCAST_P_RECEIVER) instanceof  IObject){
                     receiverObj = (IObject) msg.getParam(MSGBROADCAST_P_RECEIVER);

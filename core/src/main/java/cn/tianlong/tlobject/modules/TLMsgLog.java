@@ -82,7 +82,13 @@ public  class TLMsgLog extends TLBaseModule {
                 .setAction("startLog");
         TLMsg addmsg=createMsg().setAction(type).setParam("action",mactionObj)
                 .setParam("msg",logmsg);   //动态添加aftertable
-        putMsg(logModule,addmsg);
+        // 日志模块缺失只告警跳过，不能走 putMsg -> shutdown(-1) 打停应用
+        addmsg.setSystemParam(IGNOREMODULEISNULL, true);
+        TLMsg r = putMsg(logModule, addmsg);
+        if (r != null && Boolean.FALSE.equals(r.getParam(IGNOREMODULEISNULL))) {
+            putLog(name + " addLogModule: 日志模块不存在: " + logModule, LogLevel.WARN, "addLogModule");
+            return createMsg().setParam(RESULT, false).setParam("error", "logModule not found: " + logModule);
+        }
         putLog("监听 :"+logModule+"->"+mactionObj,LogLevel.DEBUG);
         return addmsg;
     }

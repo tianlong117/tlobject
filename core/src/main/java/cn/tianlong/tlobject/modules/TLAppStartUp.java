@@ -11,7 +11,10 @@ import java.io.File;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
 
 import static java.lang.System.exit;
 import org.apache.commons.cli.ParseException;
@@ -21,6 +24,13 @@ import org.apache.commons.cli.*;
  */
 public class TLAppStartUp extends TLBaseModule {
     static TLObjectFactory appFactory ;
+    /**
+     * 首个成功启动的应用工厂（根应用）。多应用/子应用启动不再覆盖它，静态 shutdown() 关的是整个应用树。
+     * appFactory 静态字段保留给既有子类/外部代码兼容（子类自声明的 appFactory 仍是各自协议的一部分）。
+     */
+    private static volatile TLObjectFactory topFactory;
+    /** 当前线程最近一次成功 startup() 的工厂：runAppByClass 调完子类 main 后回读，避免读到其它应用的陈旧静态值 */
+    private static final ThreadLocal<TLObjectFactory> LAST_STARTED_FACTORY = new ThreadLocal<>();
     protected String appName ;
     protected HashMap<String, HashMap<String, String>> appModules;
     public TLAppStartUp() {
@@ -152,6 +162,9 @@ public class TLAppStartUp extends TLBaseModule {
                         + "    （相对路径配置如 ./data/traces、data/aiagent.db 按此目录解析）",
                 LogLevel.INFO);
         appFactory =moduleFactory ;
+        if (topFactory == null)
+            topFactory = moduleFactory;
+        LAST_STARTED_FACTORY.set(moduleFactory);
         modules.put(MODULEFACTORY,moduleFactory);
         if (configFile != null) {
             configFile = TLObjectFactory.joinPath(realConfigDir, configFile);
@@ -161,11 +174,16 @@ public class TLAppStartUp extends TLBaseModule {
         addAppModules();
         runStartMsg();
         run();
+        // 子应用启动期间会写共享静态字段/ThreadLocal：本应用收尾时恢复到自己的工厂，
+        // 避免父级 runAppByClass 回读到最后一个子应用的工厂
+        LAST_STARTED_FACTORY.set(moduleFactory);
+        appFactory = moduleFactory;
         return  moduleFactory ;
     }
     private void addAppModules() {
         if(appModules ==null )
             return;
+        List<ThreadTask> asyncTasks = new ArrayList<>();
         for(String appName  : appModules.keySet())
         {
             HashMap<String,String> appConfig =appModules.get(appName);
@@ -176,7 +194,27 @@ public class TLAppStartUp extends TLBaseModule {
             else {
                 TLMsg msg =createMsg().setAction("startup").setWaitFlag(false);
                 TLMsgUtils.mapToMsg(msg,appConfig);
-                putMsg(this,msg);
+                TLMsg r = putMsg(this,msg);
+                // 记录异步启动任务：addAppModules 返回后父应用紧接着 runStartMsg()，
+                // 必须等子应用注册完成再继续，否则 startMsg 消息可能发往尚未注册的子应用。
+                // 注意：线程池路径的 ThreadTask 从未 start()，不能 Thread.join（对未启动线程立即返回），
+                // 必须用 doneSignal latch 等待（与 putMsgByThread 同款）。
+                Object task = r == null ? null : r.getParam(THREADPOOL_TASK);
+                if (task instanceof ThreadTask)
+                    asyncTasks.add((ThreadTask) task);
+                else if (r != null && Boolean.TRUE.equals(r.getParam(TASKRESULTTIMEOUT)))
+                    putLog(this.appName + " 异步启动提交失败: " + appName, LogLevel.ERROR, "addAppModules");
+            }
+        }
+        // 允许子应用并行启动，但全部收口后才返回（保证注册先于父应用 startMsg）
+        for (ThreadTask task : asyncTasks) {
+            CountDownLatch latch = new CountDownLatch(1);
+            task.setDoneSignal(latch);
+            try {
+                latch.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
             }
         }
     }
@@ -256,22 +294,12 @@ public class TLAppStartUp extends TLBaseModule {
             putLog(this.appName+"加载模块，模块缺失main方法"+startUpclass,LogLevel.DEBUG,"addAppModules");
             return null;
         }
+        // 沿父类链查找 appFactory 字段，必须在调用 main 之前解析：
+        // 子类（如 testMain）自声明的静态字段由它自己的 main 赋值；只有继承到 TLAppStartUp 的共享静态字段时，
+        // 才走 LAST_STARTED_FACTORY 回读——共享静态在多应用下指向最后启动的子应用，不能兜底读到陈旧值
+        Field field = null;
+        boolean inheritedFromBase = false;
         try {
-            String[] s = new String[0];
-            mainMethod.invoke(null, (Object)s);
-        } catch (IllegalAccessException e) {
-            putLog(this.appName+"加载模块，main方法非法运行"+startUpclass+" "+e,LogLevel.ERROR,"addAppModules");
-            return null;
-        } catch (InvocationTargetException e) {
-            Throwable cause = e.getCause() != null ? e.getCause() : e;
-            putLog(this.appName+"加载模块，main方法运行错误"+startUpclass+" "+cause,LogLevel.ERROR,"addAppModules");
-            if (cause instanceof Exception)
-                putLog((Exception) cause, LogLevel.ERROR, "addAppModules");
-            return null;
-        }
-        try {
-            // 沿父类链查找 appFactory：子类（如 sonstartup）未重复声明该静态字段时也能取到
-            Field field = null;
             for (Class<?> c = startUpClazz; c != null; c = c.getSuperclass()) {
                 try {
                     field = c.getDeclaredField("appFactory");
@@ -284,17 +312,49 @@ public class TLAppStartUp extends TLBaseModule {
                 return null;
             }
             field.setAccessible(true);
-            try {
-                myfactory = (TLObjectFactory) field.get(null) ;
-            } catch (IllegalAccessException e) {
-                putLog(this.appName+"加载模块，app工厂获得错误"+startUpclass+" "+e,LogLevel.ERROR,"addAppModules");
-                return null;
-            }
+            inheritedFromBase = field.getDeclaringClass() == TLAppStartUp.class;
         } catch (SecurityException e) {
             putLog(this.appName+"加载模块，app工厂获得错误"+startUpclass+" "+e,LogLevel.ERROR,"addAppModules");
             return null;
         }
-        return myfactory ;
+        TLObjectFactory prevStarted = inheritedFromBase ? LAST_STARTED_FACTORY.get() : null;
+        if (inheritedFromBase)
+            LAST_STARTED_FACTORY.set(null);
+        try {
+            String[] s = new String[0];
+            mainMethod.invoke(null, (Object)s);
+        } catch (IllegalAccessException e) {
+            if (inheritedFromBase) LAST_STARTED_FACTORY.set(prevStarted);
+            putLog(this.appName+"加载模块，main方法非法运行"+startUpclass+" "+e,LogLevel.ERROR,"addAppModules");
+            return null;
+        } catch (InvocationTargetException e) {
+            if (inheritedFromBase) LAST_STARTED_FACTORY.set(prevStarted);
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            putLog(this.appName+"加载模块，main方法运行错误"+startUpclass+" "+cause,LogLevel.ERROR,"addAppModules");
+            if (cause instanceof Exception)
+                putLog((Exception) cause, LogLevel.ERROR, "addAppModules");
+            return null;
+        }
+        try {
+            if (inheritedFromBase) {
+                TLObjectFactory started = LAST_STARTED_FACTORY.get();
+                LAST_STARTED_FACTORY.set(prevStarted);
+                if (started == null) {
+                    putLog(this.appName+"加载模块，app工厂获得错误"+startUpclass+"（main 未启动应用）",
+                            LogLevel.ERROR,"addAppModules");
+                    return null;
+                }
+                return started;
+            }
+            myfactory = (TLObjectFactory) field.get(null) ;
+            if (myfactory == null)
+                putLog(this.appName+"加载模块，app工厂获得错误"+startUpclass+"（appFactory 为空）",
+                        LogLevel.ERROR,"addAppModules");
+            return myfactory;
+        } catch (IllegalAccessException e) {
+            putLog(this.appName+"加载模块，app工厂获得错误"+startUpclass+" "+e,LogLevel.ERROR,"addAppModules");
+            return null;
+        }
     }
 
     protected void run() {
@@ -318,12 +378,22 @@ public class TLAppStartUp extends TLBaseModule {
     }
 
     private void startup(Object fromWho, TLMsg msg) {
-        HashMap argsMap =msg.getArgs();
+        HashMap argsMap = msg == null ? null : msg.getArgs();
+        if (argsMap == null) {
+            putLog(name + " startup 缺少参数，忽略", LogLevel.WARN, "startup");
+            return;
+        }
         startAppModule(argsMap);
     }
 
     public  static void  shutdown(){
-        appFactory.shutdown();
+        // 根应用工厂：多应用/子应用启动不再覆盖它；兜底 appFactory 兼容只经过旧赋值路径的场景
+        TLObjectFactory factory = topFactory != null ? topFactory : appFactory;
+        if (factory == null) {
+            System.err.println("TLAppStartUp.shutdown: 应用尚未启动，忽略");
+            return;
+        }
+        factory.shutdown();
     }
 
     protected void registInfactory(TLObjectFactory modulefactory, String name, TLBaseModule object)

@@ -115,7 +115,19 @@ public class TLMsgBus extends TLBaseModule {
             // 总线已按 destination 完成路由：只在副本上清除，避免接收方 getMsg 二次路由；
             // 不能改调用方原消息（此前 msg.setDestination(null) 会破坏发送方的消息状态）
             send.setDestination(null);
-            TLMsg r = object instanceof String ? putMsg((String)object,send) : putMsg((IObject)object,send);
+            TLMsg r;
+            if (object instanceof String) {
+                // 与 TLMsgBroadCast 对齐：字符串订阅者对应模块缺失时只告警跳过，
+                // 不能让 putMsg(String,TLMsg) 走 shutdown(-1) 打停整个应用
+                send.setSystemParam(IGNOREMODULEISNULL, true);
+                r = putMsg((String) object, send);
+                if (r != null && Boolean.FALSE.equals(r.getParam(IGNOREMODULEISNULL))) {
+                    putLog(name + " onBus: 订阅者模块不存在，已跳过: " + object, LogLevel.WARN, "onBus");
+                    r = null;   // 忽略标记不是订阅者应答
+                }
+            } else {
+                r = putMsg((IObject) object, send);
+            }
             if (r != null && ack == null) ack = r;
         }
         return ack;

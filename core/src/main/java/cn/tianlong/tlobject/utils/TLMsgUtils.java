@@ -651,12 +651,17 @@ public class TLMsgUtils {
                     if (list.isEmpty()) {
                         sb.append("[]");
                     } else {
-                        // 列表元素是 TLMsg 时递归，否则直接拼
+                        // 列表元素是 TLMsg 时递归，否则直接拼；混合列表逐元素判定（JSON 往返恢复的
+                        // LinkedTreeMap 等非 TLMsg 元素不能裸转 (TLMsg) 触发 CCE）
                         boolean allMsg = list.get(0) instanceof TLMsg;
                         if (allMsg) {
                             for (int i = 0; i < list.size(); i++) {
                                 if (i > 0) sb.append("\n  ");
-                                sb.append(msgToSimpleStr((TLMsg) list.get(i), visited));
+                                Object item = list.get(i);
+                                if (item instanceof TLMsg)
+                                    sb.append(msgToSimpleStr((TLMsg) item, visited));
+                                else
+                                    sb.append(item);
                             }
                         } else {
                             sb.append(list.toString());

@@ -118,9 +118,9 @@ public class TLObjectFactory extends TLBaseModule {
         HashMap<String, String> addparams = config.getParams();
         if(addparams !=null)
         {
-            if(params ==null)
-                params = new HashMap<>();
-            params.putAll(addparams);
+            HashMap<String, String> merged = params == null ? new HashMap<>() : new HashMap<>(params);
+            merged.putAll(addparams);
+            params = merged;   // 写时复制，与 TLBaseModule.params 的并发读口径一致
         }
         // 附加配置里的 factoryBoot / commonParams 同样生效（此前只并了 modules/modulesParams/params，
         // 这两段在附加配置里白写且无任何提示）

@@ -464,7 +464,7 @@ public class TLParamValidation extends TLBaseModule {
     }
 
     /**
-     * 验证是不是正数
+     * 验证是不是非负整数（含 0，拒绝小数/负数）
      * @param value 要验证的字符串
      * @return 如果是符合格式的字符串,返回 <b>true </b>,否则为 <b>false </b>
      */

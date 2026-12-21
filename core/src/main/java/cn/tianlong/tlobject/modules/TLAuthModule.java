@@ -102,17 +102,6 @@ public class TLAuthModule extends TLBaseModule {
     // ======================== 生命周期 ========================
 
     @Override
-    protected void setModuleParams() {
-        if (params != null && params.get("fieldsInModule") != null) {
-            Map configPolicies = ((myConfig) mconfig).getPolicies();
-            if (configPolicies != null) {
-                if (policies != null)
-                    policies.putAll(configPolicies);
-            }
-        }
-    }
-
-    @Override
     protected TLBaseModule init() {
         makePolicy();
         return this;
@@ -357,31 +346,38 @@ public class TLAuthModule extends TLBaseModule {
         String configDir = moduleFactory != null ? moduleFactory.getConfigDir() : "";
         myConfig config = new myConfig(configFile, configDir);
         mconfig = config;
-        super.setConfig();
-        Map configAuthModules = config.getAuthModules();
-        if (configAuthModules != null) {
+        Object parsed = super.setConfig();
+        if (parsed == null) {
+            // 配置文件缺失/解析失败：基类已按"配置不可用"处理（解析失败时 mconfig 置空），
+            // 不能继续读同一个半截 config 填表；同时清空旧表，避免 reload 后已删除的鉴权段沿用上次内容
             authModules = new ConcurrentHashMap<>();
-            authModules.putAll(configAuthModules);
-        }
-        Map configPolicies = config.getPolicies();
-        if (configPolicies != null) {
             policies = new ConcurrentHashMap<>();
-            policies.putAll(configPolicies);
-        }
-        Map configAuthMsgids = config.getAuthMsgids();
-        if (configAuthMsgids != null) {
             authMsgids = new ConcurrentHashMap<>();
-            authMsgids.putAll(configAuthMsgids);
-        }
-        // BugFix: authTags 防御性拷贝到 ConcurrentHashMap
-        Map configAuthTags = config.getAuthTags();
-        if (configAuthTags != null) {
-            authTags = new ConcurrentHashMap<>();
-            authTags.putAll(configAuthTags);
-        } else {
             authTags = null;
+            return null;
         }
-        return config;
+        // 新配置中缺失的段一律按空表重置：旧实现 if (x != null) 才替换，删掉
+        // <policies>/<authModules>/<authMsgids> 段后旧表原样残留，reConfig 会把已删策略重新编译生效
+        authModules = toCHM(config.getAuthModules());
+        policies = toCHM(config.getPolicies());
+        authMsgids = toCHM(config.getAuthMsgids());
+        // authTags 缺失时保持 null（旧语义：无标签规则）
+        Map configAuthTags = config.getAuthTags();
+        authTags = configAuthTags != null ? toCHM(configAuthTags) : null;
+        return parsed;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <V> ConcurrentHashMap<String, HashMap<String, V>> toCHM(Map src) {
+        ConcurrentHashMap<String, HashMap<String, V>> table = new ConcurrentHashMap<>();
+        if (src != null) {
+            for (Object o : src.entrySet()) {
+                Map.Entry e = (Map.Entry) o;
+                if (e.getKey() != null && e.getValue() != null)
+                    table.put(String.valueOf(e.getKey()), (HashMap<String, V>) e.getValue());
+            }
+        }
+        return table;
     }
 
     protected HashMap<String, Object> getPolicies(String policy) {

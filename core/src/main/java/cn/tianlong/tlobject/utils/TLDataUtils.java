@@ -167,8 +167,12 @@ public class TLDataUtils {
         // XML/JSON 来源的布尔常是字符串；旧实现直接回落默认值，HTTPS 等开关会被静默当 false
         if (value instanceof String) {
             String text = ((String) value).trim();
-            if (!text.isEmpty())
+            if (!text.isEmpty()) {
+                // "1"/"yes" 在配置/外部数据里常用作真值（旧实现一律当 false）
+                if (text.equalsIgnoreCase("1") || text.equalsIgnoreCase("yes"))
+                    return true;
                 return Boolean.parseBoolean(text);
+            }
         }
         return defaultValue ;
     }
@@ -176,6 +180,14 @@ public class TLDataUtils {
     {
         if (value instanceof Number )
             return ((Number) value).byteValue();
+        // 与 getIntParam 口径一致：字符串形式的数字（配置/JSON 来源）也要能解析
+        if (value instanceof String) {
+            String text = ((String) value).trim();
+            if (!text.isEmpty()) {
+                try { return Byte.parseByte(text); }
+                catch (NumberFormatException ignored) { }
+            }
+        }
         return defaultValue ;
     }
     public static Map getMapParam( Object value ,Map defaultValue)

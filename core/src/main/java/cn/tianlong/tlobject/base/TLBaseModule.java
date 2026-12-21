@@ -82,7 +82,8 @@ public abstract class TLBaseModule extends TLBaseObject {
     /** 本地模块懒创建串行锁：getModule 对 ifSaveModule=true 的缓存缺失路径避免并发建出两份实例 */
     private final Object localModuleCreateLock = new Object();
     protected TLObjectFactory moduleFactory;
-    protected HashMap<String, String> params;  //模块参数，在配置文件中设定
+    /** 模块参数。volatile + 写时复制：运行期 setParam/重载替换整个 Map 引用，读线程看到的是一致快照 */
+    protected volatile HashMap<String, String> params;  //模块参数，在配置文件中设定
     /** 人读名称（params.displayName；未配置为 null，getter 回退 name） */
     protected String displayName;
     /** 一句话人读说明（params.summary；未配置为 null，getter 返回空串） */
@@ -208,7 +209,7 @@ public abstract class TLBaseModule extends TLBaseObject {
         if (configFile != null)
             this.configFile = configFile;
         if (startParams != null)
-            params = startParams;
+            params = new HashMap<>(startParams);   // 拷贝：不持有/改写调用方传入的 Map（写时复制前提）
         configure();
         StringBuilder logBuffer0 = new StringBuilder().append(name).append(" begin start init ,params:\n\r");
         if(params !=null && !params.isEmpty())
@@ -341,15 +342,17 @@ public abstract class TLBaseModule extends TLBaseObject {
             afterMsgTable = rawAfter != null ? rawAfter : new ConcurrentHashMap<>();
             startMsgTable=mconfig.getStartMsgTable();
             // 参数合并优先级（既有设计，保持不变）：start 参数（工厂 cparams 或直接调用 start 传入的 Map）
-            // 为底，模块 own 配置文件 <params> 覆盖其上。注意 start() 直接持有调用方传入的 Map 引用，
-            // 后续 putAll/setParam 会改写该 Map——工厂路径每次 getModuleParam 都新建 HashMap，不受影响；
-            // 直接传自有 Map 调用 start() 的调用方需知悉。
-            if (params == null || params.isEmpty())
-                params = mconfig.getParams();
-            else {
+            // 为底，模块 own 配置文件 <params> 覆盖其上。写时复制：每次合并生成新 Map 再替换引用，
+            // 不与并发读线程共享同一个可变 HashMap（start() 已拷贝调用方 Map，不反向改写其内容）。
+            if (params == null || params.isEmpty()) {
+                HashMap<String, String> cparams = mconfig.getParams();
+                params = cparams == null ? null : new HashMap<>(cparams);
+            } else {
                 HashMap<String, String> cparams = mconfig.getParams();
                 if (cparams != null) {
-                    params.putAll(cparams);
+                    HashMap<String, String> merged = new HashMap<>(params);
+                    merged.putAll(cparams);
+                    params = merged;
                 }
             }
         }
@@ -1522,8 +1525,9 @@ public abstract class TLBaseModule extends TLBaseObject {
             preReConfig();
             if (moduleFactory != null) {
                 HashMap<String, String> cparams = moduleFactory.getModuleParam(name, (HashMap<String, String>) null);
-                if (params == null) params = new HashMap<>();
-                params.putAll(cparams);
+                HashMap<String, String> merged = params == null ? new HashMap<>() : new HashMap<>(params);
+                merged.putAll(cparams);
+                params = merged;
             }
             configure();
             if (parseFile != null && configFile == null) {
@@ -1556,17 +1560,18 @@ public abstract class TLBaseModule extends TLBaseObject {
     }
 
     protected TLMsg setParam(Object fromWho, TLMsg msg) {
-        if(params==null)
-            params =new HashMap<>();
+        // 写时复制：在副本上合并后整体替换引用，避免运行期写与并发读线程共享同一个 HashMap
+        HashMap<String, String> updated = params == null ? new HashMap<>() : new HashMap<>(params);
         HashMap<String, Object> args = msg.getArgs();
         if (args != null) {
             for (String key : args.keySet()) {
                 // 参数表是 HashMap<String,String>：非 String（Integer/Boolean 等代码侧传值）
                 // 统一转字符串，不能直接强转 (String) 抛 CCE
                 Object value = args.get(key);
-                params.put(key, value == null ? null : String.valueOf(value));
+                updated.put(key, value == null ? null : String.valueOf(value));
             }
         }
+        params = updated;
         setModuleParams();
         setSystemParams();
         return createMsg().setParam(RESULT,true);
