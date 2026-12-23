@@ -70,19 +70,40 @@ public class TLCheckpointModule extends TLBaseModule {
     private final ConcurrentHashMap<String, AtomicInteger> seqCounters = new ConcurrentHashMap<>();
     /** 每模块在途断点数（诊断/关闭等待用） */
     private final ConcurrentHashMap<String, AtomicInteger> modulePending = new ConcurrentHashMap<>();
-    /** 以消息对象身份记录已成功落盘的断点（归属模块 + 独立断点文件），避免 save 失败仍被 clear 扣减计数 */
-    private final Map<TLMsg, CheckpointEntry> inFlight = Collections.synchronizedMap(new IdentityHashMap<>());
+    /** 以（模块名 + 消息对象身份）记录已成功落盘的断点，避免 save 失败仍被 clear 扣减计数 */
+    private final Map<CheckpointKey, CheckpointEntry> inFlight = Collections.synchronizedMap(new HashMap<>());
     /** 每条在途消息独立的断点文件序号：文件名按时间+序号排序，恢复时按序重放 */
     private final AtomicLong fileSeq = new AtomicLong();
     /** 恢复重放时告诉 saveCheckpoint 复用原断点文件（避免删除后重存窗口丢消息/重复文件） */
     private static final String CHECKPOINT_RESTORE_FILE = "__tlCheckpointRestoreFile";
+    /** 在途断点键：模块名 + 消息对象身份（同一消息可能被多个模块处理，不能只按身份） */
+    private static final class CheckpointKey {
+        final String moduleName;
+        final TLMsg msg;
+        CheckpointKey(String moduleName, TLMsg msg) {
+            this.moduleName = moduleName;
+            this.msg = msg;
+        }
+        @Override public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof CheckpointKey)) return false;
+            CheckpointKey k = (CheckpointKey) o;
+            return msg == k.msg && java.util.Objects.equals(moduleName, k.moduleName);
+        }
+        @Override public int hashCode() {
+            return System.identityHashCode(msg) * 31 + (moduleName == null ? 0 : moduleName.hashCode());
+        }
+    }
     /** 在途断点条目：一条消息对应一个独立文件 */
     private static final class CheckpointEntry {
         final String moduleName;
         final File file;
+        /** 同一消息嵌套触发的 save 深度：深度归零时才删除断点文件 */
+        int depth;
         CheckpointEntry(String moduleName, File file) {
             this.moduleName = moduleName;
             this.file = file;
+            this.depth = 1;
         }
     }
 
@@ -192,8 +213,17 @@ public class TLCheckpointModule extends TLBaseModule {
             // 写盘 + 登记必须在同一把模块锁内原子完成：否则另一条消息的 clear 看不到本次登记，
             // 可能把刚写入的文件删掉/误判模块无在途断点
             synchronized (getLock(moduleName)) {
-                File target = reuseFile;
-                if (target == null) {
+                CheckpointKey key = new CheckpointKey(moduleName, originalMsg);
+                CheckpointEntry existing = inFlight.get(key);
+                File target;
+                if (existing != null) {
+                    // 同一模块对同一条消息重复保存（嵌套钩子等再次触发 before 钩子）：
+                    // 复用原断点文件覆盖写，不新建文件、不重复计数；否则旧文件会成为孤儿断点，
+                    // 下次启动被重复恢复、pending 计数也永远收不回来
+                    target = existing.file;
+                } else if (reuseFile != null) {
+                    target = reuseFile;
+                } else {
                     File moduleDir = getModuleCheckpointDir(moduleName);
                     if (!moduleDir.isDirectory() && !moduleDir.mkdirs()) {
                         putLog("saveCheckpoint failed for " + moduleName + ": cannot create dir "
@@ -219,9 +249,14 @@ public class TLCheckpointModule extends TLBaseModule {
                     // 写盘失败必须阻断业务（WAL 未落盘不能继续执行），不能返回普通消息放行
                     return checkpointWriteFailed(moduleName);
                 }
-                inFlight.put(originalMsg, new CheckpointEntry(moduleName, target));
-                modulePending.computeIfAbsent(moduleName, k -> new AtomicInteger()).incrementAndGet();
-                pendingCheckpoints.incrementAndGet();
+                if (existing == null) {
+                    inFlight.put(key, new CheckpointEntry(moduleName, target));
+                    modulePending.computeIfAbsent(moduleName, k -> new AtomicInteger()).incrementAndGet();
+                    pendingCheckpoints.incrementAndGet();
+                } else {
+                    // 同一消息嵌套触发多次 save：复用同一文件，按深度计数，全部 clear 后才删除
+                    existing.depth++;
+                }
                 // 如果配置了 ifHistory=true，追加历史记录
                 if ("true".equals(msg.getStringParam(CHECKPOINT_P_IFHISTORY, "false"))) {
                     appendToHistory(moduleName, originalMsg);
@@ -255,8 +290,14 @@ public class TLCheckpointModule extends TLBaseModule {
         TLMsg originalMsg = (TLMsg) msg.getSystemParam(DOWITHMSG);
         if (originalMsg != null) {
             synchronized (getLock(moduleName)) {
-                CheckpointEntry entry = inFlight.remove(originalMsg);
+                CheckpointKey key = new CheckpointKey(moduleName, originalMsg);
+                CheckpointEntry entry = inFlight.get(key);
                 if (entry != null) {
+                    // 嵌套 save 深度扣减：仍有未收尾的嵌套保存时保留断点文件
+                    if (entry.depth > 0) entry.depth--;
+                    if (entry.depth > 0)
+                        return createMsg();
+                    inFlight.remove(key);
                     AtomicInteger active = modulePending.computeIfAbsent(moduleName, k -> new AtomicInteger());
                     if (active.get() > 0) active.decrementAndGet();
                     boolean deleted = deleteCheckpointFile(entry.file);

@@ -316,6 +316,7 @@ public class CoreAudit1223SelfTest {
         testPoolBoundsAndDuplicateReturn();
         testMonitorSnapshotAndFileStamp();
         testUtilBoundaries();
+        testCheckpointNestedSaveDepth();
         System.out.println("[CoreAudit1223SelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }
@@ -749,6 +750,33 @@ public class CoreAudit1223SelfTest {
 
         check("12 makeMsgChain 空/null 安全、enCodeMsgBuf 长度校验、TLDataUtils 数值越界不静默截断",
                 chainOk && encOk && dataOk);
+    }
+
+    static void testCheckpointNestedSaveDepth() throws Exception {
+        java.nio.file.Path dir = Files.createTempDirectory("ckptnested1223");
+        File root = dir.toFile();
+        try {
+            CheckpointHarness1223 cp = new CheckpointHarness1223("cpNested1223", null)
+                    .initDir(root.getAbsolutePath() + File.separator);
+            TLMsg m = new TLMsg("onLight").setParam("status", "light");
+            cp.save(m, "modNest1223");
+            File[] one = moduleFiles(root, "modNest1223");
+            // 同一消息嵌套再次 save（demo 的 before 钩子递归触发）：复用同一文件、深度计数、pending 不重复增
+            cp.save(m, "modNest1223");
+            File[] stillOne = moduleFiles(root, "modNest1223");
+            boolean sameFile = one.length == 1 && stillOne.length == 1
+                    && one[0].equals(stillOne[0]) && cp.pending() == 1;
+            // 内层 clear 只减深度，不删文件、不归零计数
+            cp.clear(m, "modNest1223");
+            boolean innerCleared = moduleFiles(root, "modNest1223").length == 1 && cp.pending() == 1;
+            // 外层 clear 深度归零才删除文件并回收计数
+            cp.clear(m, "modNest1223");
+            boolean outerCleared = moduleFiles(root, "modNest1223").length == 0 && cp.pending() == 0;
+            check("13 检查点同一消息嵌套 save 复用同一文件并按深度计数（clear 深度归零才删，不泄漏孤儿文件/计数）",
+                    sameFile && innerCleared && outerCleared);
+        } finally {
+            deleteRecursively(dir);
+        }
     }
 
     // ==================== 工具 ====================
