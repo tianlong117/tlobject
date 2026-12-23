@@ -15,12 +15,13 @@ import java.util.List;
  */
 
 public  class TLModuleMonitor extends TLBaseModule {
-    protected  boolean ifStartMonitor =false ;
-    protected  List<String> noMonitorModules ;
-    protected  List<String> monitorModules ;
-    protected  HashMap<String, HashMap<String,String>> moduleSetting;
-    protected  HashMap<String, HashMap<String,List<String>>> modulesForCheck =new HashMap<>();
-    protected  String defaultMonitorMsg ;
+    protected volatile boolean ifStartMonitor =false ;
+    protected volatile List<String> noMonitorModules ;
+    protected volatile List<String> monitorModules ;
+    protected volatile HashMap<String, HashMap<String,String>> moduleSetting;
+    /** 不可变快照式发布：reload 时构建新 Map 整体替换，业务线程读到的始终是完整配置 */
+    protected volatile HashMap<String, HashMap<String,List<String>>> modulesForCheck =new HashMap<>();
+    protected volatile String defaultMonitorMsg ;
     public TLModuleMonitor(){
         super();
     }
@@ -70,51 +71,52 @@ public  class TLModuleMonitor extends TLBaseModule {
                 monitorModules=null;
 
         }
-        // 重载/重配时先清空：已从 moduleSetting 删除的模块不能保留旧检查规则
-        modulesForCheck.clear();
-        if(moduleSetting ==null || moduleSetting.isEmpty())
-            return;
-        for(String module: moduleSetting.keySet()){
-            HashMap<String,String> moduleConfig = moduleSetting.get(module);
-            HashMap<String,List<String>> configArray =new HashMap<>();
-            if(moduleConfig.get("actionsStart")!=null && !moduleConfig.get("actionsStart").isEmpty())
-            {
-                String actions = (String) moduleConfig.get("actionsStart");
-                String moduleActions[] = actions.split(";");
-                for(int i=0;i<moduleActions.length;i++) {
-                    moduleActions[i] = moduleActions[i].trim();
+        // 重载/重配时构建全新快照后一次性替换：旧实现 clear/put 普通 HashMap，
+        // 并发查询线程（checkIfMonitor）可能读到半份配置或触发并发异常；
+        // 已从 moduleSetting 删除的模块也不会保留旧检查规则。
+        HashMap<String, HashMap<String, List<String>>> snapshot = new HashMap<>();
+        HashMap<String, HashMap<String, String>> settingSnapshot = moduleSetting;
+        if (settingSnapshot != null && !settingSnapshot.isEmpty()) {
+            for (String module : settingSnapshot.keySet()) {
+                HashMap<String, String> moduleConfig = settingSnapshot.get(module);
+                if (moduleConfig == null) continue;
+                HashMap<String, List<String>> configArray = new HashMap<>();
+                if (moduleConfig.get("actionsStart") != null && !moduleConfig.get("actionsStart").isEmpty()) {
+                    String actions = (String) moduleConfig.get("actionsStart");
+                    String moduleActions[] = actions.split(";");
+                    for (int i = 0; i < moduleActions.length; i++) {
+                        moduleActions[i] = moduleActions[i].trim();
+                    }
+                    configArray.put("actionsStart", Arrays.asList(moduleActions));
                 }
-                configArray.put("actionsStart",Arrays.asList(moduleActions));
-            }
-            if(moduleConfig.get("msgidsStart")!=null && !moduleConfig.get("msgidsStart").isEmpty())
-            {
-                String moduleMsgid= (String) moduleConfig.get("msgidsStart");
-                String moduleMsgids[] = moduleMsgid.split(";");
-                for(int i=0;i<moduleMsgids.length;i++) {
-                    moduleMsgids[i] = moduleMsgids[i].trim();
+                if (moduleConfig.get("msgidsStart") != null && !moduleConfig.get("msgidsStart").isEmpty()) {
+                    String moduleMsgid = (String) moduleConfig.get("msgidsStart");
+                    String moduleMsgids[] = moduleMsgid.split(";");
+                    for (int i = 0; i < moduleMsgids.length; i++) {
+                        moduleMsgids[i] = moduleMsgids[i].trim();
+                    }
+                    configArray.put("msgidsStart", Arrays.asList(moduleMsgids));
                 }
-                configArray.put("msgidsStart",Arrays.asList(moduleMsgids));
-            }
-            if(moduleConfig.get("actionsEnd")!=null && !moduleConfig.get("actionsEnd").isEmpty())
-            {
-                String actions = (String) moduleConfig.get("actionsEnd");
-                String moduleActions[] = actions.split(";");
-                for(int i=0;i<moduleActions.length;i++) {
-                    moduleActions[i] = moduleActions[i].trim();
+                if (moduleConfig.get("actionsEnd") != null && !moduleConfig.get("actionsEnd").isEmpty()) {
+                    String actions = (String) moduleConfig.get("actionsEnd");
+                    String moduleActions[] = actions.split(";");
+                    for (int i = 0; i < moduleActions.length; i++) {
+                        moduleActions[i] = moduleActions[i].trim();
+                    }
+                    configArray.put("actionsEnd", Arrays.asList(moduleActions));
                 }
-                configArray.put("actionsEnd",Arrays.asList(moduleActions));
-            }
-            if(moduleConfig.get("msgidsEnd")!=null && !moduleConfig.get("msgidsEnd").isEmpty())
-            {
-                String moduleMsgid= (String) moduleConfig.get("msgidsEnd");
-                String moduleMsgids[] = moduleMsgid.split(";");
-                for(int i=0;i<moduleMsgids.length;i++) {
-                    moduleMsgids[i] = moduleMsgids[i].trim();
+                if (moduleConfig.get("msgidsEnd") != null && !moduleConfig.get("msgidsEnd").isEmpty()) {
+                    String moduleMsgid = (String) moduleConfig.get("msgidsEnd");
+                    String moduleMsgids[] = moduleMsgid.split(";");
+                    for (int i = 0; i < moduleMsgids.length; i++) {
+                        moduleMsgids[i] = moduleMsgids[i].trim();
+                    }
+                    configArray.put("msgidsEnd", Arrays.asList(moduleMsgids));
                 }
-                configArray.put("msgidsEnd",Arrays.asList(moduleMsgids));
+                snapshot.put(module, configArray);
             }
-            modulesForCheck.put(module,configArray);
         }
+        modulesForCheck = snapshot;
     }
     @Override
     protected TLBaseModule init() {
@@ -208,9 +210,10 @@ public  class TLModuleMonitor extends TLBaseModule {
             return false;
         else if(noMonitorModules !=null  && noMonitorModules.contains(module))
             return false;
-        if(modulesForCheck.isEmpty())
-            return true ;
-        HashMap<String,List<String>> moduleConfig =modulesForCheck.get(module);
+        HashMap<String, HashMap<String, List<String>>> checkSnapshot = modulesForCheck;
+        if (checkSnapshot.isEmpty())
+            return true;
+        HashMap<String, List<String>> moduleConfig = checkSnapshot.get(module);
         if( moduleConfig==null || moduleConfig.isEmpty())
             return true ;
         List<String> actions ;

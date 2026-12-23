@@ -62,6 +62,13 @@ public class TLAuditKimi1215_1CoreSelfTest implements TLParamString {
         if (fail > 0) System.exit(1);
     }
 
+    /** 每条在途消息独立断点文件：模块目录下的 *.json */
+    static File[] moduleCheckpointFiles(File dir, String module) {
+        File md = new File(dir, module);
+        File[] arr = md.isDirectory() ? md.listFiles((d, n) -> n.endsWith(".json")) : null;
+        return arr == null ? new File[0] : arr;
+    }
+
     static void testCheckpointClearNoForward() throws Exception {
         File dir = Files.createTempDirectory("kimi1215_1_ckpt").toFile();
         ProbeCheckpoint cp = new ProbeCheckpoint("cpProbe1");
@@ -71,12 +78,14 @@ public class TLAuditKimi1215_1CoreSelfTest implements TLParamString {
         TLMsg original = new TLMsg().setAction("act1").setNextMsg(next);
         TLMsg hook = cp.createMsg().setPrevious("modA").setSystemParam(DOWITHMSG, original);
         cp.saveCheckpoint(cp, hook);
-        File ckpt = new File(dir, "modA.json");
-        check("1 断点文件保存原消息", ckpt.isFile()
+        File[] files = moduleCheckpointFiles(dir, "modA");
+        File ckpt = files.length == 1 ? files[0] : null;
+        check("1 断点文件保存原消息", ckpt != null && ckpt.isFile()
                 && new String(Files.readAllBytes(ckpt.toPath()), StandardCharsets.UTF_8).contains("act1"));
         TLMsg hook2 = cp.createMsg().setPrevious("modA").setSystemParam(DOWITHMSG, original);
         cp.clearAndForward(cp, hook2);
-        check("2 after 钩子执行完 nextMsg 后不再重复保存下一跳、直接删断点", !ckpt.exists());
+        check("2 after 钩子执行完 nextMsg 后不再重复保存下一跳、直接删断点",
+                moduleCheckpointFiles(dir, "modA").length == 0);
         check("3 clear 后 pending 归零", cp.pending() == 0);
     }
 
@@ -89,12 +98,16 @@ public class TLAuditKimi1215_1CoreSelfTest implements TLParamString {
         TLMsg m2 = new TLMsg().setAction("a2");
         cp.saveCheckpoint(cp, cp.createMsg().setPrevious("modB").setSystemParam(DOWITHMSG, m1));
         cp.saveCheckpoint(cp, cp.createMsg().setPrevious("modB").setSystemParam(DOWITHMSG, m2));
-        File ckpt = new File(dir, "modB.json");
-        check("4 同模块并发保存 pending=2", cp.pending() == 2 && ckpt.isFile());
+        File[] both = moduleCheckpointFiles(dir, "modB");
+        check("4 同模块并发保存 pending=2 且各消息独立断点文件", cp.pending() == 2 && both.length == 2);
         cp.clearAndForward(cp, cp.createMsg().setPrevious("modB").setSystemParam(DOWITHMSG, m1));
-        check("5 先完成一条不删仍在途消息的共享断点文件", ckpt.isFile() && cp.pending() == 1);
+        File[] left = moduleCheckpointFiles(dir, "modB");
+        String leftText = left.length == 1
+                ? new String(Files.readAllBytes(left[0].toPath()), StandardCharsets.UTF_8) : "";
+        check("5 先完成一条只删自己的断点文件，另一条仍在途断点保留",
+                left.length == 1 && leftText.contains("a2") && !leftText.contains("a1") && cp.pending() == 1);
         cp.clearAndForward(cp, cp.createMsg().setPrevious("modB").setSystemParam(DOWITHMSG, m2));
-        check("6 全部完成才删文件且 pending 归零", !ckpt.exists() && cp.pending() == 0);
+        check("6 全部完成才删文件且 pending 归零", moduleCheckpointFiles(dir, "modB").length == 0 && cp.pending() == 0);
     }
 
     static void testCheckpointSaveFailure() throws Exception {
@@ -115,12 +128,15 @@ public class TLAuditKimi1215_1CoreSelfTest implements TLParamString {
         cp2.initWithDir(dir2.getAbsolutePath() + File.separator);
         TLMsg m2 = new TLMsg().setAction("a");
         cp2.saveCheckpoint(cp2, cp2.createMsg().setPrevious("modD").setSystemParam(DOWITHMSG, m2));
-        File ckpt2 = new File(dir2, "modD.json");
-        if (ckpt2.exists()) ckpt2.delete();
-        ckpt2.mkdirs();
-        new File(ckpt2, "keep").createNewFile();
+        File[] saved = moduleCheckpointFiles(dir2, "modD");
+        File ckpt2 = saved.length == 1 ? saved[0] : null;
+        if (ckpt2 != null) {
+            ckpt2.delete();
+            ckpt2.mkdirs();
+            new File(ckpt2, "keep").createNewFile();
+        }
         cp2.clearAndForward(cp2, cp2.createMsg().setPrevious("modD").setSystemParam(DOWITHMSG, m2));
-        check("8 断点删除失败保留 pending（不假装已清理）", cp2.pending() == 1);
+        check("8 断点删除失败保留 pending（不假装已清理）", ckpt2 != null && cp2.pending() == 1);
     }
 
     static void testAuthRawMapPolicy() {

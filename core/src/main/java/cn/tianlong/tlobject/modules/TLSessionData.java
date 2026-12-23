@@ -123,14 +123,23 @@ public class TLSessionData extends TLBaseSessionData {
         }
         return null;
     }
+    /** 解析检查周期（秒）的最大上限：一年（防止配置值导致不合理等待） */
+    private static final int MAX_DELAY_SECONDS = 365 * 24 * 3600;
+
     /** 解析检查周期（秒）：缺省/非法值（非数字/<=0）回落默认，不再 NPE/NFE 逃出任务 */
     protected int resolveDelaySeconds(int defaultDelay) {
         Object delayObj = params == null ? null : params.get("delay");
         if (delayObj == null)
             return defaultDelay;
         int parsed = TLDataUtils.getIntParam(delayObj, -1);
-        if (parsed > 0)
+        if (parsed > 0) {
+            if (parsed > MAX_DELAY_SECONDS) {
+                putLog("checkTask: delay 配置过大: " + delayObj + "，上限 " + MAX_DELAY_SECONDS + " 秒",
+                        LogLevel.WARN, "checkTask");
+                return MAX_DELAY_SECONDS;
+            }
             return parsed;
+        }
         putLog("checkTask: 非法 delay 配置: " + delayObj + "，使用默认 " + defaultDelay + " 秒",
                 LogLevel.WARN, "checkTask");
         return defaultDelay;
@@ -140,7 +149,9 @@ public class TLSessionData extends TLBaseSessionData {
         int delay = resolveDelaySeconds(30);
         while (true){
             try {
-                Thread.sleep(delay*1000);
+                // 用 TimeUnit.SECONDS.sleep(long) 避免 delay*1000 的 int 溢出（大配置值变负后
+                // sleep 持续抛 IllegalArgumentException 形成紧循环刷日志）
+                java.util.concurrent.TimeUnit.SECONDS.sleep(delay);
                 checkSessionTime();
             } catch (InterruptedException e) {
                 // 中断来自线程池 shutdownNow / destroy：必须退出循环。

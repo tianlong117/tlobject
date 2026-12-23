@@ -110,8 +110,9 @@ public class TLMsgBus extends TLBaseModule {
         for (Object object : list) {
             // 每个订阅者一份独立 msg：共享同一实例时 putMsg 会把 waitFlag 就地翻成 true，
             // 导致首个订阅者异步、其余订阅者变同步直调；异步订阅者还会与总线线程并发读写
-            // 同一个非并发容器 args/systemArgs（对照 TLMsgBroadCast 同样是逐接收者拷贝）
-            TLMsg send = createMsg().copyFrom(msg);
+            // 同一个非并发容器 args/systemArgs。nextMsg 链也必须深拷贝（copyFrom 共享链引用，
+            // 多订阅者并发执行会改写同一条链导致路由串扰/重复执行）
+            TLMsg send = createMsg().copyFromWithChain(msg);
             // 总线已按 destination 完成路由：只在副本上清除，避免接收方 getMsg 二次路由；
             // 不能改调用方原消息（此前 msg.setDestination(null) 会破坏发送方的消息状态）
             send.setDestination(null);

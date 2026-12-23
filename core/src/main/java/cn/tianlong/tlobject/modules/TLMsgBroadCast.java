@@ -106,7 +106,7 @@ public class TLMsgBroadCast extends TLBaseModule {
         String messageType = (String) msg.getParam(MSGBROADCAST_P_MESSAGETYPE);
         if(messageType ==null)
             return;
-        lastBroadcastMsg.put(messageType,createMsg().copyFrom(msg)) ;
+        lastBroadcastMsg.put(messageType,createMsg().copyFromWithChain(msg)) ;
         ArrayList<TLMsg> msgLists;
         synchronized (this) {
             ArrayList<TLMsg> registered = receivers.get(messageType);
@@ -118,7 +118,7 @@ public class TLMsgBroadCast extends TLBaseModule {
         }
         for(int i=0; i<msgLists.size();i++){
             TLMsg rmsg =msgLists.get(i);
-            TLMsg bmsg=createMsg().copyFrom(rmsg);
+            TLMsg bmsg=createMsg().copyFromWithChain(rmsg);
             bmsg.addArgs(msg.getArgs());
             bmsg.setWaitFlag(false);
             putLog("broadCastMsg broadcasting, receiver:" + bmsg.getDestination()+ "  messageType:" + messageType , LogLevel.DEBUG, "broadcast");

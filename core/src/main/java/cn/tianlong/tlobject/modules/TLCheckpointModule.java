@@ -19,6 +19,7 @@ import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static cn.tianlong.tlobject.base.TLParamString.*;
 
@@ -67,10 +68,23 @@ public class TLCheckpointModule extends TLBaseModule {
     private long maxShutdownWaitMs = 30000L;
     private final ConcurrentHashMap<String, Object> moduleLocks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, AtomicInteger> seqCounters = new ConcurrentHashMap<>();
-    /** 每模块在途断点数：并发消息共享同一断点文件，只有最后一个收尾时才删除文件 */
+    /** 每模块在途断点数（诊断/关闭等待用） */
     private final ConcurrentHashMap<String, AtomicInteger> modulePending = new ConcurrentHashMap<>();
-    /** 以消息对象身份记录已成功落盘的断点，避免 save 失败仍被 clear 扣减计数 */
-    private final Map<TLMsg, String> inFlight = Collections.synchronizedMap(new IdentityHashMap<>());
+    /** 以消息对象身份记录已成功落盘的断点（归属模块 + 独立断点文件），避免 save 失败仍被 clear 扣减计数 */
+    private final Map<TLMsg, CheckpointEntry> inFlight = Collections.synchronizedMap(new IdentityHashMap<>());
+    /** 每条在途消息独立的断点文件序号：文件名按时间+序号排序，恢复时按序重放 */
+    private final AtomicLong fileSeq = new AtomicLong();
+    /** 恢复重放时告诉 saveCheckpoint 复用原断点文件（避免删除后重存窗口丢消息/重复文件） */
+    private static final String CHECKPOINT_RESTORE_FILE = "__tlCheckpointRestoreFile";
+    /** 在途断点条目：一条消息对应一个独立文件 */
+    private static final class CheckpointEntry {
+        final String moduleName;
+        final File file;
+        CheckpointEntry(String moduleName, File file) {
+            this.moduleName = moduleName;
+            this.file = file;
+        }
+    }
 
     public TLCheckpointModule() {
         super();
@@ -172,11 +186,40 @@ public class TLCheckpointModule extends TLBaseModule {
         }
         TLMsg originalMsg = (TLMsg) msg.getSystemParam(DOWITHMSG);
         if (originalMsg != null) {
-            // 保存断点文件（覆盖写）。写失败不能计入在途断点（否则内存认为已持久化、磁盘实际没有）。
-            // 关闭等待由 destroy() 按 pendingCheckpoints 判定，不再维护 shutdownable 标志。
-            boolean saved = saveToFile(moduleName, originalMsg);
-            if (saved) {
-                inFlight.put(originalMsg, moduleName);
+            // 恢复重放的消息复用原断点文件（相对 checkpointDir 的路径，仅内部设置）
+            Object reuseObj = originalMsg.getAndRemoveSystemParam(CHECKPOINT_RESTORE_FILE);
+            File reuseFile = reuseObj instanceof String ? resolveCheckpointFile((String) reuseObj) : null;
+            // 写盘 + 登记必须在同一把模块锁内原子完成：否则另一条消息的 clear 看不到本次登记，
+            // 可能把刚写入的文件删掉/误判模块无在途断点
+            synchronized (getLock(moduleName)) {
+                File target = reuseFile;
+                if (target == null) {
+                    File moduleDir = getModuleCheckpointDir(moduleName);
+                    if (!moduleDir.isDirectory() && !moduleDir.mkdirs()) {
+                        putLog("saveCheckpoint failed for " + moduleName + ": cannot create dir "
+                                + moduleDir.getPath(), LogLevel.ERROR, "saveCheckpoint");
+                        return checkpointWriteFailed(moduleName);
+                    }
+                    String fileName = String.format(Locale.ROOT, "%013d-%06d.json",
+                            System.currentTimeMillis(), fileSeq.incrementAndGet());
+                    target = new File(moduleDir, fileName);
+                }
+                String json;
+                try {
+                    json = TLMsgUtils.msgToJson(originalMsg);
+                } catch (Throwable e) {
+                    json = null;
+                    putLog("saveCheckpoint serialize failed for " + moduleName + ": " + e,
+                            LogLevel.ERROR, "saveCheckpoint");
+                }
+                if (json == null) {
+                    return checkpointWriteFailed(moduleName);
+                }
+                if (!writeCheckpointFile(moduleName, target, json)) {
+                    // 写盘失败必须阻断业务（WAL 未落盘不能继续执行），不能返回普通消息放行
+                    return checkpointWriteFailed(moduleName);
+                }
+                inFlight.put(originalMsg, new CheckpointEntry(moduleName, target));
                 modulePending.computeIfAbsent(moduleName, k -> new AtomicInteger()).incrementAndGet();
                 pendingCheckpoints.incrementAndGet();
                 // 如果配置了 ifHistory=true，追加历史记录
@@ -188,6 +231,13 @@ public class TLCheckpointModule extends TLBaseModule {
         return createMsg();
     }
 
+    /** 断点写盘失败：阻断当前消息（MODULE_DONEXTMSG=false）并带失败结果 */
+    private TLMsg checkpointWriteFailed(String moduleName) {
+        return createMsg().setParam(RESULT, false)
+                .setParam("error", "checkpoint save failed: " + moduleName)
+                .setSystemParam(MODULE_DONEXTMSG, false);
+    }
+
     /**
      * afterMsgTable 调用：清除当前断点。
      * <p>
@@ -195,8 +245,7 @@ public class TLCheckpointModule extends TLBaseModule {
      * nextMsg 已经执行完。旧实现把 originalMsg.getNextMsg() 再保存为下一跳断点，会让
      * 已完成的下一跳在恢复时被重复执行；这里始终删除断点（链已结束）。
      * <p>
-     * 同一模块并发消息共享 {moduleName}.json：以每模块在途计数决定何时删除文件，
-     * 先完成的消息不会把仍在处理中的另一条消息的断点删掉。
+     * 每条在途消息拥有独立断点文件：只删除本条消息自己的文件，同模块其它在途消息的断点保留。
      */
     public TLMsg clearAndForward(Object fromWho, TLMsg msg) {
         String moduleName = msg.getPrevious();
@@ -205,31 +254,28 @@ public class TLCheckpointModule extends TLBaseModule {
         }
         TLMsg originalMsg = (TLMsg) msg.getSystemParam(DOWITHMSG);
         if (originalMsg != null) {
-            boolean tracked = inFlight.remove(originalMsg) != null;
-            if (!tracked) {
-                // 兼容直接调用 clear/未保存成功的场景：只有该模块确实没有在途断点时才清理
-                AtomicInteger active0 = modulePending.get(moduleName);
-                if (active0 != null && active0.get() > 0) {
-                    return createMsg();
+            synchronized (getLock(moduleName)) {
+                CheckpointEntry entry = inFlight.remove(originalMsg);
+                if (entry != null) {
+                    AtomicInteger active = modulePending.computeIfAbsent(moduleName, k -> new AtomicInteger());
+                    if (active.get() > 0) active.decrementAndGet();
+                    boolean deleted = deleteCheckpointFile(entry.file);
+                    if (deleted) {
+                        pendingCheckpoints.updateAndGet(v -> v > 0 ? v - 1 : 0);
+                    } else {
+                        // 删除失败：保留计数反映磁盘仍有未清理断点（关闭时 WARN 提示）
+                        putLog("clearCheckpoint delete failed for " + moduleName + ": " + entry.file.getPath()
+                                + ", pending kept", LogLevel.ERROR, "clearAndForward");
+                    }
+                } else {
+                    // 未登记断点（兼容直接调用 clear/未保存成功场景）：只有该模块确实没有在途断点时
+                    // 才清理遗留的旧版共享断点文件 {module}.json
+                    AtomicInteger active0 = modulePending.get(moduleName);
+                    if (active0 == null || active0.get() <= 0) {
+                        File legacy = getCheckpointFile(moduleName);
+                        if (legacy.isFile()) deleteCheckpointFile(legacy);
+                    }
                 }
-                deleteFile(moduleName);
-                return createMsg();
-            }
-            AtomicInteger active = modulePending.computeIfAbsent(moduleName, k -> new AtomicInteger());
-            int left = active.decrementAndGet();
-            if (left > 0) {
-                // 仍有同模块消息在途：保留共享断点文件，不删
-                pendingCheckpoints.updateAndGet(v -> v > 0 ? v - 1 : 0);
-                return createMsg();
-            }
-            active.set(0);
-            boolean deleted = deleteFile(moduleName);
-            if (deleted) {
-                pendingCheckpoints.updateAndGet(v -> v > 0 ? v - 1 : 0);
-            } else {
-                // 删除失败：保留计数反映磁盘仍有未清理断点（关闭时 WARN 提示）
-                putLog("clearCheckpoint delete failed for " + moduleName + ", pending kept",
-                        LogLevel.ERROR, "clearAndForward");
             }
         }
         return createMsg();
@@ -271,18 +317,29 @@ public class TLCheckpointModule extends TLBaseModule {
             return createMsg();
         }
         // 检查断点文件：有则崩溃恢复（历史继续），无则正常启动（备份旧历史，新会话）
-        boolean hasCheckpoint = getCheckpointFile(moduleName).exists();
-        if (!hasCheckpoint) {
+        List<File> files = collectCheckpointFiles(moduleName);
+        if (files.isEmpty()) {
             rotateHistoryFile(moduleName);
+            return createMsg();
         }
-        // 从断点文件恢复
-        TLMsg savedMsg = loadFromFile(moduleName);
-        if (savedMsg != null) {
+        // 按文件逐个恢复：每条在途消息都有独立断点文件，全部重放（先旧版共享文件，再按文件名序）
+        TLMsg lastResult = null;
+        for (File file : files) {
+            TLMsg savedMsg = loadFromFile(file);
+            if (savedMsg == null) {
+                putLog("restoreCheckpoint: invalid checkpoint file skipped for module: " + moduleName
+                        + ", file: " + file.getName(), LogLevel.WARN, "restoreCheckpoint");
+                continue;
+            }
+            String rel = relativeCheckpointPath(file);
+            if (rel != null)
+                savedMsg.setSystemParam(CHECKPOINT_RESTORE_FILE, rel);
             putLog("restoring checkpoint for module: " + moduleName
-                    + ", action: " + savedMsg.getAction(), LogLevel.INFO, "restoreCheckpoint");
-            return putMsg(moduleName, savedMsg);
+                    + ", action: " + savedMsg.getAction() + ", file: " + file.getName(),
+                    LogLevel.INFO, "restoreCheckpoint");
+            lastResult = putMsg(moduleName, savedMsg);
         }
-        return createMsg();
+        return lastResult != null ? lastResult : createMsg();
     }
 
     // ==================== 历史记录 ====================
@@ -508,81 +565,123 @@ public class TLCheckpointModule extends TLBaseModule {
 
     // ==================== 内部文件操作 ====================
 
+    /** 旧版按模块共享的断点文件路径（仅用于兼容/清理遗留文件） */
     private File getCheckpointFile(String moduleName) {
         return new File(checkpointDir, moduleName + ".json");
+    }
+
+    /** 新版每条在途消息独立断点文件所在目录 */
+    private File getModuleCheckpointDir(String moduleName) {
+        return new File(checkpointDir, moduleName);
+    }
+
+    /** 收集某模块所有待恢复断点文件：旧版共享文件 + 独立文件目录（按文件名排序） */
+    private List<File> collectCheckpointFiles(String moduleName) {
+        List<File> files = new ArrayList<>();
+        File legacy = getCheckpointFile(moduleName);
+        if (legacy.isFile())
+            files.add(legacy);
+        File modDir = getModuleCheckpointDir(moduleName);
+        File[] arr = modDir.isDirectory() ? modDir.listFiles((d, n) -> n.endsWith(".json")) : null;
+        if (arr != null) {
+            List<File> list = new ArrayList<>();
+            for (File f : arr) {
+                if (f.isFile()) list.add(f);
+            }
+            list.sort(Comparator.comparing(File::getName));
+            files.addAll(list);
+        }
+        return files;
+    }
+
+    private String relativeCheckpointPath(File file) {
+        if (file == null) return null;
+        try {
+            Path base = new File(checkpointDir).getAbsoluteFile().toPath().normalize();
+            Path p = file.getAbsoluteFile().toPath().normalize();
+            if (!p.startsWith(base) || p.equals(base)) return null;
+            return base.relativize(p).toString().replace('\\', '/');
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 把内部复用路径解析回 checkpointDir 内的文件；越界/非法返回 null */
+    private File resolveCheckpointFile(String relativePath) {
+        if (relativePath == null || relativePath.isEmpty()) return null;
+        try {
+            Path base = new File(checkpointDir).getAbsoluteFile().toPath().normalize();
+            Path p = base.resolve(relativePath).normalize();
+            if (!p.startsWith(base) || p.equals(base)) return null;
+            return p.toFile();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private Object getLock(String moduleName) {
         return moduleLocks.computeIfAbsent(moduleName, k -> new Object());
     }
 
-    private boolean saveToFile(String moduleName, TLMsg msg) {
-        synchronized (getLock(moduleName)) {
-            File file = getCheckpointFile(moduleName);
-            Path tmp = null;
-            try {
-                String json = TLMsgUtils.msgToJson(msg);
-                if (json == null)
-                    return false;
-                // 原子写：先写同目录临时文件再 ATOMIC_MOVE 替换——直接写目标文件时
-                // 进程崩溃/断电会留下半截 JSON，下次恢复直接失败
-                Path target = file.toPath();
-                tmp = Files.createTempFile(target.toAbsolutePath().getParent(),
-                        moduleName + ".", ".tmp");
-                Files.write(tmp, json.getBytes(StandardCharsets.UTF_8));
-                try {
-                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING,
-                            StandardCopyOption.ATOMIC_MOVE);
-                } catch (AtomicMoveNotSupportedException e) {
-                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
-                }
-                tmp = null;
-                return true;
-            } catch (Throwable e) {
-                // 同 appendToHistory：Gson 环引用 SO / 运行时错误也要收口在断点模块内
-                putLog("saveCheckpoint failed for " + moduleName + ": " + e,
+    /** 原子写断点文件：先写同目录临时文件再 ATOMIC_MOVE 替换（防崩溃/断电留下半截 JSON） */
+    private boolean writeCheckpointFile(String moduleName, File file, String json) {
+        Path tmp = null;
+        try {
+            File parent = file.getAbsoluteFile().getParentFile();
+            if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+                putLog("saveCheckpoint failed for " + moduleName + ": cannot create dir " + parent,
                         LogLevel.ERROR, "saveCheckpoint");
                 return false;
-            } finally {
-                if (tmp != null) {
-                    try { Files.deleteIfExists(tmp); } catch (IOException ignored) {}
-                }
+            }
+            Path target = file.toPath();
+            tmp = Files.createTempFile(parent.toPath(), file.getName() + ".", ".tmp");
+            Files.write(tmp, json.getBytes(StandardCharsets.UTF_8));
+            try {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            tmp = null;
+            return true;
+        } catch (Throwable e) {
+            // 同 appendToHistory：Gson 环引用 SO / 运行时错误也要收口在断点模块内
+            putLog("saveCheckpoint failed for " + moduleName + ": " + e,
+                    LogLevel.ERROR, "saveCheckpoint");
+            return false;
+        } finally {
+            if (tmp != null) {
+                try { Files.deleteIfExists(tmp); } catch (IOException ignored) {}
             }
         }
     }
 
-    private TLMsg loadFromFile(String moduleName) {
-        synchronized (getLock(moduleName)) {
-            File file = getCheckpointFile(moduleName);
-            if (!file.exists()) {
-                return null;
+    private TLMsg loadFromFile(File file) {
+        if (file == null || !file.isFile()) {
+            return null;
+        }
+        try (BufferedReader reader = Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8)) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                sb.append(line);
             }
-            try (BufferedReader reader = Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8)) {
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    sb.append(line);
-                }
-                return TLMsgUtils.jsonToMsg(sb.toString());
-            } catch (IOException e) {
-                putLog("loadCheckpoint failed for " + moduleName + ": " + e.getMessage(),
-                        LogLevel.ERROR, "restoreCheckpoint");
-                return null;
-            }
+            return TLMsgUtils.jsonToMsg(sb.toString());
+        } catch (IOException e) {
+            putLog("loadCheckpoint failed: " + file.getPath() + ": " + e.getMessage(),
+                    LogLevel.ERROR, "restoreCheckpoint");
+            return null;
         }
     }
 
-    private boolean deleteFile(String moduleName) {
-        synchronized (getLock(moduleName)) {
-            File file = getCheckpointFile(moduleName);
-            if (!file.exists())
-                return true;
-            boolean ok = file.delete();
-            if (!ok) {
-                putLog("deleteCheckpoint failed for " + moduleName + ": " + file.getPath(),
-                        LogLevel.ERROR, "clearAndForward");
-            }
-            return ok;
+    /** 删除单个断点文件；不存在视为成功 */
+    private boolean deleteCheckpointFile(File file) {
+        if (file == null || !file.exists())
+            return true;
+        boolean ok = file.delete();
+        if (!ok) {
+            putLog("deleteCheckpoint failed: " + file.getPath(), LogLevel.ERROR, "clearAndForward");
         }
+        return ok;
     }
 }

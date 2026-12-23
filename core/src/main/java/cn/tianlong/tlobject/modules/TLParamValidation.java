@@ -265,7 +265,14 @@ public class TLParamValidation extends TLBaseModule {
                         LogLevel.ERROR, "validate");
                 return createMsg().setArgs(result).setSystemParam(MODULE_DONEXTMSG,false);
             }
-            return getMsg(this,createMsg().setMsgId(failureMsgid).setArgs(result));
+            TLMsg failureResult = getMsg(this,createMsg().setMsgId(failureMsgid).setArgs(result));
+            if (failureResult == null)
+                failureResult = createMsg().setArgs(result);
+            // 校验失败必须无条件拦截原消息：钩子返回普通结果（未带 DONEXTMSG=false）或 null 时
+            // 基类 ifDoNextMsg 默认放行，非法参数会继续进入业务 action。失败回调的结果只用于
+            // 补充错误信息/作为调用方返回值，拦截标记始终由这里强制加上。
+            failureResult.setSystemParam(MODULE_DONEXTMSG, false);
+            return failureResult;
         }
         else
             return  createMsg().setArgs(result).setSystemParam(MODULE_DONEXTMSG,false);

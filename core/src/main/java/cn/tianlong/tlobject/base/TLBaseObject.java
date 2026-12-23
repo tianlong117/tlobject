@@ -121,7 +121,10 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
         private IObject taskResultFor ;
         private  Object taskSessionData ;
         private String taskResultAction ;
+        /** 真正终止（仅在 run() 的 finally 中置位）；等待方据此判定任务结束 */
         protected volatile boolean isThreadOver =false ;
+        /** 已请求取消：阻止尚未开始/后续步骤继续执行；不等于任务已终止 */
+        protected volatile boolean cancelRequested =false ;
         protected Boolean ifTaskResult =false ;
         /** 等待方在 putMsg 返回后挂上；volatile 保证任务线程在 finally 一定能看到（可见性配对 isThreadOver） */
         private volatile CountDownLatch doneSignal;
@@ -229,7 +232,7 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
            try{
                // 暂停检查点 1 — 执行前
                checkPause();
-               if (isThreadOver) return;
+               if (isThreadOver || cancelRequested) return;
 
                // 核心执行：有超时则用 Future 外包给共享线程池，当前线程限时等待
                if (timeout > 0) {
@@ -258,7 +261,6 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
                    TLMsg resultTarget = callerMsg != null ? callerMsg : msg;
                    resultTarget.setSystemParam(TASKRESULT, returnMsg);
                }
-               isThreadOver =true ;
                if(taskResultFor !=null)
                {
                    if(taskResultMsg ==null)
@@ -315,7 +317,7 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
                runner.interrupt();
                return;
            }
-           if (runner == null && !isThreadOver)
+           if (runner == null && !isThreadOver && !cancelRequested)
                interruptRequested = true;
            super.interrupt();
        }
@@ -332,6 +334,7 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
        private TLMsg doExecute(int timeoutMs) throws InterruptedException {
            long startTime = System.currentTimeMillis();
            TLMsg result;
+           if (cancelRequested || isThreadOver) return new TLMsg();
            if (msg.systemParamIsNull(TASKDELAYTIME))
                result = toWho.getMsg(fromWho, msg);
            else {
@@ -347,7 +350,7 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
                    sleep(time);
                // 暂停检查点 2 — 延迟后执行前
                checkPause();
-               if (isThreadOver) return new TLMsg();
+               if (isThreadOver || cancelRequested) return new TLMsg();
                result = toWho.getMsg(fromWho, msg);
            }
            // 即使 getMsg 正常返回，只要超过时限就标记超时（解决工作在超时边界刚好完成的问题）
@@ -366,7 +369,7 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
            // 任务可能在挂上 latch 之前就已结束：putMsg 返回时线程已经 start()，短任务
            // （或 IFTASKJOIN 同步路径）可能跑完 run() 的 finally 时 doneSignal 还是 null，
            // 之后挂上的 latch 就永远等不到 countDown（waitTime=0 时永久挂起）。
-           // isThreadOver 在 finally 之前置位，这里补一次倒计数；重复 countDown 无害。
+           // isThreadOver 只在 run() finally 置位，这里补一次倒计数；重复 countDown 无害。
            if (isThreadOver)
                latch.countDown();
        }
@@ -394,12 +397,19 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
        }
        /** 查询是否已暂停 */
        public boolean isPaused() { return paused; }
-       /** 取消任务 — 标记结束、唤醒暂停，并把中断转发到实际执行线程（含超时外包 worker） */
+       /**
+        * 请求取消任务：置取消标记、唤醒暂停，并把中断转发到实际执行线程（含超时外包 worker）。
+        * 不在这里把任务标记为已结束（isThreadOver）也不提前释放等待方——任务可能仍在执行，
+        * 真正终止只在 run() 的 finally 中标记并触发 doneSignal。
+        */
        public void cancelTask() {
-           isThreadOver = true;
+           cancelRequested = true;
            resumeTask();
-           if (doneSignal != null) doneSignal.countDown();
            interrupt();
+       }
+       /** 是否已请求取消（可能尚未真正终止） */
+       public boolean isCancelRequested() {
+           return cancelRequested;
        }
        /** 获取当前线程正在执行的 ThreadTask（供模块内部检查暂停状态） */
        public static ThreadTask current() { return currentTask.get(); }
@@ -425,7 +435,7 @@ public abstract class TLBaseObject implements IObject ,TLParamString{
        /** 当前线程的 ThreadTask 是否已被取消 */
        public static boolean isCurrentCancelled() {
            ThreadTask task = currentTask.get();
-           return task != null && task.isThreadOver;
+           return task != null && (task.cancelRequested || task.isThreadOver);
        }
     }
 }

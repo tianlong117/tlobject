@@ -137,17 +137,59 @@ public class TLAuthModule extends TLBaseModule {
 
     // ======================== 策略编译 ========================
 
+    /** 编译失败的策略在 policiesSet 中的标记键：checkPolicy 见到即拒绝（fail-closed） */
+    static final String POLICY_COMPILE_ERROR = "__policyCompileError";
+
     protected void makePolicy() {
+        policiesSet.clear();
         if (policies == null)
             return;
         for (String policyName : policies.keySet()) {
-            addParentPolicy(policyName);
+            compilePolicyInto(policyName);
         }
-        for (String policyName : policies.keySet()) {
-            HashMap<String, String> policy = policies.get(policyName);
-            HashMap<String, Object> newMap = policyToSet(policy);
-            policiesSet.put(policyName, newMap);
+    }
+
+    /** 编译单个策略（含 parent 展开）到 policiesSet；失败写入拒绝标记（fail-closed） */
+    private void compilePolicyInto(String policyName) {
+        try {
+            HashMap<String, String> expanded = expandPolicy(policyName, new HashSet<>());
+            policiesSet.put(policyName, policyToSet(expanded));
+        } catch (RuntimeException e) {
+            // 任何策略编译失败（parent 成环/缺失等）都拒绝访问，不能退化为空策略或
+            // 残留 parent 键被 checkPolicy 忽略而放行
+            putLog("policy compile failed: " + policyName + ": " + e.getMessage(),
+                    LogLevel.ERROR, "auth");
+            HashMap<String, Object> fail = new HashMap<>();
+            fail.put(POLICY_COMPILE_ERROR, String.valueOf(e.getMessage()));
+            policiesSet.put(policyName, fail);
         }
+    }
+
+    /**
+     * 在独立临时模型中展开 parent 继承（不修改原 policies 表）。
+     * 循环或缺失父策略抛 IllegalStateException → 编译失败 → 鉴权拒绝。
+     */
+    private HashMap<String, String> expandPolicy(String policyName, Set<String> chain) {
+        if (!chain.add(policyName)) {
+            throw new IllegalStateException("policy parent cycle detected at: " + policyName);
+        }
+        HashMap<String, String> policy = policies.get(policyName);
+        if (policy == null) {
+            throw new IllegalStateException("policy not found: " + policyName);
+        }
+        String parentName = policy.get("parent");
+        HashMap<String, String> merged = new HashMap<>();
+        if (parentName != null && !parentName.trim().isEmpty()) {
+            String pn = parentName.trim();
+            if (!policies.containsKey(pn)) {
+                throw new IllegalStateException("policy parent not found: " + pn
+                        + " (child: " + policyName + ")");
+            }
+            merged.putAll(expandPolicy(pn, chain));
+        }
+        merged.putAll(policy);
+        merged.remove("parent");
+        return merged;
     }
 
     private HashMap<String, Object> policyToSet(HashMap<String, String> policy) {
@@ -307,38 +349,6 @@ public class TLAuthModule extends TLBaseModule {
         return toPolicyStringArray(value);
     }
 
-    protected HashMap<String, String> addParentPolicy(String policyName) {
-        return addParentPolicy(policyName, new HashSet<>());
-    }
-
-    /**
-     * @param visited 已展开的策略链，用于检测 A.parent=B、B.parent=A 这类成环配置
-     *                —— 无检测时递归会 StackOverflowError，且发生在 init 阶段
-     */
-    private HashMap<String, String> addParentPolicy(String policyName, Set<String> visited) {
-        if (!visited.add(policyName)) {
-            putLog("policy parent cycle detected at: " + policyName, LogLevel.ERROR, "auth");
-            return null;
-        }
-        HashMap<String, String> policy = policies.get(policyName);
-        if (policy == null) {                       // parent 名字写错时原来会在 policy.get 处 NPE
-            putLog("policy not found: " + policyName, LogLevel.ERROR, "auth");
-            return null;
-        }
-        String parentName = policy.get("parent");
-        if (parentName == null || parentName.isEmpty())
-            return policy;
-        HashMap<String, String> parentPolicy = addParentPolicy(parentName, visited);
-        if (parentPolicy == null || parentPolicy.isEmpty())
-            return policy;
-        HashMap<String, String> tempMap = new HashMap<>();
-        tempMap.putAll(parentPolicy);
-        tempMap.putAll(policy);
-        policy.putAll(tempMap);
-        policy.remove("parent");
-        return policy;
-    }
-
     // ======================== 配置加载 ========================
 
     @Override
@@ -474,8 +484,7 @@ public class TLAuthModule extends TLBaseModule {
         }
         HashMap<String, String> policy = (HashMap<String, String>) policyValue;
         policies.put(policyName, policy);
-        HashMap<String, Object> newMap = policyToSet(policy);
-        policiesSet.put(policyName, newMap);
+        compilePolicyInto(policyName);
     }
 
     private void addProliy(Object fromWho, TLMsg msg) {
@@ -489,9 +498,7 @@ public class TLAuthModule extends TLBaseModule {
                 policies.put(policyName, (HashMap<String, String>) policyUnit);
             else
                 policy.putAll((Map<? extends String, ? extends String>) policyUnit);
-            policy = policies.get(policyName);
-            HashMap<String, Object> newMap = policyToSet(policy);
-            policiesSet.put(policyName, newMap);
+            compilePolicyInto(policyName);
         }
     }
 
@@ -801,6 +808,10 @@ public class TLAuthModule extends TLBaseModule {
     }
 
     private String[] checkPolicy(HashMap<String, Object> policy, TLMsg stateMsg, Set<String> sameAsChain) {
+        // 0. 策略编译失败（parent 成环/缺失等）：拒绝访问（fail-closed）
+        Object compileError = policy.get(POLICY_COMPILE_ERROR);
+        if (compileError != null)
+            return new String[]{"policy", "invalid policy: " + compileError};
         // 1. sameAs 递归（带环检测：A.sameAs=B、B.sameAs=A 会无限递归到 StackOverflow）
         String sameAsPolicyName = (String) policy.get("sameAs");
         if (sameAsPolicyName != null && !sameAsPolicyName.isEmpty()) {

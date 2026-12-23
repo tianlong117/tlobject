@@ -543,9 +543,13 @@ public class TLModulesUtilsHardeningSelfTest implements TLParamString {
                 .setSystemParam(DOWITHMSG, original);
         cp.saveCheckpoint(cp, hook);
 
-        File ckpt = new File(dir, "modA.json");
-        String ckptText = new String(Files.readAllBytes(ckpt.toPath()), StandardCharsets.UTF_8);
-        check("断点文件 UTF-8 可读", ckptText.contains("中文测试"));
+        File moduleDir = new File(dir, "modA");
+        File[] saved = moduleDir.isDirectory()
+                ? moduleDir.listFiles((d, n) -> n.endsWith(".json")) : null;
+        File ckpt = saved != null && saved.length == 1 ? saved[0] : null;
+        String ckptText = ckpt == null ? ""
+                : new String(Files.readAllBytes(ckpt.toPath()), StandardCharsets.UTF_8);
+        check("断点文件 UTF-8 可读", ckpt != null && ckptText.contains("中文测试"));
 
         File history = new File(dir, "modA.history.jsonl");
         String histText = history.isFile()
@@ -553,16 +557,18 @@ public class TLModulesUtilsHardeningSelfTest implements TLParamString {
         check("历史文件 UTF-8 可读", histText.contains("中文测试"));
 
         int tmpLeft = 0;
-        File[] files = dir.listFiles();
-        if (files != null)
-            for (File f : files)
-                if (f.getName().endsWith(".tmp")) tmpLeft++;
+        for (File scanDir : new File[]{dir, moduleDir}) {
+            File[] files = scanDir.isDirectory() ? scanDir.listFiles() : null;
+            if (files != null)
+                for (File f : files)
+                    if (f.getName().endsWith(".tmp")) tmpLeft++;
+        }
         check("原子写无 .tmp 残留", tmpLeft == 0);
 
         // 无 nextMsg → 删除断点文件
         TLMsg hook2 = cp.createMsg().setPrevious("modA").setSystemParam(DOWITHMSG, original);
         cp.clearAndForward(cp, hook2);
-        check("clearAndForward 删除断点文件", !ckpt.exists());
+        check("clearAndForward 删除断点文件", ckpt != null && !ckpt.exists());
     }
 
     /** #15：指定 filePath 时 HTML 不再被同名 MD 覆盖；title 已转义。 */

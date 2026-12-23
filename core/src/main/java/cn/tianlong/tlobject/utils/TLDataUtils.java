@@ -1,5 +1,6 @@
 package cn.tianlong.tlobject.utils;
 
+import java.math.BigDecimal;
 import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -38,6 +39,42 @@ public class TLDataUtils {
         else
             return defaultValue ;
     }
+    private static final BigDecimal INT_MIN_BD = BigDecimal.valueOf(Integer.MIN_VALUE);
+    private static final BigDecimal INT_MAX_BD = BigDecimal.valueOf(Integer.MAX_VALUE);
+
+    /**
+     * Number 安全转 int：在 int 范围内的保持旧截断语义，越界/NaN/Infinity 返回 null
+     * （旧实现直接 intValue() 会静默溢出/截断）。
+     */
+    public static Integer numberToInt(Number number) {
+        if (number == null)
+            return null;
+        if (number instanceof Integer)
+            return number.intValue();
+        if (number instanceof Long) {
+            long v = number.longValue();
+            if (v < Integer.MIN_VALUE || v > Integer.MAX_VALUE)
+                return null;
+            return (int) v;
+        }
+        if (number instanceof Double || number instanceof Float) {
+            double d = number.doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d))
+                return null;
+            if (d < Integer.MIN_VALUE || d > Integer.MAX_VALUE)
+                return null;
+            return (int) d;
+        }
+        try {
+            BigDecimal bd = new BigDecimal(number.toString());
+            if (bd.compareTo(INT_MIN_BD) < 0 || bd.compareTo(INT_MAX_BD) > 0)
+                return null;
+            return bd.intValue();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     public static int parseInt(Object value ,int defaultValue)
     {
         if (value !=null  )
@@ -49,10 +86,10 @@ public class TLDataUtils {
                 try { return Integer.parseInt(((String) value).trim()); }
                 catch (NumberFormatException e) { return defaultValue; }
             }
-            else if (value instanceof Double )
-                return  ((Double)value).intValue();
-            else if ( value instanceof Long)
-                return  ((Long)value).intValue();
+            else if (value instanceof Number) {
+                Integer v = numberToInt((Number) value);
+                return v != null ? v : defaultValue;
+            }
             else
                 return defaultValue ;
         }
@@ -149,8 +186,10 @@ public class TLDataUtils {
     }
     public static int getIntParam( Object value ,int defaultValue)
     {
-        if (value instanceof Number )
-            return ((Number) value).intValue();
+        if (value instanceof Number ) {
+            Integer v = numberToInt((Number) value);
+            return v != null ? v : defaultValue;
+        }
         if (value instanceof String) {
             String text = ((String) value).trim();
             if (!text.isEmpty()) {
@@ -285,16 +324,20 @@ public class TLDataUtils {
     public  static  Map<String, Object> jsonDoubleToInt(Map<String,Object> map, String... keys){
         for(String key :keys){
            Object value = map.get(key);
-           // 只认 Double 会在值已是 Integer/Long/String 时 ClassCastException
-           if(value instanceof Number )
-               map.put(key, ((Number) value).intValue());
+           // 只认 Double 会在值已是 Integer/Long/String 时 ClassCastException；
+           // 超范围/非有限值不静默截断（保留原值）
+           if(value instanceof Number ){
+               Integer iv = numberToInt((Number) value);
+               if (iv != null)
+                   map.put(key, iv);
+           }
         }
         return  map ;
     }
     public  static ArrayList<Integer> jsonListToInt(List<Double> list){
          ArrayList<Integer> newList =new ArrayList<>();
         for (Double value : list) {
-            newList.add(((Double)value).intValue());
+            newList.add(value == null ? null : numberToInt(value));
         }
         return  newList ;
     }
@@ -303,14 +346,19 @@ public class TLDataUtils {
             Object value = map.get(key);
             if(value instanceof Double  )
             {
-                if((Double)value <Integer.MAX_VALUE)
-                {
-                    String str = String.valueOf(value);
-                    if(str.substring(str.indexOf(".") + 1).equals("0"))
-                        map.put(key, ((Double)value).intValue());
-                }
-                else if ((Double)value <Long.MAX_VALUE){
-                    map.put(key, ((Double)value).longValue());
+                double d = (Double) value;
+                // 只转换整数值且经精确范围校验：旧实现用小数点和 < MAX 判断，
+                // 负向大数/科学计数法处理不一致且会静默截断
+                if (!Double.isNaN(d) && !Double.isInfinite(d) && d == Math.rint(d)) {
+                    if (d >= Integer.MIN_VALUE && d <= Integer.MAX_VALUE) {
+                        map.put(key, (int) d);
+                    } else {
+                        try {
+                            map.put(key, BigDecimal.valueOf(d).longValueExact());
+                        } catch (ArithmeticException ignored) {
+                            // 超出 long 范围：保留原 Double
+                        }
+                    }
                 }
             }
             else if( value instanceof Map)
@@ -328,7 +376,9 @@ public class TLDataUtils {
             for (String key : keys) {
                 Object value = ((Map)map).get(key);
                 if (value instanceof Number) {
-                    ((Map)map).put(key, ((Number) value).intValue());
+                    Integer iv = numberToInt((Number) value);
+                    if (iv != null)
+                        ((Map)map).put(key, iv);
                 }
             }
         }

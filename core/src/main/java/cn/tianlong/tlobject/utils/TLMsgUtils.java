@@ -86,15 +86,21 @@ public class TLMsgUtils {
     }
 
     public static TLMsg makeMsgChain (TLMsg ... msgs ){
-        int length = msgs.length ;
-        if ( length ==1)
-            return msgs[0];
-        int i = 0;
-        while (i < length-1) {
-            msgs[i].setNextMsgReturnNextMsg(msgs[i+1]);
-            i++;
+        if (msgs == null || msgs.length == 0)
+            return null;
+        // 跳过 null 元素（旧实现空数组 msgs[0] 抛 ArrayIndexOutOfBoundsException、null 元素 NPE）
+        TLMsg head = null;
+        TLMsg prev = null;
+        for (TLMsg m : msgs) {
+            if (m == null)
+                continue;
+            if (head == null)
+                head = m;
+            else
+                prev.setNextMsgReturnNextMsg(m);
+            prev = m;
         }
-        return msgs[0];
+        return head;
     }
 
     public static Gson getGson ()
@@ -346,7 +352,30 @@ public class TLMsgUtils {
         return contentmap;
     }
 
+    /**
+     * WebSocket JSON 入站允许携带的系统参数白名单：只保留协议会话键。
+     * 其余系统参数（iftaskdeamon / taskTimeout / ignoreBefore / ignoreAfter /
+     * ignoreModuleIsNull / inThreadPool / threadPoolName / exceptionHandler 等）
+     * 只能由服务端自身设置，外部 JSON 一律丢弃，避免调用方影响框架执行语义。
+     */
+    private static final Set<String> WEBSOCKET_INBOUND_SYSTEM_ARGS =
+            Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+                    WEBSOCKET_P_SESSION,
+                    WEBSOCKET_P_SESSIONISARRIVED,
+                    WEBSOCKET_P_SESSIONARRIVEDMSGID,
+                    WEBSOCKET_P_NOTIFYID,
+                    WEBSOCKET_P_BINARYSESSION,
+                    WEBSOCKET_P_APPSESSIONID)));
+
     public static TLMsg websocketJsonStrToMsg(String jstr) {
+        return websocketJsonStrToMsg(jstr, WEBSOCKET_INBOUND_SYSTEM_ARGS);
+    }
+
+    /**
+     * 解析 WebSocket JSON 消息，systemArgs 仅接受 allowedSystemArgs 中的键。
+     * 需要额外系统参数的调用方（受信任的对端/专用通道）可显式传入允许集合。
+     */
+    public static TLMsg websocketJsonStrToMsg(String jstr, Collection<String> allowedSystemArgs) {
 
         LinkedTreeMap<String, Object> map = jsonStrToMap(jstr);
         if (map == null)
@@ -375,8 +404,11 @@ public class TLMsgUtils {
         {
             if (sysObj instanceof Map) {
                 for (Map.Entry<?, ?> e : ((Map<?, ?>) sysObj).entrySet()) {
-                    if (e.getKey() != null)
-                        msg.setSystemParam(String.valueOf(e.getKey()), e.getValue());
+                    if (e.getKey() == null)
+                        continue;
+                    String key = String.valueOf(e.getKey());
+                    if (allowedSystemArgs != null && allowedSystemArgs.contains(key))
+                        msg.setSystemParam(key, e.getValue());
                 }
             }
             map.remove(MSG_P_SYSTEMARGS);
@@ -492,10 +524,21 @@ public class TLMsgUtils {
 
 
     public static byte[] enCodeMsgBuf(String msgid , byte cmdCode, int sessionId,byte[] dataBuf ,int  dataLength ,int  order){
-
+        // 显式校验长度边界：负长度会产生负数数组/异常长度头，超过缓冲长度会数组越界，
+        // 无数据却声明正长度会发出头与体不一致的畸形包
+        if (dataLength < 0)
+            throw new IllegalArgumentException("dataLength must be >= 0: " + dataLength);
+        if (dataBuf == null) {
+            if (dataLength > 0)
+                throw new IllegalArgumentException("dataBuf is null but dataLength=" + dataLength);
+            return makeHeadBuf(msgid, cmdCode, sessionId, 0, order);
+        }
+        if (dataLength > dataBuf.length)
+            throw new IllegalArgumentException("dataLength " + dataLength
+                    + " exceeds dataBuf.length " + dataBuf.length);
+        if (dataLength == 0)
+            return makeHeadBuf(msgid, cmdCode, sessionId, 0, order);
         byte[] headBuf =makeHeadBuf(msgid,cmdCode,sessionId,dataLength,  order);
-        if(dataLength ==0 || dataBuf ==null)
-         return headBuf ;
         byte[] msgBuf = new byte[dataLength + binaryHeaderLength];
         System.arraycopy(headBuf, 0, msgBuf, 0, binaryHeaderLength);
         System.arraycopy(dataBuf, 0, msgBuf, binaryHeaderLength, dataLength);

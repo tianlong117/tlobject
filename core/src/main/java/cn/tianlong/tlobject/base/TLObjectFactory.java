@@ -1154,6 +1154,30 @@ public class TLObjectFactory extends TLBaseModule {
         return params;
     }
 
+    /**
+     * 所有构造路径创建完成后统一补齐模块身份与工厂引用。
+     * 此前只在无参分支处理：仅 (String) 构造器的模块 getFactory()==null，
+     * 后续查找其它模块、使用默认线程池等会失败。
+     */
+    private Object applyFactoryDefaults(Object obj, String moduleName) {
+        if (!(obj instanceof TLBaseModule))
+            return obj;
+        TLBaseModule m = (TLBaseModule) obj;
+        String defaultName = m.getClass().getSimpleName();
+        if (m.name == null || m.name.isEmpty() || m.name.equals(defaultName))
+            m.name = moduleName;
+        if (m.familyName == null || m.familyName.isEmpty() || m.familyName.equals(defaultName))
+            m.familyName = moduleName;
+        m.modules.putIfAbsent(moduleName, m);
+        if (m.moduleFactory == null)
+            m.setFactory(this);
+        else if (m.moduleFactory == this) {
+            m.modules.putIfAbsent(this.getName(), this);
+            m.modules.putIfAbsent(MODULEFACTORY, this);
+        }
+        return obj;
+    }
+
     protected Object createObject(String moduleName, String className) {
 
         Class<?> cls = myClassforName(className); // 取得Class对象
@@ -1188,18 +1212,11 @@ public class TLObjectFactory extends TLBaseModule {
                     cause.printStackTrace();
                     return null ;
                 }
-                // 无参构造路径必须补齐模块身份与工厂引用（否则 name 是类简单名、无法查找其它模块）
-                if (obj instanceof TLBaseModule) {
-                    TLBaseModule m = (TLBaseModule) obj;
-                    m.name = moduleName;
-                    m.familyName = moduleName;
-                    m.modules.put(moduleName, m);
-                    m.setFactory(this);
-                }
-                return obj;
+                return applyFactoryDefaults(obj, moduleName);
             }
             try {
-                return cons.newInstance(moduleName); // 为构造方法传递参数
+                Object obj = cons.newInstance(moduleName); // 为构造方法传递参数
+                return applyFactoryDefaults(obj, moduleName);
             } catch (InstantiationException e5) {
                 putLog(className + " 实例化异常 e5", LogLevel.ERROR, "createObject");
                 e5.printStackTrace();
@@ -1215,7 +1232,8 @@ public class TLObjectFactory extends TLBaseModule {
             }
         }
         try {
-            return cons.newInstance(moduleName, this);
+            Object obj = cons.newInstance(moduleName, this);
+            return applyFactoryDefaults(obj, moduleName);
         } catch (InstantiationException e8) {
             putLog(className + " 实例化异常 e8", LogLevel.ERROR, "createObject");
             e8.printStackTrace();

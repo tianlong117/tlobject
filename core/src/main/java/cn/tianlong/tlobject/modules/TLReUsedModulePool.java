@@ -266,27 +266,34 @@ public   class TLReUsedModulePool extends TLBaseModule {
                     // 锁内复查用户上限：锁外检查与加锁之间可能有并发新用户突破 maxUserNumber
                     if (maxUserNumber > 0 && nowUseingModulesSize.get() >= maxUserNumber)
                         return null;
-                    int index  =  nowModulePoolIndex.getAndIncrement();
-                    int modulePoolSize =modulePool.size();
-                    if(index >= modulePoolSize)
-                    {
-                        if(modulePoolSize <maxModuleNumbs)
-                        {
-                            int moduleNumber =index-modulePoolSize+1;
+                    int modulePoolSize = modulePool.size();
+                    int index = nowModulePoolIndex.get();
+                    // 防御异常负值（旧实现 getAndIncrement 在 Integer.MAX_VALUE 后溢出为负，
+                    // 负数能绕过 index >= size 检查并触发 modulePool.get(负数) 越界）
+                    if (index < 0)
+                        index = 0;
+                    // 避开 getAndIncrement 溢出：到顶后回绕到 1（与池满回绕后的下一索引一致）
+                    if (index >= Integer.MAX_VALUE - 1)
+                        nowModulePoolIndex.set(1);
+                    else
+                        nowModulePoolIndex.set(index + 1);
+                    if (index >= modulePoolSize) {
+                        int remainingCapacity = Math.max(0, maxModuleNumbs - modulePoolSize);
+                        if (modulePoolSize < maxModuleNumbs
+                                && index - modulePoolSize + 1 <= remainingCapacity) {
+                            int moduleNumber = index - modulePoolSize + 1;
                             makePool(moduleNumber, moduleInPool);
-                        }
-                        else {
-                            // 池满回绕：模块按既有语义复用（锁池/线程池组都依赖共享），但要留痕
+                        } else {
+                            // 池满回绕（或索引异常偏大）：模块按既有语义复用（锁池/线程池组都依赖共享），但要留痕
                             putLog("模块池已满，回绕复用 index:0, user:"+user,LogLevel.WARN,"getModuleInPool");
-                            index =0;
+                            index = 0;
                             // 分配了 0 后下一索引应为 1：set(0) 会让下一个请求又拿到 0（连续同一模块）
                             nowModulePoolIndex.set(1);
                         }
                     }
                     // 新建可能部分失败（getNewModule 返回 null 时 makePool 提前返回），
-                    // 直接 get 会 IndexOutOfBoundsException
-                    if(index >= modulePool.size())
-                    {
+                    // 直接 get 会 IndexOutOfBoundsException；负数索引同样拒绝
+                    if (index < 0 || index >= modulePool.size()) {
                         putLog("模块池分配失败，无可用模块, user:"+user,LogLevel.ERROR,"getModuleInPool");
                         return null;
                     }

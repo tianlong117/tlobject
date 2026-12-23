@@ -3,6 +3,9 @@ package cn.tianlong.tlobject.modules;
 import cn.tianlong.tlobject.base.*;
 import cn.tianlong.tlobject.utils.TLDataUtils;
 
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -25,6 +28,9 @@ public   class TLModulePool extends TLBaseModule {
     protected String moduleName;
     protected AtomicInteger nowNumbs = new AtomicInteger(0);
     protected ConcurrentLinkedQueue modulePool = new ConcurrentLinkedQueue();
+    /** 已租借出去的模块（按对象身份）：用于拒绝非本池对象与重复归还，避免同一对象被并发分配给多个调用方 */
+    protected final Set<IObject> checkedOutModules =
+            Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
     public TLModulePool(){
         super();
     }
@@ -96,7 +102,7 @@ public   class TLModulePool extends TLBaseModule {
                 returnMsg= getModuleInPool(fromWho,msg);
                 break;
             case MODULEPOOL_PUTMODULE:
-                putModuleInPool(fromWho,msg);
+                returnMsg = putModuleInPool(fromWho,msg);
                 break;
             case MODULEPOOL_GETPOOLNUMB:
                 returnMsg=getPoolNumb(fromWho,msg);
@@ -131,27 +137,47 @@ public   class TLModulePool extends TLBaseModule {
         return createMsg().setParam("result",modulePool.size());
     }
 
-    private void putModuleInPool(Object fromWho, TLMsg msg) {
-        IObject  module= (IObject) msg.getParam(MODULEPOOL_P_MODULE);
-        if(module !=null)
-            modulePool.offer(module);
+    private TLMsg putModuleInPool(Object fromWho, TLMsg msg) {
+        Object moduleObj = msg == null ? null : msg.getParam(MODULEPOOL_P_MODULE);
+        IObject module = moduleObj instanceof IObject ? (IObject) moduleObj : null;
+        if (module == null) {
+            putLog(name + " putModuleInPool 缺少有效 module 参数", LogLevel.WARN, "putModuleInPool");
+            return createMsg().setParam(RESULT, false);
+        }
+        // 只接受本池当前租借中的模块：重复归还/非本池对象一律拒绝，否则同一对象可能被并发分配给多个调用方
+        if (!checkedOutModules.remove(module)) {
+            putLog(name + " putModuleInPool 拒绝非租借中或重复归还的模块: " + module.getName(),
+                    LogLevel.WARN, "putModuleInPool");
+            return createMsg().setParam(RESULT, false);
+        }
+        modulePool.offer(module);
+        return createMsg().setParam(RESULT, true);
+    }
+
+    private IObject pollCheckedOut() {
+        IObject module = (IObject) modulePool.poll();
+        if (module != null)
+            checkedOutModules.add(module);
+        return module;
     }
 
     protected TLMsg getModuleInPool(Object fromWho, TLMsg msg) {
-        IObject  module= (IObject) modulePool.poll();
+        IObject  module= pollCheckedOut();
         if(module ==null){
             // 容量检查与占位必须原子（旧实现 check-then-act 并发下会超过 maxNumbs）
             if (tryAcquireSlot()) {
                 module= makeModuleInPool();
                 if (module == null)
                     nowNumbs.decrementAndGet();     // 创建失败回滚占位，否则计数只增不减
-                else
+                else {
+                    checkedOutModules.add(module);
                     putLog("创建新对象",LogLevel.DEBUG,"createModule");
+                }
             }
             if (module == null) {
                 try {
                     sleep(waitTime);
-                    module= (IObject) modulePool.poll();
+                    module= pollCheckedOut();
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
