@@ -4,6 +4,7 @@ import cn.tianlong.tlobject.base.TLBaseModule;
 import cn.tianlong.tlobject.base.TLModuleConfig;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
+import cn.tianlong.tlobject.utils.TLDataUtils;
 import cn.tianlong.tlobject.utils.TLMsgUtils;
 import org.xmlpull.v1.XmlPullParser;
 
@@ -15,6 +16,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static java.lang.System.exit;
 import org.apache.commons.cli.ParseException;
@@ -25,12 +27,19 @@ import org.apache.commons.cli.*;
 public class TLAppStartUp extends TLBaseModule {
     static TLObjectFactory appFactory ;
     /**
-     * 首个成功启动的应用工厂（根应用）。多应用/子应用启动不再覆盖它，静态 shutdown() 关的是整个应用树。
+     * 最近一次完整启动成功的根应用工厂（子应用启动不覆盖；启动失败不绑定；同 JVM 顺序启动新根应用会刷新）。
+     * 静态 shutdown() 关的是整个应用树。
      * appFactory 静态字段保留给既有子类/外部代码兼容（子类自声明的 appFactory 仍是各自协议的一部分）。
      */
     private static volatile TLObjectFactory topFactory;
     /** 当前线程最近一次成功 startup() 的工厂：runAppByClass 调完子类 main 后回读，避免读到其它应用的陈旧静态值 */
     private static final ThreadLocal<TLObjectFactory> LAST_STARTED_FACTORY = new ThreadLocal<>();
+    /** 子应用启动标记：子应用 startup 不绑定 topFactory（根应用由外层的根 startup 成功后绑定） */
+    private static final String SUB_APP_STARTUP_FLAG = "__tlSubAppStartup";
+    /** 同步子应用启动（经 runAppByClass 调用子类 main）时在当前线程标记为子应用 */
+    private static final ThreadLocal<Boolean> IN_SUB_APP_STARTUP = new ThreadLocal<>();
+    /** 异步子应用默认等待超时（毫秒）：防止子应用卡死时父应用启动永久挂起；<=0 表示不限（可配 asyncAppStartTimeoutMs） */
+    private static final long DEFAULT_ASYNC_APP_START_TIMEOUT_MS = 60000L;
     protected String appName ;
     protected HashMap<String, HashMap<String, String>> appModules;
     public TLAppStartUp() {
@@ -136,6 +145,7 @@ public class TLAppStartUp extends TLBaseModule {
         return startup(argsMap);
     }
     public  TLObjectFactory startup(HashMap argsMap) {
+        boolean subAppStartup = isSubAppStartup(argsMap);
         appName = (String) argsMap.get("appName");
         if(appName ==null)
             appName=name;
@@ -162,8 +172,6 @@ public class TLAppStartUp extends TLBaseModule {
                         + "    （相对路径配置如 ./data/traces、data/aiagent.db 按此目录解析）",
                 LogLevel.INFO);
         appFactory =moduleFactory ;
-        if (topFactory == null)
-            topFactory = moduleFactory;
         LAST_STARTED_FACTORY.set(moduleFactory);
         modules.put(MODULEFACTORY,moduleFactory);
         if (configFile != null) {
@@ -172,18 +180,46 @@ public class TLAppStartUp extends TLBaseModule {
         } else
             start(null, params);
         addAppModules();
+        // 子应用启动（同步或异步）会改写共享静态字段/ThreadLocal：在 runStartMsg()/run() 之前
+        // 恢复为本应用工厂，避免本应用的启动消息与 run 读到最后一个子应用的工厂
+        restoreOwnAppStatics();
         runStartMsg();
         run();
-        // 子应用启动期间会写共享静态字段/ThreadLocal：本应用收尾时恢复到自己的工厂，
-        // 避免父级 runAppByClass 回读到最后一个子应用的工厂
-        LAST_STARTED_FACTORY.set(moduleFactory);
-        appFactory = moduleFactory;
+        restoreOwnAppStatics();
+        // 只有完整启动成功的根应用才绑定静态 shutdown 入口；子应用不覆盖，启动失败不绑定
+        if (!subAppStartup)
+            topFactory = moduleFactory;
         return  moduleFactory ;
     }
+
+    private boolean isSubAppStartup(HashMap argsMap) {
+        if (Boolean.TRUE.equals(IN_SUB_APP_STARTUP.get()))
+            return true;
+        if (argsMap == null)
+            return false;
+        Object marker = argsMap.get(SUB_APP_STARTUP_FLAG);
+        return marker != null && Boolean.parseBoolean(String.valueOf(marker));
+    }
+
+    private void restoreOwnAppStatics() {
+        LAST_STARTED_FACTORY.set(moduleFactory);
+        appFactory = moduleFactory;
+    }
+
+    private long resolveAsyncStartTimeoutMs(HashMap<String, String> appConfig) {
+        Long v = null;
+        if (appConfig != null)
+            v = TLDataUtils.getLongParam(appConfig.get("asyncStartTimeoutMs"), null);
+        if (v == null && params != null)
+            v = TLDataUtils.getLongParam(params.get("asyncAppStartTimeoutMs"), null);
+        return v != null ? v : DEFAULT_ASYNC_APP_START_TIMEOUT_MS;
+    }
+
     private void addAppModules() {
         if(appModules ==null )
             return;
         List<ThreadTask> asyncTasks = new ArrayList<>();
+        List<Long> asyncTimeouts = new ArrayList<>();
         for(String appName  : appModules.keySet())
         {
             HashMap<String,String> appConfig =appModules.get(appName);
@@ -200,18 +236,30 @@ public class TLAppStartUp extends TLBaseModule {
                 // 注意：线程池路径的 ThreadTask 从未 start()，不能 Thread.join（对未启动线程立即返回），
                 // 必须用 doneSignal latch 等待（与 putMsgByThread 同款）。
                 Object task = r == null ? null : r.getParam(THREADPOOL_TASK);
-                if (task instanceof ThreadTask)
+                if (task instanceof ThreadTask) {
                     asyncTasks.add((ThreadTask) task);
+                    asyncTimeouts.add(resolveAsyncStartTimeoutMs(appConfig));
+                }
                 else if (r != null && Boolean.TRUE.equals(r.getParam(TASKRESULTTIMEOUT)))
                     putLog(this.appName + " 异步启动提交失败: " + appName, LogLevel.ERROR, "addAppModules");
             }
         }
-        // 允许子应用并行启动，但全部收口后才返回（保证注册先于父应用 startMsg）
-        for (ThreadTask task : asyncTasks) {
+        // 允许子应用并行启动，但全部收口后才返回（保证注册先于父应用 startMsg）；
+        // 等待带超时（默认 60s，可配 asyncAppStartTimeoutMs 或单应用 asyncStartTimeoutMs，<=0 不限），
+        // 避免某个子应用启动卡死时父应用启动流程永久挂起
+        for (int i = 0; i < asyncTasks.size(); i++) {
+            ThreadTask task = asyncTasks.get(i);
+            long timeoutMs = asyncTimeouts.get(i);
             CountDownLatch latch = new CountDownLatch(1);
             task.setDoneSignal(latch);
             try {
-                latch.await();
+                if (timeoutMs > 0) {
+                    if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS))
+                        putLog(this.appName + " 异步子应用启动等待超时(" + timeoutMs
+                                + "ms)，父应用继续启动", LogLevel.WARN, "addAppModules");
+                } else {
+                    latch.await();
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
@@ -219,6 +267,10 @@ public class TLAppStartUp extends TLBaseModule {
         }
     }
     private void startAppModule(HashMap<String,String> appConfig){
+         if (appConfig == null)
+             return;
+         // 标记子应用启动：子 startup 不绑定/不刷新静态 topFactory（根应用由外层 startup 成功后绑定）
+         appConfig.put(SUB_APP_STARTUP_FLAG, "true");
          String registAppName =appConfig.get("registAppName");
          if(registAppName ==null || registAppName.isEmpty())
              registAppName = this.appName ;
@@ -243,7 +295,7 @@ public class TLAppStartUp extends TLBaseModule {
              appStartUp = new TLAppStartUp(appName);
          if(appStartUp ==null)
          {
-             putLog(this.appName+" app模块加载失败:"+appName,LogLevel.DEBUG,"addAppModules");
+             putLog(this.appName+" app模块加载失败:"+appName,LogLevel.ERROR,"addAppModules");
              return;
          }
          TLObjectFactory factory =appStartUp.startup(appConfig);
@@ -254,12 +306,26 @@ public class TLAppStartUp extends TLBaseModule {
          registInfactory(factory,  registAppName, moduleFactory);
      }
     private  TLObjectFactory runAppByClass(String startUpclass) {
+        // 子类 main 可能直接调用 startup(argsMap)（无子应用标记）：当前线程临时标记为子应用启动，
+        // 保证其 startup 不绑定静态 topFactory
+        Boolean prevSub = IN_SUB_APP_STARTUP.get();
+        IN_SUB_APP_STARTUP.set(Boolean.TRUE);
+        try {
+            return doRunAppByClass(startUpclass);
+        } finally {
+            if (prevSub == null)
+                IN_SUB_APP_STARTUP.remove();
+            else
+                IN_SUB_APP_STARTUP.set(prevSub);
+        }
+    }
+    private  TLObjectFactory doRunAppByClass(String startUpclass) {
         TLObjectFactory  myfactory ;
         Class<?> startUpClazz = null;
         try {
             startUpClazz = Class.forName(startUpclass);
         } catch (ClassNotFoundException e) {
-            putLog(this.appName+"无法加载模块"+startUpclass,LogLevel.DEBUG,"addAppModules");
+            putLog(this.appName+"无法加载模块"+startUpclass,LogLevel.ERROR,"addAppModules");
             return null;
         }
         Method startMethod = null;
@@ -291,7 +357,7 @@ public class TLAppStartUp extends TLBaseModule {
         try {
             mainMethod = startUpClazz.getMethod("main", String[].class);
         } catch (NoSuchMethodException e) {
-            putLog(this.appName+"加载模块，模块缺失main方法"+startUpclass,LogLevel.DEBUG,"addAppModules");
+            putLog(this.appName+"加载模块，模块缺失main方法"+startUpclass,LogLevel.ERROR,"addAppModules");
             return null;
         }
         // 沿父类链查找 appFactory 字段，必须在调用 main 之前解析：
@@ -387,7 +453,7 @@ public class TLAppStartUp extends TLBaseModule {
     }
 
     public  static void  shutdown(){
-        // 根应用工厂：多应用/子应用启动不再覆盖它；兜底 appFactory 兼容只经过旧赋值路径的场景
+        // 最近一次成功启动的根应用工厂：子应用启动不覆盖、启动失败不绑定；兜底 appFactory 兼容旧赋值路径
         TLObjectFactory factory = topFactory != null ? topFactory : appFactory;
         if (factory == null) {
             System.err.println("TLAppStartUp.shutdown: 应用尚未启动，忽略");

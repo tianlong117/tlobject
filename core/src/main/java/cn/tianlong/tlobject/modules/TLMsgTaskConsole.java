@@ -62,9 +62,12 @@ public class TLMsgTaskConsole extends TLMsgScanner {
             msgTaskModule = params.get("msgTaskModule");
         }
 
-        // 设置默认模块为自身（控制台命令入口）
-        params.put("defaultModule", name);
-        params.put("defaultAction", "console");
+        // 设置默认模块为自身（控制台命令入口）：写时复制——reload/重配时在副本上合并后整体替换，
+        // 不能就地改正在被并发读的 params 表
+        HashMap<String, String> updated = new HashMap<>(params);
+        updated.put("defaultModule", name);
+        updated.put("defaultAction", "console");
+        params = updated;
         defaultModule = name;
         defaultAction = "console";
 

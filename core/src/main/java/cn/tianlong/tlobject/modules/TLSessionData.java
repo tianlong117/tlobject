@@ -16,6 +16,10 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class TLSessionData extends TLBaseSessionData {
     protected  Long expire= 0L;
+    /** 监听循环显式停止标志（destroy 置位并中断监听线程） */
+    protected volatile boolean ifStop = false;
+    /** 当前运行 checkTask 的线程引用 */
+    protected volatile Thread checkThread;
     protected   ConcurrentHashMap<String ,Object> sessionDatas=new ConcurrentHashMap<String ,Object>();
     protected   ConcurrentHashMap<String ,Long> sessionTimer=new ConcurrentHashMap<String ,Long>();
     public TLSessionData() {
@@ -49,10 +53,14 @@ public class TLSessionData extends TLBaseSessionData {
     protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
         switch (msg.getAction()) {
             case"checkTask":
+                ifStop = false;
                 checkTask();
                 break;
             case"restart":
                 restart(fromWho,msg);
+                break;
+            case"stop":
+                ifStop = true;
                 break;
             default:
                 ;
@@ -69,10 +77,22 @@ public class TLSessionData extends TLBaseSessionData {
                 putLog("sessiondata 重启异常: " + e, LogLevel.ERROR, "restart");
         } else
             putLog("restart without exception info", LogLevel.ERROR, "restart");
+        if (ifStop)
+            return;
         putMsg(this,createMsg().setAction("checkTask")
                 .setSystemParam(IFTASKDEAMON,true)
                 .setSystemParam(EXCEPTIONHANDLER,new MyUncheckedExceptionhandler(this,createMsg().setAction("restart")))
                 .setWaitFlag(false));
+    }
+
+    @Override
+    protected TLMsg destroy(Object fromWho, TLMsg msg) {
+        ifStop = true;
+        Thread t = checkThread;
+        if (t != null && t != Thread.currentThread()) {
+            try { t.interrupt(); } catch (Exception ignored) { }
+        }
+        return super.destroy(fromWho, msg);
     }
     @Override
     protected TLMsg deleteSessionData(Object fromWho, TLMsg msg) {
@@ -147,26 +167,34 @@ public class TLSessionData extends TLBaseSessionData {
 
     protected void checkTask() {
         int delay = resolveDelaySeconds(30);
-        while (true){
-            try {
-                // 用 TimeUnit.SECONDS.sleep(long) 避免 delay*1000 的 int 溢出（大配置值变负后
-                // sleep 持续抛 IllegalArgumentException 形成紧循环刷日志）
-                java.util.concurrent.TimeUnit.SECONDS.sleep(delay);
-                checkSessionTime();
-            } catch (InterruptedException e) {
-                // 中断来自线程池 shutdownNow / destroy：必须退出循环。
-                // 原实现在这里 interrupt()+init()，中断标志被重新置位会让下一轮 sleep 立即抛异常，
-                // 形成紧循环且每轮再投一个 checkTask，非 daemon worker 被占满后进程无法退出。
-                Thread.currentThread().interrupt();
-                putLog("session check interrupted, exit",LogLevel.DEBUG,"exception1");
-                break;
-            } catch (Throwable t) {
-                // 单轮检查异常不能逃出循环打崩/关停会话清理任务
-                if (t instanceof Exception)
-                    putLog((Exception) t, LogLevel.ERROR, "checkTask");
-                else
-                    putLog("checkTask 异常: " + t, LogLevel.ERROR, "checkTask");
+        checkThread = Thread.currentThread();
+        try {
+            while (!ifStop) {
+                try {
+                    // 用 TimeUnit.SECONDS.sleep(long) 避免 delay*1000 的 int 溢出（大配置值变负后
+                    // sleep 持续抛 IllegalArgumentException 形成紧循环刷日志）
+                    java.util.concurrent.TimeUnit.SECONDS.sleep(delay);
+                    if (ifStop)
+                        break;
+                    checkSessionTime();
+                } catch (InterruptedException e) {
+                    // 中断来自线程池 shutdownNow / destroy：必须退出循环。
+                    // 原实现在这里 interrupt()+init()，中断标志被重新置位会让下一轮 sleep 立即抛异常，
+                    // 形成紧循环且每轮再投一个 checkTask，非 daemon worker 被占满后进程无法退出。
+                    Thread.currentThread().interrupt();
+                    putLog("session check interrupted, exit", LogLevel.DEBUG, "exception1");
+                    break;
+                } catch (Throwable t) {
+                    // 单轮检查异常不能逃出循环打崩/关停会话清理任务
+                    if (t instanceof Exception)
+                        putLog((Exception) t, LogLevel.ERROR, "checkTask");
+                    else
+                        putLog("checkTask 异常: " + t, LogLevel.ERROR, "checkTask");
+                }
             }
+        } finally {
+            if (checkThread == Thread.currentThread())
+                checkThread = null;
         }
     }
     protected void checkSessionTime(){

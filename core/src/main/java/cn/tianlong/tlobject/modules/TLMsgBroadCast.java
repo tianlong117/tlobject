@@ -142,21 +142,29 @@ public class TLMsgBroadCast extends TLBaseModule {
         if(!msg.isNull(MSGBROADCAST_P_RECEIVEACTION))
         {
             String receiveAction = (String) msg.getParam(MSGBROADCAST_P_RECEIVEACTION);
-            IObject receiverObj ;
+            IObject receiverObj = null;
+            boolean cacheLocalReceiver = true;
             if(msg.isNull(MSGBROADCAST_P_RECEIVER))
             {
                 receiverObj  = (IObject) fromWho;
                 receiver= receiverObj.getName();
             }
             else {
-                if(msg.getParam(MSGBROADCAST_P_RECEIVER) instanceof  String){
-                    receiver = (String) msg.getParam(MSGBROADCAST_P_RECEIVER);
+                Object receiverParam = msg.getParam(MSGBROADCAST_P_RECEIVER);
+                if(receiverParam instanceof  String){
+                    receiver = (String) receiverParam;
                     // receiver 是名字：先按名字解析已存在的模块，解析不到再回退 fromWho
                     //（保留"用别名登记发送者自己"的旧用法）。此前一律登记 fromWho，
                     // 把广播投给了发送者而不是同名模块
                     Object named = getModuleInFactory(receiver);
                     if (named instanceof IObject) {
                         receiverObj = (IObject) named;
+                    } else if (moduleFactory != null && moduleFactory.getModuleConfig(receiver) != null) {
+                        // 名字对应工厂里配置的真实模块（尚未实例化）：不缓存发送者为本地同名条目，
+                        // 避免遮蔽真实模块；广播投递时由工厂按需创建
+                        cacheLocalReceiver = false;
+                        putLog(name + " registReceiver: 具名接收者尚未实例化，投递时由工厂创建: "
+                                + receiver, LogLevel.DEBUG, "registReceiver");
                     } else {
                         receiverObj = (IObject) fromWho;
                         // 具名接收者拼错时静默绑定发送者很难排查，留一条 DEBUG 线索
@@ -164,15 +172,17 @@ public class TLMsgBroadCast extends TLBaseModule {
                                 + receiver, LogLevel.DEBUG, "registReceiver");
                     }
                 }
-                else if(msg.getParam(MSGBROADCAST_P_RECEIVER) instanceof  IObject){
-                    receiverObj = (IObject) msg.getParam(MSGBROADCAST_P_RECEIVER);
+                else if(receiverParam instanceof  IObject){
+                    receiverObj = (IObject) receiverParam;
                     receiver= receiverObj.getName();
                 }
                 else
                     return createMsg().setParam(RESULT,false);
             }
-            modules.put(receiver,receiverObj);
-            localReceivers.put(receiver,receiverObj);
+            if (cacheLocalReceiver && receiverObj != null) {
+                modules.put(receiver,receiverObj);
+                localReceivers.put(receiver,receiverObj);
+            }
             receiverMsg =createMsg().setDestination(receiver).setAction(receiveAction);
         }
         else

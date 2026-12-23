@@ -90,7 +90,9 @@ public class TLMsgScanner extends TLBaseModule {
             }
             if (params.get("passwd") != null) {
                 passwd = params.get("passwd");
-                ifLogin = false;
+                // 空密码视为未设置：旧实现把 "" 当密码启用登录，而输入行 trim 后非空，
+                // 永远无法与 "" 匹配 → 扫描器被锁死无法登录
+                ifLogin = (passwd == null || passwd.isEmpty());
             }
         }
     }
