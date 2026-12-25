@@ -56,7 +56,8 @@ public class TLWClientJsonToMsg extends TLWServModule {
             putLog("toServlet 缺少 domsg", LogLevel.WARN, "toServlet");
             return null;
         }
-        dmsg.removeParam("token");
+        // token 必须保留到路由之后：TLWUserByToken（clientUser=tokenUser）从 param token 取凭据，
+        // 此前在这里 removeParam 导致仅带 body token 的认证永远失败
         return putMsg(this, dmsg);
     }
     private TLMsg fromClient(Object fromWho, TLMsg msg) {
@@ -73,9 +74,11 @@ public class TLWClientJsonToMsg extends TLWServModule {
         Map<String, Object> contentmap;
         try {
             contentmap = gson.fromJson(jstr, jsonType);
-        }catch (JsonSyntaxException e){
+        }catch (JsonSyntaxException | StackOverflowError e){
+            // 深层嵌套 JSON 会让 Gson 递归爆栈（StackOverflowError 不是 Exception）——
+            // 与输出侧同口径兜住，不能让它逃逸到 Servlet 入口
             contentmap=null;
-            // 只记摘要：完整请求体可能含明文密码/token
+            // 只记摘要：完整请求体可能含明文密码/token（bodyExcerpt 已脱敏）
             putLog("客户端发送非json字符;"+bodyExcerpt(jstr),LogLevel.WARN);
         }
         if(contentmap==null )

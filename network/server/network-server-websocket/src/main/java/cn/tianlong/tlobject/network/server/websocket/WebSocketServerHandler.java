@@ -109,13 +109,32 @@ public class WebSocketServerHandler extends TLBaseServerInboundHandler<Object> {
         doClientMsg(clientMsg ,ip ,channelName,ctx);
     }
     private void doClientMsg(TLMsg clientMsg ,String ip ,String channelName,ChannelHandlerContext ctx){
-        String userid =  ((TLWebSocketServer) server).getUserByChannel(channelName);
-        clientMsg .setSystemParam(USERMANAGER_P_USERCHANNEL, channelName)
-                .setSystemParam(USERMANAGER_P_USERIP,ip)
-                .setSystemParam(USERMANAGER_P_USERID,userid);
-        TLMsg handleMsg = new TLMsg().setAction("fromClient")
-                .setParam(USERMANAGER_P_CLIENTMSG,clientMsg);
-        ((TLWebSocketServer) server).handleClientMsg(handleMsg, ctx.channel()) ;
+        final TLWebSocketServer ws = (TLWebSocketServer) server;
+        final Channel channel = ctx.channel();
+        // 业务/认证链路是同步阻塞的：offload 到独立线程池，不能在 Netty event loop 上跑
+        //（否则少量慢消息卡死整条 loop 上所有连接）
+        boolean submitted = ws.submitClientTask(() -> {
+            try {
+                String userid = ws.getUserByChannel(channelName);
+                // 未认证/已登出的通道（logout 后 channelToUser 已清）不再匿名进入业务链
+                if (userid == null || userid.isEmpty()) {
+                    ws.putLog("未登录/已登出通道的消息被丢弃: ip=" + ip + " channel=" + channelName,
+                            LogLevel.WARN, "doClientMsg");
+                    return;
+                }
+                clientMsg.setSystemParam(USERMANAGER_P_USERCHANNEL, channelName)
+                        .setSystemParam(USERMANAGER_P_USERIP, ip)
+                        .setSystemParam(USERMANAGER_P_USERID, userid);
+                TLMsg handleMsg = new TLMsg().setAction("fromClient")
+                        .setParam(USERMANAGER_P_CLIENTMSG, clientMsg);
+                ws.handleClientMsg(handleMsg, channel);
+            } catch (Throwable t) {
+                ws.putLog("客户端消息处理异常: " + t, LogLevel.ERROR, "doClientMsg");
+            }
+        });
+        if (!submitted) {
+            ws.putLog("客户端消息处理队列已满/已关闭，丢弃: ip=" + ip, LogLevel.WARN, "doClientMsg");
+        }
     }
     /**
      * exception 异常 Caught 抓住 抓住异常，当发生异常的时候，可以做一些相应的处理，比如打印日志、关闭链接

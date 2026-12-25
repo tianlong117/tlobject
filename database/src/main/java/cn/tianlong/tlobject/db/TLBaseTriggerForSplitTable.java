@@ -118,11 +118,20 @@ public abstract class TLBaseTriggerForSplitTable extends TLDBTrigger {
             return changeTable(splitTables[0], msg);
         ArrayList<TLMsg> msgList = new ArrayList<>();
         for (int i = 0; i < splitTables.length; i++) {
-            TLMsg dbMsg = createMsg().copyFrom(msg);
             TLBaseDataUnit tb = getTable(splitTables[i]);
+            if (tb == null) {
+                // 分表不存在：跳过该表（不把 null 放进 TOWHO —— putMsg(null,..) 会回流自身）
+                putLog("分表不存在，跳过: " + splitTables[i], LogLevel.WARN, "doAllTable");
+                continue;
+            }
+            TLMsg dbMsg = createMsg().copyFrom(msg);
             dbMsg.setSystemParam(MSG_P_TOWHO, tb);
             msgList.add(dbMsg);
         }
+        if (msgList.isEmpty())
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "分表均不存在")
+                    .setSystemParam(MODULE_DONEXTMSG, false);
         TLMsg returnMsg = putMsgGroupByThread(msgList, 60 * 1000);   // 多表并行查询
         ArrayList totaldatas = new ArrayList<>();
         if (returnMsg == null)

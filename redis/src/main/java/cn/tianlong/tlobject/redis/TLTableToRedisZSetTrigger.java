@@ -114,7 +114,27 @@ public class TLTableToRedisZSetTrigger extends TLBaseTriggerForTableToRedis {
 
     @Override
     protected TLMsg onUpdate(Object fromWho, TLMsg msg) {
-       return  onInsert(fromWho,msg) ;
+        // 更新后先移除旧成员再 zadd（旧分数/旧成员不残留）；zadd 同成员本身会更新 score
+        TLMsg nmsg = (TLMsg) msg.getSystemParam(DOWITHMSG);
+        if (nmsg != null && fields != null && fields.size() == 1) {
+            LinkedHashMap<String, Object> sqlParams = (LinkedHashMap<String, Object>) nmsg.getParam(DB_P_PARAMS);
+            if (sqlParams != null) {
+                String key = fields.keySet().iterator().next();
+                String rediskey = getRedisKey(sqlParams);
+                if (rediskey != null) {
+                    Object oldValue = null;
+                    try {
+                        Object cond = nmsg.getParam(DB_P_SQLCONDITION);
+                        if (cond instanceof cn.tianlong.tlobject.db.TLDBSqlCondition)
+                            oldValue = ((cn.tianlong.tlobject.db.TLDBSqlCondition) cond).getConditionValue(key);
+                    } catch (Exception ignored) { }
+                    Object value = sqlParams.get(key);
+                    if (oldValue != null && (value == null || !oldValue.toString().equals(value.toString())))
+                        ((TLRedisZSet) redisTable).zrem(rediskey, oldValue.toString());
+                }
+            }
+        }
+        return onInsert(fromWho, msg);
     }
 
     @Override

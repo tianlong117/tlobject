@@ -19,8 +19,12 @@ public class TLWUrlMap extends TLWServModule {
     protected volatile HashMap<String, ArrayList<TLMsg>> urlMapTable;
     protected volatile String prefixUrl;
     protected volatile String defaultClientUser ="webUser";
-    /** 可选严格模式：beforeMsgId 未在 msgTable 配置时拒绝转发（默认 false：告警后沿用旧行为继续处理） */
-    protected boolean strictBeforeMsgId = false;
+    /**
+     * 严格模式（默认 true，fail-closed）：beforeMsgId 未在 msgTable 配置时拒绝转发——
+     * 前置钩子常用于登录/鉴权，配置缺失/写错/热刷新后条目消失不能静默放行。
+     * 仍保留兼容历史配置的显式开关：strictBeforeMsgId="false" 时告警后忽略该前置钩子继续处理。
+     */
+    protected boolean strictBeforeMsgId = true;
     public TLWUrlMap(){
         super();
     }
@@ -386,12 +390,12 @@ public class TLWUrlMap extends TLWServModule {
         {
             if (!hasMsgIdRoute(beforeMsgId)) {
                 if (strictBeforeMsgId) {
-                    // 可选严格模式：前置钩子配置丢失/写错时拒绝转发（可能绕过登录/鉴权前置处理）
+                    // 默认严格模式：前置钩子配置丢失/写错时拒绝转发（可能绕过登录/鉴权前置处理）
                     putLog("urlmap beforeMsgId 未匹配到 msgTable 条目，拒绝转发: " + beforeMsgId
                             + ", action:" + dmsg.getAction(), LogLevel.ERROR, "doWithUrl");
                     return putError("beforeMsgId not found");
                 }
-                // 兼容旧行为：demo/历史配置可能残留已不存在的 beforeMsgId，告警后忽略该前置钩子继续转发
+                // 显式兼容模式（strictBeforeMsgId=false）：历史配置残留已不存在的 beforeMsgId 时告警后继续转发
                 putLog("urlmap beforeMsgId 未匹配到 msgTable 条目，忽略该前置钩子继续处理: " + beforeMsgId
                         + ", action:" + dmsg.getAction(), LogLevel.WARN, "doWithUrl");
             }

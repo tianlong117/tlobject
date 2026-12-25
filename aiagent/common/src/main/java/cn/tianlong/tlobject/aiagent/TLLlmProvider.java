@@ -908,6 +908,29 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
                 LogLevel.DEBUG);
     }
 
+    /**
+     * 读取流式非成功响应（HTTP 4xx/5xx）的错误体片段（有界读取 + 压缩空白 + 截断）。
+     * 认证失败/限流/余额不足等原因通常在响应体里；只回 "HTTP code" 无法判断。
+     * 读取失败返回空串（调用方仍保留状态码），并负责关闭响应体。
+     */
+    protected static String readErrorBodySnippet(Response response, int maxChars) {
+        if (response == null || maxChars <= 0) return "";
+        try (ResponseBody body = response.body()) {
+            if (body == null) return "";
+            java.io.InputStream in = body.byteStream();
+            byte[] buf = new byte[Math.min(8192, Math.max(64, maxChars * 4))];
+            int n = 0, r;
+            while (n < buf.length && (r = in.read(buf, n, buf.length - n)) > 0) n += r;
+            if (n <= 0) return "";
+            String s = new String(buf, 0, n, java.nio.charset.StandardCharsets.UTF_8);
+            s = s.replaceAll("[\\r\\n]+", " ").replaceAll("\\s{2,}", " ").trim();
+            if (s.length() > maxChars) s = s.substring(0, maxChars) + "…";
+            return s;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     // ======================== 错误消息 ========================
 
     /** 构建用户可读的错误提示 */

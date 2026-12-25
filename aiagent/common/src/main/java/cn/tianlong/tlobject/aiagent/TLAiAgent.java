@@ -1873,37 +1873,25 @@ public class TLAiAgent extends TLBaseModule
                 // 防止拿同用户其他会话的 approvalId / 伪造 pendingToolCall 重放。
                 TLMsg approvalState = queryApproval(savedApprovalId);
                 String decision;
+                boolean isPathAccessApproval = false;
                 if (approvalState == null) {
                     decision = "pending";
                 } else {
-                    String approvalSid = approvalState.getStringParam("sessionId", "");
-                    String approvalRootSid = approvalState.getStringParam("rootSessionId", "");
-                    boolean sidOk = approvalSid.isEmpty()
-                            || approvalSid.equals(sessionId)
-                            || (!approvalRootSid.isEmpty()
-                                    && (approvalRootSid.equals(sessionId)
-                                            || approvalRootSid.equals(ctx.rootSid)));
-                    String approvalTcId = approvalState.getStringParam("toolCallId", "");
-                    boolean tcOk = approvalTcId.isEmpty() || savedTc == null
-                            || savedTc.getId() == null || approvalTcId.equals(savedTc.getId());
-                    String approvalTool = approvalState.getStringParam(AI_P_APPROVAL_TOOLNAME, "");
-                    boolean toolOk = approvalTool.isEmpty() || savedTc == null
-                            || approvalTool.equals(savedTc.getFunctionName());
-                    if (!sidOk || !tcOk || !toolOk) {
+                    String verifyFail = verifyApprovalResume(approvalState, savedTc,
+                            sessionId, ctx.rootSid, ctx.userId);
+                    if (verifyFail != null) {
                         putLog("Approval resume verification failed: approvalId=" + savedApprovalId
-                                + " sidOk=" + sidOk + " tcOk=" + tcOk + " toolOk=" + toolOk,
-                                LogLevel.WARN);
+                                + " " + verifyFail, LogLevel.WARN);
                         ctx.terminalResult = createMsg().setParam(RESULT, false)
                                 .setParam(AI_P_RESPONSE, "审批记录校验失败：与当前会话或待执行工具调用不匹配，拒绝恢复")
                                 .setParam(AI_P_SESSIONID, sessionId);
                         return;
                     }
+                    isPathAccessApproval = isPathAccessApproval(approvalState);
                     decision = approvalState.getStringParam("decision", "pending");
                 }
                 // 查询失败/gate 不可用 → 按 static：静态门禁按已批准跳过，路径门禁照常评估（兼容旧调用方）
-                String approvalOrigin = approvalState != null
-                        && "path_access".equals(approvalState.getStringParam(AI_P_APPROVAL_TOOLNAME, ""))
-                        ? "path_access" : "static";
+                String approvalOrigin = isPathAccessApproval ? "path_access" : "static";
                 if ("approved".equals(decision) && savedTc != null) {
                     @SuppressWarnings("unchecked")
                     java.util.Map<String, Object> modifiedArgs = approvalState != null
@@ -1970,9 +1958,12 @@ public class TLAiAgent extends TLBaseModule
                             TLConversationHistory.Role.user,
                             "（上一操作无法恢复：审批已通过但断点工具调用缺失。如需执行请重新发起。）"));
                 } else if ("rejected".equals(decision)) {
-                    String reason = msg.getStringParam(AI_P_APPROVAL_REJECTREASON,
-                            approvalState != null
-                                    ? approvalState.getStringParam(AI_P_APPROVAL_REJECTREASON, "用户拒绝") : "用户拒绝");
+                    // 拒绝原因以审批记录为准（调用方入参可伪造展示文案），记录缺失才回落消息参数
+                    String reason = approvalState != null
+                            ? approvalState.getStringParam(AI_P_APPROVAL_REJECTREASON, "") : "";
+                    if (reason == null || reason.isEmpty()) {
+                        reason = msg.getStringParam(AI_P_APPROVAL_REJECTREASON, "用户拒绝");
+                    }
                     history.add(new TLConversationHistory(
                             TLConversationHistory.Role.user,
                             "（上一操作已被拒绝：" + reason + "。请寻找替代方案。）"));
@@ -3276,6 +3267,45 @@ public class TLAiAgent extends TLBaseModule
             putLog("query approval decision failed: " + e, LogLevel.WARN);
             return null;
         }
+    }
+
+    /**
+     * 审批断点恢复校验：审批记录必须属于当前会话（或根会话）、待执行工具调用、同一用户。
+     * 通过返回 null；失败返回诊断串（调用方拒绝恢复）。
+     *
+     * <p>path_access 路径审批的审批记录 toolName 是占位串（"path_access"），不是模型真实
+     * 调用的函数名——不能用 toolName 相等来校验，改靠 toolCallId + sessionId + userId；
+     * 审批来源以 ruleId 为准（旧记录无 ruleId 时回落 toolName 判断兼容）。</p>
+     */
+    static String verifyApprovalResume(TLMsg approvalState, TLToolCall savedTc,
+                                       String sessionId, String rootSid, String userId) {
+        String approvalSid = approvalState.getStringParam("sessionId", "");
+        String approvalRootSid = approvalState.getStringParam("rootSessionId", "");
+        boolean sidOk = approvalSid.isEmpty()
+                || approvalSid.equals(sessionId)
+                || (!approvalRootSid.isEmpty()
+                        && (approvalRootSid.equals(sessionId)
+                                || approvalRootSid.equals(rootSid)));
+        String approvalTcId = approvalState.getStringParam("toolCallId", "");
+        boolean tcOk = approvalTcId.isEmpty() || savedTc == null
+                || savedTc.getId() == null || approvalTcId.equals(savedTc.getId());
+        // 审批归属用户校验：防拿到同会话/同 rootSessionId 其他用户的 approvalId 重放
+        String approvalUserId = approvalState.getStringParam("userId", "");
+        boolean uidOk = approvalUserId.isEmpty() || approvalUserId.equals(userId);
+        boolean pathAccess = isPathAccessApproval(approvalState);
+        String approvalTool = approvalState.getStringParam(AI_P_APPROVAL_TOOLNAME, "");
+        boolean toolOk = pathAccess || approvalTool.isEmpty() || savedTc == null
+                || approvalTool.equals(savedTc.getFunctionName());
+        if (sidOk && tcOk && toolOk && uidOk) return null;
+        return "sidOk=" + sidOk + " tcOk=" + tcOk + " toolOk=" + toolOk + " uidOk=" + uidOk;
+    }
+
+    /** 审批来源是否为路径守卫（ruleId 优先；旧记录无 ruleId 回落 toolName=="path_access"） */
+    static boolean isPathAccessApproval(TLMsg approvalState) {
+        if (approvalState == null) return false;
+        String ruleId = approvalState.getStringParam("ruleId", "");
+        if (ruleId != null && !ruleId.isEmpty()) return "path_access".equals(ruleId);
+        return "path_access".equals(approvalState.getStringParam(AI_P_APPROVAL_TOOLNAME, ""));
     }
 
     /**

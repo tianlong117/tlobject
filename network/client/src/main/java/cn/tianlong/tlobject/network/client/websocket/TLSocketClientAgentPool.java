@@ -211,7 +211,10 @@ public class TLSocketClientAgentPool extends TLBaseModule {
         try {
             if (owner)
                 connectToServer(serverName);
-            success = latch.await(4000, TimeUnit.MILLISECONDS);
+            // await 返回 true 只说明 latch 被 countDown（成功/失败都 countDown）——
+            // 必须再看 sucessServers 确认真的连上了，否则连接失败也报 RESULT=true
+            boolean done = latch.await(4000, TimeUnit.MILLISECONDS);
+            success = done && sucessServers.get(serverName) != null;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
@@ -319,6 +322,11 @@ public class TLSocketClientAgentPool extends TLBaseModule {
             return resultMsg != null ? resultMsg : createMsg().setParam(RESULT, false);
         }
         TLMsg serverReturnMsg = netSession.waitServerReturnUntilTimeOut(sessionId,server,serverMsg,waitTime,retryTimes) ;
+        if (serverReturnMsg == null) {
+            // 等满超时/被中断：回收会话登记，避免残留
+            netSession.removeSessionId(sessionId);
+            return createMsg().setParam(RESULT, false);
+        }
         if(serverReturnMsg.getMsgId() !=null)
             return getMsg(this,serverReturnMsg);
         else
@@ -387,6 +395,7 @@ public class TLSocketClientAgentPool extends TLBaseModule {
             returnMsg=  getMsg(this, serverMsg);
         if(notifyId !=null)
         {
+            if (returnMsg == null) returnMsg = createMsg();
             returnMsg = TLMsgUtils.addSystemArgToMsg(WEBSOCKET_P_NOTIFYID,notifyId,returnMsg);
             if( arrivedMsgid !=null)
                 returnMsg = TLMsgUtils.addSystemArgToMsg(WEBSOCKET_P_SESSIONARRIVEDMSGID,  arrivedMsgid,returnMsg);
@@ -395,6 +404,7 @@ public class TLSocketClientAgentPool extends TLBaseModule {
         if(notifyId!=null
            || (returnMsg !=null && TLDataUtils.parseBoolean(returnMsg.getSystemParam(SOCKETSERVER_R_IFRETURN),false)))
         {
+            if (returnMsg == null) return null;   // 不能对 null 取 args（旧实现 notifyId!=null 时 NPE）
             TLMsg toUserMsg =createMsg().setAction(WEBSOCKET_PUT).setParam(WEBSOCKET_P_CONTENT,returnMsg.getArgs())
                             .setSystemParam(SOCKETCLIENTAGENTPOOL_P_SERVERNAME,server);
             return putToServer(this,toUserMsg);

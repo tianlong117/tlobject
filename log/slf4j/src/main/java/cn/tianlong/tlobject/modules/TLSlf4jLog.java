@@ -31,7 +31,15 @@ public class TLSlf4jLog extends TLBaseLog {
     }
     @Override
     protected TLBaseModule init() {
-        System.setProperty("log4j.configurationFile", moduleFactory.getConfigDir() + log4j2Config);
+        if (log4j2Config != null && !log4j2Config.isEmpty()) {
+            String path = log4j2Config;
+            if (!new java.io.File(path).isAbsolute()) {
+                String dir = moduleFactory != null ? moduleFactory.getConfigDir() : null;
+                if (dir != null && !dir.isEmpty())
+                    path = dir.endsWith("/") || dir.endsWith("\\") ? dir + log4j2Config : dir + java.io.File.separator + log4j2Config;
+            }
+            System.setProperty("log4j.configurationFile", path);
+        }
         logger = LoggerFactory.getLogger("tlobject");
         return  this ;
     }

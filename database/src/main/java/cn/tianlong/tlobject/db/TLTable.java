@@ -129,11 +129,38 @@ public class TLTable extends TLBaseDataUnit {
         }
         boolean   flag = false;
         try {
-            for (TLMsg tMsg : msgList)
+            for (TLMsg origMsg : msgList)
             {
-                tMsg.setParam(DB_P_CONNECTION,conn) ;
-                tMsg.setParam(DB_P_IFCLOSECONNECTION,false) ;
-                TLMsg returnMsg =getMsg(fromWho, tMsg);
+                // 副本：不在调用方的消息上写连接/关闭标记（同一消息复用/重审会被污染）
+                TLMsg tMsg = new TLMsg().copyFrom(origMsg);
+                String targetTable = tMsg.getStringParam(DB_P_TABLENAME, "");
+                TLMsg returnMsg;
+                if (!targetTable.isEmpty() && !targetTable.equals(name)) {
+                    // 按 tableName 路由到目标表（此前忽略 DB_P_TABLENAME，全部落到本表）
+                    TLMsg tm;
+                    try {
+                        tm = putMsg(database, createMsg().setAction(DB_GETTABLE)
+                                .setParam(DB_P_TABLENAME, targetTable));
+                    } catch (Exception e) {
+                        tm = null;
+                    }
+                    TLBaseModule target = tm == null ? null
+                            : (TLBaseModule) tm.getParam(INSTANCE);
+                    if (target == null) {
+                        conn.rollback();
+                        putLog("startTransaction: table not found: " + targetTable, LogLevel.ERROR, "startTransaction");
+                        return createMsg().setParam(RESULT, false).setParam("error", "table not found: " + targetTable);
+                    }
+                    tMsg.removeParam(DB_P_TABLENAME);
+                    tMsg.setParam(DB_P_CONNECTION, conn);
+                    tMsg.setParam(DB_P_IFCLOSECONNECTION, false);
+                    returnMsg = putMsg(target, tMsg);
+                } else {
+                    tMsg.removeParam(DB_P_TABLENAME);
+                    tMsg.setParam(DB_P_CONNECTION, conn);
+                    tMsg.setParam(DB_P_IFCLOSECONNECTION, false);
+                    returnMsg = getMsg(fromWho, tMsg);
+                }
                 // 子消息 action 不被支持时 getMsg 返回 null，解引用会 NPE
                 if(returnMsg == null || returnMsg.parseBoolean(RESULT,true)==false)
                {
@@ -246,12 +273,37 @@ public class TLTable extends TLBaseDataUnit {
             }
         }
         String sql = (String) msg.getParam(DB_P_SQL);
+        if (sql == null) {
+            handleWriteFailure(wconn, msg, isTransaction);
+            return createMsg().setParam(RESULT, false).setParam("error", "batch: sql required");
+        }
         sql = sql.replace("[table]", dbtable);
         Object  datas =msg.getParam(DB_P_PARAMS);
-        if(datas instanceof  List)
-        {
-            Object[][] arrayData = TLDataUtils.ListMapToArrayData((List<Map>) datas);
-            datas=arrayData ;
+        try {
+            if(datas instanceof  List)
+            {
+                for (Object row : (List<?>) datas) {
+                    if (!(row instanceof Map)) {
+                        putLog("batch: 列表元素不是 Map（"
+                                + (row == null ? "null" : row.getClass().getName()) + "），拒绝执行",
+                                LogLevel.ERROR, "batch");
+                        handleWriteFailure(wconn, msg, isTransaction);
+                        return createMsg().setParam(RESULT, false).setParam("error", "batch params must be List<Map>");
+                    }
+                }
+                Object[][] arrayData = TLDataUtils.ListMapToArrayData((List<Map>) datas);
+                datas=arrayData ;
+            }
+            if (!(datas instanceof Object[][])) {
+                // 参数类型不对（null/String/...）直接报错：原来裸强转 CCE 逃逸且连接泄漏
+                putLog("batch: 参数类型不支持 " + (datas == null ? "null" : datas.getClass().getName())
+                        + "（需要 Object[][] 或 List<Map>）", LogLevel.ERROR, "batch");
+                handleWriteFailure(wconn, msg, isTransaction);
+                return createMsg().setParam(RESULT, false).setParam("error", "batch params must be Object[][] or List<Map>");
+            }
+        } catch (RuntimeException re) {
+            handleWriteFailure(wconn, msg, isTransaction);
+            return createMsg().setParam(RESULT, false).setParam("error", "batch params invalid: " + re);
         }
         QueryRunner runner = new QueryRunner();
         int[] result = null;
@@ -349,15 +401,10 @@ public class TLTable extends TLBaseDataUnit {
         String sql = sb.toString();
         LinkedHashMap<String, Object> sqlParams;
         if (explicitCondition) {
-            // 显式条件：条件参数按占位符顺序生成；若调用方另外提供了 DB_P_PARAMS 也保留合并
-            sqlParams = rawSnapshot == null ? null : new LinkedHashMap<>(rawSnapshot);
+            // 显式条件：SQL 占位符全部来自 sqlCondition——只能绑定条件参数本身。
+            // 若再把 DB_P_PARAMS 的原始列映射合并进来，参数个数会多于占位符（SQLException）
             LinkedHashMap<String, Object> csSqlParam = sqlconditon.getSqlParam();
-            if (csSqlParam != null) {
-                if (sqlParams == null)
-                    sqlParams = new LinkedHashMap<>(csSqlParam);
-                else
-                    sqlParams.putAll(csSqlParam);
-            }
+            sqlParams = csSqlParam != null ? csSqlParam : rawSnapshot;
         } else {
             // 条件从 DB_P_PARAMS 生成：只绑定条件参数。原实现把原始 map 与 pN 条件参数
             // putAll 合并 → 参数数量翻倍（2N 个参数对 N 个占位符）导致 SQLException
@@ -407,7 +454,14 @@ public class TLTable extends TLBaseDataUnit {
             if(isCacheValue(cacheValue))
             {
                 putLog("获取缓存，cacheName: "+cacheName+" ，cacheKey: "+cacheKey, LogLevel.DEBUG, "cache");
-                return   msg.setParam(DB_R_RESULT, cacheValue).setParam(RESULT, true);
+                msg.setParam(DB_R_RESULT, cacheValue).setParam(RESULT, true);
+                // 缓存命中与正常查询同口径转发 RESULTFOR（此前直接 return，命中时结果不送目标模块）
+                Object resultFor = getResultObject(msg);
+                if (resultFor == null)
+                    return msg;
+                msg.setAction((String) msg.getSystemParam(RESULTACTION));
+                putMsg((IObject) resultFor, msg);
+                return msg;
             }
         }
        Connection rconn = (Connection) msg.getParam(DB_P_CONNECTION);
@@ -523,17 +577,12 @@ public class TLTable extends TLBaseDataUnit {
             String condition = makeSqlCondition(sqlconditon);
             String sql = "delete from [table]  " + condition;
             msg.setParam(DB_P_SQL, sql);
-            // 条件参数必须写回；条件从 DB_P_PARAMS 生成时只用条件参数，避免原始 map + pN 重复绑定
+            // 条件参数必须写回；显式条件只用条件参数（占位符全部来自 sqlCondition，
+            // 再合并 DB_P_PARAMS 原始映射会多出参数）；条件由 DB_P_PARAMS 生成时同理
             LinkedHashMap<String, Object> params;
             if (explicitCondition) {
-                params = snapshot == null ? null : new LinkedHashMap<>(snapshot);
                 LinkedHashMap<String, Object> csSqlParam = sqlconditon.getSqlParam();
-                if (csSqlParam != null) {
-                    if (params == null)
-                        params = new LinkedHashMap<>(csSqlParam);
-                    else
-                        params.putAll(csSqlParam);
-                }
+                params = csSqlParam != null ? csSqlParam : snapshot;
             } else {
                 params = sqlconditon.getSqlParam();
             }

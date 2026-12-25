@@ -44,6 +44,10 @@ public class TLEhcache extends TLBaseCache {
             return null;
         }
         //1、获取到XML文件位置的URL
+        if (configFile == null || configFile.isEmpty()) {
+            putLog("Ehcache 配置文件未配置(configFile)", LogLevel.ERROR, "init");
+            return null;
+        }
         File file=new File(configFile);
         URL myUrl = null;
         try {
@@ -53,16 +57,24 @@ public class TLEhcache extends TLBaseCache {
             e.printStackTrace();
             return null ;
         }
-        //2、实例化一个XmlConfiguration，将XML文件URL传递给它
-        Configuration xmlConfig = new XmlConfiguration(myUrl);
-        //3、使用静态的org.ehcache.config.builders.CacheManagerBuilder.newCacheManager(org.ehcache.config.Configuration)
-        //使用XmlConfiguration的Configuration创建你的CacheManager实例。
-        cacheManager = CacheManagerBuilder.newCacheManager(xmlConfig);
-        if (cacheManager == null) {
-            putLog("Ehcache Manager 创建失败", LogLevel.ERROR, "init");
+        try {
+            //2、实例化一个XmlConfiguration，将XML文件URL传递给它
+            Configuration xmlConfig = new XmlConfiguration(myUrl);
+            //3、使用静态的org.ehcache.config.builders.CacheManagerBuilder.newCacheManager(org.ehcache.config.Configuration)
+            //使用XmlConfiguration的Configuration创建你的CacheManager实例。
+            cacheManager = CacheManagerBuilder.newCacheManager(xmlConfig);
+            if (cacheManager == null) {
+                putLog("Ehcache Manager 创建失败", LogLevel.ERROR, "init");
+                return null;
+            }
+            cacheManager.init();
+        } catch (Throwable t) {
+            // 配置/解析/初始化异常：记 ERROR 并让模块启动失败，不能抛穿整个工厂启动
+            putLog("Ehcache 初始化失败: configFile=" + configFile + " err=" + t, LogLevel.ERROR, "init");
+            if (t instanceof Exception) putLog((Exception) t, LogLevel.ERROR, "init");
+            cacheManager = null;
             return null;
         }
-        cacheManager.init();
         return this;
     }
     @Override

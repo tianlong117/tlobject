@@ -109,6 +109,8 @@ public class TLMsgTask extends TLBaseModule {
         super.setConfig();
 
         ArrayList<TLMsg> taskMsgs = config.getTaskMsgTable();
+        // 重载配置：先清掉旧配置定义的任务表（旧实现只 put 不清，删掉的/改名的任务继续生效）
+        taskConfigs.clear();
         if (taskMsgs != null) {
             for (TLMsg msg : taskMsgs) {
                 String taskId = generateTaskId(msg);
@@ -629,9 +631,19 @@ public class TLMsgTask extends TLBaseModule {
                     long period = getLongParam(config, "period", defaultPeriod);
                     if (period <= 0) period = 60;
                     TimeUnit unit = parseTimeUnit(config.getStringParam(TASK_P_TIMEUNIT, TASK_V_TIMEUNIT_S));
+                    long periodMs = TimeUnit.MILLISECONDS.convert(period, unit);
                     synchronized (config) {
-                        config.setParam("nextDatetime", new Date(System.currentTimeMillis()
-                                + TimeUnit.MILLISECONDS.convert(period, unit)));
+                        // 固定周期：以上一次排期时刻为基准 + period（固定速率），避免"当前时间+period"
+                        // 逐轮累积执行耗时漂移；上次排期缺失/过期太久则退回当前时间
+                        long now = System.currentTimeMillis();
+                        long base = now;
+                        Object prev = config.getParam("nextDatetime");
+                        long prevMs = -1L;
+                        if (prev instanceof Date) prevMs = ((Date) prev).getTime();
+                        else if (prev instanceof Number) prevMs = ((Number) prev).longValue();
+                        if (prevMs > 0 && prevMs + periodMs > now - periodMs)
+                            base = prevMs;
+                        config.setParam("nextDatetime", new Date(base + periodMs));
                     }
                 }
             } catch (Exception e) {
@@ -655,6 +667,10 @@ public class TLMsgTask extends TLBaseModule {
         taskMsg.removeParam(TASK_P_STATUS);
         taskMsg.removeParam(TASK_P_TIMEUNIT);
         taskMsg.removeParam(TASK_P_CRON);
+        // 其余调度内部字段（固定周期配置/上次排期/上次执行时刻）不能泄漏给业务模块
+        taskMsg.removeParam("period");
+        taskMsg.removeParam("nextDatetime");
+        taskMsg.removeParam("datetime");
 
         // 设置执行元数据
         taskMsg.setParam("execDatetime", new Date());
@@ -667,6 +683,9 @@ public class TLMsgTask extends TLBaseModule {
             return false;
         }
 
+        // destination 配错时框架默认会 shutdown(-1) 停掉整个应用：给任务消息加忽略标记，
+        // 未知模块只 WARN 跳过（配错 destination 只影响该任务，不能打崩宿主）
+        taskMsg.setSystemParam(IGNOREMODULEISNULL, true);
         // 发送消息执行任务（使用非阻塞方式，防止任务阻塞调度）；
         // TLBaseModule.getMsg 会按 taskMsg.destination 转发到目标模块
         putMsgNoWait(this, taskMsg);
@@ -781,9 +800,14 @@ public class TLMsgTask extends TLBaseModule {
             taskId = dest + "_" + System.currentTimeMillis();
         }
 
-        // 去重
+        // 去重：撞名加时间戳后缀后仍需复查（同毫秒内多次生成会再次撞名）
         if (taskConfigs.containsKey(taskId) || taskRuntimes.containsKey(taskId)) {
-            taskId = taskId + "_" + System.currentTimeMillis();
+            String base = taskId + "_" + System.currentTimeMillis();
+            taskId = base;
+            int seq = 1;
+            while (taskConfigs.containsKey(taskId) || taskRuntimes.containsKey(taskId)) {
+                taskId = base + "_" + seq++;
+            }
         }
         return taskId;
     }

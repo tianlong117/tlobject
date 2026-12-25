@@ -243,6 +243,11 @@ public class TLClientMsgHandler extends TLBaseModule {
         }
         TLBaseModule umodule = (TLBaseModule) getModule(userManagerModule);
         TLMsg clientReturnMsg = netSession.waitServerReturnUntilTimeOut(sessionId,umodule,cmsg,waitTime,retryTimes) ;
+        if (clientReturnMsg == null) {
+            // 等满超时/被中断：回收会话登记，避免残留
+            netSession.removeSessionId(sessionId);
+            return createMsg().setParam(RESULT, false);
+        }
         if(clientReturnMsg.getMsgId() !=null)
             return getMsg(this,clientReturnMsg);
         else

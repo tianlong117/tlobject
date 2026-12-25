@@ -322,7 +322,9 @@ public class uploadFile extends TLWServModule {
         HashMap<String, String> fileNames = new LinkedHashMap<>();
         HashMap<String, String> saveFiles = new LinkedHashMap<>();
         Object newFileName = msg.getParam(UPLOADFILE_P_NEWFILENAME);
-        boolean changeName = msg.parseBoolean(UPLOADFILE_P_NOCHANGENAME, true);
+        // noChangeName=true 保持原文件名（此前语义反了：传 true 反而改名）；
+        // 默认 false（未传）仍按原行为生成安全文件名（newFileName 指定或 autoName 加时间戳）
+        boolean changeName = !msg.parseBoolean(UPLOADFILE_P_NOCHANGENAME, false);
         int fileIdx = 0;
         TLMsg returnMsg = createMsg();
         // 文件数只统计文件项：items 里还混着普通表单字段（1 文件 + 3 字段会误判成多文件，

@@ -66,37 +66,37 @@ public class TLHikariCP extends TLBaseModule implements TLBaseConnectorInterface
             putLog("HikariCP 初始化失败：缺少 params 或 dburl", LogLevel.ERROR, "init");
             return;
         }
-        // 改用 HikariConfig：配置在构造时校验（否则要到第一次 getConnection 才报错），
-        // 并且池参数可配 —— 原来全部用 Hikari 默认值（maximumPoolSize=10 等），配置里的池参数被忽略
-        HikariConfig cfg = new HikariConfig();
-        cfg.setJdbcUrl(dburl.trim());//设置连接字符串
-        cfg.setDriverClassName(params.get("driver"));//获取驱动
-        cfg.setUsername(params.get("dbuser"));//用户名
-        cfg.setPassword(params.get("dbpass"));//密码
-        cfg.setPoolName(name);
-        cfg.setMaximumPoolSize(intParam(params, "maxPoolSize", 10));
-        if (params.get("minIdle") != null)
-            cfg.setMinimumIdle(intParam(params, "minIdle", 2));
-        if (params.get("connectionTimeout") != null)
-            cfg.setConnectionTimeout(longParam(params, "connectionTimeout", 30000L));
-        if (params.get("idleTimeout") != null)
-            cfg.setIdleTimeout(longParam(params, "idleTimeout", 600000L));
-        if (params.get("maxLifetime") != null)
-            cfg.setMaxLifetime(longParam(params, "maxLifetime", 1800000L));
-        if (params.get("connectionTestQuery") != null)
-            cfg.setConnectionTestQuery(params.get("connectionTestQuery"));
-        if(params.get("cachePrepStmts")!=null)
-           cfg.addDataSourceProperty("cachePrepStmts", TLMapUtils.parseBoolean(params,"cachePrepStmts",false));
-        if(params.get("prepStmtCacheSize")!=null)
-           cfg.addDataSourceProperty("prepStmtCacheSize", params.get("prepStmtCacheSize"));
-        if(params.get("prepStmtCacheSqlLimit")!=null)
-            cfg.addDataSourceProperty("prepStmtCacheSqlLimit", params.get("prepStmtCacheSqlLimit"));
+        // 整个配置构建 + 建池都包在 try 内：driver 缺省/写错、池参数非法、数据库不可达
+        // 都可能抛 RuntimeException，不能打断启动或绕过容错（保留已有旧池）
         HikariDataSource newDataSource;
         try {
+            HikariConfig cfg = new HikariConfig();
+            cfg.setJdbcUrl(dburl.trim());//设置连接字符串
+            String driver = params.get("driver");
+            if (driver != null && !driver.trim().isEmpty())
+                cfg.setDriverClassName(driver.trim());//获取驱动（缺省由 JDBC URL 自动推断）
+            cfg.setUsername(params.get("dbuser"));//用户名
+            cfg.setPassword(params.get("dbpass"));//密码
+            cfg.setPoolName(name);
+            cfg.setMaximumPoolSize(intParam(params, "maxPoolSize", 10));
+            if (params.get("minIdle") != null)
+                cfg.setMinimumIdle(intParam(params, "minIdle", 2));
+            if (params.get("connectionTimeout") != null)
+                cfg.setConnectionTimeout(longParam(params, "connectionTimeout", 30000L));
+            if (params.get("idleTimeout") != null)
+                cfg.setIdleTimeout(longParam(params, "idleTimeout", 600000L));
+            if (params.get("maxLifetime") != null)
+                cfg.setMaxLifetime(longParam(params, "maxLifetime", 1800000L));
+            if (params.get("connectionTestQuery") != null)
+                cfg.setConnectionTestQuery(params.get("connectionTestQuery"));
+            if(params.get("cachePrepStmts")!=null)
+               cfg.addDataSourceProperty("cachePrepStmts", TLMapUtils.parseBoolean(params,"cachePrepStmts",false));
+            if(params.get("prepStmtCacheSize")!=null)
+               cfg.addDataSourceProperty("prepStmtCacheSize", params.get("prepStmtCacheSize"));
+            if(params.get("prepStmtCacheSqlLimit")!=null)
+                cfg.addDataSourceProperty("prepStmtCacheSqlLimit", params.get("prepStmtCacheSqlLimit"));
             newDataSource = new HikariDataSource(cfg);
         } catch (RuntimeException e) {
-            // HikariDataSource 构造即建池并试连：数据库暂时不可达时抛 PoolInitializationException，
-            // 不能让它直接冒到框架异常链（保留已有旧池）
             putLog("HikariCP 创建连接池失败（数据库不可达或配置错误）：" + e.getMessage(),
                     LogLevel.ERROR, "init");
             return;

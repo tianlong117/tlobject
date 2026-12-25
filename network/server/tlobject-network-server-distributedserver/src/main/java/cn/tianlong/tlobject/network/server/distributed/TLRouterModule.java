@@ -22,7 +22,7 @@ public abstract class TLRouterModule extends TLSocketClientAgentPool {
     protected   boolean   isServer  =true;
      protected String clientMsgHandler ;
      protected String managerServer="managerServer" ;
-     protected HashMap<String,String> serverStatus = new HashMap<>();
+     protected java.util.concurrent.ConcurrentHashMap<String,String> serverStatus = new java.util.concurrent.ConcurrentHashMap<>();
 
     public TLRouterModule(String name , TLObjectFactory modulefactory) {
         super(name, modulefactory);

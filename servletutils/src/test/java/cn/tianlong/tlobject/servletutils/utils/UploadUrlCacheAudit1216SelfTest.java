@@ -190,7 +190,7 @@ public class UploadUrlCacheAudit1216SelfTest {
                     "file", "bad.exe", "application/octet-stream", "BAD");
             TLMsg r3 = save(up, up.createMsg().setParam(UPLOADFILE_R_UPLOADITEMS, rollback)
                     .setParam(UPLOADFILE_P_FILEPATH, root.getAbsolutePath())
-                    .setParam(UPLOADFILE_P_NOCHANGENAME, false));
+                    .setParam(UPLOADFILE_P_NOCHANGENAME, true));
             String kept = new String(Files.readAllBytes(existing.toPath()), StandardCharsets.UTF_8);
             check("5 批失败回滚恢复被覆盖旧文件", r3.parseBoolean(UPLOADFILE_R_ERROR, false)
                     && "OLD".equals(kept) && !new File(root, "bad.exe").exists());

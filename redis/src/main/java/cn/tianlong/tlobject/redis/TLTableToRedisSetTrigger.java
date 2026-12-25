@@ -76,7 +76,29 @@ public class TLTableToRedisSetTrigger extends TLBaseTriggerForTableToRedis {
 
     @Override
     protected TLMsg onUpdate(Object fromWho, TLMsg msg) {
-       return onInsert(fromWho, msg);
+        // 更新后先移除旧成员再插入：只调 onInsert 时字段值变更会令旧值残留成重复脏数据
+        TLMsg nmsg = (TLMsg) msg.getSystemParam(DOWITHMSG);
+        if (nmsg != null && fields != null && fields.size() == 1) {
+            LinkedHashMap<String, Object> sqlParams = (LinkedHashMap<String, Object>) nmsg.getParam(DB_P_PARAMS);
+            if (sqlParams != null) {
+                String key = fields.keySet().iterator().next();
+                String rediskey = getRedisKey(sqlParams);
+                if (rediskey != null) {
+                    Object oldValue = null;
+                    try {
+                        Object cond = nmsg.getParam(DB_P_SQLCONDITION);
+                        if (cond instanceof cn.tianlong.tlobject.db.TLDBSqlCondition)
+                            oldValue = ((cn.tianlong.tlobject.db.TLDBSqlCondition) cond).getConditionValue(key);
+                    } catch (Exception ignored) { }
+                    Object value = sqlParams.get(key);
+                    if (oldValue != null && (value == null || !oldValue.toString().equals(value.toString())))
+                        ((TLRedisSet) redisTable).srem(rediskey, oldValue.toString());
+                    if (value != null)
+                        ((TLRedisSet) redisTable).srem(rediskey, value.toString());   // 同值去重
+                }
+            }
+        }
+        return onInsert(fromWho, msg);
     }
 
     @Override

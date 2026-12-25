@@ -43,6 +43,7 @@ public class IPSeekerUtil {
     private MappedByteBuffer buffer; // 内存映射文件,提高IO 读取效率
 
     // 并发查询：HashMap 并发 put 会损坏结构；同一 IP 重复查询的缓存命中也要线程安全
+    private static final int MAX_IP_CACHE_SIZE = 10000;
     private ConcurrentHashMap<String, IPLocation> cache = new ConcurrentHashMap<String, IPLocation>();
 
     private int ipBegin;
@@ -115,6 +116,9 @@ public class IPSeekerUtil {
             }
             ipLocation = getIPLocation(getIpByteArrayFromString(ip));
             if (ipLocation != null) {
+                // 缓存上限（防长期运行查询随机 IP 无界增长）
+                if (cache.size() >= MAX_IP_CACHE_SIZE)
+                    cache.clear();
                 cache.put(ip, ipLocation);
             }
         } catch (Exception e) {
@@ -420,15 +424,24 @@ public class IPSeekerUtil {
      * @return 字节数组形式的ip
      */
     private static byte[] getIpByteArrayFromString(String ip) throws Exception {
+        if (ip == null)
+            throw new IllegalArgumentException("IP 地址为空");
+        String[] parts = ip.trim().split("\\.", -1);
+        // 严格 4 段 + 每段 0..255：旧 tokenizer 会静默截断 "1.2.3.4.5"→1.2.3.4、
+        // 回绕 "256.1.1.1"→0.1.1.1（给错归属地而不是报错）
+        if (parts.length != 4)
+            throw new IllegalArgumentException("非法 IPv4 地址: " + ip);
         byte[] ret = new byte[4];
-        java.util.StringTokenizer st = new java.util.StringTokenizer(ip, ".");
-        try {
-            ret[0] = (byte) (Integer.parseInt(st.nextToken()) & 0xFF);
-            ret[1] = (byte) (Integer.parseInt(st.nextToken()) & 0xFF);
-            ret[2] = (byte) (Integer.parseInt(st.nextToken()) & 0xFF);
-            ret[3] = (byte) (Integer.parseInt(st.nextToken()) & 0xFF);
-        } catch (Exception e) {
-            throw e;
+        for (int i = 0; i < 4; i++) {
+            int v;
+            try {
+                v = Integer.parseInt(parts[i].trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("非法 IPv4 地址: " + ip);
+            }
+            if (v < 0 || v > 255)
+                throw new IllegalArgumentException("非法 IPv4 地址: " + ip);
+            ret[i] = (byte) v;
         }
         return ret;
     }

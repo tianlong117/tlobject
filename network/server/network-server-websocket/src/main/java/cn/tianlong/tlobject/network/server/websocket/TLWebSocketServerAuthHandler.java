@@ -67,13 +67,36 @@ public class TLWebSocketServerAuthHandler extends ChannelInboundHandlerAdapter {
                 loginMsg.setParam(USERMANAGER_P_USERPASSWORD, passwd);
             }
         }
-        boolean ifLogin = socketServer.login(loginMsg, clientChannel);
-        if (ifLogin == true) {
-            ctx.pipeline().remove("authHandler");
-            ctx.fireChannelRead(msg);   // 所有权交给下游，由下游释放，此处不能 release
-        } else {
+        // 认证链路同样是同步阻塞的（DB/token 校验）：offload 到业务线程池，
+        // 完成后回到该 channel 的 event loop 继续流水线（Netty pipeline 操作须在 loop 线程）
+        final Object reqMsg = msg;
+        boolean submitted = socketServer.submitClientTask(() -> {
+            boolean ok;
+            try {
+                ok = socketServer.login(loginMsg, clientChannel);
+            } catch (Throwable t) {
+                ok = false;
+            }
+            final boolean ifLogin = ok;
+            try {
+                ctx.executor().execute(() -> {
+                    if (ifLogin) {
+                        ctx.pipeline().remove("authHandler");
+                        ctx.fireChannelRead(reqMsg);   // 所有权交给下游，由下游释放，此处不能 release
+                    } else {
+                        writeForbidden(ctx);
+                        req.release();                 // 认证失败同样要释放
+                    }
+                });
+            } catch (Throwable t) {
+                // event loop 已关闭：这里负责释放（避免泄漏）并尽力回 403
+                try { req.release(); } catch (Throwable ignored) { }
+                try { writeForbidden(ctx); } catch (Throwable ignored) { }
+            }
+        });
+        if (!submitted) {
             writeForbidden(ctx);
-            req.release();              // 认证失败同样要释放
+            req.release();
         }
     }
 }

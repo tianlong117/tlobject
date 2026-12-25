@@ -12,6 +12,7 @@ import java.io.File;
 import java.util.HashMap;
 import java.util.Map;
 
+import static cn.tianlong.tlobject.base.TLParamString.*;
 import static cn.tianlong.tlobject.servletutils.TLParamString.M_APPCENTER;
 
 public class TLServlet extends GenericServlet {
@@ -43,6 +44,8 @@ public class TLServlet extends GenericServlet {
         moduleFactory= (TLObjectFactory) context.getAttribute(usefactory);
         if(moduleFactory ==null)
             return;
+        // 与 Dispatch/Factory/Filter 一致：登记 servletContext（TLWUserInSession.getOnline/setOffline 依赖）
+        registInfactory(moduleFactory, "servletContext", context);
         String  initConfigFile=config.getInitParameter("configFileOfFactory");
         if(initConfigFile!=null && !initConfigFile.isEmpty()){
             String  initConfigPath=config.getInitParameter("configPath");
@@ -83,6 +86,17 @@ public class TLServlet extends GenericServlet {
 
 
     }
+    protected void registInfactory(TLObjectFactory modulefactory, String name, Object object) {
+        if (modulefactory == null || object == null) {
+            return;
+        }
+        TLMsg registInFactoryMsg = new TLMsg()
+                .setAction(FACTORY_REGISTINFACTORY)
+                .setParam(FACTORY_P_MODULENAME, name)
+                .setParam(INSTANCE, object);
+        modulefactory.putMsg(modulefactory, registInFactoryMsg);
+    }
+
     @Override
     public void service(ServletRequest servletRequest, ServletResponse servletResponse)  {
         if(moduleFactory ==null || requestMap ==null || responseMap ==null || threadDatas ==null) {

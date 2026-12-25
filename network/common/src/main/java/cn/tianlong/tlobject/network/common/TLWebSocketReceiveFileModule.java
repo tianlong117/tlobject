@@ -558,7 +558,8 @@ public class TLWebSocketReceiveFileModule extends TLBaseModule {
     }
 
     private LinkedTreeMap<String,Object> deCodeMsg(byte[] bytes) {
-        String str = new String(bytes);
+        // 固定 UTF-8：平台默认字符集在 Windows(GBK)/Linux(UTF-8) 间不一致，中文文件名跨平台乱码
+        String str = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
         return new Gson().fromJson(str, jsonType);
     }
 
@@ -574,7 +575,9 @@ public class TLWebSocketReceiveFileModule extends TLBaseModule {
         HashMap<String, Object> groupMap =files.get(fileGoupId);
         if(groupMap ==null)
             return false ;
-        groupMap.put("time", time);
+        synchronized (groupMap) {
+            groupMap.put("time", time);
+        }
         return true ;
     }
 

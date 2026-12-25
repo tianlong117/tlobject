@@ -142,10 +142,15 @@ public class TLUrlUtils {
     public static InputStream getUrlStream(String url, Map<String, String> httpHeader, Map<String, String> cookie, Map<String, String> datas) {
 
         Connection.Response response = getUrlResponse( url, httpHeader, cookie,  datas);
-        if(response !=null)
-            return response.bodyStream();
-        else
-            return null ;
+        if(response == null)
+            return null;
+        // 404/500 等错误页不能当正常内容返回（此前 ignoreHttpErrors(true) 直接透传，错误页被当文件保存/转发）
+        int status = response.statusCode();
+        if (status < 200 || status >= 300) {
+            try { response.bodyStream().close(); } catch (Exception ignored) { }
+            return null;
+        }
+        return response.bodyStream();
     }
     public static HashMap<String,Object> getUrlContent(String url, Map<String, String> httpHeader, Map<String, String> cookie, Map<String, String> datas) {
         Connection.Response response = getUrlResponse( url, httpHeader, cookie,  datas);
@@ -178,9 +183,12 @@ public class TLUrlUtils {
         if (datas != null)
             connection.data(datas);
         connection.ignoreHttpErrors(true);
+        // 整份响应体在内存里缓冲：上限从 500MB 收到可配置的 100MB（系统属性 tlobject.urlutils.maxBodySize 可覆盖）
+        long configured = Long.getLong("tlobject.urlutils.maxBodySize", 100L * 1024 * 1024);
+        int maxBodySize = (int) Math.max(1024L, Math.min(configured, Integer.MAX_VALUE));
         Connection.Response response;
         try {
-            response = connection.method(Connection.Method.GET).userAgent("Opera").ignoreContentType(true).maxBodySize(500000000).timeout(20 * 1000).execute();
+            response = connection.method(Connection.Method.GET).userAgent("Opera").ignoreContentType(true).maxBodySize(maxBodySize).timeout(20 * 1000).execute();
         } catch (IOException e) {
             return null;
         }

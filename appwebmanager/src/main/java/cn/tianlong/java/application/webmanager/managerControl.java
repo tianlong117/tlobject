@@ -96,7 +96,8 @@ public class managerControl extends adminCommon {
                     logOut(fromWho, msg);
                 break;
             case "updateUsername":
-                updateUsername(fromWho, msg);
+                if(checkIfLogin())
+                    updateUsername(fromWho, msg);
                 break;
             case "error":
                 error(fromWho, msg);
@@ -113,7 +114,8 @@ public class managerControl extends adminCommon {
 
     protected boolean checkIfLogin(){
         String userid=getUserid();
-         return (userid==null) ? false :true ;
+        // 与基类 adminCommon.checkIfLogin 同口径：空串不算已登录
+        return userid != null && !userid.isEmpty();
     }
     private void error(Object fromWho, TLMsg msg) {
         String  message = (String) msg.getParam("msg");

@@ -3,6 +3,7 @@ package cn.tianlong.tlobject.db;
 import cn.tianlong.tlobject.base.TLBaseModule;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
+import cn.tianlong.tlobject.modules.LogLevel;
 
 /**
  * 创建日期：2018/3/21 on 8:48
@@ -67,6 +68,13 @@ public abstract class TLDBTrigger extends TLBaseModule {
         if(table==null || table.isEmpty())
             return null;
         TLBaseDataUnit tb=getTable(table);
+        if (tb == null) {
+            // 表不存在：不能 putMsg(null,...)（NPE / 消息回流自身）
+            putLog("changeTable: 目标表不存在: " + table, LogLevel.ERROR, "changeTable");
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "table not found: " + table)
+                    .setSystemParam(MODULE_DONEXTMSG, false);
+        }
         TLMsg returnmsg=putMsg(tb, msg);
         if(returnmsg!=null)
           return returnmsg.setSystemParam(MODULE_DONEXTMSG,false);
@@ -74,6 +82,10 @@ public abstract class TLDBTrigger extends TLBaseModule {
             return createMsg().setSystemParam(MODULE_DONEXTMSG,false);
     }
     protected TLMsg changeTable(TLBaseDataUnit table, TLMsg msg) {
+        if (table == null) {
+            putLog("changeTable: 目标表为 null", LogLevel.ERROR, "changeTable");
+            return createMsg().setParam(RESULT, false).setSystemParam(MODULE_DONEXTMSG, false);
+        }
         TLMsg returnmsg=putMsg(table, msg);
         if(returnmsg!=null)
             return returnmsg.setSystemParam(MODULE_DONEXTMSG,false);

@@ -60,7 +60,7 @@ public class TLRedisMap extends TLRedisTable {
                 break;
             default:               ;
         }
-        return  createMsg().setParam(DB_R_RESULT,result) ;
+        return  createMsg().setParam(REDIS_RESULT,result) ;
     }
     @Override
     protected TLMsg query(Object fromWho, TLMsg msg) {

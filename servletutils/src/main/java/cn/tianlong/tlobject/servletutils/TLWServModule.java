@@ -518,16 +518,25 @@ public abstract class TLWServModule extends TLBaseModule {
         }
         return returnMsg;
     }
+    /** 日志摘要脱敏：JSON 字符串值 / 表单 key=value 中的密码、token 等替换为 *** */
+    private static final java.util.regex.Pattern SENSITIVE_JSON = java.util.regex.Pattern.compile(
+            "(?i)(\"(?:password|passwd|pwd|token|secret|apikey|api_key|authorization|access_token|refresh_token)\"\\s*:\\s*\")([^\"]*)(\")");
+    private static final java.util.regex.Pattern SENSITIVE_KV = java.util.regex.Pattern.compile(
+            "(?i)((?:password|passwd|pwd|token|secret|apikey|api_key|authorization|access_token|refresh_token)=)([^&\\s]*)");
+
     /**
-     * 日志用的请求体摘要：只保留前 200 字符（完整请求体可能含明文密码/token，不能原样进日志）。
+     * 日志用的请求体摘要：先脱敏再只保留前 200 字符（登录等请求的完整 body 含明文密码/token，
+     * 此前只要 body ≤200 字符就会原样进日志）。
      */
     protected static String bodyExcerpt(String body) {
         if (body == null)
             return "";
+        String masked = SENSITIVE_JSON.matcher(body).replaceAll("$1***$3");
+        masked = SENSITIVE_KV.matcher(masked).replaceAll("$1***");
         int max = 200;
-        if (body.length() <= max)
-            return body;
-        return body.substring(0, max) + "...(len=" + body.length() + ")";
+        if (masked.length() <= max)
+            return masked;
+        return masked.substring(0, max) + "...(len=" + body.length() + ")";
     }
     private static void closeQuietly(InputStream in) {
         if (in == null)

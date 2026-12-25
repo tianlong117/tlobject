@@ -132,6 +132,42 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
             java.util.Collections.synchronizedMap(new LinkedHashMap<String, String>());
     private static final int MAX_TASK_SESSIONS = 200;
 
+    /**
+     * 派生会话（组/工作流成员 "成员:根会话"）→ 根会话 的精确映射：
+     * 审批请求自带 sessionId 与 rootSessionId（调用方显式透传），登记后归一化不再靠
+     * "最后一个冒号"猜格式——否则本身含冒号的自定义 sessionId（tenant:user:sess）会被截断串台。
+     */
+    private final Map<String, String> derivedSessionParents =
+            java.util.Collections.synchronizedMap(new LinkedHashMap<String, String>());
+    /** 已确认的根会话（审批请求显式携带的 rootSessionId）：resolveSession 见之直接返回自身，不做冒号截取 */
+    private final java.util.Set<String> knownRootSessions =
+            java.util.Collections.newSetFromMap(
+                    java.util.Collections.synchronizedMap(new LinkedHashMap<String, Boolean>()));
+    private static final int MAX_DERIVED_SESSIONS = 2000;
+
+    private void rememberDerivedSession(String sessionId, String rootSessionId) {
+        if (sessionId == null || sessionId.isEmpty()) return;
+        if (rootSessionId == null || rootSessionId.isEmpty()) return;
+        synchronized (knownRootSessions) {
+            knownRootSessions.add(rootSessionId);
+            if (knownRootSessions.size() > MAX_DERIVED_SESSIONS) {
+                java.util.Iterator<String> it = knownRootSessions.iterator();
+                if (it.hasNext()) { it.next(); it.remove(); }
+            }
+        }
+        if (!sessionId.equals(rootSessionId)) {
+            synchronized (derivedSessionParents) {
+                if (!derivedSessionParents.containsKey(sessionId)
+                        && derivedSessionParents.size() >= MAX_DERIVED_SESSIONS) {
+                    java.util.Iterator<Map.Entry<String, String>> it =
+                            derivedSessionParents.entrySet().iterator();
+                    if (it.hasNext()) { it.next(); it.remove(); }
+                }
+                derivedSessionParents.put(sessionId, rootSessionId);
+            }
+        }
+    }
+
     /** 决策信号：approvalId → CountDownLatch（同步审查人阻塞在此，handleApprove/handleReject 信号唤醒） */
     private final ConcurrentHashMap<String, java.util.concurrent.CountDownLatch> decisionLatches = new ConcurrentHashMap<>();
 
@@ -483,6 +519,11 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         // 用户可见的根会话：子 agent 的 sessionId 是 "组_成员:根会话"，授权/拒绝记忆必须按根会话，
         // 否则主会话里做的"本会话免审/拒绝记忆"对子 agent 永远不命中
         String rootSessionId = String.valueOf(msg.getSystemParam("rootSessionId", sessionId));
+        // 记住 派生会话→根会话 的精确映射（请求显式带 rootSessionId 时），
+        // 供 resolveSession 在根会话含冒号时避开字符串截断
+        if (msg.containsSystemParam("rootSessionId")) {
+            rememberDerivedSession(sessionId, rootSessionId);
+        }
 
         String roundIdStr = String.valueOf(msg.getSystemParam(AI_P_ROUNDID, ""));
         String userId = String.valueOf(msg.getSystemParam("userId", ""));
@@ -520,7 +561,7 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         if (!match.required) {
             return createMsg().setParam(AI_P_APPROVAL_STATE, "approved");
         }
-        ApprovalGrant hit = findGrant(rootSessionId, roundIdStr, match.ruleId, match.operation);
+        ApprovalGrant hit = findGrant(rootSessionId, roundIdStr, match.ruleId, match.operation, userId);
         if (hit != null) {
             putLog("Approval auto-approved by grant: tool=" + toolName + " rule=" + match.ruleId
                     + " op=" + match.operation + " scope=" + hit.scope + " session=" + rootSessionId, LogLevel.INFO);
@@ -1151,6 +1192,10 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         g.ruleId = ruleId;
         g.operation = operation;
         g.toolName = "";   // toMap 的占位约定：空串（预授权没有"授予时命中的工具名"）
+        // 预授权归属用户：调用方带 userId 时限定只对该用户的请求生效（空 = 兼容旧调用，不限用户）
+        Object grantUid = msg.getSystemParam(AI_P_USERID, null);
+        if (grantUid == null) grantUid = msg.getStringParam(AI_P_USERID, null);
+        g.userId = grantUid == null ? "" : String.valueOf(grantUid);
         g.grantedAt = System.currentTimeMillis();
         putGrant(g);
         // 预授权（/auto、/permissions grant）同样回收已排队的 pending：否则用户点了"自动运行"，
@@ -1191,8 +1236,16 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         String parent = taskSessionParents.get(sessionId);
         if (parent != null && !parent.isEmpty())
             return parent;
-        // 派生会话统一归到用户可见的根会话：组/工作流成员用 "组成员:根会话"，
-        // 授权若按派生会话存取，主会话里点的"本会话免审"对子 agent 永远不命中
+        // 审批请求登记过的派生会话：精确映射到根会话（支持根会话本身含冒号，
+        // 不再被 "tenant:user:sess" 的 lastIndexOf(':') 截成 sess 造成跨租户串台）
+        String derivedRoot = derivedSessionParents.get(sessionId);
+        if (derivedRoot != null && !derivedRoot.isEmpty())
+            return derivedRoot;
+        // 已确认的根会话（请求显式携带过 rootSessionId）：原样返回，不做冒号截取
+        if (knownRootSessions.contains(sessionId))
+            return sessionId;
+        // 兜底（未登记过的历史调用方）：派生会话统一归到用户可见的根会话：
+        // 组/工作流成员用 "组成员:根会话"，授权若按派生会话存取，主会话里点的"本会话免审"对子 agent 永远不命中
         int idx = sessionId.lastIndexOf(':');
         if (idx >= 0 && idx < sessionId.length() - 1)
             return sessionId.substring(idx + 1);
@@ -1219,7 +1272,8 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
      * 授权命中判定：先查通配（自动运行），再精确 规则+操作，最后规则级（预授权不指定操作 = 全操作）；
      * 会话级优先，轮次级需 roundId 非空。返回命中的授权或 null。
      */
-    private ApprovalGrant findGrant(String sessionId, String roundId, String ruleId, String operation) {
+    private ApprovalGrant findGrant(String sessionId, String roundId, String ruleId,
+                                    String operation, String userId) {
         String sid = resolveSession(sessionId);
         String[] scopes = { ApprovalGrant.SCOPE_SESSION, ApprovalGrant.SCOPE_ROUND };
         for (String scope : scopes) {
@@ -1228,13 +1282,24 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
             String rd = isRound ? roundId : "";
             ApprovalGrant g = approvedGrants.get(
                     grantKey(sid, scope, rd, ApprovalGrant.WILDCARD, ApprovalGrant.WILDCARD));
-            if (g != null) return g;
+            if (grantMatchesUser(g, userId)) return g;
             g = approvedGrants.get(grantKey(sid, scope, rd, ruleId, operation));
-            if (g != null) return g;
+            if (grantMatchesUser(g, userId)) return g;
             g = approvedGrants.get(grantKey(sid, scope, rd, ruleId, ApprovalGrant.WILDCARD));
-            if (g != null) return g;
+            if (grantMatchesUser(g, userId)) return g;
         }
         return null;
+    }
+
+    /**
+     * 授权归属用户校验：授权带 userId 且请求带 userId 时必须一致；
+     * 任一方为空保持兼容（无属主历史授权/内部调用）。
+     */
+    private static boolean grantMatchesUser(ApprovalGrant g, String userId) {
+        if (g == null) return false;
+        if (g.userId == null || g.userId.isEmpty()) return true;
+        if (userId == null || userId.isEmpty()) return true;
+        return g.userId.equals(userId);
     }
 
     /** 写入一条授权（幂等覆盖；超上限驱逐最旧）。返回写入的授权，供回收已排队 pending 用。 */
@@ -1250,6 +1315,7 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         g.ruleId = request.getRuleId() == null ? "" : request.getRuleId();
         g.operation = request.getOperation() == null ? "" : request.getOperation();
         g.toolName = request.getToolName();
+        g.userId = request.getUserId() == null ? "" : request.getUserId();
         g.grantedAt = System.currentTimeMillis();
         putGrant(g);
         putLog("Grant added: scope=" + scope + " rule=" + g.ruleId + " op=" + g.operation
@@ -1288,11 +1354,13 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         }
     }
 
-    /** 授权是否覆盖一条已排队请求（会话/轮次 + 规则 + 操作，与 findGrant 同口径） */
+    /** 授权是否覆盖一条已排队请求（会话/轮次 + 规则 + 操作 + 用户，与 findGrant 同口径） */
     private boolean matchesGrant(ApprovalGrant g, TLApprovalRequest r) {
         String rBase = r.getRootSessionId();
         if (rBase == null || rBase.isEmpty()) rBase = r.getSessionId();
         if (!g.sessionId.equals(resolveSession(rBase))) return false;
+        // 同会话不同用户不得互享授权（带 userId 的授权只作用于同用户请求）
+        if (!grantMatchesUser(g, r.getUserId())) return false;
         if (ApprovalGrant.SCOPE_ROUND.equals(g.scope)) {
             String rRound = r.getRoundId() == null ? "" : r.getRoundId();
             if (!rRound.equals(g.roundId)) return false;
@@ -1801,6 +1869,9 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         result.setParam("rootSessionId", request.getRootSessionId() != null ? request.getRootSessionId() : "");
         result.setParam("toolCallId", request.getToolCallId() != null ? request.getToolCallId() : "");
         result.setParam("userId", request.getUserId() != null ? request.getUserId() : "");
+        // 命中的规则标识（恢复校验用它判断审批来源：path_access 路径审批的 toolName
+        // 只是占位串，与断点里的真实工具调用名必然不等，不能拿来比对）
+        result.setParam("ruleId", request.getRuleId() != null ? request.getRuleId() : "");
 
         switch (state) {
             case TLApprovalRequest.APPROVED:

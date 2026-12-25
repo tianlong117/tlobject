@@ -37,6 +37,18 @@ public class TLDBSqlCondition {
         }
         return csb.toString() ;
     }
+    /** 取等值条件里某列的条件值（用于 update 前触发器等场景还原旧值）；找不到返回 null */
+    public Object getConditionValue(String fieldName) {
+        if (fieldName == null) return null;
+        for (sqlCondition ce : ceList) {
+            if (ce.sql != null) continue;
+            String rel = ce.relation == null ? "=" : ce.relation.trim();
+            if ("=".equals(rel) && fieldName.equals(ce.varName))
+                return ce.value;
+        }
+        return null;
+    }
+
     public  LinkedHashMap<String, Object> getSqlParam(){
         LinkedHashMap<String, Object> sqlParams = new LinkedHashMap<>();
         int idx = 0;
@@ -44,7 +56,9 @@ public class TLDBSqlCondition {
             Object value =ce.getValue() ;
             if(value ==null)
                 continue;
-            if(value instanceof LinkedHashMap)
+            // 只有 IN / NOT IN 的 getValue() 才返回"多值参数表"；等值条件的 value 本身
+            // 也可能是 LinkedHashMap（列值为 Map），不能按多值展开——否则 1 个占位符绑 N 个参数
+            if(ce.isInCondition() && value instanceof LinkedHashMap)
             {
                 // IN / NOT IN 生成的多值参数：按占位符顺序用唯一键追加。
                 // 旧实现 putAll/putIfAbsent 按列名去重：同列多个条件（age>? and age<?）
@@ -141,6 +155,14 @@ public class TLDBSqlCondition {
         public String getVarName(){
             return varName ;
         }
+        /** 是否为 IN / NOT IN 条件（多值参数表只在这种情况下由 getValue 返回） */
+        public boolean isInCondition() {
+            if (sql != null)
+                return false;
+            String rel = relation == null ? "=" : relation.trim();
+            return rel.equals(DB_P_EXP_IN) || rel.equals(DB_P_EXP_NOTIN);
+        }
+
         public Object getValue(){
             // 与 getSqlStr 用同一判断（原来只认硬编码 "in"，not in 时 SQL 出 N 个 ? 却返回裸数组）
             String rel = relation == null ? "=" : relation.trim();

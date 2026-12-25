@@ -51,12 +51,23 @@ public class TLOpenAiProvider extends TLLlmProvider {
     /** 流式请求是否申请 usage 统计（stream_options.include_usage）；严格网关可配 false */
     private boolean streamIncludeUsage = true;
 
+    /**
+     * 是否在出站 assistant 消息回传 reasoning_content。DeepSeek thinking 模式要求原样带回，
+     * 否则工具回合后 400（"must be passed back"）；但同一会话历史切到非思考模型或不接受该
+     * 字段的 OpenAI 兼容网关时可能被拒。默认 true（保持 DeepSeek 行为），此类部署可配
+     * echoReasoningContent="false" 关闭回传。
+     */
+    private boolean echoReasoningContent = true;
+
     @Override
     protected void setModuleParams() {
         super.setModuleParams();
         if (params != null && params.get("streamIncludeUsage") != null)
             streamIncludeUsage = Boolean.parseBoolean(
                     String.valueOf(params.get("streamIncludeUsage")).trim());
+        if (params != null && params.get("echoReasoningContent") != null)
+            echoReasoningContent = Boolean.parseBoolean(
+                    String.valueOf(params.get("echoReasoningContent")).trim());
     }
 
     // ======================== 请求体构建 ========================
@@ -100,7 +111,8 @@ public class TLOpenAiProvider extends TLLlmProvider {
             // DeepSeek thinking 模式：assistant 的 reasoning_content 必须原样回传，否则下一次
             // 请求 400（"The reasoning_content in the thinking mode must be passed back"）。
             // 只有模型确实产出过推理的 assistant 消息才带该字段；普通模型/无推理消息不受影响。
-            if (h.getRole() == TLConversationHistory.Role.assistant
+            if (echoReasoningContent
+                    && h.getRole() == TLConversationHistory.Role.assistant
                     && h.getReasoningContent() != null && !h.getReasoningContent().isEmpty()) {
                 m.addProperty("reasoning_content", h.getReasoningContent());
             }
@@ -781,6 +793,17 @@ public class TLOpenAiProvider extends TLLlmProvider {
             if (usageCacheHit > 0) doneMsg.setParam(AI_P_CACHEHITTOKENS, usageCacheHit);
             if (usageCacheMiss > 0) doneMsg.setParam(AI_P_CACHEMISSTOKENS, usageCacheMiss);
             if (usageCacheCreation > 0) doneMsg.setParam(AI_P_CACHECREATIONTOKENS, usageCacheCreation);
+            // 与非流式 / Claude 流式同一口径：累加会话级缓存统计并回填 totals（聊天默认走流式，
+            // 此前缺这一步导致 OpenAI 兼容模型会话级缓存命中统计恒为 0）
+            if (usageCacheHit > 0 || usageCacheMiss > 0 || usageCacheCreation > 0) {
+                long[] totals = accumulateCacheStats(sessionId,
+                        usageCacheCreation, usageCacheHit, usageCacheMiss);
+                doneMsg.setParam(AI_P_CACHECREATIONTOKENS_TOTAL, clampInt(totals[0]));
+                doneMsg.setParam(AI_P_CACHEHITTOKENS_TOTAL, clampInt(totals[1]));
+                doneMsg.setParam(AI_P_CACHEMISSTOKENS_TOTAL, clampInt(totals[2]));
+                logCacheEvent(sessionId, usageCacheCreation, usageCacheHit, usageCacheMiss,
+                        getEffectiveModel(originalMsg));
+            }
             putMsg(resultFor, doneMsg);
         }
 
@@ -794,8 +817,10 @@ public class TLOpenAiProvider extends TLLlmProvider {
         @Override
         public void onResponse(Call call, Response response) throws IOException {
             if (!response.isSuccessful()) {
+                String snippet = readErrorBodySnippet(response, 300);
+                String err = "HTTP " + response.code() + (snippet.isEmpty() ? "" : ": " + snippet);
                 TLMsg errMsg = streamEvent(resultAction)
-                        .setParam(AI_P_STREAMERROR, "HTTP " + response.code());
+                        .setParam(AI_P_STREAMERROR, err);
                 putMsg(resultFor, errMsg);
                 response.close();
                 return;

@@ -9,6 +9,7 @@ import cn.tianlong.tlobject.network.common.TLJWT;
 import cn.tianlong.tlobject.network.server.websocket.TLBaseServiceModule;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 /**
@@ -169,18 +170,25 @@ public class TLServerManagerModule extends TLBaseServiceModule {
             serverPool.add(server);
         return  null;
     }
+    /** serverlogin 失败重试计数（最多 3 次，防坏配置无限重排队） */
+    private final Map<String, Integer> serverLoginAttempts = new ConcurrentHashMap<>();
+
     private void serverlogin(Object fromWho, TLMsg msg) {
         String loginServer = (String) serverPool.poll();
         if(loginServer ==null)
            return;
         Map<String,Object> serverInfo =getServerParam(loginServer);
-        if(serverInfo ==null || serverInfo.isEmpty())
-            return  ;
-        String serverType = (String) serverInfo.get("serverType");
-        if (serverType == null) {
-            putLog("serverlogin: serverType 缺失, server=" + loginServer, LogLevel.WARN, "serverlogin");
+        String serverType = serverInfo != null && !serverInfo.isEmpty()
+                ? (String) serverInfo.get("serverType") : null;
+        if(serverInfo == null || serverInfo.isEmpty() || serverType == null) {
+            // poll 后失败不能直接丢：重排队重试（有界）
+            int n = serverLoginAttempts.merge(loginServer, 1, Integer::sum);
+            if (n <= 3 && !serverPool.contains(loginServer)) serverPool.add(loginServer);
+            putLog("serverlogin: 取服务器配置/类型失败, server=" + loginServer
+                    + " attempt=" + n, LogLevel.WARN, "serverlogin");
             return;
         }
+        serverLoginAttempts.remove(loginServer);
         switch (serverType){
             case  "web":
             case "socket":

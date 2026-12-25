@@ -16,7 +16,7 @@ public class TLUserRouterModule extends TLBaseModule {
     protected String userLoginModle;
     protected String clientUserManagerModule ;
     protected String socketClientAgentPool;
-    protected Set<String> clientServers =new HashSet<>();
+    protected Set<String> clientServers = java.util.concurrent.ConcurrentHashMap.newKeySet();
     protected String defaultServer ;
     protected ConcurrentHashMap<String, TLBaseModule> servers  ;
 

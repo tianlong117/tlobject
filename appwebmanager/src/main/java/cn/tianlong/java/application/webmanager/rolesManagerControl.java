@@ -368,6 +368,12 @@ public class rolesManagerControl extends adminCommon {
             return;
         }
         String roleid = (String) msg.getParam("roleid");
+        // 目标角色必须是调用方创建（或超管）：防越权把菜单绑到他人角色
+        if(!checkUser(msg))
+        {
+            putResultToClient(false,"menuRoleSubmit");
+            return;
+        }
         String action = (String) msg.getParam("action");
         if(action.equals("on"))
             addMenu(roleid,menuid);
@@ -377,13 +383,14 @@ public class rolesManagerControl extends adminCommon {
 
     private void getMenuRole(Object fromWho, TLMsg msg) {
         String menuidStr = (String) msg.getParam("menuid");
-        int menuid =Integer.parseInt(menuidStr) ;
-        if(!isRoleMenu(menuid))
+        int menuid =TLDataUtils.parseInt(menuidStr, -1) ;
+        if(menuid < 0 || !isRoleMenu(menuid))
         {
             putResultToClient(false,"menuRoleSubmit");
             return;
         }
         ArrayList<Map<String, Object>> roleMenus =rolemenusTable.getAll("menuid",menuid) ;
+        if (roleMenus == null) roleMenus = new ArrayList<>();
         String roleMenusStr ="";
         for(Map menu: roleMenus){
             if(roleMenusStr.isEmpty())
@@ -439,7 +446,8 @@ public class rolesManagerControl extends adminCommon {
     private  ArrayList<Map<String, Object>> getUserRoles(){
         String userid =getUserid() ;
         ArrayList<Map<String, Object>>  rolesList ;
-        if(superUser ==null || (userid != null && userid.equals(superUser)))
+        // superUser 未配置时不再对所有人返回全部角色（fail-open）——按创建人过滤
+        if(superUser != null && userid != null && userid.equals(superUser))
             rolesList =  rolesIndb.getAll();
         else
             rolesList =  rolesIndb.getAll("creator",userid);
@@ -461,14 +469,14 @@ public class rolesManagerControl extends adminCommon {
         role.put("creator",creator);
         role.put("remark",remark);
         int result = rolesIndb.add(role);
-        if(result ==0 || menus.isEmpty())
+        if(result ==0 || menus == null || menus.isEmpty())
            return putResultToClient(result,"roleAddSubmit");
         List<String> subMenus=  TLDataUtils.splitStrToList(menus,";");
         if(subMenus !=null)
         {
            ArrayList<Integer> roleMenus =new ArrayList<>();
            for(String roleidStr: subMenus){
-               roleMenus.add(Integer.parseInt(roleidStr));
+               roleMenus.add(TLDataUtils.parseInt(roleidStr, 0));
            }
             addRoleMenu( roleid , roleMenus);
         }
@@ -476,7 +484,7 @@ public class rolesManagerControl extends adminCommon {
     }
     private void addRoleMenu(String roleid ,List<Integer> menusList){
         String userid =getUserid() ;
-        if(userid.equals(superUser))
+        if(userid != null && userid.equals(superUser))
         {
             for(int i=0 ;i < menusList.size() ; i++)
             {
@@ -639,6 +647,7 @@ public class rolesManagerControl extends adminCommon {
         if( roleid==null ||  roleid.isEmpty())
             return;
         Map<String,Object> url =urlsTable.get(href);
+        if (url == null) return;
         String actionid = (String) url.get("actionid");
         if(actionid ==null || actionid.isEmpty())
             return;
@@ -710,6 +719,7 @@ public class rolesManagerControl extends adminCommon {
         LinkedHashMap<String ,Object> params =new LinkedHashMap<>() ;
         params.put("actionid",actionid) ;
         ArrayList<Map<String,Object>> roleList =  actionPoliciesTable.getAll("actionid",actionid);
+        if (roleList == null) return "";
         String roles="";
         for(Map<String,Object> map : roleList){
             String  roleid = (String) map.get("roleid");

@@ -66,7 +66,11 @@ public class TLServerConfigInDB extends TLBaseTableModel {
         if(serverInfo ==null || !serverInfo.containsKey("password"))
             return null ;
         String inputPasswd =msg.getStringParam("passwd","");
-        if(inputPasswd.equals(serverInfo.get("password")))
+        Object stored = serverInfo.get("password");
+        // 常量时间比较（降低时序侧信道）；明文存储兼容存量数据，哈希迁移需数据迁移，另行处理
+        if(stored != null && java.security.MessageDigest.isEqual(
+                inputPasswd.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                String.valueOf(stored).getBytes(java.nio.charset.StandardCharsets.UTF_8)))
             return createMsg().setParam("userid",servername);
         else
             return null ;

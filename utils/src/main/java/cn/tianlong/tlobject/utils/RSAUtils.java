@@ -86,7 +86,7 @@ public class RSAUtils {
             cipher.init(Cipher.ENCRYPT_MODE, publicKey);
             return Base64.encodeBase64URLSafeString(rsaSplitCodec(cipher, Cipher.ENCRYPT_MODE, data.getBytes(CHARSET), publicKey.getModulus().bitLength()));
         }catch(Exception e){
-            throw new RuntimeException("加密字符串[" + data + "]时遇到异常", e);
+            throw new RuntimeException("RSA 加密失败", e);
         }
     }
 
@@ -103,7 +103,7 @@ public class RSAUtils {
             cipher.init(Cipher.DECRYPT_MODE, privateKey);
             return new String(rsaSplitCodec(cipher, Cipher.DECRYPT_MODE, Base64.decodeBase64(data), privateKey.getModulus().bitLength()), CHARSET);
         }catch(Exception e){
-            throw new RuntimeException("解密字符串[" + data + "]时遇到异常", e);
+            throw new RuntimeException("RSA 解密失败", e);
         }
     }
 
@@ -120,7 +120,7 @@ public class RSAUtils {
             cipher.init(Cipher.ENCRYPT_MODE, privateKey);
             return Base64.encodeBase64URLSafeString(rsaSplitCodec(cipher, Cipher.ENCRYPT_MODE, data.getBytes(CHARSET), privateKey.getModulus().bitLength()));
         }catch(Exception e){
-            throw new RuntimeException("加密字符串[" + data + "]时遇到异常", e);
+            throw new RuntimeException("RSA 加密失败", e);
         }
     }
 
@@ -137,7 +137,7 @@ public class RSAUtils {
             cipher.init(Cipher.DECRYPT_MODE, publicKey);
             return new String(rsaSplitCodec(cipher, Cipher.DECRYPT_MODE, Base64.decodeBase64(data), publicKey.getModulus().bitLength()), CHARSET);
         }catch(Exception e){
-            throw new RuntimeException("解密字符串[" + data + "]时遇到异常", e);
+            throw new RuntimeException("RSA 解密失败", e);
         }
     }
 

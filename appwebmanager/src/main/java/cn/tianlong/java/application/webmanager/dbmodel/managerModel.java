@@ -163,9 +163,10 @@ public class managerModel extends TLBaseTableModel {
         return  createMsg().addMap(map);
     }
     protected TLMsg getAllUser(Object fromWho, TLMsg msg) {
-        int page = Integer.parseInt((String) msg.getParam("page"));
-        String limit = (String) msg.getParam("limit");
-        int pageSize =Integer.parseInt(limit);
+        int page = cn.tianlong.tlobject.utils.TLDataUtils.parseInt(msg.getParam("page"), 1);
+        int pageSize = cn.tianlong.tlobject.utils.TLDataUtils.parseInt(msg.getParam("limit"), 20);
+        if (page < 1) page = 1;
+        if (pageSize < 1) pageSize = 20;
         int start =(page-1)*pageSize;
         String limitStr =" limit "+start+","+pageSize;
         String orderStr =" order by m.registtime desc ";
@@ -174,12 +175,11 @@ public class managerModel extends TLBaseTableModel {
         String  fromSql =" from [table] m  ";
         String   countsql =" select count(*) as number   " ;
         LinkedHashMap<String, Object> sqlparams = new LinkedHashMap<>();
-        String whereStr =" where " ;
-        if(creator==null)
-            whereStr = whereStr +" 1=1 ";
-        else
+        // creator 分支此前把 " where " 整个覆盖掉又缺 and → 按创建人过滤必 SQL 语法错
+        String whereStr =" where 1=1 " ;
+        if(creator!=null)
         {
-            whereStr = " creator=?  " ;
+            whereStr = whereStr + " and creator=?  " ;
             sqlparams.put("creator", creator);
         }
         if(!msg.isNull("roleid"))

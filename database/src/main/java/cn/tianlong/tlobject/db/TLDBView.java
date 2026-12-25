@@ -91,8 +91,34 @@ public class TLDBView extends TLTable {
     @Override
     protected TLMsg query(Object fromWho, TLMsg msg) {
         // 调用方显式传入 SQL/结果类型时尊重调用方；未传才用视图默认（旧实现无条件覆盖）
-        if (msg.getParam(DB_P_SQL) == null)
-            msg.setParam(DB_P_SQL,runSql);
+        if (msg.getParam(DB_P_SQL) == null) {
+            Object condObj = msg.getParam(DB_P_SQLCONDITION);
+            Object paramsObj = msg.getParam(DB_P_PARAMS);
+            TLDBSqlCondition cond = null;
+            if (condObj instanceof TLDBSqlCondition) {
+                cond = (TLDBSqlCondition) condObj;
+            } else if (paramsObj instanceof java.util.Map && !((java.util.Map<?, ?>) paramsObj).isEmpty()) {
+                // 与 TLTable 同口径：Map 参数按等值条件生成
+                LinkedHashMap<String, Object> snap = new LinkedHashMap<>();
+                for (java.util.Map.Entry<?, ?> e : ((java.util.Map<?, ?>) paramsObj).entrySet())
+                    snap.put(e.getKey() == null ? null : String.valueOf(e.getKey()), e.getValue());
+                cond = TLDBUtils.makeSqlCondition(snap);
+            }
+            if (cond != null) {
+                // 视图 SQL 包成子查询再加条件：直接注入视图 SQL 会走 TLTable 的"显式 SQL"分支，
+                // 调用方传的 sqlCondition/DB_P_PARAMS 被静默丢弃（返回未过滤全量数据）
+                String condSql = cond.getSqlCondition();
+                if (condSql != null && !condSql.trim().isEmpty()) {
+                    msg.setParam(DB_P_SQL, "select * from (" + runSql + ") tlview where " + condSql);
+                    msg.setParam(DB_P_PARAMS, cond.getSqlParam());
+                    msg.removeParam(DB_P_SQLCONDITION);
+                } else {
+                    msg.setParam(DB_P_SQL, runSql);
+                }
+            } else {
+                msg.setParam(DB_P_SQL, runSql);
+            }
+        }
         if (msg.getParam(DB_P_RESULTTYPE) == null)
             msg.setParam(DB_P_RESULTTYPE,resultType);
         if(ifCache)

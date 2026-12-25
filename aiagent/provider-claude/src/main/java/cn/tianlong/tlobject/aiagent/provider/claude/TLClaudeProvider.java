@@ -103,8 +103,10 @@ public class TLClaudeProvider extends TLLlmProvider {
         // temperature
         body.addProperty("temperature", getEffectiveTemperature(msg));
 
-        // 提取system消息并分开设置
-        String systemMsg = null;
+        // 提取system消息并分开设置：Anthropic 只有单个顶层 system 字段，buildSendList 会发
+        // 多条 system（主 system prompt + 记忆 + todo/门禁提醒）——必须按顺序拼接，不能只留
+        // 最后一条（否则主系统提示被覆盖丢失）。
+        StringBuilder systemBuilder = new StringBuilder();
         JsonArray msgsArray = new JsonArray();
         // 连续 tool 消息合并成**同一条** user 消息：Anthropic 要求 assistant 的每个
         // tool_use 都在紧随其后的同一条 user 消息里有对应 tool_result；每个 tool 各自
@@ -115,7 +117,11 @@ public class TLClaudeProvider extends TLLlmProvider {
             if (h.getRole() == TLConversationHistory.Role.reasoning) continue;
 
             if (h.getRole() == TLConversationHistory.Role.system) {
-                systemMsg = h.getContent();
+                String sc = h.getContent();
+                if (sc != null && !sc.isEmpty()) {
+                    if (systemBuilder.length() > 0) systemBuilder.append('\n');
+                    systemBuilder.append(sc);
+                }
                 continue;
             }
 
@@ -202,7 +208,8 @@ public class TLClaudeProvider extends TLLlmProvider {
         }
         body.add("messages", msgsArray);
 
-        // system (Anthropic分离的system prompt)
+        // system (Anthropic分离的system prompt——多条 system 已按顺序拼接)
+        String systemMsg = systemBuilder.length() > 0 ? systemBuilder.toString() : null;
         if (systemMsg != null && !systemMsg.isEmpty()) {
             boolean caching = getEffectivePromptCaching(msg);
             if (caching) {
@@ -623,8 +630,10 @@ public class TLClaudeProvider extends TLLlmProvider {
         @Override
         public void onResponse(Call call, Response response) throws IOException {
             if (!response.isSuccessful()) {
+                String snippet = readErrorBodySnippet(response, 300);
+                String err = "HTTP " + response.code() + (snippet.isEmpty() ? "" : ": " + snippet);
                 TLMsg errMsg = streamEvent(resultAction)
-                        .setParam(AI_P_STREAMERROR, "HTTP " + response.code());
+                        .setParam(AI_P_STREAMERROR, err);
                 putMsg(resultFor, errMsg);
                 response.close();
                 return;
@@ -811,8 +820,11 @@ public class TLClaudeProvider extends TLLlmProvider {
                                             : "Unknown error";
                                     TLMsg errorMsg = streamEvent(resultAction)
                                             .setParam(AI_P_STREAMERROR, errMsg);
+                                    // error 是终止事件：标记终态已发（避免 EOF 再补 done）并结束读取，
+                                    // 后续事件不应继续消费
+                                    doneSent = true;
                                     putMsg(resultFor, errorMsg);
-                                    break;
+                                    return;
 
                                 default:
                                     break;
@@ -824,6 +836,16 @@ public class TLClaudeProvider extends TLLlmProvider {
                 }
                 // 正常 EOF 但没收到 message_stop：收尾发 done（doneSent 保证不重复）
                 finishStream(true);
+            } catch (IOException | RuntimeException e) {
+                // 读流中途异常：OkHttp 进入 onResponse 后不再回调 onFailure，这里不补发
+                // streamError 会让调用方一直等到超时。done 已发过则不重复。
+                if (!doneSent) {
+                    doneSent = true;
+                    String m = e.getMessage();
+                    if (m == null || m.isEmpty()) m = e.getClass().getSimpleName();
+                    putMsg(resultFor, streamEvent(resultAction)
+                            .setParam(AI_P_STREAMERROR, m));
+                }
             }
         }
     }

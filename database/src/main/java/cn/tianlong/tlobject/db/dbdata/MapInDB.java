@@ -303,12 +303,15 @@ public class MapInDB extends TLBaseTableModel {
         if(type.equals("Map"))
         {
             MapInDB smap = getMapModule(value,"map");
-            mvalue= smap.getAll() ;
+            Map<String,Object> m = smap.getAll() ;
+            // 空子 Map 往返保持空集合，不变成 null
+            mvalue= (m == null) ? new LinkedHashMap<String,Object>() : m;
         }
         else  if(type.equals("List"))
         {
             ListInDB list = (ListInDB) getMapModule(value,"list");
-            mvalue= list.getList() ;
+            List l = list.getList() ;
+            mvalue= (l == null) ? new ArrayList<>() : l;
         }
         else  if(type.equals("TLMsg"))
             mvalue= TLMsgUtils.jsonToMsg(value);
@@ -422,7 +425,7 @@ public class MapInDB extends TLBaseTableModel {
         TLMsg resultMsg = putMsg(table, insertmsg);
         if (resultMsg == null)
             return false;
-        int result = (int) resultMsg.getParam(DB_R_RESULT);
+        int result = cn.tianlong.tlobject.utils.TLDataUtils.parseInt(resultMsg.getParam(DB_R_RESULT), 0);
         return (result==0)?false : true ;
     }
 
@@ -463,7 +466,7 @@ public class MapInDB extends TLBaseTableModel {
         TLMsg resultMsg = putMsg(table,sqlmsg);
         if (resultMsg == null)
             return 0;
-        int result = (int) resultMsg.getParam(DB_R_RESULT);
+        int result = cn.tianlong.tlobject.utils.TLDataUtils.parseInt(resultMsg.getParam(DB_R_RESULT), 0);
         return result ;
     }
 
@@ -479,7 +482,7 @@ public class MapInDB extends TLBaseTableModel {
         TLMsg resultMsg = putMsg(table, updateMsg);
         if (resultMsg == null)
             return 0;
-        int result = (int) resultMsg.getParam(DB_R_RESULT);
+        int result = cn.tianlong.tlobject.utils.TLDataUtils.parseInt(resultMsg.getParam(DB_R_RESULT), 0);
         return result ;
     }
     protected int insertMapValue(String id ,String key, String value, String type) {
@@ -496,7 +499,7 @@ public class MapInDB extends TLBaseTableModel {
         TLMsg resultMsg = putMsg(table, insertmsg);
         if (resultMsg == null)
             return 0;
-        int result = (int) resultMsg.getParam(DB_R_RESULT);
+        int result = cn.tianlong.tlobject.utils.TLDataUtils.parseInt(resultMsg.getParam(DB_R_RESULT), 0);
         return result ;
     }
 
@@ -562,8 +565,12 @@ public class MapInDB extends TLBaseTableModel {
         if(!cacheMap.isEmpty())
             return;
         Long time = System.currentTimeMillis() +cacheExptime ;
+        // ConcurrentHashMap 不接受 null 值：嵌套 null 跳过不缓存（读取时按未命中回源，不 NPE）
         Map<String ,Object> tmpmap =new ConcurrentHashMap<>() ;
-        tmpmap.putAll(map);
+        for (Map.Entry<String, Object> e : map.entrySet()) {
+            if (e.getKey() != null && e.getValue() != null)
+                tmpmap.put(e.getKey(), e.getValue());
+        }
         cacheMap.put("time",time) ;
         cacheMap.put("map", tmpmap) ;
     }

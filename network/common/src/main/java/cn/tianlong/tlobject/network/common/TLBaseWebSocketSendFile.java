@@ -60,6 +60,9 @@ abstract public  class TLBaseWebSocketSendFile extends TLBaseModule {
     };
 
     public void setSendError(int sessionId){
+        // 有界：对端未消费（发送线程已结束/会话不存在）时不能随错误事件无限增长
+        if (sendErrorList.size() >= 1000)
+            sendErrorList.remove(0);
         sendErrorList.add(sessionId);
     }
     public TLMsg sendBinary( TLMsg msg) {
@@ -78,7 +81,7 @@ abstract public  class TLBaseWebSocketSendFile extends TLBaseModule {
         HashMap<String, Object> contentMap = new HashMap<>();
         contentMap.putAll(msg.getArgs());
         String contentStr = new Gson().toJson(contentMap);
-        byte[] contentStrBytes = contentStr.getBytes();
+        byte[] contentStrBytes = contentStr.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         boolean result = binarySend(userChannels, binaryMsgid, (byte) cmdCode, sessionId, contentStrBytes, contentStrBytes.length, 0);
         if (result)
             return createMsg().setParam(RESULT, true).setParam(WEBSOCKET_P_BINARYSESSION, sessionId);
@@ -243,7 +246,12 @@ abstract public  class TLBaseWebSocketSendFile extends TLBaseModule {
             return createMsg().setParam(RESULT, false).setParam(WEBSOCKET_P_SENDFILENAME,fileName);
         List userChannels = getUserChannels(msg);
         if (userChannels == null)
+        {
+            // 拿到 session 后用户通道消失（登出）：必须关闭输入流并回收 binSessionId
+            try { inputStream.close(); } catch (IOException ignored) { }
+            if (sessionId > 0) netSession.removeBinSessionId(sessionId);
             return createMsg().setParam(RESULT, false).setParam(WEBSOCKET_P_SENDFILENAME,fileName);
+        }
         byte[] buf = new byte[4096];
         int size;
         int order = 1;   //包序列号 ,从1开始
@@ -282,6 +290,7 @@ abstract public  class TLBaseWebSocketSendFile extends TLBaseModule {
         } catch (IOException e) {
             e.printStackTrace();
         }
+        sendErrorList.remove(Integer.valueOf(sessionId));   // 清理未消费的错误标记，防列表随会话累积
         netSession.removeBinSessionId(sessionId);
         if (ifSucess == false) {
             putLog(filePath + " :传输失败", LogLevel.WARN, "putFile");

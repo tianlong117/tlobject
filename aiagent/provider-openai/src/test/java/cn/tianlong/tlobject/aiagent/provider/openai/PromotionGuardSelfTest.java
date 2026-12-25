@@ -70,6 +70,32 @@ public class PromotionGuardSelfTest implements TLAiAgentParamString {
         check("无推理的 assistant 不带 reasoning_content",
                 !reqBody2.contains("reasoning_content"));
 
+        // 配置开关 echoReasoningContent=false：不接受该字段的网关/非思考模型可关闭回传
+        TestProvider pNoEcho = new TestProvider();
+        pNoEcho.configure("echoReasoningContent", "false");
+        String reqBodyNoEcho = pNoEcho.buildRequestBody(reqMsg, withReasoning, null, false);
+        check("echoReasoningContent=false 时不回传 reasoning_content",
+                !reqBodyNoEcho.contains("reasoning_content"));
+
+        // #5（分析 1225-1）：OpenAI 流式回合累计缓存统计并回填 totals
+        TestProvider sc = new TestProvider();
+        sc.feedStream(sse(
+                "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}",
+                "{\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,"
+                        + "\"total_tokens\":15,\"prompt_cache_hit_tokens\":8,"
+                        + "\"prompt_cache_miss_tokens\":2,\"cache_creation_input_tokens\":1}}",
+                finishChunk("stop")));
+        TLMsg doneCache = sc.lastDone();
+        check("流式 done 回填 cacheHitTokensTotal=8",
+                doneCache.getLongParam(AI_P_CACHEHITTOKENS_TOTAL, -1L) == 8L);
+        check("流式 done 回填 cacheMissTokensTotal=2",
+                doneCache.getLongParam(AI_P_CACHEMISSTOKENS_TOTAL, -1L) == 2L);
+        check("流式 done 回填 cacheCreationTokensTotal=1",
+                doneCache.getLongParam(AI_P_CACHECREATIONTOKENS_TOTAL, -1L) == 1L);
+        long[] sessionStats = sc.getSessionCacheStats("selfTestSession");
+        check("流式缓存统计已累计到会话级",
+                sessionStats[0] == 1L && sessionStats[1] == 8L && sessionStats[2] == 2L);
+
         // ================= 流式 StreamCallback（done 事件） =================
         TestProvider s1 = new TestProvider();
         s1.feedStream(sse(deltaReasoning("let me think about the tools"),
@@ -215,6 +241,13 @@ public class PromotionGuardSelfTest implements TLAiAgentParamString {
         TestProvider() {
             super("promotionGuardSelfTest");
             gson = new GsonBuilder().setDateFormat("yyyy-MM-dd HH:mm:ss").create();
+        }
+
+        /** 覆盖一个 provider 配置参数并重跑 setModuleParams（不读 XML） */
+        void configure(String key, String value) {
+            params = new java.util.HashMap<>();
+            params.put(key, value);
+            setModuleParams();
         }
 
         @Override

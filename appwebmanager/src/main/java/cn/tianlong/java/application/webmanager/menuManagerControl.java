@@ -145,6 +145,8 @@ public class menuManagerControl extends adminCommon {
         else
         {
            ArrayList<String> roleidList =getUserRole() ;
+            if (roleidList == null || roleidList.isEmpty())
+                return new ArrayList<>();
             ViewTable menusIndb =new ViewTable("adminmenus",moduleFactory);
             String[] roleidArray = new String[roleidList.size()];
             roleidList.toArray( roleidArray);
@@ -251,12 +253,14 @@ public class menuManagerControl extends adminCommon {
                 dblist.add(dbmap);
             }
         }
-        BeanTable beanTable =new BeanTable(urlsTableName,"href",getFactory());
+        BeanTable beanTable =new BeanTable(urlsTableName,"href",moduleFactory);
         beanTable.addAll(dblist);
     }
     private TLMsg menuEditSubmit(Object fromWho, TLMsg msg) {
         String idstr = (String) msg.getParam("id");
-        Long id = Long.valueOf(idstr);
+        Long id = TLDataUtils.parseLong(idstr, null);
+        if (id == null)
+            return putResultToClient(0,"menuEditSubmit");
         Map<String,Object> menudata =menusIndb.get(id);
         if (menudata == null)
             return putResultToClient(0,"menuEditSubmit");
@@ -266,11 +270,11 @@ public class menuManagerControl extends adminCommon {
         String name = (String)msg.getParam("name");
         String title = (String)msg.getParam("title");
         String typestr = (String)msg.getParam("type");
-        int type = Integer.parseInt(typestr);
+        int type = TLDataUtils.parseInt(typestr, 0);
         String sortstr = (String)msg.getParam("sort");
-        int sort = Integer.parseInt(sortstr);
+        int sort = TLDataUtils.parseInt(sortstr, 0);
         String statusstr = (String)msg.getParam("status");
-        int status = Integer.parseInt(statusstr);
+        int status = TLDataUtils.parseInt(statusstr, 0);
         String href = (String)msg.getParam("href");
         String relatedurls = (String)msg.getParam("relatedurls");
         if(href == null || href.isEmpty())
@@ -333,7 +337,8 @@ public class menuManagerControl extends adminCommon {
     }
     private void getMenuForEdit(Object fromWho, TLMsg msg) {
         String idstr = (String) msg.getParam("id");
-        Long id = Long.valueOf(idstr);
+        Long id = TLDataUtils.parseLong(idstr, null);
+        if (id == null) return;
         Map<String,Object> menu =menusIndb.get(id);
         BeanTable urlsTable = new BeanTable(urlsTableName,"href",moduleFactory);
         ArrayList<Map<String, Object>> urls =urlsTable.getAll() ;
@@ -352,7 +357,9 @@ public class menuManagerControl extends adminCommon {
 
     private TLMsg menuDelete(Object fromWho, TLMsg msg) {
         String idstr = (String) msg.getParam("id");
-        Long id = Long.valueOf(idstr);
+        Long id = TLDataUtils.parseLong(idstr, null);
+        if (id == null)
+            return putResultToClient(0,"menuDelete");
         Map<String,Object> menu =menusIndb.get(id);
         if (menu == null)
             return putResultToClient(0,"menuDelete");
@@ -405,9 +412,9 @@ public class menuManagerControl extends adminCommon {
         String name = (String)msg.getParam("name");
         String title = (String)msg.getParam("title");
         String typestr = (String)msg.getParam("type");
-        int type = Integer.parseInt(typestr);
+        int type = TLDataUtils.parseInt(typestr, 0);
         String sortstr = (String)msg.getParam("sort");
-        int sort = Integer.parseInt(sortstr);
+        int sort = TLDataUtils.parseInt(sortstr, 0);
         String href = (String)msg.getParam("href");
         String relatedurls = (String)msg.getParam("relatedurls");
         String remark = (String)msg.getParam("remark");

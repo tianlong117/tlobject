@@ -55,7 +55,7 @@ public abstract class TLWAbstractUser extends TLBaseModule {
                 returnMsg= saveData(fromWho,msg);
                 break;
             case USER_REMOVEDATA:
-                removeData(fromWho,msg);
+                returnMsg = removeData(fromWho,msg);
                 break;
             case USER_GETDATA:
                 returnMsg= getData(fromWho,msg);
@@ -92,7 +92,8 @@ public abstract class TLWAbstractUser extends TLBaseModule {
     }
 
     protected TLMsg removeData(Object fromWho, TLMsg msg) {
-        return null ;
+        // 基类不持有会话数据：明确返回失败（子类 TLWUserInSession 覆盖实现）
+        return createMsg().setParam(RESULT, false) ;
     }
 
     protected abstract void auToLogin(Object fromWho, TLMsg msg);

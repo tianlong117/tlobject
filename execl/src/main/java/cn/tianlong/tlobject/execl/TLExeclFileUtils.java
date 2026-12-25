@@ -6,6 +6,7 @@ import cn.tianlong.tlobject.db.TLDBUtils;
 import cn.tianlong.tlobject.utils.TLDateUtils;
 import org.apache.poi.hssf.usermodel.*;
 import org.apache.poi.ss.usermodel.Cell;
+import org.apache.poi.ss.usermodel.CellType;
 import org.apache.poi.ss.usermodel.DateUtil;
 import org.apache.poi.ss.usermodel.HorizontalAlignment;
 import org.apache.poi.ss.usermodel.Row;
@@ -198,22 +199,7 @@ public class TLExeclFileUtils {
             //以下是判断数据的类型
             switch (cell.getCellType()) {
                 case NUMERIC://数字
-                    if(DateUtil.isCellDateFormatted(cell)) {     // POI 5.0 起 HSSFDateUtil 已删除
-                        Date date = cell.getDateCellValue();
-                        if(date != null) {
-                            value = TLDateUtils.dateToStr(date,null);
-                        }else {
-                            value = "";
-                        }
-                    }else {
-                        double d = cell.getNumericCellValue();
-                        // 整数不带 .0；小数保留原值（不能直接用 DecimalFormat("0") 会四舍五入）
-                        if (!Double.isNaN(d) && !Double.isInfinite(d) && d == Math.rint(d)
-                                && d >= Long.MIN_VALUE && d <= Long.MAX_VALUE)
-                            value = Long.toString((long) d);
-                        else
-                            value = BigDecimal.valueOf(d).stripTrailingZeros().toPlainString();
-                    }
+                    value = numericCellText(cell);
                     break;
                 case STRING: //字符串
                     value = cell.getStringCellValue();
@@ -222,7 +208,9 @@ public class TLExeclFileUtils {
                     value = String.valueOf(cell.getBooleanCellValue()) ;
                     break;
                 case FORMULA: //公式
-                    value = cell.getCellFormula();
+                    // 公式单元格要取缓存的计算结果（打开/计算过的文件才有）：
+                    // 旧实现 getCellFormula() 返回 "SUM(A1:A10" 这类公式文本 → 导入后数值列变公式串
+                    value = formulaCachedText(cell);
                     break;
                 case BLANK: //空值
                     value = "";
@@ -236,6 +224,46 @@ public class TLExeclFileUtils {
             }
         }
         return value.trim();
+    }
+
+    /** NUMERIC 单元格文本：日期按格式转字符串，整数不带 .0，小数保留原值 */
+    private static String numericCellText(Cell cell) {
+        String value;
+        if(DateUtil.isCellDateFormatted(cell)) {     // POI 5.0 起 HSSFDateUtil 已删除
+            Date date = cell.getDateCellValue();
+            if(date != null) {
+                value = TLDateUtils.dateToStr(date,null);
+            }else {
+                value = "";
+            }
+        }else {
+            double d = cell.getNumericCellValue();
+            // 整数不带 .0；小数保留原值（不能直接用 DecimalFormat("0") 会四舍五入）
+            if (!Double.isNaN(d) && !Double.isInfinite(d) && d == Math.rint(d)
+                    && d >= Long.MIN_VALUE && d <= Long.MAX_VALUE)
+                value = Long.toString((long) d);
+            else
+                value = BigDecimal.valueOf(d).stripTrailingZeros().toPlainString();
+        }
+        return value;
+    }
+
+    /** FORMULA 单元格：优先取缓存的计算结果（按缓存结果类型解码）；无缓存才回退公式文本 */
+    private static String formulaCachedText(Cell cell) {
+        try {
+            CellType cached = cell.getCachedFormulaResultType();
+            if (cached == CellType.NUMERIC)
+                return numericCellText(cell);
+            if (cached == CellType.STRING)
+                return cell.getStringCellValue();
+            if (cached == CellType.BOOLEAN)
+                return String.valueOf(cell.getBooleanCellValue());
+            if (cached == CellType.ERROR)
+                return "非法字符";
+        } catch (Exception ignored) {
+            // 缓存结果不可读（旧文件/驱动差异）时回退公式文本
+        }
+        return cell.getCellFormula();
     }
 
     /**

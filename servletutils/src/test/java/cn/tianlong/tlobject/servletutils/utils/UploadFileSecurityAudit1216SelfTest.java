@@ -199,7 +199,7 @@ public class UploadFileSecurityAudit1216SelfTest {
             TLMsg r2 = save(up, up.createMsg().setParam(UPLOADFILE_R_UPLOADITEMS, valid)
                     .setParam(UPLOADFILE_P_FILEPATH, root.getAbsolutePath())
                     .setParam(UPLOADFILE_P_FILETYPES, "IMAGE/JPEG")
-                    .setParam(UPLOADFILE_P_NOCHANGENAME, false));
+                    .setParam(UPLOADFILE_P_NOCHANGENAME, true));
             check("2 合法 JPEG 魔数 + 大小写不敏感 MIME 白名单可通过",
                     !r2.parseBoolean(UPLOADFILE_R_ERROR, false) && new File(root, "ok.jpg").isFile());
 
@@ -233,7 +233,7 @@ public class UploadFileSecurityAudit1216SelfTest {
             List<TrackItem> inside = items("file", "a.txt", "text/plain", "A");
             TLMsg r1 = save(up, up.createMsg().setParam(UPLOADFILE_R_UPLOADITEMS, inside)
                     .setParam(UPLOADFILE_P_FILEPATH, "sub")
-                    .setParam(UPLOADFILE_P_NOCHANGENAME, false));
+                    .setParam(UPLOADFILE_P_NOCHANGENAME, true));
             check("5 uploadRoot 内相对 filepath 正常保存",
                     !r1.parseBoolean(UPLOADFILE_R_ERROR, false)
                             && new File(new File(root, "sub"), "a.txt").isFile());
@@ -432,7 +432,7 @@ public class UploadFileSecurityAudit1216SelfTest {
                     .setParam(UPLOADFILE_P_FILEPATH, root.getAbsolutePath())
                     .setParam(UPLOADFILE_P_FILETYPES, "text/html")
                     .setParam(UPLOADFILE_P_ALLOWDANGEROUS, true)
-                    .setParam(UPLOADFILE_P_NOCHANGENAME, false));
+                    .setParam(UPLOADFILE_P_NOCHANGENAME, true));
             check("20 显式 allowDangerousExtensions=true 才放行危险扩展名",
                     !r2.parseBoolean(UPLOADFILE_R_ERROR, false) && new File(root, "x.html").isFile());
         } finally {

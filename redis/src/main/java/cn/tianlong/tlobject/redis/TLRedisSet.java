@@ -62,7 +62,8 @@ public class TLRedisSet extends TLRedisTable {
               return createMsg().setParam(REDIS_RESULT,result);
         }
         else
-            return null;
+            // 未指定成员 = 删除整个 key（此前返回 null 不删）
+            return createMsg().setParam(REDIS_RESULT, del(key));
     }
 
     /**

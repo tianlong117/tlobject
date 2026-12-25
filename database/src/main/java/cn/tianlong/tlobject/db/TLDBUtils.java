@@ -184,9 +184,38 @@ public class TLDBUtils {
     public static int insertList(String sql, List<LinkedHashMap> datas , TLTable table){
         if (datas == null || datas.isEmpty())
             return 0;
+        // 列顺序由首行决定、每行按自身 keySet 顺序绑值：键序不同的行会静默插错列，必须校验
+        List<String> firstKeys = null;
+        for (Object o : datas) {
+            if (o instanceof Map) {
+                firstKeys = new ArrayList<>();
+                for (Object k : ((Map<?, ?>) o).keySet()) firstKeys.add(String.valueOf(k));
+                break;
+            }
+        }
         int sucessNumber=0 ;
+        int rowIndex = -1;
         for (Map data: datas )
         {
+            rowIndex++;
+            if (data == null)
+                continue;
+            if (firstKeys != null) {
+                boolean sameOrder = data.size() == firstKeys.size();
+                if (sameOrder) {
+                    int i = 0;
+                    for (Object k : data.keySet()) {
+                        if (!firstKeys.get(i).equals(String.valueOf(k))) { sameOrder = false; break; }
+                        i++;
+                    }
+                }
+                if (!sameOrder) {
+                    table.putLog("insertList: 第 " + rowIndex + " 行键顺序/键集与首行不一致（"
+                            + data.keySet() + " vs " + firstKeys + "），拒绝写入该行",
+                            cn.tianlong.tlobject.modules.LogLevel.ERROR, "insertList");
+                    continue;
+                }
+            }
             TLMsg insertmsg = new TLMsg().setAction(DB_INSERT)
                     .setParam(DB_P_SQL, sql)
                     .setParam(DB_P_PARAMS, data);
@@ -202,8 +231,30 @@ public class TLDBUtils {
         if (datas == null || datas.isEmpty())   // 空列表原来 datas.get(0) 直接越界
             return 0;
         LinkedHashMap<String,Object> data0 =datas.get(0) ;
+        if (data0 == null)
+            return 0;
         if(sql ==null || sql.isEmpty())
           sql =createInsertSql(data0,null);
+        // 列集取首行：与 batch 的参数化路径（按列并集取值，键集安全）不同，
+        // 若传的是显式 SQL（列序固定），行键集必须与首行一致，否则缺列/错列
+        List<String> firstKeys = new ArrayList<>();
+        for (Object k : data0.keySet()) firstKeys.add(String.valueOf(k));
+        for (int i = 1; i < datas.size(); i++) {
+            Map<?, ?> row = datas.get(i);
+            boolean same = row != null && row.size() == firstKeys.size();
+            if (same) {
+                int j = 0;
+                for (Object k : row.keySet()) {
+                    if (!firstKeys.get(j).equals(String.valueOf(k))) { same = false; break; }
+                    j++;
+                }
+            }
+            if (!same) {
+                table.putLog("batchInsertList: 第 " + i + " 行键集/键序与首行不一致，拒绝整个批次",
+                        cn.tianlong.tlobject.modules.LogLevel.ERROR, "batchInsertList");
+                return 0;
+            }
+        }
         TLMsg insertmsg = new TLMsg().setAction(DB_BATCH)
                 .setParam(DB_P_SQL, sql)
                 .setParam(DB_P_PARAMS, datas);

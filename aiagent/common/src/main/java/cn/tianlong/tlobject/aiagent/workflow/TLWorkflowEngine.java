@@ -445,9 +445,12 @@ public class TLWorkflowEngine implements TLParamString {
 
         long elapsed = System.currentTimeMillis() - startTime;
         boolean allDone = completed.size() + skipped.size() == nodes.size();
+        // 全部节点都收口（含 skip 策略的失败节点）不代表成功：出口节点（终端）的 RESULT
+        // 仍须为真——否则 A || B 两支都失败时 skip 都计入 skipped 会误报 completed
+        boolean success = allDone && terminalOutputsSucceeded();
         // 正常收尾才补工作流终态事件；超时/中断已在上面发过终态，不能覆盖
         if ("RUNNING".equals(context.getNodeStatus().get("_workflow"))) {
-            String finalStatus = allDone ? "DONE" : "PARTIAL";
+            String finalStatus = success ? "DONE" : "PARTIAL";
             emitProgress("_workflow", finalStatus, elapsed, "");
             // 事件已通过 emitProgress 发出，这里把终态回写进 context——否则结果与终态快照里
             // _workflow 永远显示 RUNNING（恢复时 trace/排障会误读）。只补 putStatus，
@@ -455,7 +458,7 @@ public class TLWorkflowEngine implements TLParamString {
             context.putStatus("_workflow", finalStatus);
             checkpoint("WORKFLOW_TERMINAL", "_workflow");
         }
-        TLMsg result = buildResult(allDone, allDone ? "completed" : "partial");
+        TLMsg result = buildResult(success, success ? "completed" : "partial");
         result.setParam("elapsed", elapsed);
         if (restored) {
             result.setParam("resumed", true);
@@ -642,13 +645,43 @@ public class TLWorkflowEngine implements TLParamString {
         }
     }
 
-    /** 合流节点全部上游是否成功（RESULT 缺省按成功，与 onAgentNodeDone 语义一致）。 */
+    /**
+     * 合流节点全部上游是否成功（RESULT 缺省按成功，与 onAgentNodeDone 语义一致）。
+     * 只聚合活入边：条件路由未命中的死边（如 A || B 中 route→sink 的 true 边）不参与判定，
+     * 否则 route 的 RESULT=false（条件结果，不是失败）会污染合流结果；失败上游的死边
+     * 仍计失败——join-aware 带失败占位执行时合流 RESULT 必须为 false（12-12 语义）。
+     */
     private boolean allUpstreamSucceeded(String joinNid) {
         List<TLWorkflowEdge> incoming = inEdges.get(joinNid);
         if (incoming == null || incoming.isEmpty()) return true;
         for (TLWorkflowEdge edge : incoming) {
+            // CONDITION 节点的 RESULT 是条件判定值（true/false），不是成功/失败——不参与聚合
+            //（条件为 false 是正常的 false 分支，如 cond->join(condition=false) 的合流）
+            TLWorkflowNode upNode = nodes.get(edge.getFrom());
+            if (upNode != null && upNode.getType() == TLWorkflowNodeType.CONDITION) continue;
             TLMsg up = context.getOutput(edge.getFrom());
-            if (up != null && !up.parseBoolean(RESULT, true)) return false;
+            if (up == null) continue;
+            boolean live = "LIVE".equals(edgeDecisions.get(edgeKey(edge.getFrom(), edge)));
+            if (!live && !failed.contains(edge.getFrom())) continue;
+            if (!up.parseBoolean(RESULT, true)) return false;
+        }
+        return true;
+    }
+
+    /**
+     * 终端节点（无出边）的产出是否都成功。skip 策略的失败节点不再计入 failed（改记 skipped），
+     * 若它恰好是终端（或失败沿活边污染到终端合流），completed+skipped==nodes 仍成立——
+     * 必须看终端的 RESULT 才能把"回退成功"与"全部失败"区分开。
+     */
+    private boolean terminalOutputsSucceeded() {
+        for (TLWorkflowNode node : nodes.values()) {
+            String nid = node.getId();
+            List<TLWorkflowEdge> outs = outEdges.get(nid);
+            if (outs != null && !outs.isEmpty()) continue;
+            // CONDITION 的 RESULT 是分支判定（true/false），不是成功/失败
+            if (node.getType() == TLWorkflowNodeType.CONDITION) continue;
+            TLMsg out = context.getOutput(nid);
+            if (out != null && !out.parseBoolean(RESULT, true)) return false;
         }
         return true;
     }
@@ -968,7 +1001,12 @@ public class TLWorkflowEngine implements TLParamString {
             // fail → FAILED:timeout；skip → FAILED:timeout(skip)
             strategy = "fail".equals(strategy) ? "timeout" : "timeout(" + strategy + ")";
         }
-        failed.add(nid);
+        // skip / timeout(skip)：失败按策略被跳过放行下游，记 skipped（计入完成）而非 failed——
+        // 否则 A || B 回退成功也永远 allDone=false → RESULT=false/partial；failedCount 只统计
+        // 真正失败。节点状态仍如实标 FAILED:skip / FAILED:timeout(skip)。
+        boolean skipStrategy = "skip".equals(strategy) || "timeout(skip)".equals(strategy);
+        if (skipStrategy) skipped.add(nid);
+        else failed.add(nid);
         setStatus(nid, "FAILED:" + strategy, 0L, isTimeout ? "timeout" : "");
         boolean fallbackFired = false;
         String fb = node.getFallbackNodeId();

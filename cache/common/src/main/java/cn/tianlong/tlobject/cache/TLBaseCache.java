@@ -94,6 +94,9 @@ public abstract class TLBaseCache extends TLBaseModule {
         return returnMsg ;
     }
     public boolean isCacheValue(Object cacheValue){
+        // null 不是缓存值（未命中/异常返回 null 时不能当命中）；返回 this 是"未命中"哨兵
+        if(cacheValue == null)
+            return false;
         if(this.equals(cacheValue))
             return false ;
         else
@@ -204,8 +207,13 @@ public abstract class TLBaseCache extends TLBaseModule {
             case C_VARTYPE_STRING:
                 return String.class;
             case C_VARTYPE_LIST:
+            case "arraylist":      // DB RESULT_TYPE.ARRAYLIST 的 toLowerCase
+            case "maplist":        // DB RESULT_TYPE.MAPLIST（List<Map>）
+            case "beanlist":       // DB RESULT_TYPE.BEANLIST
                 return ArrayList.class;
             case C_VARTYPE_MAP:
+            case "keyed":          // DB RESULT_TYPE.KEYED（key → row map）
+            case "beanmap":        // DB RESULT_TYPE.BEANMAP
                 return LinkedHashMap.class;
             case C_VARTYPE_HASHMAP:
                 return HashMap.class;
@@ -217,6 +225,10 @@ public abstract class TLBaseCache extends TLBaseModule {
                 return Double.class;
             case C_VARTYPE_CHAR:
                 return Character.class;
+            case C_VARTYPE_SET:
+                return java.util.HashSet.class;
+            case C_VARTYPE_ARRAY:      // DB RESULT_TYPE.ARRAY（Object[]）
+                return Object[].class;
             default:
                 return Object.class;
         }

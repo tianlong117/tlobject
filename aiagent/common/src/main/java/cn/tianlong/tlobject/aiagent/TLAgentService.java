@@ -2096,6 +2096,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 if (deny != null) return fail(deny);
                 f = createMsg().setAction(APPROVAL_GRANT).setParam("sessionId", sid).setParam("ruleId", ruleId);
                 if (!operation.isEmpty()) f.setParam("operation", operation);
+                // 授权归属用户：带 userId 时 gate 只让同用户请求命中（防同会话跨用户串台）
+                String grantUid = resolveUid(msg);
+                if (grantUid != null && !grantUid.isEmpty()) f.setSystemParam(AI_P_USERID, grantUid);
                 f.setSystemParam(IGNOREMODULEISNULL, true);
                 TLMsg r = putToApproval(f);
                 if (r == null || !r.parseBoolean(RESULT, false)) {
@@ -2136,6 +2139,10 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                             .setParam("ruleId", "*").setParam("operation", "*")
                     : createMsg().setAction(APPROVAL_REVOKE).setParam("sessionId", sid)
                             .setParam("ruleId", "*");
+            if ("on".equals(sub)) {
+                String grantUid = resolveUid(msg);
+                if (grantUid != null && !grantUid.isEmpty()) f.setSystemParam(AI_P_USERID, grantUid);
+            }
             f.setSystemParam(IGNOREMODULEISNULL, true);
             TLMsg r = putToApproval(f);
             if (r == null || !r.parseBoolean(RESULT, false)) {

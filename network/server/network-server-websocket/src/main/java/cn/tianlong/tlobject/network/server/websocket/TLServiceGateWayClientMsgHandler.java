@@ -116,21 +116,38 @@ public class TLServiceGateWayClientMsgHandler extends TLClientMsgHandler {
     }
     @Override
     protected TLMsg fromClient(Object fromWho, TLMsg msg) {
+        Object clientMsgObj = msg.getParam(USERMANAGER_P_CLIENTMSG);
         Object contentObj = msg.getParam(WEBSOCKET_P_CONTENT);
-        LinkedTreeMap<String, Object> contentmap;
-        if (contentObj instanceof String)
+        LinkedTreeMap<String, Object> contentmap = null;
+        String incomingMsgId = null;
+        if (clientMsgObj instanceof TLMsg) {
+            // 当前接线：WebSocketServerHandler 把解码后的客户端 TLMsg 放在 USERMANAGER_P_CLIENTMSG
+            //（旧实现只读 WEBSOCKET_P_CONTENT → 读不到 content，所有客户端消息被静默丢弃）
+            TLMsg cm = (TLMsg) clientMsgObj;
+            contentmap = new LinkedTreeMap<>();
+            if (cm.getArgs() != null) contentmap.putAll(cm.getArgs());
+            incomingMsgId = cm.getMsgId();
+            if (incomingMsgId != null && !incomingMsgId.isEmpty())
+                contentmap.put("msgid", incomingMsgId);
+        } else if (contentObj instanceof String)
             contentmap = TLMsgUtils.jsonStrToMap((String) contentObj);
         else if (contentObj instanceof Map) {
             contentmap = new LinkedTreeMap<>();
             contentmap.putAll((Map) contentObj);
         }
-        else
-            return null;
         if (contentmap == null)
             return null;
-        String msgid = (String) contentmap.get("msgid");
+        String msgid = contentmap.get("msgid") == null ? null : String.valueOf(contentmap.get("msgid"));
         if (msgid == null || msgid.isEmpty())
             return null;
+        // 服务端连接网关后上报自己提供的 msgid 表（客户端以 msgid="setServiceMsgid" 发送）
+        if ("setServiceMsgid".equals(msgid)) {
+            TLMsg reg = createMsg().setAction("setServiceMsgid")
+                    .setParam("channel", msg.getParam(USERMANAGER_P_USERCHANNEL))
+                    .setParam("msgids", contentmap.get("msgids"));
+            setServiceMsgid(fromWho, reg);
+            return null;
+        }
         String channel = getChannelByMsgid(msgid);
         if(channel ==null)
             return null;

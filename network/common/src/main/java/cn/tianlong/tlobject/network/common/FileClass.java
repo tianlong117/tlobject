@@ -18,7 +18,7 @@ public class FileClass {
     private  BufferedOutputStream bufferedOutputStream ;
     private  PipedInputStream  pipedInputStream ;
     private  OutputStream pipedOutputStream ;
-    private  boolean ifEnd =false ;
+    private  volatile boolean ifEnd =false ;
 
 
     public FileClass(String fileName, int sessionId, String filePath)  {

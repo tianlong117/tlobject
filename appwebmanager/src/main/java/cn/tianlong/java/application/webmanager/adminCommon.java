@@ -43,6 +43,15 @@ public abstract class adminCommon extends TLWServModule {
         return putResultToClient(false, action == null ? "noLogin" : action, "未登录");
     }
 
+    /** DB 调用返回消息的影响行数（缺失/非数字安全回落 0，防拆箱 NPE 掩盖真实错误） */
+    protected static int dbResultOf(TLMsg returnMsg) {
+        if (returnMsg == null) return 0;
+        Object v = returnMsg.getParam(DB_R_RESULT);
+        if (v instanceof Number) return ((Number) v).intValue();
+        if (v == null) return 0;
+        try { return Integer.parseInt(String.valueOf(v).trim()); } catch (Exception e) { return 0; }
+    }
+
     protected void errorInput(Object fromWho, TLMsg msg) {
         String message =(String)msg.getParam("paramName")+"输入错误 :"+msg.getParam("message");
         outData outData =creatOutDataMsg("errorInput");
@@ -67,7 +76,7 @@ public abstract class adminCommon extends TLWServModule {
         }
         else {
             code ="1";
-            message=(message!=null)? message:"操作成功";
+            message=(message!=null)? message:"操作失败";
         }
         outData.addData("code",code);
         outData.addData("message", message);
@@ -126,9 +135,14 @@ public abstract class adminCommon extends TLWServModule {
     }
 
     protected String getAppParams(String paramName){
-        appClientAgent appClientAgent = (appClientAgent) getModule(M_APPCLIENTAGENT);
-        TLMsg  returnMsg = putMsg(appClientAgent,createMsg().setAction(MODULE_GETPARAM));
-        return (String) returnMsg.getParam(paramName);
+        // appClientAgent 不处理 MODULE_GETPARAM（checkMsgAction 恒返回 null）——直接读其参数。
+        // 此前 putMsg 返回 null 后 returnMsg.getParam 必 NPE（loadAppUrls 一调用就崩）。
+        Object m = getModule(M_APPCLIENTAGENT);
+        if (!(m instanceof appClientAgent)) return null;
+        appClientAgent agent = (appClientAgent) m;
+        if ("appConfigPath".equals(paramName)) return agent.getAppConfigPath();
+        if ("urlMapconfigfile".equals(paramName)) return agent.getUrlMapconfigfile();
+        return null;
     }
     protected TLMsg putCmdtoModule(String moduleName, String cmd ,String moduleIn,Boolean waitServerReturn ) {
         if(moduleIn==null)

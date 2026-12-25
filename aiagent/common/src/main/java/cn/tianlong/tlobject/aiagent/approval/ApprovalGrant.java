@@ -22,6 +22,8 @@ public class ApprovalGrant {
     public String ruleId;      // 规则唯一标识；"*" = 自动运行
     public String operation;   // 命中时的操作名；提取不到 = ""；"*" = 全部操作
     public String toolName;    // 授予时命中的工具名（列表展示）
+    /** 授权归属用户（空=历史/内部调用不限用户；非空时只匹配同用户请求，防同会话跨用户串台） */
+    public String userId;
     public long grantedAt;
 
     /** 是否为"自动运行"授权（ruleId="*" = 匹配任意规则的会话级通配授权） */
@@ -44,6 +46,7 @@ public class ApprovalGrant {
         m.put("ruleId", ruleId == null ? "" : ruleId);
         m.put("operation", operation == null ? "" : operation);
         m.put("toolName", toolName == null ? "" : toolName);
+        m.put("userId", userId == null ? "" : userId);
         m.put("grantedAt", grantedAt);
         m.put("display", display());
         return m;

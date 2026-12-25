@@ -45,6 +45,14 @@ public class TLWebSocketServer extends TLBaseServer {
     protected int maxFramePayloadLength = 65536;
     /** 分片消息重组后的总长上限：原来没有聚合器，ContinuationWebSocketFrame 被静默丢弃 → 分片消息必丢 */
     protected int maxFrameContentLength = 1048576;
+    /**
+     * 客户端消息/认证处理线程池：这些链路是同步阻塞的（业务处理里可能有 20~60s 的
+     * 等待/文件传输/DB 认证），不能在 Netty event loop 线程上执行——否则少量慢请求
+     * 就会卡死整条 loop 上所有连接。
+     */
+    protected java.util.concurrent.ExecutorService clientMsgExecutor;
+    protected int clientMsgThreads = 16;
+    protected int clientMsgQueueSize = 1024;
 
     public TLWebSocketServer(String name, TLObjectFactory modulefactory) {
         super(name, modulefactory);
@@ -64,7 +72,33 @@ public class TLWebSocketServer extends TLBaseServer {
                 maxFramePayloadLength =Integer.parseInt(params.get("maxFramePayloadLength"));
             if( params.get("maxFrameContentLength")!=null)
                 maxFrameContentLength =Integer.parseInt(params.get("maxFrameContentLength"));
+            if( params.get("clientMsgThreads")!=null)
+                clientMsgThreads = Math.max(1, Integer.parseInt(params.get("clientMsgThreads").trim()));
+            if( params.get("clientMsgQueueSize")!=null)
+                clientMsgQueueSize = Math.max(1, Integer.parseInt(params.get("clientMsgQueueSize").trim()));
         }
+    }
+
+    /** 提交客户端消息/认证任务到业务线程池；执行器未就绪、已关闭或队列满返回 false */
+    protected boolean submitClientTask(Runnable task) {
+        if (task == null) return false;
+        java.util.concurrent.ExecutorService ex = clientMsgExecutor;
+        if (ex == null || ex.isShutdown()) return false;
+        try {
+            ex.execute(task);
+            return true;
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            putLog("websocket 客户端任务队列已满/已关闭，丢弃本次任务", LogLevel.WARN, "submitClientTask");
+            return false;
+        }
+    }
+
+    @Override
+    protected TLMsg stop(Object fromWho, TLMsg msg) {
+        java.util.concurrent.ExecutorService ex = clientMsgExecutor;
+        clientMsgExecutor = null;
+        if (ex != null) ex.shutdownNow();
+        return super.stop(fromWho, msg);
     }
     @Override
     protected TLBaseModule init(){
@@ -83,6 +117,17 @@ public class TLWebSocketServer extends TLBaseServer {
                 return null;
             }
         }
+        final String tname = "ws-clientmsg-" + (serverName != null ? serverName : name) + "-";
+        final java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger(1);
+        clientMsgExecutor = new java.util.concurrent.ThreadPoolExecutor(
+                clientMsgThreads, clientMsgThreads, 60L, TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(clientMsgQueueSize),
+                r -> {
+                    Thread t = new Thread(r, tname + seq.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                },
+                new java.util.concurrent.ThreadPoolExecutor.AbortPolicy());
         return this ;
     }
     @Override

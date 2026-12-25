@@ -79,6 +79,8 @@ public abstract class TLBaseLog extends TLBaseModule {
     private void  doLogModuleToArray(){
         if(moduleSetting ==null)
             return;
+        // 重载配置：先清空旧模块级规则（旧实现只 put 不清，删掉的模块规则继续生效）
+        logModulesForCheck.clear();
         for(String module: moduleSetting.keySet()){
             HashMap<String,String> moduleConfig = moduleSetting.get(module);
             HashMap<String,String[]> configArray =new HashMap<>();
@@ -139,13 +141,31 @@ public abstract class TLBaseLog extends TLBaseModule {
         String  tag=(String)msg.getParam(LOG_P_LOGTAG);
         String content =(String) msg.getParam(LOG_P_LOGONTENT);
         LogLevel logLevel= (LogLevel) msg.getParam(LOG_P_LOGLEVEL);
+        // 归一化：checkIfLog 内部对 null 回落 INFO 只是局部变量，不归一化会让 setLog0 收到 null
+        // （TLSimpleLog/TLSlf4jLog 的 logLevel.toString()/switch 直接 NPE）
+        if (logLevel == null)
+            logLevel = LogLevel.INFO;
         if( checkIfLog( moduleName ,logLevel, tag)==false)
               return;
         writeLog(moduleName, content, logLevel, tag,thread);
     }
+    /** 日志字段净化：换行符转为字面量，防日志注入（伪造日志行） */
+    private static String sanitizeLogField(String s) {
+        if (s == null)
+            return "";
+        if (s.indexOf('\n') < 0 && s.indexOf('\r') < 0)
+            return s;
+        return s.replace("\r\n", "\\n").replace('\r', ' ').replace('\n', ' ');
+    }
     public  void  writeLog(String moduleName, String content, LogLevel logLevel, String tag,String thread) {
         if(thread ==null)
             thread =Thread.currentThread().getName();
+        if (logLevel == null)
+            logLevel = LogLevel.INFO;
+        thread = sanitizeLogField(thread);
+        moduleName = sanitizeLogField(moduleName);
+        tag = sanitizeLogField(tag);
+        content = sanitizeLogField(content);
         StringBuilder logBuffer = new StringBuilder();
         logBuffer.append(thread);
         logBuffer.append(":");

@@ -77,6 +77,7 @@ public class appClientAgent extends adminCommon {
                 return  putToServer( module+"@"+factory, server , msg);
             }
         }
+        if (returnMsg == null) return null;   // 工厂/app 未就绪：不再 NPE
         return returnMsg.setParam("appType",appType);
     }
     public TLMsg putToAppFactory(String moduleName,TLMsg msg){
@@ -89,21 +90,26 @@ public class appClientAgent extends adminCommon {
     }
     public TLMsg putToAllServer(String moduleName,TLMsg msg){
         HashMap<String,Map<String,Object>> resultMap =new HashMap<>() ;
-        for(String server :appServers){
-            TLMsg returnMsg =putToServer( moduleName, server , msg);
-            resultMap.put(server,returnMsg.getArgs());
+        if (appServers != null) {
+            for(String server :appServers){
+                TLMsg returnMsg =putToServer( moduleName, server , msg);
+                if (returnMsg == null || returnMsg.getArgs() == null) continue;
+                resultMap.put(server,returnMsg.getArgs());
+            }
         }
         return createMsg().addMap(resultMap);
     }
     public TLMsg putToServer(String moduleName,String server ,TLMsg msg){
         TLMsg serverMsg =createMsg();
-        if(msg.parseBoolean("waitServerReturn",true))
+        boolean wait = msg.parseBoolean("waitServerReturn",true);
+        if(wait)
             serverMsg.setAction(WEBSOCKET_PUTANDWAIT) ;
         else
             serverMsg.setAction(WEBSOCKET_PUTMSG) ;
-        msg.removeParam("waitServerReturn");
-        serverMsg.addArgs(msg.getArgs())
-                 .setParam(MSG_P_ACTION,msg.getAction())
+        // 不就地修改调用方消息（同一消息可能复用于多服务器/后续调用）
+        serverMsg.addArgs(msg.getArgs());
+        serverMsg.removeParam("waitServerReturn");
+        serverMsg.setParam(MSG_P_ACTION,msg.getAction())
                  .setParam(MSG_P_DESTINATION,moduleName)
                  .setSystemParam(SOCKETCLIENTAGENTPOOL_P_SERVERNAME,server);
         return putMsg(serverClient,serverMsg);

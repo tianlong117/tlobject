@@ -51,8 +51,8 @@ public class managersManagerControl extends adminCommon {
     protected TLBaseModule init() {
         if(params !=null && params.get("managerRole")!=null)
             managerRole = params.get("managerRole");
-        if(params !=null && params.get("rolesTable")!=null)
-            userMenusTableName = params.get("rolesTable");
+        if(params !=null && params.get("userMenusTable")!=null)
+            userMenusTableName = params.get("userMenusTable");
         else
             userMenusTableName = defaultUserMenusTableName;
         if(params !=null && params.get("actionUserTable")!=null)
@@ -163,14 +163,14 @@ public class managersManagerControl extends adminCommon {
             putResultToClient(false,"setOffline","没有权限");
             return;
         }
-        int status =Integer.parseInt((String) msg.getParam("status"));
+        int status =TLDataUtils.parseInt(msg.getParam("status"), 0);
         TLMsg updateMsg =createMsg().setAction("updatState").setParam(USER_P_USERID,userid).setParam("status",status);
         TLMsg returnMsg =putMsg("managerModel",updateMsg);
         if(status ==0){
             String userobj =getUserObjName();
             putMsg(userobj,createMsg().setAction(USER_SETOFFLINE).setParam(USER_P_USERID,userid));
         }
-        int result = (int) returnMsg.getParam(DB_R_RESULT);
+        int result = dbResultOf(returnMsg);
         putResultToClient(result,"updateStatus");
     }
 
@@ -199,7 +199,10 @@ public class managersManagerControl extends adminCommon {
         {
             for(String userid : onlines.keySet()){
                 HashMap<String,Object> info = (HashMap<String, Object>) onlines.get(userid);
-                Long  logintime = (Long) info.get("logintime");
+                if (info == null) continue;
+                Object ltObj = info.get("logintime");
+                long logintime = ltObj instanceof Number ? ((Number) ltObj).longValue()
+                        : TLDataUtils.parseLong(ltObj, 0L);
                 String logintimeStr =TLDateUtils.dateToStr(new Date(logintime),null);
                 HashMap<String,Object> data  = new HashMap<>();
                 data.put("userid",userid);
@@ -396,6 +399,7 @@ public class managersManagerControl extends adminCommon {
         String roleid = (String) userinfo.get("roleid");
         TLMsg returnMsg =putMsg("menuManagerControl",createMsg().setAction("getRoleMenus").setParam("roleid",roleid));
         ArrayList<Map<String, Object>> rolemenuList    = (ArrayList<Map<String, Object>>) returnMsg.getParam(RESULT);
+        if (rolemenuList == null) rolemenuList = new ArrayList<>();
         String roleMenusStr ="";
         for(Map menu:  rolemenuList){
             if(roleMenusStr.isEmpty())
@@ -484,7 +488,7 @@ public class managersManagerControl extends adminCommon {
         }
         TLMsg addMsg =createMsg().setAction("changePassword").addMap(msg.getArgs());
         TLMsg returnMsg =putMsg("managerModel",addMsg);
-        int result = (int) returnMsg.getParam(DB_R_RESULT);
+        int result = dbResultOf(returnMsg);
         putResultToClient(result,"managerPasswdSubmit");
     }
 
@@ -517,7 +521,7 @@ public class managersManagerControl extends adminCommon {
         }
         TLMsg addMsg =createMsg().setAction("updateUser").addMap(msg.getArgs());
         TLMsg returnMsg =putMsg("managerModel",addMsg);
-        int addnumb = (int) returnMsg.getParam(DB_R_RESULT);
+        int addnumb = dbResultOf(returnMsg);
         boolean result =false;
         if(addnumb ==1)
         {
@@ -607,13 +611,13 @@ public class managersManagerControl extends adminCommon {
         }
         TLMsg userMsg =createMsg().setAction("deleteUser").setParam("userid",deletedUserid);
         TLMsg returnMsg =putMsg("managerModel",userMsg);
-        int deletenumb = (int) returnMsg.getParam(DB_R_RESULT);
+        int deletenumb = dbResultOf(returnMsg);
         boolean result =false;
         if(deletenumb ==1)
         {
-            int deleteNum=deleteUserRole(deletedUserid) ;
-            if(deleteNum >0)
-                result=true;
+            // 用户本身可能没有角色记录：删除成功即成功（不再要求 deleteUserRole>0）
+            deleteUserRole(deletedUserid) ;
+            result=true;
         }
         putResultToClient(result,"managerDelete");
     }
@@ -637,7 +641,7 @@ public class managersManagerControl extends adminCommon {
         TLMsg addMsg =createMsg().setAction("addUser").addMap(msg.getArgs())
                 .setParam("creator",creator);
         TLMsg returnMsg =putMsg("managerModel",addMsg);
-        int addnumb = (int) returnMsg.getParam(DB_R_RESULT);
+        int addnumb = dbResultOf(returnMsg);
         boolean result =false;
         if(addnumb ==1)
         {

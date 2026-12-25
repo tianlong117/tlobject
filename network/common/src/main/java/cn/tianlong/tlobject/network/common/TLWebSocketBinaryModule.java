@@ -129,20 +129,23 @@ public class TLWebSocketBinaryModule extends TLBaseModule {
             if (!checkRunning)
                 break;
             for (Integer sessionId : files.keySet()) {
-                // 遍历与 get 之间条目可能已被移除：判空跳过，避免 NPE 打断超时清理
-                HashMap<String, Object> channelFile = files.get(sessionId);
-                if (channelFile == null)
-                    continue;
-                Long time = (Long) channelFile.get("time");
-                if (time == null)
-                    continue;
-                if ((System.currentTimeMillis() - time) > 30000) {
-                    String fileName = (String) channelFile.get("fileName");
-                    putLog("file receive timeout:" + fileName, LogLevel.DEBUG, "heckSessions");
-                    closeStream(sessionId, false);
-                    // 必须一并移除 files：getFile 的等待循环以 files 是否消失为退出条件，
-                    // 只 closeStream 会让它永远看到非 null 条目，无限循环
-                    cleanupFileSession(sessionId);
+                // 与写线程（receiveFileLocked）同一把 session 锁：超时清理 closeStream/移除
+                // 不能与分片写入并发（否则写已关闭的流/漏入的迟到分片）；锁内重新检查条目与时间
+                synchronized (sessionLock(sessionId)) {
+                    HashMap<String, Object> channelFile = files.get(sessionId);
+                    if (channelFile == null)
+                        continue;
+                    Long time = (Long) channelFile.get("time");
+                    if (time == null)
+                        continue;
+                    if ((System.currentTimeMillis() - time) > 30000) {
+                        String fileName = (String) channelFile.get("fileName");
+                        putLog("file receive timeout:" + fileName, LogLevel.DEBUG, "heckSessions");
+                        closeStream(sessionId, false);
+                        // 必须一并移除 files：getFile 的等待循环以 files 是否消失为退出条件，
+                        // 只 closeStream 会让它永远看到非 null 条目，无限循环
+                        cleanupFileSession(sessionId);
+                    }
                 }
             }
         }
@@ -222,7 +225,7 @@ public class TLWebSocketBinaryModule extends TLBaseModule {
         if (order == 0)
         {
             byte[] bytes = (byte[]) msg.getParam(WEBSOCKET_P_CONTENT);
-            String str = new String(bytes);
+            String str = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
             LinkedTreeMap<String, Object> fileParams = new Gson().fromJson(str, jsonType);
             if (channelFile == null)
             {
@@ -309,7 +312,7 @@ public class TLWebSocketBinaryModule extends TLBaseModule {
         contentMap.putAll(msg.getArgs());
         contentMap.put(WEBSOCKET_P_BINARYSESSION, String.valueOf(sessionId));
         String contentStr = new Gson().toJson(contentMap);
-        byte[] contentStrBytes = contentStr.getBytes();
+        byte[] contentStrBytes = contentStr.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         boolean result = binarySend(userChannels, binaryMsgid, (byte) cmdCode, sessionId, contentStrBytes, contentStrBytes.length, 0);
         if (result)
             return createMsg().setParam(RESULT, true).setParam(WEBSOCKET_P_BINARYSESSION, sessionId);
@@ -467,15 +470,17 @@ public class TLWebSocketBinaryModule extends TLBaseModule {
 
     /** 清掉文件会话的所有索引（files/netSession/channelSessions），避免 getFile 无限等待与残留 */
     private void cleanupFileSession(int sessionId) {
-        files.remove(sessionId);
-        if (netSession != null) {
-            netSession.removeSessionId(String.valueOf(sessionId));
-            netSession.removeBinSessionId(sessionId);
-        }
-        for (Map.Entry<String, CopyOnWriteArrayList<Integer>> e : channelSessions.entrySet()) {
-            e.getValue().remove(Integer.valueOf(sessionId));
-            if (e.getValue().isEmpty())
-                channelSessions.remove(e.getKey(), e.getValue());
+        synchronized (sessionLock(sessionId)) {
+            files.remove(sessionId);
+            if (netSession != null) {
+                netSession.removeSessionId(String.valueOf(sessionId));
+                netSession.removeBinSessionId(sessionId);
+            }
+            for (Map.Entry<String, CopyOnWriteArrayList<Integer>> e : channelSessions.entrySet()) {
+                e.getValue().remove(Integer.valueOf(sessionId));
+                if (e.getValue().isEmpty())
+                    channelSessions.remove(e.getKey(), e.getValue());
+            }
         }
     }
 
@@ -649,16 +654,18 @@ public class TLWebSocketBinaryModule extends TLBaseModule {
         if (sessionList.isEmpty())
             return;
         for (Integer sessionid : sessionList) {
-            HashMap<String, Object> channelFile = files.get(sessionid);
-            if (channelFile == null)
-                continue;       // 不能 return：后面其余会话仍需要清理
-            channelFile.put("logout", true);
-            String fileName = (String) channelFile.get("fileName");
-            closeStream(sessionid, false);
-            File file = new File(fileName);
-            if (file.exists())
-                file.delete();
-            cleanupFileSession(sessionid);
+            synchronized (sessionLock(sessionid)) {
+                HashMap<String, Object> channelFile = files.get(sessionid);
+                if (channelFile == null)
+                    continue;       // 不能 return：后面其余会话仍需要清理
+                channelFile.put("logout", true);
+                String fileName = (String) channelFile.get("fileName");
+                closeStream(sessionid, false);
+                File file = new File(fileName);
+                if (file.exists())
+                    file.delete();
+                cleanupFileSession(sessionid);
+            }
         }
         channelSessions.remove(channel);
     }

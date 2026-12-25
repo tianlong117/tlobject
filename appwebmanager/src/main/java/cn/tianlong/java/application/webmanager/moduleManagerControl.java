@@ -4,11 +4,15 @@ import cn.tianlong.tlobject.base.TLBaseModule;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
 
+import static cn.tianlong.tlobject.servletutils.TLParamString.AUTH_P_DEFAULTSUPERUSER;
+
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
 
 public class moduleManagerControl extends adminCommon {
+
+     protected String superUser;
 
      public moduleManagerControl() {
         super();
@@ -24,7 +28,15 @@ public class moduleManagerControl extends adminCommon {
 
     @Override
     protected TLBaseModule init() {
-        return this;    }
+        superUser = getModuleParam("adminauth", AUTH_P_DEFAULTSUPERUSER);
+        return this;
+    }
+
+    /** 改参数/发命令属管理员操作：仅管理员（adminauth.defaultSuperUser）可执行（fail-closed） */
+    private boolean isAdminUser() {
+        String uid = getUserid();
+        return superUser != null && !superUser.isEmpty() && superUser.equals(uid);
+    }
 
     @Override
     protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
@@ -48,10 +60,12 @@ public class moduleManagerControl extends adminCommon {
                 getModuleParams(fromWho, msg);
                 break;
             case "changeParam":
-                changeParam(fromWho, msg);
+                if (isAdminUser()) changeParam(fromWho, msg);
+                else putResultToClient(false, "changeParam", "没有权限");
                 break;
             case "putCmdtoModule":
-                putCmdtoModule(fromWho, msg);
+                if (isAdminUser()) putCmdtoModule(fromWho, msg);
+                else putResultToClient(false, "putCmdtoModule", "没有权限");
                 break;
             default:
                 putMsg("error", creatOutMsg().setAction("setError").setParam("content", "no action"));

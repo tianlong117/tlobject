@@ -257,11 +257,24 @@ public  class TLWUserInSession extends TLWAbstractUser {
                 req = requestMap.get(TLRequestContext.mapKey());
         }
         if (req != null) {
+            String oldSessionId = userSessionData.getId();
             try {
                 req.changeSessionId();
             } catch (RuntimeException e) {
                 putLog("login: changeSessionId 不可用，继续使用当前会话: " + e.getMessage(), LogLevel.WARN, "login");
             }
+            // Session ID 轮换后，OnlineListener 的 userTable 仍按旧 sessionId 留有条目（重登/换号越积越多）——
+            // 清掉旧 id 条目；新 id 由随后的 setAttribute("userid") 事件登记
+            try {
+                String newSessionId = userSessionData.getId();
+                if (newSessionId != null && !newSessionId.equals(oldSessionId)) {
+                    javax.servlet.ServletContext ctx = userSessionData.getServletContext();
+                    Object ut = ctx != null ? ctx.getAttribute("userTable") : null;
+                    if (ut instanceof Map) {
+                        synchronized (ut) { ((Map<?, ?>) ut).remove(oldSessionId); }
+                    }
+                }
+            } catch (Exception ignored) { }
         }
         if(params !=null && params.get(USER_P_TIMEOUT)!=null)
            userSessionData.setMaxInactiveInterval(Integer.valueOf(params.get(USER_P_TIMEOUT))*60);

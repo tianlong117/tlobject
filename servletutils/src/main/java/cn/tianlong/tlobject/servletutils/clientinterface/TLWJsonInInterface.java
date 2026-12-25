@@ -51,8 +51,9 @@ public class TLWJsonInInterface extends TLWDirectInInterface {
             contentmap = gson.fromJson(jstr, JSON_MAP_TYPE);
             // 将解析后的数据存入线程上下文，供后续模块使用
             setThreadData("jsonRequestBody", contentmap);
-        }catch (JsonSyntaxException e){
-            // 只记摘要：登录等请求的完整 body 里有明文密码
+        }catch (JsonSyntaxException | StackOverflowError e){
+            // 深层嵌套 JSON 会爆栈（StackOverflowError 不是 Exception）——与输出侧同口径兜住
+            // 只记摘要：登录等请求的完整 body 里有明文密码（bodyExcerpt 已脱敏）
             putLog("客户端发送非json字符;"+bodyExcerpt(jstr),LogLevel.WARN,"getContentFromUser");
             return null ;
         }

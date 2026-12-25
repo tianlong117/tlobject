@@ -40,6 +40,13 @@ import java.util.Map;
 public class TLSQLiteConnect extends TLBaseModule implements TLBaseConnectorInterface {
 
     private SQLiteDataSource dataSource;
+    /**
+     * :memory: 库的守护连接：jdbc:sqlite::memory: 每条连接各自是独立空库，
+     * 改写成 SQLite 共享内存 URI（file:xxx?mode=memory&cache=shared）并持有一条不关闭的
+     * 连接保活，库内数据才在多条连接（每次操作新开连接）之间可见、关闭后不丢。
+     * 注意：共享内存库是进程级的，connector 实例名决定库名（同实例复用）。
+     */
+    private Connection memoryKeeper;
 
     public TLSQLiteConnect() {
         super();
@@ -103,10 +110,40 @@ public class TLSQLiteConnect extends TLBaseModule implements TLBaseConnectorInte
         applyPragma(config, params);
 
         // Build DataSource
+        String effectiveUrl = dburl.trim();
+        boolean anonymousMemory = effectiveUrl.equalsIgnoreCase("jdbc:sqlite::memory:");
+        if (anonymousMemory) {
+            // 匿名 :memory: 每连接独立库：改为命名共享内存库 + 守护连接，否则写入另一连接看不到
+            String memName = "tlobject_mem_" + Integer.toHexString(name.hashCode())
+                    + "_" + Integer.toHexString(System.identityHashCode(this));
+            effectiveUrl = "jdbc:sqlite:file:" + memName + "?mode=memory&cache=shared";
+        }
+        closeMemoryKeeper();
         dataSource = new SQLiteDataSource(config);
-        dataSource.setUrl(dburl);
+        dataSource.setUrl(effectiveUrl);
+        if (anonymousMemory) {
+            try {
+                memoryKeeper = dataSource.getConnection();
+            } catch (SQLException e) {
+                putLog("SQLite 共享内存库守护连接创建失败: " + e.getMessage(), LogLevel.ERROR, "init");
+            }
+        }
 
-        putLog("SQLite DataSource initialized: " + dburl, LogLevel.INFO);
+        putLog("SQLite DataSource initialized: " + dburl
+                + (anonymousMemory ? " -> " + effectiveUrl : ""), LogLevel.INFO);
+    }
+
+    private void closeMemoryKeeper() {
+        if (memoryKeeper != null) {
+            try { memoryKeeper.close(); } catch (SQLException ignored) { }
+            memoryKeeper = null;
+        }
+    }
+
+    @Override
+    protected TLMsg destroy(Object fromWho, TLMsg msg) {
+        closeMemoryKeeper();
+        return super.destroy(fromWho, msg);
     }
 
     /**
@@ -227,8 +264,8 @@ public class TLSQLiteConnect extends TLBaseModule implements TLBaseConnectorInte
         }
     }
 
-    // 无需 destroy：SQLiteDataSource 只是 URL 载体，每次 getConnection 新建连接、由调用方 close，
-    // 没有池/后台线程需要释放（与 Hikari/c3p0 不同）
+    // 除 :memory: 共享库的守护连接外，SQLiteDataSource 只是 URL 载体，每次 getConnection 新建连接、
+    // 由调用方 close，没有池/后台线程需要释放（与 Hikari/c3p0 不同）
 
     @Override
     public void close(Object conn) {

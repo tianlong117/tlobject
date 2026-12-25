@@ -462,6 +462,12 @@ public class TLUserManagerModule extends TLBaseModule {
         List channels = delUserChannel(userid, channel);
         if (channels == null || channels.size() == 0)
             usersInfo.remove(userid);
+        // 登出后断开该连接：否则连接不断、后续消息以匿名身份继续进入业务链
+        if (serverModule != null) {
+            try {
+                putMsg(serverModule, createMsg().setAction("closeChannel").setParam(NETTY_CHANNEL, channel));
+            } catch (Exception ignored) { }
+        }
         putLog("用户logout:" + userid, LogLevel.DEBUG, "logout");
         return userid;
     }

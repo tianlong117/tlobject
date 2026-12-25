@@ -287,12 +287,31 @@ public class TLUrlFileCache extends TLFileCache {
         }
     }
 
+    /**
+     * 云元数据/链路本地地址始终拒绝。对尾点、十进制/十六进制/八进制 IP、
+     * IPv6 映射等写法统一解析后判断（此前只比字符串，169.254.169.254. / 2852039166 可绕过）。
+     */
     private static boolean isAlwaysBlockedHost(String lowerHost) {
-        if ("metadata.google.internal".equals(lowerHost) || "metadata".equals(lowerHost))
+        String h = lowerHost;
+        if (h.startsWith("[") && h.endsWith("]")) h = h.substring(1, h.length() - 1);
+        if (h.endsWith(".")) h = h.substring(0, h.length() - 1);
+        if ("metadata.google.internal".equals(h) || "metadata".equals(h))
             return true;
-        if ("169.254.169.254".equals(lowerHost) || "169.254.170.2".equals(lowerHost)
-                || "100.100.100.200".equals(lowerHost))
+        if ("169.254.169.254".equals(h) || "169.254.170.2".equals(h) || "100.100.100.200".equals(h))
             return true;
+        try {
+            for (InetAddress addr : InetAddress.getAllByName(h)) {
+                if (addr != null && addr.isLinkLocalAddress()) return true;   // 169.254.0.0/16（含元数据 IP）
+                if (addr != null && addr.getAddress() != null && addr.getAddress().length == 4) {
+                    byte[] b = addr.getAddress();
+                    int v = ((b[0] & 0xff) << 24) | ((b[1] & 0xff) << 16)
+                            | ((b[2] & 0xff) << 8) | (b[3] & 0xff);
+                    if (v == 0x646464C8) return true;   // 100.100.100.200（阿里云元数据）
+                }
+            }
+        } catch (Exception ignored) {
+            // 解析失败不在这里拦截：后续连接同样会失败
+        }
         return false;
     }
 
@@ -406,8 +425,15 @@ public class TLUrlFileCache extends TLFileCache {
     protected String  saveFile(InputStream inputStream, String filePath, String fileName) throws IOException {
 
         File dir = new File(filePath);
-        if (!dir.exists())
-            FileUtils.forceMkdir(dir);
+        if (!dir.exists()) {
+            try {
+                FileUtils.forceMkdir(dir);
+            } catch (IOException e) {
+                // 建目录失败也必须关闭下载流，否则连接/流泄漏
+                try { inputStream.close(); } catch (Exception ignored) { }
+                throw e;
+            }
+        }
         File file =new File(fileName);
         // try-with-resources：手动 close 任一抛异常都会让后面的流泄漏（写失败路径原先只关到第一层）
         try (InputStream in = inputStream;

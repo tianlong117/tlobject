@@ -143,11 +143,13 @@ public class TLDatabase extends TLBaseModule {
                 String ifCreate =TLDataUtils.parseString(tableparams.get("ifCreate"),"");
                 if(ifCreate.equals("create") || ifCreate.equals("reCreate") || ifCreate.equals("copy"))
                 {
+                    // 物理表名 dbtable 缺省 = 逻辑表名（与 TLBaseDataUnit 的默认一致）：
+                    // 未配置 dbtable 时不能跳过建表（1215-1 改造把它裹进 if 里，导致无 dbtable 的配置不再建表）
                     String dbtable=tableparams.get("dbtable");
-                    if(dbtable !=null && !dbtable.isEmpty()) {
-                        if (!createTable(dbtable, tableparams))
-                            result = false;
-                    }
+                    if(dbtable ==null || dbtable.isEmpty())
+                        dbtable = tableName;
+                    if (!createTable(dbtable, tableparams))
+                        result = false;
                 }
             }
         }
@@ -193,6 +195,8 @@ public class TLDatabase extends TLBaseModule {
                 if(fields!=null && !fields.isEmpty())
                 {
                     String dbtable =tableparams.get("dbtable");
+                    if (dbtable == null || dbtable.isEmpty())
+                        dbtable = tableName;
                     createSql ="CREATE TABLE IF NOT EXISTS "  +dbtable
                             +" ( "
                             +fields
@@ -345,7 +349,13 @@ public class TLDatabase extends TLBaseModule {
         }
         if(dbserver==null || dbserver.isEmpty())
             dbserver = params.get("defaultDBserver");
-        boolean result =isTableExistInDb( dbserver, tableName);
+        // 表存在性检查必须查物理表名 dbtable（逻辑名≠物理名时旧实现恒返回 false）
+        HashMap<String, String> tp = (tables != null) ? tables.get(tableName) : null;
+        if (tp == null) tp = runtimeTables.get(tableName);
+        String physicalTable = tp != null ? tp.get("dbtable") : null;
+        if (physicalTable == null || physicalTable.isEmpty())
+            physicalTable = tableName;
+        boolean result =isTableExistInDb( dbserver, physicalTable);
         if(result ==true)
             return createMsg().setParam(RESULT,true);
         String sql =msg.getStringParam(DB_P_SQL,"");
@@ -1411,7 +1421,8 @@ public class TLDatabase extends TLBaseModule {
                     triggers = getHashMap(xpp, "triggers", "trigger");
                 }
             } catch (Throwable t) {
-
+                // 不能静默吞配置解析错误
+                putLog("解析 database 配置失败: " + t, LogLevel.ERROR, "myConfig");
             }
         }
 

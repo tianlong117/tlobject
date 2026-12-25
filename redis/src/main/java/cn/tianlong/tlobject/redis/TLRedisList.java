@@ -59,6 +59,8 @@ public class TLRedisList extends TLRedisTable {
                result = lpush(key, (List) values);
            else  if(values instanceof String[])
                result = lpush(key, (String[]) values);
+           else  if(values instanceof String)
+               result = lpush(key, (String) values);   // 单 String 此前静默不写
        }
        else
        {
@@ -66,6 +68,8 @@ public class TLRedisList extends TLRedisTable {
                result =rpush(key, (List) values);
            else  if(values instanceof String[])
                result = rpush(key, (String[]) values);
+           else  if(values instanceof String)
+               result = rpush(key, (String) values);
        }
        return  createMsg().setParam(REDIS_RESULT,result)   ;
     }
@@ -142,6 +146,8 @@ public class TLRedisList extends TLRedisTable {
     }
 
     protected  String[] listToArray(List value){
+        if (value == null || value.isEmpty())
+            return new String[0];   // 空列表此前 value.get(0) 越界
         String[] resultArray;
         Object firstUnit =  value.get(0);
         if (firstUnit instanceof String)

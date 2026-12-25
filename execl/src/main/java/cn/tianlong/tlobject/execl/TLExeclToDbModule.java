@@ -25,6 +25,7 @@ public class TLExeclToDbModule extends TLBaseTableModel {
     @Override
     protected void initProperty() {
         super.initProperty();
+        dbFields = null;   // 重载后旧字段映射不能残留
         if(params !=null && params.get("fields")!=null )
             dbFields =TLDBUtils.fieldsStrToMap(params.get("fields"));
     }
@@ -109,11 +110,25 @@ public class TLExeclToDbModule extends TLBaseTableModel {
                 .setParam(DB_P_SQL, sql)
                 .setParam(DB_P_PARAMS, bparams);
         TLMsg returnMsg = putMsg(table, insertmsg);
-        int[] result = (int[]) returnMsg.getParam(DB_R_RESULT);
-        if(result==null)
-            return  createMsg().setParam(DB_R_RESULT,0);
-        else
-            return  createMsg().setParam(DB_R_RESULT,result.length);
+        if (returnMsg == null)
+            return createMsg().setParam(DB_R_RESULT, 0).setParam(RESULT, false)
+                    .setParam("error", "execlToDb: 数据库模块无响应");
+        Object resObj = returnMsg.getParam(DB_R_RESULT);
+        if (!(resObj instanceof int[])) {
+            // DB 返回失败（无批处理结果数组）：不能当"0 行成功"返回缺省成功语义
+            Object err = returnMsg.getParam("error");
+            return createMsg().setParam(DB_R_RESULT, 0).setParam(RESULT, false)
+                    .setParam("error", err != null ? String.valueOf(err) : "execlToDb: 批量写入失败");
+        }
+        int[] result = (int[]) resObj;
+        int ok = 0;
+        for (int r : result)
+            if (r != java.sql.Statement.EXECUTE_FAILED) ok++;
+        boolean dbOk = returnMsg.parseBoolean(RESULT, true);
+        if (!dbOk || ok < result.length)
+            return createMsg().setParam(DB_R_RESULT, ok).setParam(RESULT, false)
+                    .setParam("error", "execlToDb: 部分行写入失败 (" + ok + "/" + result.length + ")");
+        return createMsg().setParam(DB_R_RESULT, ok).setParam(RESULT, true);
     }
 
 }

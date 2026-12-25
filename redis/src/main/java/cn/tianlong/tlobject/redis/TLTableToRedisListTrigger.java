@@ -119,8 +119,37 @@ public class TLTableToRedisListTrigger extends TLBaseTriggerForTableToRedis {
 
     @Override
     protected TLMsg onUpdate(Object fromWho, TLMsg msg) {
-       // 更新后至少把新行同步进缓存（旧值若字段变化可能残留，需按主键删除/重写时由业务侧清）
-       return onInsert(fromWho, msg);
+        // 更新后先移除旧值再插入：只调 onInsert 会追加新值而旧值残留（重复/脏数据）
+        TLMsg nmsg = (TLMsg) msg.getSystemParam(DOWITHMSG);
+        if (nmsg != null) {
+            LinkedHashMap<String, Object> sqlParams = (LinkedHashMap<String, Object>) nmsg.getParam(DB_P_PARAMS);
+            if (sqlParams != null && fields != null && fields.size() == 1) {
+                String key = fields.keySet().iterator().next();
+                Object value = sqlParams.get(key);
+                String rediskey = getRedisKey(sqlParams);
+                if (rediskey != null) {
+                    // 旧成员值改写的新值不同：若能从未改写的 WHERE 等值条件取到旧值先删旧
+                    Object oldValue = conditionValueOf(nmsg, key);
+                    if (oldValue != null && (value == null || !oldValue.toString().equals(value.toString())))
+                        ((TLRedisList) redisTable).lrem(rediskey, 0, oldValue.toString());
+                    if (value != null)
+                        ((TLRedisList) redisTable).lrem(rediskey, 0, value.toString()); // 同值去重
+                }
+            } else if (tbMainKey != null) {
+                deleteByMainkey(nmsg);   // 多字段/整行 JSON：按主键值移除旧行（主键不变时命中）
+            }
+        }
+        return onInsert(fromWho, msg);
+    }
+
+    /** 从更新消息的 WHERE 等值条件里取旧值（取不到返回 null） */
+    protected Object conditionValueOf(TLMsg nmsg, String field) {
+        try {
+            Object cond = nmsg.getParam(DB_P_SQLCONDITION);
+            if (cond instanceof cn.tianlong.tlobject.db.TLDBSqlCondition)
+                return ((cn.tianlong.tlobject.db.TLDBSqlCondition) cond).getConditionValue(field);
+        } catch (Exception ignored) { }
+        return null;
     }
 
     @Override
@@ -197,10 +226,11 @@ public class TLTableToRedisListTrigger extends TLBaseTriggerForTableToRedis {
             return null;
         int start=0;
         if(sqlParams.get(DB_P_LIMITSTART) !=null)
-           start = (int) sqlParams.get(DB_P_LIMITSTART);
+           start = cn.tianlong.tlobject.utils.TLDataUtils.parseInt(sqlParams.get(DB_P_LIMITSTART), 0);
         int end=-1;
         if(sqlParams.get(DB_P_LIMITNUMB) !=null)
-            end = start + (int)sqlParams.get(DB_P_LIMITNUMB)-1;
+            end = start + cn.tianlong.tlobject.utils.TLDataUtils.parseInt(sqlParams.get(DB_P_LIMITNUMB), 0)-1;
+        if (start < 0) start = 0;
         Long tableLen = ((TLRedisList)redisTable).llen(rediskey);
         if (tableLen == null) {
             if (ifQueryDb == false)
@@ -208,12 +238,13 @@ public class TLTableToRedisListTrigger extends TLBaseTriggerForTableToRedis {
             else
                 return null;
         }
-        if(tableLen < end+1)
-        {
-            if(ifQueryDb==false)
-                return msg.setSystemParam(MODULE_DONEXTMSG,false);
+        // 分页：只要起始下标在范围内就是命中（末页 limit 大于剩余条数时 lrange 会自动截断）。
+        // 旧判断 tableLen < end+1 在"limit 超过剩余条数"时直接判未命中 → 明明有数据却返回空/回源
+        if (start >= tableLen) {
+            if (ifQueryDb == false)
+                return msg.setSystemParam(MODULE_DONEXTMSG, false);
             else
-                return null ;
+                return null;
         }
         List<String> result =  ((TLRedisList)redisTable).lrange(rediskey,start,end);
         if( result ==null)
