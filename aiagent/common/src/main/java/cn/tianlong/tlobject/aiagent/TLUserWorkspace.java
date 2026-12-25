@@ -183,7 +183,22 @@ public final class TLUserWorkspace implements TLAiAgentParamString {
     /** 相对路径按用户 workspace 解析；绝对路径原样规范化 */
     public static Path resolveInput(TLMsg msg, String raw) {
         Path p = Paths.get(raw);
-        if (!p.isAbsolute()) p = userRoot(msg).resolve(p);
+        if (!p.isAbsolute()) {
+            String seg = TLPathSafety.safeSegment(userId(msg), "default");
+            Path userRoot = userRoot(msg);
+            // 容错「带自己 workspace 段前缀」的相对路径：filesystemMcp 以 workspace 根为基准回执
+            // （如 wrote tianlong/poet.txt），模型复用该路径调 file_operation 时若再按
+            // workspace/{uid} 解析会拼成 workspace/tianlong/tianlong/... 找不到文件。
+            // 仅当路径形如 {自己的uid}/... 且不是 workspace 内真实嵌套同名目录时，按 workspace 根解析。
+            if (p.getNameCount() > 1 && sameSegment(p.getName(0).toString(), seg)) {
+                Path literal = userRoot.resolve(p).normalize().toAbsolutePath();
+                Path alias = baseRoot().resolve(p).normalize().toAbsolutePath();
+                if (Files.exists(literal, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                    return literal;   // 自己的 workspace 内确实有同名子目录：保持字面嵌套语义
+                return alias;         // 已存在的别名目标或新文件（write）：落到 workspace/{uid}/...
+            }
+            p = userRoot.resolve(p);
+        }
         return p.normalize().toAbsolutePath();
     }
 

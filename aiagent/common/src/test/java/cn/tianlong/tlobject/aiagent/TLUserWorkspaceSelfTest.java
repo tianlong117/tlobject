@@ -48,6 +48,26 @@ public class TLUserWorkspaceSelfTest implements TLAiAgentParamString {
             check("相对路径落 workspace",
                     TLUserWorkspace.resolveInput(alice, "a.txt")
                             .equals(tmp.resolve("alice").resolve("a.txt")));
+            // MCP 回执里常见的「自己的 workspace 段前缀」路径（alice/poet.txt）：按 workspace 根解析，
+            // 不能二次拼成 workspace/alice/alice/poet.txt（2026-12-25 真机 file_operation exists 失败根因）
+            Path aliasExisting = tmp.resolve("alice/poet.txt");
+            Files.createDirectories(aliasExisting.getParent());
+            Files.write(aliasExisting, new byte[]{4});
+            check("带自己 uid 前缀的已存在路径解析到 workspace/{uid}/...（不重复拼 uid）",
+                    TLUserWorkspace.resolveInput(alice, "alice/poet.txt")
+                            .equals(aliasExisting.toAbsolutePath().normalize()));
+            check("带自己 uid 前缀的新文件（尚未存在）同样按 workspace/{uid} 解析",
+                    TLUserWorkspace.resolveInput(alice, "alice/new.txt")
+                            .equals(tmp.resolve("alice/new.txt").toAbsolutePath().normalize()));
+            Path nestedLegit = tmp.resolve("alice/alice/legit.txt");
+            Files.createDirectories(nestedLegit.getParent());
+            Files.write(nestedLegit, new byte[]{5});
+            check("workspace 内确实存在同名嵌套子目录时保持字面路径",
+                    TLUserWorkspace.resolveInput(alice, "alice/legit.txt")
+                            .equals(nestedLegit.toAbsolutePath().normalize()));
+            check("别人 uid 前缀的相对路径不套用别名（仍按自己 workspace 解析）",
+                    TLUserWorkspace.resolveInput(alice, "bob/x.txt")
+                            .equals(tmp.resolve("alice/bob/x.txt").toAbsolutePath().normalize()));
             Path absInput = tmp.resolve("abs.txt").toAbsolutePath();
             check("绝对路径原样",
                     TLUserWorkspace.resolveInput(alice, absInput.toString()).equals(absInput.normalize()));
