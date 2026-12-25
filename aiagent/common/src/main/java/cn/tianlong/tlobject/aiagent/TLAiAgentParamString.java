@@ -62,6 +62,8 @@ public interface TLAiAgentParamString extends TLParamString {
     String AGENT_GETTOOLCATALOG = "getToolCatalog";
     /** 外部（agentService）→ agent：获取公共工具目录 */
     String AGENT_GETPUBLICTOOLCATALOG = "getPublicToolCatalog";
+    /** agent → 工具管理模块：索取 函数名→人读显示名 映射（返回 "displayNames" Map；UI 公共工具目录展示用） */
+    String AGENT_GETTOOLDISPLAYNAMES = "getToolDisplayNames";
     /** 个人 Agent 绑定动作：适配器收到后运行声明式个人 Agent（受限对话） */
     String PERSONAL_AGENT_EXECUTE = "personalAgentExecute";
     /** 工具管理器通用生命周期消息：绑定所属 agent（参数 owner = TLAiAgent 实例） */

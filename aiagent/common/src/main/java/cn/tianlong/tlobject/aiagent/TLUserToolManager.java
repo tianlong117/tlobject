@@ -604,12 +604,16 @@ public class TLUserToolManager extends TLBaseModule implements TLAiAgentParamStr
         } catch (Throwable ignored) {}
         addNamesFromList("skills", AGENT_LISTSKILLS, tools);
         addNamesFromList("agents", AGENT_LISTAGENTS, tools);
+        // 人读显示名（模块配置 displayName，未配回落函数名）：前端公共工具表优先展示它、函数名作副标题
+        Map<String, String> displayNames = fetchPublicToolDisplayNames();
         Set<String> borrowed = fetchBorrowedPublicToolNames();
         List<Map<String, Object>> catalog = new ArrayList<>();
         for (Map.Entry<String, String> e : tools.entrySet()) {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("assetId", publicToolAssetId(e.getKey()));
             item.put("name", e.getKey());
+            String dn = displayNames.get(e.getKey());
+            if (dn != null && !dn.trim().isEmpty()) item.put("displayName", dn.trim());
             item.put("description", e.getValue());
             item.put("type", "tool");
             item.put("kind", "tool");
@@ -620,6 +624,25 @@ public class TLUserToolManager extends TLBaseModule implements TLAiAgentParamStr
             catalog.add(item);
         }
         return createMsg().setParam(RESULT, true).setParam("catalog", catalog);
+    }
+
+    /** 向通用管理器索取 函数名→人读显示名 映射（未实现/无响应返回空表，前端回落函数名）。 */
+    @SuppressWarnings("unchecked")
+    private Map<String, String> fetchPublicToolDisplayNames() {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (publicManager == null) return out;
+        try {
+            TLMsg r = putMsg(publicManager, createMsg().setAction(AGENT_GETTOOLDISPLAYNAMES));
+            if (r == null) return out;
+            Object m = r.getParam("displayNames");
+            if (m instanceof Map) {
+                for (Map.Entry<?, ?> e : ((Map<?, ?>) m).entrySet()) {
+                    if (e.getKey() != null && e.getValue() != null)
+                        out.put(String.valueOf(e.getKey()), String.valueOf(e.getValue()));
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
     }
 
     /** 查询内层通用管理器当前借用的公共工具函数名（未实现/无注册中心返回空集）。 */

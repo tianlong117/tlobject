@@ -126,6 +126,7 @@ public class TLUserPersonalizationSelfTest implements TLAiAgentParamString {
         final List<String> skills = new ArrayList<>();
         final List<String> agents = new ArrayList<>();
         final List<String> borrowed = new ArrayList<>();
+        final Map<String, String> displayNames = new HashMap<>();
         volatile List<TLToolCall> lastResolveCalls;
 
         FakePublicManager(List<TLFunctionDefinition> defs) {
@@ -162,6 +163,8 @@ public class TLUserPersonalizationSelfTest implements TLAiAgentParamString {
                 return createMsg().setParam(RESULT, true).setParam("agents", new ArrayList<>(agents));
             if (AGENT_LISTBORROWEDTOOLS.equals(action))
                 return createMsg().setParam(RESULT, true).setParam("functionNames", new ArrayList<>(borrowed));
+            if (AGENT_GETTOOLDISPLAYNAMES.equals(action))
+                return createMsg().setParam(RESULT, true).setParam("displayNames", new HashMap<>(displayNames));
             return null;
         }
     }
@@ -542,6 +545,8 @@ public class TLUserPersonalizationSelfTest implements TLAiAgentParamString {
         svc.configSwitch = true;
         pm.skills.add("skillA");
         pm.agents.add("agentA");
+        pm.displayNames.put("pubToolA", "公共工具A");
+        pm.displayNames.put("skillA", "技能A");
         TLMsg cat = mgr.checkMsgAction(null, new TLMsg().setAction(AGENT_GETPUBLICTOOLCATALOG));
         List<Map<String, Object>> catalogs = cat == null ? null
                 : (List<Map<String, Object>>) cat.getParam("catalog");
@@ -551,6 +556,14 @@ public class TLUserPersonalizationSelfTest implements TLAiAgentParamString {
                 && catalogs.stream().anyMatch(m -> "agentA".equals(m.get("name")))
                 && catalogs.stream().allMatch(m ->
                 String.valueOf(m.get("assetId")).startsWith("public:tool:")));
+        check("43a 目录项携带人读 displayName（公共工具表显示 名称 而非函数/模块名）", catalogs != null
+                && catalogs.stream().anyMatch(m -> "pubToolA".equals(m.get("name"))
+                        && "公共工具A".equals(m.get("displayName")))
+                && catalogs.stream().anyMatch(m -> "skillA".equals(m.get("name"))
+                        && "技能A".equals(m.get("displayName")))
+                && catalogs.stream().anyMatch(m -> "agentA".equals(m.get("name"))
+                        && !m.containsKey("displayName")));
+        pm.displayNames.clear();
 
         // 公共注册中心借用的工具按必选处理（不受用户关闭偏好影响；目录标 mandatory）
         pm.borrowed.add("pubToolB");

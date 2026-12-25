@@ -215,6 +215,8 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
             case AGENT_RELOADSKILL:     return reloadFunction(fromWho, msg, "skill");
             case AGENT_REGISTERSKILL:   return registerFunction(fromWho, msg, "skill");
             case AGENT_UNREGISTERSKILL: return unregisterFunction(fromWho, msg, "skill");
+            case AGENT_GETTOOLDISPLAYNAMES:
+                return getToolDisplayNames();
             case AGENT_LISTSKILLS:      return listFunctions(fromWho, msg, "skill");
             case AGENT_SETSKILLENABLED: return setSkillEnabled(fromWho, msg);
             case AGENT_UPDATESKILL:     return updateSkill(fromWho, msg);
@@ -1436,6 +1438,27 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
                 return dn.trim();
         }
         return fallback;
+    }
+
+    /**
+     * 函数名 → 人读显示名映射（本工具管理器本地工具 + 公共注册中心工具；未配 displayName 回落函数名）。
+     * 供多用户工具管理器的「我的工具」公共工具目录展示（此前目录只带函数名 → 前端显示模块/函数名）。
+     */
+    protected TLMsg getToolDisplayNames() {
+        Map<String, String> names = new LinkedHashMap<>();
+        for (FunctionEntry fe : functions.values()) {
+            if (fe == null || fe.name == null || fe.name.isEmpty()) continue;
+            names.put(fe.name, displayNameOf(fe.module, fe.name));
+        }
+        TLPublicToolRegistry reg = resolvePublicRegistry();
+        if (reg != null) {
+            for (FunctionEntry fe : reg.getEntries()) {
+                if (fe == null || fe.name == null || fe.name.isEmpty() || !fe.enabled) continue;
+                if (isSelfPublicEntry(fe)) continue;
+                names.putIfAbsent(fe.name, displayNameOf(fe.module, fe.name));
+            }
+        }
+        return createMsg().setParam(RESULT, true).setParam("displayNames", names);
     }
 
     // ======================== 定时任务回调转发 ========================
