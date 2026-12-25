@@ -258,6 +258,12 @@ public interface TLAiAgentParamString extends TLParamString {
     /** LLM 消息直入（trace 定点重放等）：调用方提供完整 messages 列表，agent 直接以其为历史进入迭代循环，不追加用户消息 */
     String AI_P_LLMINPUT = "llmInput";
     String AI_P_USERMESSAGE = "userMessage";
+    /**
+     * 本轮跳过"文件交付门禁"（ChatTurn.fileDeliverableReminder）：调用方在 chat 消息参数上置 true。
+     * 用于组监理/投票评审等内部汇总输入——其 userMessage 是程序拼装的"任务 + 成员结果"，
+     * 会引用成员"已写入 xx 文件"的汇报，不是用户请求；按来源标记跳过，与语言无关。
+     */
+    String AI_P_FILEGATESKIP = "fileGateSkip";
     String AI_P_SYSTEMMESSAGE = "systemMessage";
     String AI_P_CONVERSATIONID = "conversationId";
     String AI_P_MESSAGEHISTORY = "messageHistory";

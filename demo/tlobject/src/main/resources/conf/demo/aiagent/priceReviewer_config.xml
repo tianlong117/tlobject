@@ -10,5 +10,8 @@
         <!-- 关思考：DeepSeek thinking 模式要求 assistant 的 reasoning_content 必须回传（旧 Provider 不回传会在工具回合后 400）；任务类 agent 预算留给正文 -->
         <reasoningMode value="disabled"/>
         <maxToolCallIterations value="3"/>
+        <!-- 监理只做审核+汇总纯文本（或 retry JSON），不需要任何公共工具（fileAgent/browser）：
+             不借用可去掉无关工具定义，也避免文件交付门禁在汇总输入上误判 -->
+        <borrowPublicTools value="false"/>
     </params>
 </moduleConfig>

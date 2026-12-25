@@ -96,6 +96,7 @@ public class TLGroupStopContinueSelfTest implements TLAiAgentParamString {
         check("不保存 aborted 监理输出", last != null
                 && last.supervisorTerminalOutput.isEmpty()
                 && !"TERMINAL".equals(last.reason));
+        check("监理调用带 fileGateSkip 标记", sup.lastFileGateSkip);
     }
 
     private static void runResumeSkipsDoneMember() {
@@ -281,6 +282,7 @@ public class TLGroupStopContinueSelfTest implements TLAiAgentParamString {
         final java.util.ArrayDeque<TLMsg> responses = new java.util.ArrayDeque<>();
         int calls;
         String lastUserMessage = "";
+        boolean lastFileGateSkip;
 
         MemberStub(String n, TLMsg response) {
             super(n);
@@ -302,6 +304,7 @@ public class TLGroupStopContinueSelfTest implements TLAiAgentParamString {
         @Override public TLMsg getMsg(Object fromWho, TLMsg msg) {
             calls++;
             lastUserMessage = msg.getStringParam(AI_P_USERMESSAGE, "");
+            lastFileGateSkip = msg.parseBoolean(AI_P_FILEGATESKIP, false);
             return responses.isEmpty() ? response : responses.poll();
         }
     }

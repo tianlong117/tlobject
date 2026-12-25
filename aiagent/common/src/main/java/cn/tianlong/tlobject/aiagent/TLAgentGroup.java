@@ -1911,6 +1911,9 @@ public class TLAgentGroup extends TLBaseModule
             try {
                 r = putMsg(supervisor, createMsg().setAction(AGENT_CHAT)
                         .setParam(AI_P_USERMESSAGE, reviewInput)
+                        // 监理输入是"任务+成员结果"汇总（会引用成员"已写入 xx 文件"的汇报），
+                        // 不是用户请求：跳过文件交付门禁，避免误判续跑
+                        .setParam(AI_P_FILEGATESKIP, true)
                         .setSystemParam(AI_P_SESSIONID, sid)
                         .setSystemParam("rootSessionId", ctx.rootSessionId)
                         .setSystemParam(AI_P_ROUNDID, ctx.roundId)
@@ -2186,6 +2189,8 @@ public class TLAgentGroup extends TLBaseModule
         try {
             r = putMsg(judge, createMsg().setAction(AGENT_CHAT)
                     .setParam(AI_P_USERMESSAGE, prompt.toString())
+                    // 评审输入是"任务+候选结果"汇总，不是用户请求：跳过文件交付门禁
+                    .setParam(AI_P_FILEGATESKIP, true)
                     .setSystemParam(AI_P_SESSIONID, sid)
                     .setSystemParam("rootSessionId", ctx.rootSessionId)
                     .setSystemParam(AI_P_ROUNDID, ctx.roundId)

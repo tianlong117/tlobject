@@ -45,12 +45,14 @@ public class TLAgentGroupVoteSelfTest implements TLAiAgentParamString {
 
     static class JudgeStub extends TLBaseModule {
         String response;
+        TLMsg lastMsg;
         JudgeStub(String n) { super(n); }
         @Override public void putLog(String content, LogLevel logLevel) { }
         @Override public void putLog(Exception e, LogLevel logLevel, String tag) { }
         @Override protected TLBaseModule init() { return this; }
         @Override protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) { return null; }
         @Override public TLMsg getMsg(Object fromWho, TLMsg msg) {
+            lastMsg = msg;
             return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, response);
         }
     }
@@ -146,6 +148,8 @@ public class TLAgentGroupVoteSelfTest implements TLAiAgentParamString {
 
         check("评审择优 m2/B", "m2".equals(r.getStringParam("voteWinner", ""))
                 && "B".equals(r.getStringParam(AI_P_RESPONSE, "")));
+        check("评审调用带 fileGateSkip 标记", judge.lastMsg != null
+                && judge.lastMsg.parseBoolean(AI_P_FILEGATESKIP, false));
     }
 
     private static void invalidJudgeFallsBackToMajority() {

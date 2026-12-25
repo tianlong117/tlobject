@@ -814,6 +814,9 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
     /** 文件交付门禁提醒：仅在"用户要文件 + 本轮没调过文件工具 + 本 agent 有文件工具"时有值。 */
     private String fileDeliverableReminder() {
         if (fileToolCalled) return null;
+        // 组监理/投票评审等内部汇总输入不是用户请求：输入里会引用成员"已写入订单文件"之类的
+        // 汇报，命中 keywords 正则会被误判成"用户要文件"（与语言无关，调用方显式标记跳过）。
+        if (seed.msg != null && seed.msg.parseBoolean(AI_P_FILEGATESKIP, false)) return null;
         if (!looksLikeFileDeliverableRequest(seed.userMessage)) return null;
         if (!hasFileDeliverableTool()) return null;   // 无文件工具的子 agent 不硬续跑
         return "【文件交付未完成】用户本轮明确要求输出文件（Word/Excel/文档等），"

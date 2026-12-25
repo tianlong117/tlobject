@@ -27,6 +27,7 @@ public class ChatTurnNarrationSelfTest implements TLAiAgentParamString {
         runDirectAnswerTodoGateCase();
         runDirectAnswerClarificationCase();
         runFileIntentDetectionCase();
+        runFileGateSkipCase();
         runDirectAnswerFileIntentGateCase();
         runDirectAnswerFileIntentExhaustedCase();
         runToolErrorCountCase();
@@ -169,6 +170,29 @@ public class ChatTurnNarrationSelfTest implements TLAiAgentParamString {
                 !ChatTurn.looksLikeFileDeliverableRequest("来两首诗，不要文件，直接回复"));
         check("文件意图：完成后直接回复仍属文件交付",
                 ChatTurn.looksLikeFileDeliverableRequest("输出到 word 文件，完成后直接回复我"));
+    }
+
+    /**
+     * 组监理汇总输入带 fileGateSkip：输入里引用成员"订单也已经写入订单文件…"的汇报
+     * 不应命中文件交付门禁（2026-12-25 priceReviewer 误触发：多 2 次 LLM + 终答误加"未生成文件"）。
+     */
+    private static void runFileGateSkipCase() {
+        boolean[] toolExecuted = {false};
+        RecordingSink sink = new RecordingSink(toolExecuted);
+        QueueProvider provider = new QueueProvider(finalResponse("报价明细：合计 288 元"));
+        FakeCommitter committer = new FakeCommitter();
+        String reviewInput = "任务：查询报价\n\n各成员执行结果：\n【hamburgerAgent】\n"
+                + "好的，明细给您列清楚，订单也已经写入订单文件 hamburger_order.txt：";
+        TurnSeed seed = seed(sink, new ArrayList<>(), 2, reviewInput);
+        seed.msg.setParam(AI_P_FILEGATESKIP, true);
+
+        new ChatTurn("turn:test:filegateskip", seed,
+                deps(provider, committer, toolExecuted)).run();
+
+        check("门禁跳过：汇总输入只请求一轮不续跑", provider.idx == 1);
+        check("门禁跳过：终答不追加未生成文件标注",
+                committer.lastOutcome != null
+                        && !committer.lastOutcome.response().contains("未生成文件"));
     }
 
     /** 直出 + 用户要文件：不能立即收尾，必须续跑并调用文件工具（2026-11-28 Word 事故）。 */
