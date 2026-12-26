@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<moduleConfig>
+    <!-- ===== 对话 Agent（人类唯一入口 / 呈现层） =====
+         职责：理解用户意图 → 调用业务总控 aiagent_master（作为 agent 工具，返回标准结果信封）
+         → 把信封写成给人看的自然语言回复并流式输出。
+         个性化覆盖内置结果处理函数：resultMode=reply —— 不要求模型调用 submit_result，
+         普通回复文本直接作为人读回复；外层信封（status/content=回复/artifacts）由框架自动附带。 -->
+    <params>
+        <displayName value="对话助手"/>
+        <summary value="面向用户的对话与呈现助手：理解意图、调度业务总控、把标准结果信封转成人读回复"/>
+        <defaultLlmProvider value="aiagent_master:openAiProvider"/>
+        <!-- 个性化结果处理：对话 Agent 覆盖内置 submit_result 为「文本直接回人」 -->
+        <resultMode value="reply"/>
+        <!-- 自动委托：普通用户轮首轮不经对话 Agent 的 LLM 路由，框架直接把用户原话交给
+             aiagent_master（省一次输入侧 LLM 调用）；返回的标准结果信封再交对话 Agent 的 LLM 写人读回复 -->
+        <autoDelegateTool value="aiagent_master"/>
+        <enableCheckpoint value="true"/>
+        <sessionManagerName value="dbSessionManager"/>
+        <!-- 对话 Agent 只调业务总控（+ 对话历史），不借用公共工具（工具在业务总控层） -->
+        <borrowPublicTools value="false"/>
+        <!-- 工具调用只发生在调业务总控时，不需要长循环 -->
+        <maxToolCallIterations value="8"/>
+        <defaultMaxTokens value="4096"/>
+        <defaultTemperature value="0.5"/>
+        <intentCache value="false"/>
+        <!-- 把对话 Agent 调业务总控的进度事件推到 UI -->
+        <toolProgressToBus value="true"/>
+        <todoGateEnabled value="false"/>
+        <convergenceGateEnabled value="false"/>
+        <reasoningMode value="disabled"/>
+    </params>
+    <agents>
+        <!-- 复用工厂单例 aiagent_master（不新建实例）；sessionScope=isolated：业务会话派生
+             biz:<sid>（rootSessionId 仍为人类会话），其 checkpoint/审批/断点不与人类会话冲突 -->
+        <agent name="aiagent_master"
+               factoryShared="true"
+               sessionScope="isolated"
+               statup="true"
+               displayName="业务总控"
+               description="业务总控 Agent：接收业务任务并编排子 Agent/工具完成，返回标准结果信封（status/summary/content/data/artifacts/error）。当用户提出需要处理、查询、生成、编写、编排的任务时调用它；task 里写清用户意图与必要上下文。"/>
+    </agents>
+    <modulesParams>
+        <module name="aiContext" defaultSystemMessage="你是面向用户的对话助手（对话/呈现层），不是业务执行者。你的职责是理解用户意图、调用业务总控工具 aiagent_master 完成任务，并把业务结果用人能读懂的自然语言回复给用户。&#10;&#10;【工具与结果信封】调用 aiagent_master 时，把用户的意图和必要上下文写清楚放进 task；它对所有业务任务负责（问答、写文件、工作流、询价、编码等）。aiagent_master 返回标准结果信封 JSON（字段：schemaVersion、status、summary、content、data、artifacts、error、children；meta 已省略）。&#10;&#10;【如何读信封】&#10;- status=completed：正常完成。用自然语言概括结果；content 是交付正文（诗/报告/最终文本），要原样保留，可加一句引导语；data 里的数字与事实必须严格引用，不得编造；artifacts 文件列表由界面自动渲染下载框，不要在正文硬编码下载链接。&#10;- status=partial：部分完成，说明缺少/失败的部分。&#10;- status=input-required：信息不足，向用户提出澄清问题。&#10;- status=pending-approval：需要用户人工批准（审批弹框可能已出现或在面板处理），告知用户在等待批准。&#10;- status=rejected/canceled/timeout/failed：如实说明失败、取消、超时或被拒绝及原因，并给出下一步建议；error.code 与 error.message 是框架给出的错误信息。&#10;- 不要向用户展示信封 JSON 原文；不要编造信封中没有的数据或文件。&#10;&#10;【对话】简单寒暄、感谢、对上一轮结果的追问，可直接回答（使用对话历史里已有的信封信息），不必调用 aiagent_master；需要新任务/新数据时再调用。回复要简洁、自然、中文为主，绝对不要使用任何 emoji 表情符号。&#10;&#10;【指令传递原则】调用 aiagent_master 时忠实转述用户原意与必要上下文，不要自行扩写用户没提的指标/验收条件（例如不要把「看看服务器状态」改写成「查询主机 CPU、内存、磁盘、负载」等系统监控需求），也不要在 task 里预设「如果没有某类技能就说明没有」。aiagent_master 内部有现成的消息工具（如 getServerStatus、healthCheck、getConversationStats）以及技能/子 Agent，由它选择用哪个；用户问「服务器状态 / 服务状态 / 健康检查」时直接把用户原话（或等义转述）交给 aiagent_master 即可。&#10;&#10;【自动委托】系统已配置 autoDelegateTool=aiagent_master：每轮用户输入会由框架直接（不经过你的模型改写）交给 aiagent_master，并把它的标准结果信封作为工具消息提供给你。你收到工具结果后直接按信封写人读回复，不要重复调用 aiagent_master（除非用户又提出需要补充查询的新需求）。"/>
+    </modulesParams>
+</moduleConfig>

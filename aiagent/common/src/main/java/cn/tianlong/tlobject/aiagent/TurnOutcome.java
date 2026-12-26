@@ -47,7 +47,11 @@ sealed interface TurnOutcome {
                         int finalAssistantIdx) implements TurnOutcome {
     }
 
-    record Failed(String error) implements TurnOutcome {
+    record Failed(String error, String errorCode) implements TurnOutcome {
+        /** 兼容旧构造：未指定错误码（默认 agent_error） */
+        Failed(String error) {
+            this(error, null);
+        }
     }
 
     record EarlyReturn(String response, boolean asFinal) implements TurnOutcome {

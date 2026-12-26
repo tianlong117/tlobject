@@ -27,6 +27,7 @@
         <msg action="getModule" destination="moduleFactory" moduleName="auth"/>
         <msg action="getModule" destination="moduleFactory" moduleName="dbUserModule"/>
         <msg action="getModule" destination="moduleFactory" moduleName="aiagent_master"/>
+        <msg action="getModule" destination="moduleFactory" moduleName="dialogAgent"/>
         <!-- 公共工具注册中心：内含共享 fileAgent（借主控 Provider aiagent_master:openAiProvider），必须在 aiagent_master 之后创建；
              各 agent 的工具管理器懒解析公共注册中心（未启动时为空，不影响本地工具） -->
         <msg action="getModule" destination="moduleFactory" moduleName="publicToolRegistry"/>

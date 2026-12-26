@@ -541,6 +541,7 @@ public class TLUserToolManager extends TLBaseModule implements TLAiAgentParamStr
         TLToolExecutor.ToolTask task = new TLToolExecutor.ToolTask(
                 tc.getId(), b.module, action, toolArgs);
         task.timeoutMs = b.timeoutMs;
+        task.type = b.type;
         task.functionName = fn;
         task.displayName = b.displayName != null && !b.displayName.trim().isEmpty()
                 ? b.displayName.trim() : fn;

@@ -294,15 +294,23 @@ public class TLSessionManager extends TLBaseSessionManager {
     @Override
     protected void deleteSessionData(String sessionId, String userId) {
         try {
-            // 删除该 sessionId 的全部 Agent 前缀文件（历史多文件不残留）
-            java.util.List<java.io.File> files = findSessionFiles(getSessionStorePath(userId), sessionId);
-            for (java.io.File file : files) {
-                if (file != null && file.exists()) {
-                    file.delete();
-                    // 同 sessionId 重建会话时不能沿用旧行数：计数残留会让 roundSeq 跳号，
-                    // 且 map 永久持有已删文件路径（慢性泄漏）。fileLocks 不删——删除锁对象
-                    // 会让正在持锁的线程失去互斥。
-                    roundSeqCounters.remove(file.getAbsolutePath());
+            // 删除该 sessionId 的全部 Agent 前缀文件（历史多文件不残留）；
+            // 人类会话删除时级联删除内部派生业务会话 biz:<sid>
+            java.util.List<String> targets = new java.util.ArrayList<>();
+            targets.add(sessionId);
+            if (sessionId != null && !sessionId.isEmpty() && !TLAiAgentParamString.isInternalSessionId(sessionId))
+                targets.add(INTERNAL_SESSION_PREFIX + sessionId);
+            for (String target : targets) {
+                java.util.List<java.io.File> files =
+                        findSessionFiles(getSessionStorePath(userId), target);
+                for (java.io.File file : files) {
+                    if (file != null && file.exists()) {
+                        file.delete();
+                        // 同 sessionId 重建会话时不能沿用旧行数：计数残留会让 roundSeq 跳号，
+                        // 且 map 永久持有已删文件路径（慢性泄漏）。fileLocks 不删——删除锁对象
+                        // 会让正在持锁的线程失去互斥。
+                        roundSeqCounters.remove(file.getAbsolutePath());
+                    }
                 }
             }
         } catch (Exception ignored) {}
@@ -386,6 +394,8 @@ public class TLSessionManager extends TLBaseSessionManager {
                 TLMsg meta = readLastLineMeta(f);
                 if (meta == null) continue;
                 String sid = meta.getStringParam("sessionId", "");
+                // 内部派生业务会话不出现在用户会话列表
+                if (TLAiAgentParamString.isInternalSessionId(sid)) continue;
                 // 同 sessionId 多 Agent 前缀文件（历史数据）只列最新一个（files 已按 mtime 倒序）
                 if (!sid.isEmpty() && !seenSids.add(sid)) continue;
                 java.util.LinkedHashMap<String, Object> info = new java.util.LinkedHashMap<>();

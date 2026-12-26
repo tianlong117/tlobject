@@ -430,6 +430,7 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
                 evt.setParam("toolName", request.getToolName());
                 evt.setParam("description", request.getDescription());
                 evt.setParam("sessionId", request.getSessionId() != null ? request.getSessionId() : request.getRootSessionId());
+                evt.setParam("rootSessionId", request.getRootSessionId() != null ? request.getRootSessionId() : "");
                 // 2026-10-13：事件带 userId 供订阅方按用户过滤。此前不带 userId，webui 端只能按
                 // sessionOwner 反查属主——控制台会话不在 webui 的 sessionOwner 里 → 属主为空 →
                 // 旧实现回退"广播给所有用户"，控制台的审批会串到所有 webui 用户（不同账号）。
@@ -821,9 +822,11 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         traceStage(request.getSessionId(), request.getRootSessionId(), request.getRoundId(),
                 "approvalDecided", "id=" + approvalId + " approved", 0);
 
-        // deferred + sessionId 回带：断点审批被重放批准后，调用方据此自动续跑原会话
+        // deferred + sessionId 回带：断点审批被重放批准后，调用方据此自动续跑原会话；
+        // rootSessionId 供嵌套业务会话审批（biz:<sid>）映射回人类会话续跑入口
         return createMsg().setParam(RESULT, true).setParam(AI_P_APPROVAL_STATE, TLApprovalRequest.APPROVED)
                 .setParam(AI_P_APPROVAL_DEFERRED, request.isDeferred())
+                .setParam("rootSessionId", request.getRootSessionId() != null ? request.getRootSessionId() : "")
                 .setParam("sessionId", request.getSessionId() != null ? request.getSessionId() : request.getRootSessionId());
     }
 
@@ -874,6 +877,7 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         // deferred + sessionId 回带（与 handleApprove 同口径）：前端拒绝后同样自动续跑原会话
         return createMsg().setParam(RESULT, true).setParam(AI_P_APPROVAL_STATE, TLApprovalRequest.REJECTED)
                 .setParam(AI_P_APPROVAL_DEFERRED, request.isDeferred())
+                .setParam("rootSessionId", request.getRootSessionId() != null ? request.getRootSessionId() : "")
                 .setParam("sessionId", request.getSessionId() != null ? request.getSessionId() : request.getRootSessionId());
     }
 
@@ -1061,6 +1065,7 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
             m.put("toolName", request.getToolName());
             m.put("description", request.getDescription() != null ? request.getDescription() : "");
             m.put("sessionId", request.getSessionId() != null ? request.getSessionId() : request.getRootSessionId());
+            m.put("rootSessionId", request.getRootSessionId() != null ? request.getRootSessionId() : "");
             m.put("args", request.getToolArguments() != null
                     ? new com.google.gson.Gson().toJson(request.getToolArguments()) : "{}");
             m.put("text", buildPendingPrompt(request));

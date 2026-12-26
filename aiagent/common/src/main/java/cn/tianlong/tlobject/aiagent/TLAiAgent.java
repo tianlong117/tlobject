@@ -96,6 +96,27 @@ public class TLAiAgent extends TLBaseModule
     /** 直出选项：作为工具被调用时，结果不需上游 LLM 再加工，原样直达最终用户（配置 directOutput，默认 false） */
     protected boolean directOutput = false;
 
+    // ======================== 标准结果信封 / 内置结果处理函数 ========================
+    /** 结果处理模式（resultMode）：required（业务 Agent，必须调 submit_result）/ optional（默认，兼容）/ reply（对话 Agent，流式文本直接回人） */
+    public static final String RESULT_MODE_REQUIRED = "required";
+    public static final String RESULT_MODE_OPTIONAL = "optional";
+    public static final String RESULT_MODE_REPLY = "reply";
+    protected String resultMode = RESULT_MODE_OPTIONAL;
+    /** required 模式下未调用 submit_result 的提醒次数上限 */
+    protected int submitResultMaxRetries = 2;
+    /** 个性化 submit_result：自定义工具描述 */
+    protected String submitResultDescription;
+    /** 个性化 submit_result：自定义 data 字段 JSON Schema（内联 JSON 或相对 configDir 的文件） */
+    protected String submitResultSchema;
+    /** 个性化 submit_result：自定义处理器模块名（消息动作 submitResult） */
+    protected String submitResultHandler;
+    /** 自动委托工具（如 dialogAgent 配 aiagent_master）：普通用户轮首轮不经 LLM 路由，
+     *  直接以用户原话调用该 agent 工具，再让 LLM 处理返回信封（省一次输入侧 LLM 调用）。 */
+    protected String autoDelegateTool;
+    /** 非 chat/chatStream 入口（如作为工具被上层以 SKILL_EXECUTE 调用）自动召回长期记忆：
+     *  这类入口不经过 beforeMsgTable 钩子，配置 true 的 Agent 在 prepareChat 兜底召回。 */
+    protected boolean autoRecallMemory = false;
+
     /** 中断轮的终态文案：既回 UI，也作为 assistant 消息落盘（重登视图/下一轮上下文都能看到本轮已中断） */
     private static final String ABORTED_FINAL = "⏹ 已中断";
 
@@ -510,6 +531,8 @@ public class TLAiAgent extends TLBaseModule
         List<TLConversationHistory> resumeRoundMessages;
         String memoryContext;
         List<TLFunctionDefinition> toolDefs;
+        /** 本轮标准输入信封（agentInput 归一化结果）；旧 userMessage 路径也归一化一份供内部使用 */
+        Map<String, Object> agentInput;
 
         // 生命周期标志：cleanup 只清理本上下文真正建立过的资源
         boolean lockAcquired;
@@ -771,6 +794,28 @@ public class TLAiAgent extends TLBaseModule
                 noHistory = "true".equals(params.get("noHistory"));
             if (params.get("directOutput") != null)
                 directOutput = "true".equals(params.get("directOutput"));
+            String rm = getParamNonEmpty("resultMode");
+            if (rm != null) {
+                String v = rm.trim().toLowerCase(Locale.ROOT);
+                if (RESULT_MODE_REQUIRED.equals(v) || RESULT_MODE_OPTIONAL.equals(v)
+                        || RESULT_MODE_REPLY.equals(v)) {
+                    resultMode = v;
+                } else {
+                    putLog("resultMode 配置无效（" + rm + "），回落 optional", LogLevel.WARN);
+                }
+            }
+            if (params.get("submitResultMaxRetries") != null) {
+                try {
+                    int v = Integer.parseInt(params.get("submitResultMaxRetries").trim());
+                    if (v >= 0) submitResultMaxRetries = v;
+                } catch (NumberFormatException ignored) {}
+            }
+            submitResultDescription = getParamNonEmpty("submitResultDescription", submitResultDescription);
+            submitResultSchema = getParamNonEmpty("submitResultSchema", submitResultSchema);
+            submitResultHandler = getParamNonEmpty("submitResultHandler", submitResultHandler);
+            autoDelegateTool = getParamNonEmpty("autoDelegateTool", autoDelegateTool);
+            if (params.get("autoRecallMemory") != null)
+                autoRecallMemory = TLDataUtils.parseBoolean(params.get("autoRecallMemory"), false);
             if (params.get("toolProgressToBus") != null)
                 toolProgressToBus = "true".equals(params.get("toolProgressToBus"));
             if (params.get("intentCache") != null)
@@ -938,6 +983,346 @@ public class TLAiAgent extends TLBaseModule
             ctxParams.put("defaultSystemMessage", sm + "\n\n" + existing);
         }
         putLog("Agent systemMessage injected: " + name, LogLevel.DEBUG);
+    }
+
+    // ======================== 标准结果信封 / submit_result（内置结果处理函数） ========================
+
+    /** 内置结果处理函数是否启用：reply 模式整体覆盖为「文本直出给人」，不注册 submit_result。 */
+    private boolean submitResultEnabled() {
+        return !RESULT_MODE_REPLY.equals(resultMode);
+    }
+
+    /** required 模式：模型必须调用 submit_result 提交结果，否则门禁重试/判失败。 */
+    private boolean submitResultRequired() {
+        return RESULT_MODE_REQUIRED.equals(resultMode);
+    }
+
+    /** 自动委托工具名（包内 ChatTurn 读取：普通用户轮首轮直接委托，跳过 LLM 路由）。 */
+    String autoDelegateToolInternal() {
+        return autoDelegateTool == null ? "" : autoDelegateTool.trim();
+    }
+
+    /** 内置 submit_result 函数定义注入（保留函数名：同名自定义工具会被覆盖并 WARN）。 */
+    private void injectSubmitResultToolDef(List<TLFunctionDefinition> defs) {
+        if (defs == null || !submitResultEnabled()) return;
+        boolean removed = defs.removeIf(d -> d != null
+                && SubmitResultController.FUNCTION_NAME.equals(d.getName()));
+        if (removed) {
+            putLog("内置 submit_result 为保留函数名，已覆盖同名自定义工具", LogLevel.WARN);
+        }
+        defs.add(new TLFunctionDefinition(SubmitResultController.FUNCTION_NAME,
+                submitResultToolDescription(), buildSubmitResultParameters()));
+    }
+
+    private SubmitResultController buildSubmitResultController(ChatRunContext ctx) {
+        if (!submitResultEnabled()) return null;
+        return new SubmitResultController(true, submitResultRequired(), submitResultMaxRetries,
+                submitResultToolDescription(), buildSubmitResultParameters(),
+                args -> validateSubmitResultPayload(ctx, args));
+    }
+
+    private String submitResultToolDescription() {
+        if (submitResultDescription != null && !submitResultDescription.isEmpty())
+            return submitResultDescription;
+        return "提交本次任务的最终结果（必须调用一次，且只能在所有工作完成后单独调用）。"
+                + "参数：summary 必填，事实性结果摘要（给调用方/上层 Agent 看，不是给最终用户的寒暄文案）；"
+                + "content 可选，交付正文；data 可选，结构化结果数据（JSON 对象）。";
+    }
+
+    private Map<String, Object> buildSubmitResultParameters() {
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("type", "string");
+        summary.put("description", "事实性结果摘要（必填）");
+        Map<String, Object> content = new LinkedHashMap<>();
+        content.put("type", "string");
+        content.put("description", "交付正文（可选，如诗/报告/最终文本）");
+        Map<String, Object> data = buildSubmitResultDataSchema();
+        Map<String, Object> props = new LinkedHashMap<>();
+        props.put("summary", summary);
+        props.put("content", content);
+        props.put("data", data);
+        Map<String, Object> schema = new LinkedHashMap<>();
+        schema.put("type", "object");
+        schema.put("properties", props);
+        schema.put("required", Collections.singletonList("summary"));
+        return schema;
+    }
+
+    private Map<String, Object> buildSubmitResultDataSchema() {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("type", "object");
+        data.put("description", "结构化结果数据（JSON 对象，可选）");
+        Map<String, Object> custom = loadSubmitResultSchema();
+        if (custom != null) {
+            for (Map.Entry<String, Object> e : custom.entrySet()) {
+                if ("type".equals(e.getKey())) continue; // data 外层固定 object
+                data.put(e.getKey(), e.getValue());
+            }
+            data.put("type", "object");
+        }
+        return data;
+    }
+
+    /** 加载个性化 submitResultSchema（内联 JSON 字符串，或相对 configDir 的文件路径）。 */
+    private Map<String, Object> loadSubmitResultSchema() {
+        if (submitResultSchema == null || submitResultSchema.trim().isEmpty()) return null;
+        String s = submitResultSchema.trim();
+        Map<String, Object> parsed = null;
+        if (s.startsWith("{")) {
+            parsed = TLAgentResult.parseJsonMap(s);
+        } else {
+            try {
+                java.io.File f = new java.io.File(s);
+                if (!f.isAbsolute() && moduleFactory != null
+                        && moduleFactory.getConfigDir() != null) {
+                    f = new java.io.File(moduleFactory.getConfigDir(), s);
+                }
+                if (f.isFile()) {
+                    parsed = TLAgentResult.parseJsonMap(new String(
+                            java.nio.file.Files.readAllBytes(f.toPath()),
+                            java.nio.charset.StandardCharsets.UTF_8));
+                }
+            } catch (Exception e) {
+                putLog("load submitResultSchema failed: " + e, LogLevel.WARN);
+            }
+        }
+        if (parsed == null) putLog("submitResultSchema 解析失败，忽略个性化 schema", LogLevel.WARN);
+        return parsed;
+    }
+
+    /**
+     * submit_result 参数校验（默认校验 + 个性化 schema + 子类钩子 + 自定义处理器模块）。
+     * 校验失败 → 回喂模型重试；成功 → 规范化载荷（summary/content/data）成为本轮信封内容。
+     */
+    @SuppressWarnings("unchecked")
+    protected SubmitResultController.Validation validateSubmitResultPayload(ChatRunContext ctx,
+                                                                            Map<String, Object> args) {
+        if (args == null) return SubmitResultController.Validation.fail("参数为空");
+        Object rawSummary = args.get("summary");
+        if (!(rawSummary instanceof String) || ((String) rawSummary).trim().isEmpty())
+            return SubmitResultController.Validation.fail("缺少必填字段 summary（非空字符串）");
+        String summary = ((String) rawSummary).trim();
+        String content = null;
+        if (args.containsKey("content") && args.get("content") != null) {
+            if (!(args.get("content") instanceof String))
+                return SubmitResultController.Validation.fail("content 必须是字符串");
+            content = (String) args.get("content");
+        }
+        Map<String, Object> data = null;
+        if (args.containsKey("data") && args.get("data") != null) {
+            if (!(args.get("data") instanceof Map))
+                return SubmitResultController.Validation.fail("data 必须是 JSON 对象（不能是数组/字符串）");
+            data = new LinkedHashMap<>((Map<String, Object>) args.get("data"));
+        }
+        Map<String, Object> schema = loadSubmitResultSchema();
+        if (schema != null) {
+            String err = validateSchemaValue(data, schema, "data");
+            if (err != null)
+                return SubmitResultController.Validation.fail("data 不符合 submitResultSchema：" + err);
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("summary", summary);
+        if (content != null && !content.isEmpty()) payload.put("content", content);
+        if (data != null) payload.put("data", data);
+        Map<String, Object> turnInfo = new LinkedHashMap<>();
+        turnInfo.put("agentName", name);
+        if (ctx != null) {
+            turnInfo.put("sessionId", ctx.sessionId);
+            turnInfo.put("rootSessionId", ctx.rootSid);
+            turnInfo.put("roundId", ctx.roundId);
+            turnInfo.put("userId", ctx.userId);
+        }
+        String hookErr = handleSubmitResult(payload, turnInfo);
+        if (hookErr != null && !hookErr.isEmpty())
+            return SubmitResultController.Validation.fail(hookErr);
+        if (submitResultHandler != null && !submitResultHandler.isEmpty()) {
+            TLMsg hmsg = createMsg().setAction(ACTION_SUBMITRESULT).setParam("payload", payload)
+                    .setParam("agentName", name);
+            if (ctx != null) {
+                hmsg.setParam(AI_P_SESSIONID, ctx.sessionId);
+                hmsg.setParam("rootSessionId", ctx.rootSid);
+                hmsg.setParam(AI_P_ROUNDID, ctx.roundId);
+                hmsg.setParam("userId", ctx.userId);
+            }
+            hmsg.setSystemParam(IGNOREMODULEISNULL, true);
+            TLMsg hret = putMsg(submitResultHandler, hmsg);
+            if (hret == null)
+                return SubmitResultController.Validation.fail(
+                        "submitResultHandler 无响应：" + submitResultHandler);
+            if (!hret.parseBoolean(RESULT, true)) {
+                String em = hret.getStringParam("error",
+                        hret.getStringParam(AI_P_RESPONSE, "处理器拒绝"));
+                return SubmitResultController.Validation.fail(em);
+            }
+            Object replaced = hret.getParam("payload");
+            if (replaced instanceof Map)
+                payload = new LinkedHashMap<>((Map<String, Object>) replaced);
+        }
+        return SubmitResultController.Validation.ok(payload);
+    }
+
+    /**
+     * 个性化 submit_result 的子类钩子：返回 null/空串 = 接受；返回非空字符串 = 拒绝原因（回喂模型重试）。
+     * 与 submitResultHandler 模块二选一/可叠加；模块处理器在钩子之后执行。
+     */
+    protected String handleSubmitResult(Map<String, Object> payload, Map<String, Object> turnInfo) {
+        return null;
+    }
+
+    /** 轻量 JSON Schema 校验（object/array/string/integer/number/boolean/enum/required/properties）。 */
+    @SuppressWarnings("unchecked")
+    protected String validateSchemaValue(Object value, Map<String, Object> schema, String path) {
+        if (schema == null || schema.isEmpty()) return null;
+        String type = schema.get("type") instanceof String ? (String) schema.get("type") : null;
+        if (type != null) {
+            if ("object".equals(type)) {
+                if (!(value instanceof Map)) return path + " 必须是 object";
+                Map<String, Object> m = (Map<String, Object>) value;
+                Object req = schema.get("required");
+                if (req instanceof List) {
+                    for (Object r : (List<?>) req) {
+                        String k = String.valueOf(r);
+                        if (!m.containsKey(k) || m.get(k) == null)
+                            return path + " 缺必填字段 " + k;
+                    }
+                }
+                Object props = schema.get("properties");
+                if (props instanceof Map) {
+                    for (Map.Entry<?, ?> pe : ((Map<?, ?>) props).entrySet()) {
+                        String k = String.valueOf(pe.getKey());
+                        if (m.get(k) == null) continue;
+                        Map<String, Object> ps = pe.getValue() instanceof Map
+                                ? (Map<String, Object>) pe.getValue() : null;
+                        String err = validateSchemaValue(m.get(k), ps, path + "." + k);
+                        if (err != null) return err;
+                    }
+                }
+                return null;
+            } else if ("array".equals(type)) {
+                if (!(value instanceof List)) return path + " 必须是 array";
+                return null;
+            } else if ("string".equals(type)) {
+                if (!(value instanceof String)) return path + " 必须是 string";
+            } else if ("integer".equals(type)) {
+                if (!(value instanceof Number)
+                        || ((Number) value).doubleValue() != Math.floor(((Number) value).doubleValue()))
+                    return path + " 必须是 integer";
+            } else if ("number".equals(type)) {
+                if (!(value instanceof Number)) return path + " 必须是 number";
+            } else if ("boolean".equals(type)) {
+                if (!(value instanceof Boolean)) return path + " 必须是 boolean";
+            }
+        }
+        Object en = schema.get("enum");
+        if (en instanceof List && !((List<?>) en).isEmpty()) {
+            boolean found = false;
+            for (Object o : (List<?>) en) {
+                if (Objects.equals(o, value) || String.valueOf(o).equals(String.valueOf(value))) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return path + " 取值不在枚举范围内";
+        }
+        return null;
+    }
+
+    /** 把标准信封挂到 Agent 返回消息（agentResult）；原字段（aiResponse/RESULT/files/turnResult 等）保持不变。 */
+    private void attachAgentResult(TLMsg ret, TurnOutcome outcome, String response, TurnRecord r,
+                                   TLTurnFileTracker.Report fileReport) {
+        if (ret == null || outcome == null) return;
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("agent", name);
+        if (r != null) {
+            meta.put("roundId", r.id.roundId());
+            meta.put("sessionId", r.id.sessionId());
+            meta.put("durationMs", r.durationMs);
+            meta.put("iterations", r.iterations);
+            meta.put("toolCallCount", r.toolCallCount);
+            meta.put("toolErrorCount", r.toolErrorCount);
+        }
+        TurnOutcome.Tokens t = outcome.tokens();
+        if (t != null) {
+            Map<String, Object> tk = new LinkedHashMap<>();
+            tk.put("prompt", t.prompt());
+            tk.put("completion", t.completion());
+            tk.put("total", t.total());
+            tk.put("cacheCreate", t.cacheCreate());
+            tk.put("cacheHit", t.cacheHit());
+            tk.put("cacheMiss", t.cacheMiss());
+            meta.put("tokens", tk);
+        }
+        if (outcome instanceof TurnOutcome.DirectAnswer) meta.put("directAnswer", true);
+        if (outcome instanceof TurnOutcome.Truncated) meta.put("truncated", true);
+        if (outcome instanceof TurnOutcome.PendingApproval p) {
+            if (p.approvalId() != null && !p.approvalId().isEmpty())
+                meta.put(AI_P_APPROVAL_ID, p.approvalId());
+            if (p.pendingToolCallId() != null && !p.pendingToolCallId().isEmpty())
+                meta.put("pendingToolCallId", p.pendingToolCallId());
+        }
+        meta.put("legacyStatus", TLTurnResult.statusOf(outcome));
+        meta.put("legacyErrorCode", TLTurnResult.errorCodeOf(outcome));
+        Map<String, Object> submitPayload = r == null ? null : r.submitPayload;
+        List<String> files = fileReport == null ? null : fileReport.files;
+        List<String> deleted = fileReport == null ? null : fileReport.deletedFiles;
+        List<Map<String, Object>> children = r == null ? null : r.children;
+        Map<String, Object> env = null;
+        boolean passthrough = false;
+        // 直出（directAnswer）且只有一个子信封：父层信封直接沿用子信封（content/data/artifacts/status
+        // 原样保留，不经过父 LLM 改写），只合并父层 meta。
+        if (outcome instanceof TurnOutcome.DirectAnswer && children != null && children.size() == 1) {
+            Map<String, Object> childEnv = TLAgentResult.asMap(children.get(0).get("result"));
+            if (childEnv != null) {
+                env = new LinkedHashMap<>(childEnv);
+                Map<String, Object> mergedMeta = new LinkedHashMap<>();
+                Map<String, Object> cm = TLAgentResult.asMap(childEnv.get(TLAgentResult.F_META));
+                if (cm != null) mergedMeta.putAll(cm);
+                mergedMeta.putAll(meta);
+                env.put(TLAgentResult.F_META, mergedMeta);
+                if (!env.containsKey(TLAgentResult.F_CONTENT)
+                        && response != null && !response.isEmpty()) {
+                    env.put(TLAgentResult.F_CONTENT,
+                            TLAgentResult.truncate(response, TLAgentResult.MAX_CONTENT_CHARS));
+                }
+                passthrough = true;
+            }
+        }
+        if (env == null) {
+            env = TLAgentResult.buildForTurn(outcome, response, submitPayload,
+                    files, deleted, meta);
+        }
+        if (!passthrough && children != null && !children.isEmpty()) {
+            env = TLAgentResult.withChildren(env, children);
+        }
+        ret.setParam(AI_P_AGENTRESULT, env);
+    }
+
+    /** 入口早退/异常路径的标准失败信封。 */
+    private void attachFailureEnvelope(TLMsg ret, String errorCode, String message, ChatRunContext ctx) {
+        if (ret == null) return;
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("agent", name);
+        if (ctx != null) {
+            meta.put("roundId", ctx.roundId);
+            meta.put("sessionId", ctx.sessionId);
+        }
+        meta.put("legacyStatus", "failed");
+        Map<String, Object> env = TLAgentResult.build(TLAgentResult.STATUS_FAILED,
+                message == null ? "" : message, null, null, null,
+                TLAgentResult.error(errorCode == null ? ERRORCODE_AGENT : errorCode,
+                        message == null ? "" : message, false),
+                meta, null);
+        ret.setParam(AI_P_AGENTRESULT, env);
+    }
+
+    /** 已有返回消息缺信封时补一个失败信封（入口早退统一收口）。 */
+    private TLMsg ensureFailureEnvelope(TLMsg ret, ChatRunContext ctx) {
+        if (ret == null || ret.containsParam(AI_P_AGENTRESULT)) return ret;
+        String code = ret.getStringParam(AI_P_ERRORCODE, ERRORCODE_AGENT);
+        if (code == null || code.isEmpty()) code = ERRORCODE_AGENT;
+        String msg = ret.getStringParam(AI_P_RESPONSE, "Agent error");
+        attachFailureEnvelope(ret, code, msg, ctx);
+        return ret;
     }
 
     /**
@@ -1373,6 +1758,31 @@ public class TLAiAgent extends TLBaseModule
             task = msg.getStringParam(AI_P_USERMESSAGE, "");
         }
         TLMsg chatMsg = createMsg().setAction(AGENT_CHAT).setParam(AI_P_USERMESSAGE, task);
+        // 标准输入信封透传（由工具执行器按 agent 工具入参构造：task + data/artifacts + meta）
+        Object agentInputEnv = msg.getParam(AI_P_AGENTINPUT);
+        if (agentInputEnv instanceof Map) {
+            chatMsg.setParam(AI_P_AGENTINPUT, agentInputEnv);
+        } else if (args != null && (args.containsKey("data") || args.containsKey("artifacts")
+                || args.containsKey("content"))) {
+            // 直接调用（未走执行器）也支持结构化载荷：按 task + data/artifacts 构造输入信封
+            Map<String, Object> raw = new LinkedHashMap<>();
+            raw.put(TLAgentInput.F_SCHEMA_VERSION, TLAgentInput.SCHEMA_VERSION);
+            raw.put(TLAgentInput.F_TASK, task);
+            if (args.get("content") != null) raw.put(TLAgentInput.F_CONTENT, args.get("content"));
+            if (args.containsKey("data")) raw.put(TLAgentInput.F_DATA, args.get("data"));
+            if (args.containsKey("artifacts") && args.get("artifacts") != null) {
+                Object ra = args.get("artifacts");
+                raw.put(TLAgentInput.F_ARTIFACTS, ra);
+            }
+            Map<String, Object> inMeta = new LinkedHashMap<>();
+            inMeta.put(TLAgentInput.M_FROM, TLAgentInput.FROM_AGENT);
+            inMeta.put(TLAgentInput.M_SESSIONID,
+                    String.valueOf(msg.getSystemParam(AI_P_SESSIONID, "")));
+            inMeta.put(TLAgentInput.M_ROUNDID,
+                    String.valueOf(msg.getSystemParam(AI_P_ROUNDID, "")));
+            raw.put(TLAgentInput.F_META, inMeta);
+            chatMsg.setParam(AI_P_AGENTINPUT, raw);
+        }
         // 转发会话上下文（框架系统参数区）：保持级联停止、用户数据隔离、会话追踪，
         // 与工具业务参数分层——上游经执行器以 systemArgs 传来，此处原样透传。
         // 只在值非空时复制：present-but-empty 会让下游把 "" 当会话 id（跳过"缺省生成"）。
@@ -1381,6 +1791,43 @@ public class TLAiAgent extends TLBaseModule
         TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, "userId");
         // 全链追踪：上游 roundId 透传——子 agent 的一轮就是上游的一轮
         TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, AI_P_ROUNDID);
+        // 嵌套审批恢复：对话 Agent 恢复其 pending 工具调用（本 Agent 的 SKILL_EXECUTE）时，
+        // 执行器带 approvalDecision=approved。本 Agent 自己的会话里可能存着待批断点
+        // （pending_approval）——加载自身会话断点并走标准 pending_approval 恢复路径。
+        String approvalDecision = String.valueOf(msg.getSystemParam(AI_P_APPROVAL_DECISION, ""));
+        if ("approved".equals(approvalDecision) && enableCheckpoint
+                && sessionManagerName != null && !sessionManagerName.isEmpty()) {
+            String rsid = TLMsgUtils.getSystemParamNonEmpty(msg, AI_P_SESSIONID, "");
+            if (!rsid.isEmpty()) {
+                try {
+                    TLMsg loaded = putMsg(sessionManagerName, createMsg().setAction("loadSession")
+                            .setParam("sessionId", rsid)
+                            .setParam("userId", TLMsgUtils.getSystemParamNonEmpty(msg, "userId", null))
+                            .setParam("rootSessionId",
+                                    TLMsgUtils.getSystemParamNonEmpty(msg, "rootSessionId", null)));
+                    if (loaded != null && loaded.parseBoolean(RESULT, false)
+                            && SESSION_STATE_PENDING_APPROVAL.equals(
+                                    loaded.getStringParam("state", ""))) {
+                        String owner = loaded.getStringParam("agentName", "");
+                        if (owner.isEmpty() || name.equals(owner)) {
+                            chatMsg.setParam("resume", true)
+                                    .setParam("resumeState", SESSION_STATE_PENDING_APPROVAL)
+                                    .setParam("history", loaded.getParam("history"))
+                                    .setParam("resumeRoundId", loaded.getStringParam("roundId", ""))
+                                    .setParam("resumeRoundMessages", loaded.getParam("stateRoundMessages"))
+                                    .setParam("pendingToolCall", loaded.getParam("pendingToolCall"))
+                                    .setParam(AI_P_APPROVAL_ID,
+                                            loaded.getStringParam(AI_P_APPROVAL_ID, ""));
+                            putLog("Nested approval resume: session=" + rsid
+                                    + " approvalId=" + loaded.getStringParam(AI_P_APPROVAL_ID, ""),
+                                    LogLevel.INFO);
+                        }
+                    }
+                } catch (Exception e) {
+                    putLog("Nested approval resume load failed: " + e, LogLevel.WARN);
+                }
+            }
+        }
         TLMsg result = chat(fromWho, chatMsg);
         String output = result != null ? result.getStringParam(AI_P_RESPONSE, "") : "";
         TLMsg ret = createMsg().setParam(AI_P_SKILLOUTPUT, output);
@@ -1393,6 +1840,9 @@ public class TLAiAgent extends TLBaseModule
                 ret.setParam(AI_P_TURN_FILES, result.getParam(AI_P_TURN_FILES));
             if (result.containsParam(AI_P_TURN_DELETED_FILES))
                 ret.setParam(AI_P_TURN_DELETED_FILES, result.getParam(AI_P_TURN_DELETED_FILES));
+            // 标准结果信封原样透传：工具执行器只校验/透传，不做转换
+            if (result.containsParam(AI_P_AGENTRESULT))
+                ret.setParam(AI_P_AGENTRESULT, result.getParam(AI_P_AGENTRESULT));
         }
         // 直出标志：自身配置 directOutput，或下游已传 finalAnswer（链式传播——a→b→c 委托链中 c 的直出意图逐层上递）
         if (directOutput || (result != null && result.parseBoolean(AI_P_FINALANSWER, false))) {
@@ -1410,8 +1860,16 @@ public class TLAiAgent extends TLBaseModule
         //    组/工作流派生 sid 的非流式调用只能等 interrupt——interrupt 打不断 OkHttp 阻塞读，
         //    停止要等到本次 HTTP 返回/超时。
         if (llmProvider != null) {
-            TLMsg cancelMsg = createMsg().setAction(LLM_CANCEL).setParam(AI_P_SESSIONID, sid);
             String cancelUid = msg.getStringParam("userId", msg.getStringParam(AI_P_USERID, null));
+            // 对话 Agent 的 stop 级联到派生业务会话（biz:<sid>）的在途 LLM 调用（先发派生，再发自身）
+            if (!TLAiAgentParamString.isInternalSessionId(sid)) {
+                TLMsg cancelDerived = createMsg().setAction(LLM_CANCEL)
+                        .setParam(AI_P_SESSIONID, INTERNAL_SESSION_PREFIX + sid);
+                if (cancelUid != null && !cancelUid.isEmpty())
+                    cancelDerived.setParam("userId", cancelUid);
+                putMsg(llmProvider, cancelDerived);
+            }
+            TLMsg cancelMsg = createMsg().setAction(LLM_CANCEL).setParam(AI_P_SESSIONID, sid);
             if (cancelUid != null && !cancelUid.isEmpty()) cancelMsg.setParam("userId", cancelUid);
             putMsg(llmProvider, cancelMsg);
         }
@@ -1508,6 +1966,30 @@ public class TLAiAgent extends TLBaseModule
                     .setParam(AI_P_RESPONSE, "LLM Provider 未就绪，请检查 API Key 和余额后重启");
             return;
         }
+        // 标准输入信封：显式 agentInput（人入口/上层 Agent 传递）走归一化+确定性渲染；
+        // 旧 userMessage 路径不改模型看到的文本（兼容），仅内部归一化一份供框架使用。
+        Object rawInput = msg.getParam(AI_P_AGENTINPUT);
+        if (rawInput instanceof Map) {
+            List<String> inputErrors = new ArrayList<>();
+            @SuppressWarnings("unchecked")
+            Map<String, Object> normalized =
+                    TLAgentInput.normalize((Map<String, Object>) rawInput, inputErrors);
+            if (normalized == null || !inputErrors.isEmpty()) {
+                String err = "invalid agentInput: " + String.join("; ", inputErrors);
+                ctx.terminalResult = createMsg().setParam(RESULT, false)
+                        .setParam(AI_P_ERRORCODE, ERRORCODE_INVALID_AGENT_INPUT)
+                        .setParam(AI_P_RESPONSE, err);
+                return;
+            }
+            ctx.agentInput = normalized;
+            ctx.userMessage = TLAgentInput.renderForPrompt(normalized);
+        } else if (rawInput != null) {
+            String err = "invalid agentInput: must be object";
+            ctx.terminalResult = createMsg().setParam(RESULT, false)
+                    .setParam(AI_P_ERRORCODE, ERRORCODE_INVALID_AGENT_INPUT)
+                    .setParam(AI_P_RESPONSE, err);
+            return;
+        }
         // 固定任务前缀：普通 agent / 工作流下游节点都经此生效
         if (params != null && params.get("task") != null && !params.get("task").trim().isEmpty()) {
             ctx.userMessage = params.get("task").trim() + "\n\n" + ctx.userMessage;
@@ -1526,6 +2008,10 @@ public class TLAiAgent extends TLBaseModule
             ctx.terminalResult = createMsg().setParam(RESULT, false)
                     .setParam(AI_P_RESPONSE, "Error: missing userMessage");
             return;
+        }
+        if (ctx.agentInput == null) {
+            ctx.agentInput = TLAgentInput.fromLegacy(ctx.userMessage, ctx.userId,
+                    sessionId, ctx.roundId);
         }
 
         putLog("Chat start: sessionId=" + sessionId
@@ -1598,6 +2084,27 @@ public class TLAiAgent extends TLBaseModule
                 ctx.memoryContext = buildMemoryContext(entries);
             }
         }
+        // 作为工具被上层 Agent 调用（SKILL_EXECUTE）时不会触发 beforeMsgTable 的
+        // recallAgentMemory 钩子：配置 autoRecallMemory 的 Agent 在此兜底召回长期记忆
+        //（直接 chat/chatStream 已由钩子注入 PRERESULT，不会重复召回）。
+        if (ctx.memoryContext == null && autoRecallMemory && memoryStores != null
+                && !memoryStores.isEmpty()) {
+            try {
+                TLMsg recallReq = createMsg()
+                        .setParam(AI_P_USERMESSAGE, ctx.userMessage)
+                        .setSystemParam(AI_P_SESSIONID, sessionId)
+                        .setSystemParam("userId", ctx.userId);
+                TLMsg rr = recallAgentMemory(ctx.fromWho, recallReq);
+                @SuppressWarnings("unchecked")
+                List<TLMemoryEntry> entries = rr != null
+                        ? (List<TLMemoryEntry>) rr.getListParam(AI_P_MEMORYRESULT, null) : null;
+                if (entries != null && !entries.isEmpty()) {
+                    ctx.memoryContext = buildMemoryContext(entries);
+                }
+            } catch (Exception e) {
+                putLog("autoRecallMemory failed: " + e, LogLevel.WARN);
+            }
+        }
 
         prepareHistory(ctx);
         if (ctx.terminalResult != null) return;
@@ -1637,9 +2144,12 @@ public class TLAiAgent extends TLBaseModule
                 .setParam("agentName", name));
         if (frDefsMsg == null)
             putLog("AGENT_GETFUNCTIONDEFS returned null, proceed without tools", LogLevel.WARN);
-        ctx.toolDefs = frDefsMsg != null
+        List<TLFunctionDefinition> fetchedDefs = frDefsMsg != null
                 ? (List<TLFunctionDefinition>) frDefsMsg.getListParam(AI_P_FUNCTIONDEFS, new ArrayList<>())
                 : new ArrayList<>();
+        // 拷贝一份再追加内置 submit_result：不能改 toolManager 返回的（可能是其缓存）列表
+        ctx.toolDefs = fetchedDefs == null ? new ArrayList<>() : new ArrayList<>(fetchedDefs);
+        injectSubmitResultToolDef(ctx.toolDefs);
 
         // ==== prompt 模式：注入 💭 推理引导到 system prompt ====
         // head 插入时同步后移本轮增量起点（否则本轮落盘多取一条上一轮消息/首轮含 system）
@@ -1967,6 +2477,8 @@ public class TLAiAgent extends TLBaseModule
                     history.add(new TLConversationHistory(
                             TLConversationHistory.Role.user,
                             "（上一操作已被拒绝：" + reason + "。请寻找替代方案。）"));
+                    // 嵌套审批被拒：清理主控派生会话里残留的 pending_approval 开态轮
+                    discardDerivedPendingApproval(ctx);
                     putLog("Approval resumed: rejected → reason=" + reason, LogLevel.INFO);
                 } else if ("lost".equals(decision)) {
                     String reason = approvalState != null
@@ -1974,6 +2486,7 @@ public class TLAiAgent extends TLBaseModule
                     history.add(new TLConversationHistory(
                             TLConversationHistory.Role.user,
                             "（上一操作未执行：审批已失效——" + reason + "。如需执行请重新发起。）"));
+                    discardDerivedPendingApproval(ctx);
                     putLog("Approval resumed: lost → reason=" + reason, LogLevel.WARN);
                 } else {
                     putLog("Approval still pending on resume: approvalId=" + savedApprovalId, LogLevel.WARN);
@@ -2023,6 +2536,19 @@ public class TLAiAgent extends TLBaseModule
             // （systemMessage / agent md 注入的 defaultSystemMessage）仍须带上——
             // 旧实现直接给空列表，工作流节点（poemWorkflow 等）的 systemMessage 从未发给模型
             history = ctx.noHistory ? withContextSystem(new ArrayList<>()) : getContextHistory(sessionId);
+            // 派生业务会话（biz:<sid>，如对话 Agent 下的主控）：进程重启/内存上下文为空时
+            // 从 sessionManager 自动恢复该会话历史，保持跨重启业务上下文连续（仅普通轮；
+            // pending_approval 状态的断点轮由恢复路径处理，不在普通上下文里加载）。
+            if (!ctx.noHistory && history != null && history.isEmpty()
+                    && TLAiAgentParamString.isInternalSessionId(sessionId)) {
+                List<TLConversationHistory> restored = loadDerivedSessionHistory(ctx);
+                if (restored != null && !restored.isEmpty()) {
+                    history = withContextSystem(restored);
+                    saveContextHistory(sessionId, history);
+                    putLog("Derived session history restored: sessionId=" + sessionId
+                            + " messages=" + history.size(), LogLevel.INFO);
+                }
+            }
             msgStartIdx = history.size();
             // 附件归一化只在此处做：只有本分支才真正构建用户条目
             List<TLAttachmentRef> roundAttachments = attachments.normalize(msg, sessionId, ctx.userId);
@@ -2035,6 +2561,47 @@ public class TLAiAgent extends TLBaseModule
         ctx.temperature = temperature;
         ctx.maxTokens = maxTokens;
         ctx.resumedFromCheckpoint = resumedFromCheckpoint;
+    }
+
+    /** 从 sessionManager 读取派生业务会话（biz:<sid>）的持久历史，用于重启后恢复上下文。 */
+    private List<TLConversationHistory> loadDerivedSessionHistory(ChatRunContext ctx) {
+        if (sessionManagerName == null || sessionManagerName.isEmpty()) return null;
+        try {
+            TLMsg req = createMsg().setAction("loadSession")
+                    .setParam("sessionId", ctx.sessionId)
+                    .setParam("userId", ctx.userId);
+            req.setSystemParam(IGNOREMODULEISNULL, true);
+            TLMsg r = putMsg(sessionManagerName, req);
+            if (r == null || !r.parseBoolean(RESULT, false)) return null;
+            // 待批断点轮不走普通上下文加载（由 pending_approval 恢复路径处理）
+            if (SESSION_STATE_PENDING_APPROVAL.equals(r.getStringParam("state", ""))) return null;
+            Object h = r.getParam("history");
+            if (!(h instanceof List)) return null;
+            List<TLConversationHistory> out = new ArrayList<>();
+            for (Object o : (List<?>) h) {
+                if (o instanceof TLConversationHistory mh) out.add(mh);
+            }
+            return out;
+        } catch (Exception e) {
+            putLog("Derived session history load failed: " + e, LogLevel.WARN);
+            return null;
+        }
+    }
+
+    /** 嵌套审批被拒绝/失效：清理派生业务会话（biz:<sid>）残留的 pending_approval 开态轮。 */
+    private void discardDerivedPendingApproval(ChatRunContext ctx) {
+        if (ctx == null || sessionManagerName == null || sessionManagerName.isEmpty()) return;
+        if (TLAiAgentParamString.isInternalSessionId(ctx.sessionId)) return;
+        try {
+            TLMsg d = createMsg().setAction("discardOpenRound")
+                    .setParam("sessionId", INTERNAL_SESSION_PREFIX + ctx.sessionId)
+                    .setParam("userId", ctx.userId)
+                    .setParam("state", SESSION_STATE_PENDING_APPROVAL);
+            d.setSystemParam(IGNOREMODULEISNULL, true);
+            putMsg(sessionManagerName, d);
+        } catch (Exception e) {
+            putLog("discard derived pending approval round failed: " + e, LogLevel.DEBUG);
+        }
     }
 
     /**
@@ -2353,13 +2920,17 @@ public class TLAiAgent extends TLBaseModule
                 String error = "Agent [" + name + "] 的工具管理模块未初始化（initToolManager 失败），拒绝执行 chat";
                 putLog(error, LogLevel.ERROR);
                 streamError(ctx, error);
-                return createMsg().setParam(RESULT, false).setParam(AI_P_RESPONSE, error);
+                TLMsg fail = createMsg().setParam(RESULT, false).setParam(AI_P_RESPONSE, error);
+                attachFailureEnvelope(fail, ERRORCODE_AGENT, error, ctx);
+                return fail;
             }
             if (toolExecutor == null) {
                 String error = "Agent [" + name + "] 的工具执行模块未初始化（toolExecutor 未配置），拒绝执行 chat";
                 putLog(error, LogLevel.ERROR);
                 streamError(ctx, error);
-                return createMsg().setParam(RESULT, false).setParam(AI_P_RESPONSE, error);
+                TLMsg fail = createMsg().setParam(RESULT, false).setParam(AI_P_RESPONSE, error);
+                attachFailureEnvelope(fail, ERRORCODE_AGENT, error, ctx);
+                return fail;
             }
             prepareChat(ctx);
             if (ctx.terminalResult != null) {
@@ -2367,7 +2938,7 @@ public class TLAiAgent extends TLBaseModule
                     streamFinal(ctx, ctx.terminalResult.getStringParam(AI_P_RESPONSE, ""));
                 else
                     streamError(ctx, ctx.terminalResult.getStringParam(AI_P_RESPONSE, "Agent error"));
-                return ctx.terminalResult;
+                return ensureFailureEnvelope(ctx.terminalResult, ctx);
             }
             final ChatRunContext runCtx = ctx;
             TurnPlan plan;
@@ -2394,7 +2965,8 @@ public class TLAiAgent extends TLBaseModule
             TurnRoles roles = new TurnRoles(ctx);
             TurnDeps turnDeps = new TurnDeps(getFactory(), this, llmProvider,
                     toolManager, toolExecutor, roles, roles, roles,
-                    attachments, toolResultAppender, roles, roles);
+                    attachments, toolResultAppender, roles, roles,
+                    buildSubmitResultController(ctx));
             ChatTurn turn = new ChatTurn("turn:" + name + ":" + ctx.roundId,
                     getFactory(), seed, turnDeps);
             turn.setConvergenceConfig(convergenceGateEnabled,
@@ -2410,22 +2982,28 @@ public class TLAiAgent extends TLBaseModule
                 if (sink != null) {
                     try { sink.onError(error); } catch (Throwable ignored) { /* sink 自带兜底 */ }
                 }
-                return createMsg().setParam(RESULT, false)
+                TLMsg fail = createMsg().setParam(RESULT, false)
                         .setParam(AI_P_ERRORCODE, ERRORCODE_AGENT)
                         .setParam(AI_P_RESPONSE, error);
+                attachFailureEnvelope(fail, ERRORCODE_AGENT, error, null);
+                return fail;
             }
             if (ctx.cancelled() || e instanceof InterruptedException) {
                 Thread.interrupted();
                 putLog("Chat aborted (exception path): sessionId=" + ctx.sessionId, LogLevel.INFO);
                 streamFinal(ctx, "⏹ 已中断");
-                return createMsg().setParam(RESULT, true).setParam(AI_P_CANCELLED, true)
+                TLMsg abort = createMsg().setParam(RESULT, true).setParam(AI_P_CANCELLED, true)
                         .setParam(AI_P_RESPONSE, "⏹ 已中断").setParam(AI_P_SESSIONID, ctx.sessionId);
+                attachFailureEnvelope(abort, "aborted", "⏹ 已中断", ctx);
+                return abort;
             }
             putLog("Chat error: " + e.toString(), LogLevel.ERROR);
             handleRunError(ctx, "Agent error: " + e.getMessage());
-            return createMsg().setParam(RESULT, false)
+            TLMsg fail = createMsg().setParam(RESULT, false)
                     .setParam(AI_P_ERRORCODE, ERRORCODE_AGENT)
                     .setParam(AI_P_RESPONSE, "Agent error: " + e.getMessage());
+            attachFailureEnvelope(fail, ERRORCODE_AGENT, "Agent error: " + e.getMessage(), ctx);
+            return fail;
         } finally {
             if (ctx != null) {
                 cleanupChatRun(ctx);
@@ -2604,6 +3182,7 @@ public class TLAiAgent extends TLBaseModule
                     .setParam(AI_P_TOTALTOKENS_TOTAL, (int) acc[2]);
             ret.setParam("turnResult", TLTurnResult.build(a, rid, a.iterations(),
                     r.durationMs, r.toolErrorCount, r.toolCallCount));
+            attachAgentResult(ret, a, TurnOutcome.ABORTED_TEXT, r, null);
             return new CommitResult(ret, TurnOutcome.ABORTED_TEXT);
         }
 
@@ -2620,6 +3199,7 @@ public class TLAiAgent extends TLBaseModule
                     .setParam(AI_P_RESPONSE, f.error());
             ret.setParam("turnResult", TLTurnResult.build(f, rid, r.iterations,
                     r.durationMs, r.toolErrorCount, r.toolCallCount));
+            attachAgentResult(ret, f, f.error(), r, null);
             return new CommitResult(ret, f.error());
         }
 
@@ -2628,6 +3208,7 @@ public class TLAiAgent extends TLBaseModule
                     .setParam(AI_P_RESPONSE, e.response());
             ret.setParam("turnResult", TLTurnResult.build(e, rid, r.iterations,
                     r.durationMs, r.toolErrorCount, r.toolCallCount));
+            attachAgentResult(ret, e, e.response(), r, null);
             return new CommitResult(ret, e.response());
         }
 
@@ -2732,6 +3313,8 @@ public class TLAiAgent extends TLBaseModule
         // 统一输出契约：不改用户可见正文，只给 API/评测/UI 一个稳定的结构化结果。
         ret.setParam("turnResult", TLTurnResult.build(outcome, rid, r.iterations,
                 r.durationMs, r.toolErrorCount, r.toolCallCount));
+        // 标准结果信封（agentResult）：所有 Agent 边界的统一返回格式。
+        attachAgentResult(ret, outcome, guarded, r, fileReport);
 
         maybeGenerateSessionTitle(sid, r.id.userId(), r.userMessage,
                 !r.noHistory && r.plan == TurnPlan.NORMAL && r.msgStartIdx <= 1);
@@ -3287,14 +3870,20 @@ public class TLAiAgent extends TLBaseModule
                         && (approvalRootSid.equals(sessionId)
                                 || approvalRootSid.equals(rootSid)));
         String approvalTcId = approvalState.getStringParam("toolCallId", "");
-        boolean tcOk = approvalTcId.isEmpty() || savedTc == null
+        // 嵌套审批（派生业务会话内的审批上浮到对话 Agent）：审批记录属于子会话
+        // （sessionId=派生会话，rootSessionId=当前人类会话），父层待执行工具是委派 Agent 调用，
+        // 其 toolCallId/toolName 与审批记录里的内层工具天然不同——由子 Agent 恢复时再严格校验。
+        boolean derivedApproval = !approvalSid.isEmpty() && !approvalSid.equals(sessionId)
+                && !approvalRootSid.isEmpty()
+                && (approvalRootSid.equals(sessionId) || approvalRootSid.equals(rootSid));
+        boolean tcOk = derivedApproval || approvalTcId.isEmpty() || savedTc == null
                 || savedTc.getId() == null || approvalTcId.equals(savedTc.getId());
         // 审批归属用户校验：防拿到同会话/同 rootSessionId 其他用户的 approvalId 重放
         String approvalUserId = approvalState.getStringParam("userId", "");
         boolean uidOk = approvalUserId.isEmpty() || approvalUserId.equals(userId);
         boolean pathAccess = isPathAccessApproval(approvalState);
         String approvalTool = approvalState.getStringParam(AI_P_APPROVAL_TOOLNAME, "");
-        boolean toolOk = pathAccess || approvalTool.isEmpty() || savedTc == null
+        boolean toolOk = derivedApproval || pathAccess || approvalTool.isEmpty() || savedTc == null
                 || approvalTool.equals(savedTc.getFunctionName());
         if (sidOk && tcOk && toolOk && uidOk) return null;
         return "sidOk=" + sidOk + " tcOk=" + tcOk + " toolOk=" + toolOk + " uidOk=" + uidOk;
@@ -3432,6 +4021,12 @@ public class TLAiAgent extends TLBaseModule
             if (!userMessage.isEmpty()) {
                 collectSearch(memory, sessionId, userId, userMessage, tag, 100,
                         allEntries, seenKeys, keywordKeys);
+                // 完整问句 LIKE 对旧记忆常匹配不到（如「你还记得我的喜好么」）：
+                // 对「喜好/身份」类问题追加通用关键词召回（喜欢/偏好/称呼…），旧偏好摘要能命中
+                for (String kw : extendMemoryQueryKeywords(userMessage)) {
+                    collectSearch(memory, sessionId, userId, kw, tag, 100,
+                            allEntries, seenKeys, keywordKeys);
+                }
             }
 
             // 路2: 最近记忆（无关键词过滤），补上 contains() 漏掉的语义相关记忆
@@ -3533,6 +4128,30 @@ public class TLAiAgent extends TLBaseModule
     }
 
     @SuppressWarnings("unchecked")
+    /**
+     * 记忆查询关键词扩展：用户问「喜好/身份」类问题时，完整问句往往不是旧记忆的子串，
+     * 追加通用关键词让旧偏好摘要（"喜欢…"/"称呼…"）也能被 LIKE 召回。
+     */
+    static List<String> extendMemoryQueryKeywords(String q) {
+        List<String> out = new ArrayList<>();
+        if (q == null || q.isEmpty()) return out;
+        if (q.contains("喜好") || q.contains("喜欢") || q.contains("偏好") || q.contains("兴趣")
+                || q.contains("爱好") || q.contains("习惯") || q.contains("口味") || q.contains("讨厌")) {
+            out.add("喜欢");
+            out.add("偏好");
+            out.add("喜好");
+            out.add("习惯");
+        }
+        if (q.contains("我是谁") || q.contains("我叫") || q.contains("名字") || q.contains("称呼")
+                || q.contains("身份") || q.contains("昵称")) {
+            out.add("称呼");
+            out.add("名字");
+            out.add("我叫");
+            out.add("身份");
+        }
+        return out;
+    }
+
     private void collectSearch(TLBaseMemory memory, String sessionId, String userId,
                                 String query, String tag, int topK,
                                 List<TLMemoryEntry> allEntries, Set<String> seenKeys,
@@ -3774,7 +4393,10 @@ public class TLAiAgent extends TLBaseModule
                     break;
                 case assistant:
                     if (h.isAssistantWithToolCalls()) {
-                        StringBuilder b = new StringBuilder("[assistant]");
+                        boolean autoDelegate = h.getMetadata() != null
+                                && Boolean.TRUE.equals(h.getMetadata().get("autoDelegate"));
+                        StringBuilder b = new StringBuilder(
+                                autoDelegate ? "[assistant·框架自动委托]" : "[assistant]");
                         if (h.getContent() != null && !h.getContent().isEmpty()) {
                             b.append(" ").append(truncateText(h.getContent(), TRACE_MSG_MAX));
                         }

@@ -69,6 +69,8 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
         public final String nativeName;   // MCP 原生工具名（非 MCP 时 == name）
         public boolean enabled = true;
         public long timeoutMs = 0;        // 单次执行超时（毫秒），0 = 不限时
+        /** 会话隔离（agent 条目配置 sessionScope="isolated"）：执行时用内部派生会话 */
+        public String sessionScope = "";
 
         public FunctionEntry(String name, String action, String type, TLBaseModule module,
                              String description, Map<String, Object> paramSchema) {
@@ -330,6 +332,7 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
                     } catch (Exception ignored) {}
                     FunctionEntry fe = new FunctionEntry(name, SKILL_EXECUTE, "agent", module,
                             desc, buildAgentParamSchema(module));
+                    fe.sessionScope = cfg.getOrDefault("sessionScope", "");
                     try { fe.timeoutMs = Long.parseLong(cfg.getOrDefault("timeout", "0")) * 1000; }
                     catch (NumberFormatException ignored) {}
                     functions.put(name, fe);
@@ -1283,6 +1286,12 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
     static Map<String, Object> agentParamSchemaFor(TLBaseModule module) {
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("task", Map.of("type", "string", "description", "要交给专业Agent处理的任务描述"));
+        // 标准输入信封载荷（可选）：上游结构化数据/输入文件路径，原样传给子 Agent
+        schema.put("data", Map.of("type", "object", "description",
+                "可选：要原样传给子 Agent 的结构化输入数据（JSON 对象）"));
+        schema.put("artifacts", Map.of("type", "array", "description",
+                "可选：要传给子 Agent 的输入文件路径列表（字符串数组）",
+                "items", Map.of("type", "string")));
         boolean resumable = module instanceof TLAgentWorkflow
                 || (module instanceof TLAgentGroup
                     && ((TLAgentGroup) module).isCheckpointEnabled());
@@ -1414,6 +1423,8 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
             TLToolExecutor.ToolTask task = new TLToolExecutor.ToolTask(
                     tc.getId(), fn.module, action, toolArgs);
             task.timeoutMs = fn.timeoutMs;
+            task.type = fn.type;
+            task.sessionScope = fn.sessionScope;
             // 审批规则按 LLM 函数名匹配（如 file_operation:delete），模块名是部署实现细节
             task.functionName = functionName;
             task.displayName = displayNameOf(fn.module, functionName);

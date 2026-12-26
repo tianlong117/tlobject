@@ -373,7 +373,7 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
         d.put("schedule", scheduleText(rec));
         d.put("content", "agent".equals(rec.type) ? rec.prompt : rec.module + "." + rec.action);
         d.put("prompt", rec.prompt == null ? "" : rec.prompt);
-        d.put("parentSessionId", rec.parentSessionId == null ? "" : rec.parentSessionId);
+        d.put("parentSessionId", uiParentSession(rec));
         d.put("execSession", rec.execSession == null ? "" : rec.execSession);
         // 启动/结束时刻（epoch 毫秒；未跑过为 0）——前端后台任务面板算运行时长
         d.put("startedAt", rec.startedAt);
@@ -861,22 +861,36 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
         }
     }
 
+    /** UI 事件/卡片使用的发起会话：派生业务会话（biz:<sid>）映射回人类根会话 */
+    private static String uiParentSession(TaskRecord rec) {
+        String p = rec == null || rec.parentSessionId == null ? "" : rec.parentSessionId;
+        String root = rec == null || rec.parentRootSessionId == null ? "" : rec.parentRootSessionId;
+        if (p.startsWith("biz:") && !root.isEmpty()) return root;
+        return p;
+    }
+
     /** 任务事件推送（msgBus topic=type：taskStarted/taskProgress/taskResult；webui 订阅后按 userId 推 SSE） */
     private void publishTaskEvent(String type, TaskRecord rec, String targetSession, Map<String, Object> extra) {
         try {
             Object bus = getModuleInFactory("msgBus");
             if (!(bus instanceof IObject)) return;
+            String uiParent = uiParentSession(rec);
+            String uiTarget = targetSession != null ? targetSession : uiParent;
+            if (uiTarget.startsWith("biz:") && !uiParent.isEmpty()) uiTarget = uiParent;
+            String creationSid = rec.creationSessionId == null ? "" : rec.creationSessionId;
+            if (creationSid.startsWith("biz:") && rec.parentRootSessionId != null
+                    && !rec.parentRootSessionId.isEmpty()) creationSid = rec.parentRootSessionId;
             TLMsg evt = createMsg().setAction(type)
                     .setParam("userId", rec.userId)
                     .setParam("taskId", rec.taskId)
                     .setParam("name", rec.name == null ? rec.taskId : rec.name)
                     .setParam("kind", recKind(rec))
                     .setParam("status", rec.status == null ? "" : rec.status)
-                    .setParam("sessionId", targetSession != null ? targetSession
-                            : (rec.parentSessionId == null ? "" : rec.parentSessionId))
-                    .setParam("parentSessionId", rec.parentSessionId == null ? "" : rec.parentSessionId)
+                    .setParam("sessionId", uiTarget)
+                    .setParam("parentSessionId", uiParent)
+                    .setParam("parentRootSessionId", rec.parentRootSessionId == null ? "" : rec.parentRootSessionId)
                     .setParam("execSession", rec.execSession == null ? "" : rec.execSession)
-                    .setParam("creationSessionId", rec.creationSessionId == null ? "" : rec.creationSessionId);
+                    .setParam("creationSessionId", creationSid);
             if (extra != null) evt.addArgs(extra);
             if ("taskResult".equals(type)) {
                 String text = "done".equals(rec.status)
@@ -922,7 +936,7 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
             if (!(webui instanceof IObject)) return;
             TLMsg m = createMsg().setAction("registerTaskSession")
                     .setParam("execSession", execSession)
-                    .setParam("parentSessionId", rec.parentSessionId == null ? "" : rec.parentSessionId)
+                    .setParam("parentSessionId", uiParentSession(rec))
                     .setParam("taskId", rec.taskId)
                     .setParam("userId", rec.userId);
             m.setSystemParam(IGNOREMODULEISNULL, true);

@@ -66,7 +66,7 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
      * 会让"顶层 operation=read + 内层 skillInput.operation=write"这类参数绕过操作级审批。
      */
     private static final List<String> RESERVED_TOOL_ARG_KEYS = List.of(
-            AI_P_SKILLINPUT, AI_P_TOOLNAME, AI_P_TOOLARGUMENTS, AI_P_TOOLID);
+            AI_P_SKILLINPUT, AI_P_TOOLNAME, AI_P_TOOLARGUMENTS, AI_P_TOOLID, AI_P_AGENTINPUT);
 
     // ======================== 数据结构 ========================
 
@@ -76,6 +76,11 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         public String moduleName;           // 目标模块名
         /** LLM 函数名（如 file_operation）。审批规则按此匹配，与模块名（fileOperationSkill）不同 */
         public String functionName;
+        /** 工具类型（agent / skill / msgTool / mcp；由 TLToolManager 解析时填）。
+         *  agent 类型工具返回必须是标准信封，执行器只校验/透传（不转换不兜底）。 */
+        public String type;
+        /** 会话隔离：isolated = 使用内部派生会话（biz:<sid>，rootSessionId 仍为原会话） */
+        public String sessionScope;
         public TLBaseModule module;         // 目标模块引用（Agent 已解析，null = 内建/错误）
         public String action;               // SKILL_EXECUTE / MCP_CALLTOOL / 自定义
         public Map<String, Object> args;    // LLM 传入的参数
@@ -143,6 +148,8 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         /** 子 agent 工具透传的结构化文件报告（TLAiAgent.executeAsTool 返回的 files/deletedFiles） */
         public List<String> files;
         public List<String> deletedFiles;
+        /** agent 类型工具的标准结果信封（校验通过的原样信封；非 agent 工具为 null） */
+        public Map<String, Object> envelope;
 
         public ToolResult() {}
         public ToolResult(String toolCallId, String output) {
@@ -1052,13 +1059,32 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             }
             Object toolUserId = msg.getSystemParam("userId", null);
             if (toolUserId != null) execMsg.setSystemParam("userId", toolUserId);
-            execMsg.setSystemParam(AI_P_SESSIONID, msg.getSystemParam(AI_P_SESSIONID, "default"));
-            execMsg.setSystemParam("rootSessionId", msg.getSystemParam("rootSessionId",
-                    msg.getSystemParam(AI_P_SESSIONID, "default")));
+            Object parentSidObj = msg.getSystemParam(AI_P_SESSIONID, "default");
+            String parentSid = String.valueOf(parentSidObj);
+            String toolSid = parentSid;
+            // sessionScope=isolated：业务 Agent 使用内部派生会话（rootSessionId 仍为人类会话），
+            // 其 checkpoint/断点/审批记录不与对话 Agent 的人类会话冲突
+            if ("isolated".equals(task.sessionScope) && !TLAiAgentParamString.isInternalSessionId(parentSid)) {
+                toolSid = INTERNAL_SESSION_PREFIX + parentSid;
+            }
+            execMsg.setSystemParam(AI_P_SESSIONID, toolSid);
+            execMsg.setSystemParam("rootSessionId", msg.getSystemParam("rootSessionId", parentSid));
             execMsg.setSystemParam(AI_P_ROUNDID, msg.getSystemParam(AI_P_ROUNDID, ""));
             // 调用方 Agent 名：共享黑板等技能用于记录 producer（身份只信 systemArgs）
             if (state.agentName != null && !state.agentName.isEmpty())
                 execMsg.setSystemParam(AI_P_AGENTNAME, state.agentName);
+            // agent 类型工具：把入参包成标准输入信封（task 指令 + data/artifacts 载荷 + meta）
+            if ("agent".equals(task.type)) {
+                Map<String, Object> agentInput = buildAgentInputForToolTask(task, msg);
+                if (agentInput != null) execMsg.setParam(AI_P_AGENTINPUT, agentInput);
+                // 审批恢复：把"已批准"系统参数透传给 agent 工具（嵌套 pending 断点由子 Agent 自己加载恢复）
+                Object apprDec = msg.getSystemParam(AI_P_APPROVAL_DECISION, null);
+                if (apprDec != null) {
+                    execMsg.setSystemParam(AI_P_APPROVAL_DECISION, apprDec);
+                    Object origin = msg.getSystemParam(AI_P_APPROVAL_ORIGIN, null);
+                    if (origin != null) execMsg.setSystemParam(AI_P_APPROVAL_ORIGIN, origin);
+                }
+            }
 
             healthExecutionStarted = true;
             TLMsg result = putMsg(task.module, execMsg);
@@ -1101,6 +1127,13 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                 finishTask(state, task, idx,
                         new ToolResult(task.toolCallId, noResp, "error", "no response"),
                         TOOL_STATUS_ERROR, elapsed, "工具模块无响应");
+                return null;
+            }
+
+            // Agent 类型工具（type=agent）：返回必须是标准信封；执行器只校验/透传，
+            // 不转换也不从旧字段合成兜底；不合规则判定该 Agent 执行失败。
+            if ("agent".equals(task.type)) {
+                finishAgentToolResult(state, task, idx, result, elapsed);
                 return null;
             }
 
@@ -1223,6 +1256,191 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             state.latch.countDown();
         }
         return null;
+    }
+
+    // ======================== Agent 边界：标准信封校验/透传 ========================
+
+    /** agent 类型工具入参 → 标准输入信封（task 指令 + content/data/artifacts 载荷 + meta）。 */
+    private Map<String, Object> buildAgentInputForToolTask(ToolTask task, TLMsg msg) {
+        if (task == null || task.args == null) return null;
+        Object t = task.args.get("task");
+        String taskText = t == null ? "" : String.valueOf(t);
+        boolean hasPayload = task.args.containsKey("data") || task.args.containsKey("artifacts")
+                || task.args.containsKey("content");
+        if (taskText.isEmpty() && !hasPayload) return null;
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put(TLAgentInput.M_FROM, TLAgentInput.FROM_AGENT);
+        Object an = msg != null ? msg.getSystemParam(AI_P_AGENTNAME, null) : null;
+        if (an != null && !String.valueOf(an).isEmpty())
+            meta.put(TLAgentInput.M_FROM_AGENT, String.valueOf(an));
+        Object uid = msg != null ? msg.getSystemParam("userId", null) : null;
+        if (uid != null) meta.put(TLAgentInput.M_USERID, String.valueOf(uid));
+        Object sid = msg != null ? msg.getSystemParam(AI_P_SESSIONID, null) : null;
+        if (sid != null) meta.put(TLAgentInput.M_SESSIONID, String.valueOf(sid));
+        Object rid = msg != null ? msg.getSystemParam(AI_P_ROUNDID, null) : null;
+        if (rid != null) meta.put(TLAgentInput.M_ROUNDID, String.valueOf(rid));
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put(TLAgentInput.F_SCHEMA_VERSION, TLAgentInput.SCHEMA_VERSION);
+        raw.put(TLAgentInput.F_TASK, taskText);
+        if (task.args.containsKey("content") && task.args.get("content") != null)
+            raw.put(TLAgentInput.F_CONTENT, task.args.get("content"));
+        if (task.args.containsKey("data") && task.args.get("data") != null)
+            raw.put(TLAgentInput.F_DATA, task.args.get("data"));
+        if (task.args.containsKey("artifacts") && task.args.get("artifacts") != null) {
+            Object rawArts = task.args.get("artifacts");
+            List<Map<String, Object>> conv = toInputArtifacts(rawArts);
+            // 非数组原样传下去，让 Agent 侧校验拒绝（invalid_agent_input），不静默丢弃
+            raw.put(TLAgentInput.F_ARTIFACTS, conv != null ? conv : rawArts);
+        }
+        raw.put(TLAgentInput.F_META, meta);
+        return raw;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> toInputArtifacts(Object raw) {
+        if (!(raw instanceof List)) return null;
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Object o : (List<?>) raw) {
+            if (o instanceof String) {
+                String p = (String) o;
+                if (p.isEmpty()) continue;
+                Map<String, Object> a = TLAgentResult.artifact(p, TLAgentInput.OP_INPUT);
+                a.put(TLAgentResult.A_OP, TLAgentInput.OP_INPUT);
+                out.add(a);
+            } else if (o instanceof Map) {
+                out.add(new LinkedHashMap<>((Map<String, Object>) o));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * agent 类型工具结果收口：只校验/透传标准信封，不转换不兜底合成。
+     * 非法/缺失信封 → 判定该 Agent 执行失败（errorCode=invalid_agent_result）。
+     */
+    @SuppressWarnings("unchecked")
+    private void finishAgentToolResult(ExecutionState state, ToolTask task, int idx,
+                                       TLMsg result, long elapsed) {
+        String functionName = task.functionName != null && !task.functionName.isEmpty()
+                ? task.functionName : task.moduleName;
+        Object envObj = result == null ? null : result.getParam(AI_P_AGENTRESULT);
+        Map<String, Object> env = envObj instanceof Map ? (Map<String, Object>) envObj : null;
+        List<String> errors = new ArrayList<>();
+        if (env == null) errors.add("missing agentResult envelope");
+        else if (!TLAgentResult.validate(env, errors)) { /* errors 已收集 */ }
+        if (!errors.isEmpty()) {
+            String detail = String.join("; ", errors);
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("agent", functionName == null ? "" : functionName);
+            meta.put("legacyStatus", "failed");
+            Map<String, Object> failEnv = TLAgentResult.build(TLAgentResult.STATUS_FAILED,
+                    "Agent 结果不符合标准信封：" + detail, null, null, null,
+                    TLAgentResult.error(ERRORCODE_INVALID_AGENT_RESULT, detail, false), meta, null);
+            ToolResult tr = new ToolResult(task.toolCallId, TLAgentResult.toJson(failEnv));
+            tr.envelope = failEnv;
+            tr.errorCode = ERRORCODE_INVALID_AGENT_RESULT;
+            putLog("<<< [Function] " + functionName + " 返回非标准信封: " + detail, LogLevel.WARN);
+            finishTask(state, task, idx, tr, TOOL_STATUS_ERROR, elapsed, "Agent 结果不符合标准信封");
+            return;
+        }
+        String status = TLAgentResult.str(env.get(TLAgentResult.F_STATUS));
+        Map<String, Object> meta = TLAgentResult.asMap(env.get(TLAgentResult.F_META));
+        Map<String, Object> error = TLAgentResult.asMap(env.get(TLAgentResult.F_ERROR));
+        boolean direct = meta != null && Boolean.TRUE.equals(meta.get("directAnswer"));
+        String llmView = TLAgentResult.toJson(TLAgentResult.toLlmView(env));
+        ToolResult tr = new ToolResult(task.toolCallId, llmView);
+        tr.envelope = env;
+        // artifacts → files / deletedFiles（供父级文件归集/下载框）
+        Object artsObj = env.get(TLAgentResult.F_ARTIFACTS);
+        if (artsObj instanceof List) {
+            for (Object o : (List<?>) artsObj) {
+                Map<String, Object> a = TLAgentResult.asMap(o);
+                if (a == null) continue;
+                String path = TLAgentResult.str(a.get(TLAgentResult.A_PATH));
+                if (path.isEmpty()) continue;
+                if (TLAgentResult.OP_DELETED.equals(TLAgentResult.str(a.get(TLAgentResult.A_OP)))) {
+                    if (tr.deletedFiles == null) tr.deletedFiles = new ArrayList<>();
+                    tr.deletedFiles.add(path);
+                } else {
+                    if (tr.files == null) tr.files = new ArrayList<>();
+                    tr.files.add(path);
+                }
+            }
+        }
+        String pausedNode = result.getStringParam("pausedNode", null);
+        Map<String, Object> data = TLAgentResult.asMap(env.get(TLAgentResult.F_DATA));
+        if ((pausedNode == null || pausedNode.isEmpty()) && data != null)
+            pausedNode = TLAgentResult.strOrNull(data.get("pausedNode"));
+        if (pausedNode != null && !pausedNode.isEmpty()) {
+            tr.pausedNode = pausedNode;
+            String pauseReason = result.getStringParam("pauseReason", "");
+            if (pauseReason.isEmpty() && data != null)
+                pauseReason = TLAgentResult.str(data.get("pauseReason"));
+            tr.pauseReason = pauseReason;
+            finishTask(state, task, idx, tr, TOOL_STATUS_DONE, elapsed, "");
+            return;
+        }
+        if (TLAgentResult.STATUS_COMPLETED.equals(status)
+                || TLAgentResult.STATUS_PARTIAL.equals(status)
+                || TLAgentResult.STATUS_SKIPPED.equals(status)) {
+            if (direct) {
+                tr.state = "final";
+                String content = TLAgentResult.strOrNull(env.get(TLAgentResult.F_CONTENT));
+                if (content == null) content = TLAgentResult.str(env.get(TLAgentResult.F_SUMMARY));
+                tr.output = content;
+            }
+            String st = TLAgentResult.STATUS_SKIPPED.equals(status)
+                    ? TOOL_STATUS_SKIPPED : TOOL_STATUS_DONE;
+            finishTask(state, task, idx, tr, st, elapsed, "");
+            return;
+        }
+        if (TLAgentResult.STATUS_INPUT_REQUIRED.equals(status)) {
+            tr.state = "clarified";
+            Object q = data != null ? data.get("question") : null;
+            tr.stateExtra = q != null && !String.valueOf(q).isEmpty() ? String.valueOf(q)
+                    : TLAgentResult.str(env.get(TLAgentResult.F_SUMMARY));
+            finishTask(state, task, idx, tr, TOOL_STATUS_CLARIFIED, elapsed, "");
+            return;
+        }
+        if (TLAgentResult.STATUS_PENDING_APPROVAL.equals(status)) {
+            tr.state = "pending";
+            tr.approvalId = findApprovalId(env);
+            finishTask(state, task, idx, tr, TOOL_STATUS_PENDING, elapsed, "等待审批");
+            return;
+        }
+        if (TLAgentResult.STATUS_REJECTED.equals(status)) {
+            tr.state = "rejected";
+            tr.stateExtra = error != null
+                    ? TLAgentResult.str(error.get(TLAgentResult.E_MESSAGE))
+                    : TLAgentResult.str(env.get(TLAgentResult.F_SUMMARY));
+            finishTask(state, task, idx, tr, TOOL_STATUS_REJECTED, elapsed, tr.stateExtra);
+            return;
+        }
+        // failed / timeout / canceled
+        String code = error != null ? TLAgentResult.str(error.get(TLAgentResult.E_CODE)) : "";
+        if (code.isEmpty()) {
+            code = TLAgentResult.STATUS_TIMEOUT.equals(status) ? TLAgentResult.ERR_TIMEOUT
+                    : TLAgentResult.STATUS_CANCELED.equals(status) ? "canceled" : ERRORCODE_AGENT;
+        }
+        tr.errorCode = code;
+        String st = TLAgentResult.STATUS_TIMEOUT.equals(status) ? TOOL_STATUS_TIMEOUT : TOOL_STATUS_ERROR;
+        putLog("<<< [Function] " + functionName + " 返回 (" + status + ") code=" + code,
+                LogLevel.WARN);
+        finishTask(state, task, idx, tr, st, elapsed, "Agent 返回 " + status);
+    }
+
+    private static String findApprovalId(Map<String, Object> env) {
+        Map<String, Object> data = TLAgentResult.asMap(env.get(TLAgentResult.F_DATA));
+        if (data != null) {
+            Object v = data.get(AI_P_APPROVAL_ID);
+            if (v != null && !String.valueOf(v).isEmpty()) return String.valueOf(v);
+        }
+        Map<String, Object> meta = TLAgentResult.asMap(env.get(TLAgentResult.F_META));
+        if (meta != null) {
+            Object v = meta.get(AI_P_APPROVAL_ID);
+            if (v != null && !String.valueOf(v).isEmpty()) return String.valueOf(v);
+        }
+        return "";
     }
 
     // ======================== 审批门禁 ========================

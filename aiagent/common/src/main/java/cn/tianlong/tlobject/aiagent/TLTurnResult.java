@@ -54,7 +54,10 @@ final class TLTurnResult implements TLAiAgentParamString {
     }
 
     static String errorCodeOf(TurnOutcome outcome) {
-        if (outcome instanceof TurnOutcome.Failed) return ERRORCODE_AGENT;
+        if (outcome instanceof TurnOutcome.Failed f) {
+            String code = f.errorCode();
+            return code == null || code.isEmpty() ? ERRORCODE_AGENT : code;
+        }
         if (outcome instanceof TurnOutcome.Aborted a) {
             return a.reason() == null || a.reason().isEmpty() ? "aborted" : a.reason();
         }

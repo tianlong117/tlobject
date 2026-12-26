@@ -2,6 +2,7 @@ package cn.tianlong.tlobject.aiagent.workflow;
 
 import cn.tianlong.tlobject.aiagent.IAgentCapable;
 import cn.tianlong.tlobject.aiagent.IUserDataPurgeable;
+import cn.tianlong.tlobject.aiagent.TLAgentResult;
 import cn.tianlong.tlobject.aiagent.TLAiAgentParamString;
 import cn.tianlong.tlobject.aiagent.TLResultContract;
 import cn.tianlong.tlobject.base.IObject;
@@ -698,9 +699,16 @@ public class TLAgentWorkflow extends TLBaseModule
         TLMsg result = doWorkflow(msg, true);
         // 审批被拒绝：按工具拒绝语义收口（ChatTurn 走"用户拒绝"分支）
         if (result != null && result.parseBoolean("approvalRejected", false)) {
-            return createMsg().setParam("rejected", true)
-                    .setParam("rejectReason", result.getStringParam(
-                            "approvalRejectReason", "用户拒绝工作流审批"));
+            String reason = result.getStringParam("approvalRejectReason", "用户拒绝工作流审批");
+            TLMsg rej = createMsg().setParam("rejected", true).setParam("rejectReason", reason);
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("agent", name);
+            meta.put("roundId", String.valueOf(msg.getSystemParam(AI_P_ROUNDID, "")));
+            meta.put("sessionId", String.valueOf(msg.getSystemParam(AI_P_SESSIONID, "")));
+            rej.setParam(AI_P_AGENTRESULT, TLAgentResult.build(TLAgentResult.STATUS_REJECTED,
+                    reason, null, null, null,
+                    TLAgentResult.error(TLAgentResult.ERR_REJECTED, reason, false), meta, null));
+            return rej;
         }
         String output = result != null ? result.getStringParam(AI_P_RESPONSE, "") : "";
         // 无接收者/超时/中断时仍可能返回 paused partial：保持"非失败"语义并提示面板恢复
@@ -720,6 +728,10 @@ public class TLAgentWorkflow extends TLBaseModule
             TLResultContract.apply(result, ret, ERRORCODE_WORKFLOW);
             if (directOutput) ret.setParam(AI_P_FINALANSWER, true);
         }
+        // 标准结果信封（含节点 children/artifacts 聚合、会话 meta、直出标记）
+        ret.setParam(AI_P_AGENTRESULT, ensureWorkflowEnvelope(result, msg, paused,
+                paused ? String.valueOf(result.getParam("pausedNode")) : null,
+                paused ? String.valueOf(result.getParam("pauseReason")) : null, output));
         return ret;
     }
 
@@ -1276,7 +1288,143 @@ public class TLAgentWorkflow extends TLBaseModule
             for (Object o : (List<?>) uncompletedObj) if (o != null) uncompleted.add(o.toString());
         }
         ret.setParam(AI_P_RESPONSE, buildAgentSummary(workflowNodes, context.getNodeOutputs(), uncompleted));
+        ret.setParam(AI_P_AGENTRESULT, buildWorkflowEnvelope(ret, result, context, workflowNodes, elapsed));
         return ret;
+    }
+
+    /**
+     * 工作流结果 → 标准信封：status（completed/partial/failed/pending-approval）、
+     * summary/content=工作流汇总文本、children=各节点输出的子信封（按节点声明顺序）、
+     * artifacts 合并、data=节点计数/暂停信息、meta=agent/elapsed/计数值。
+     */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> buildWorkflowEnvelope(TLMsg ret, TLMsg result,
+                                                      TLWorkflowContext context,
+                                                      Map<String, TLWorkflowNode> workflowNodes,
+                                                      long elapsed) {
+        boolean paused = ret != null && ret.getParam("pausedNode") != null;
+        boolean ok = ret != null && ret.parseBoolean(RESULT, false);
+        int completed = intParam(result, "completedCount");
+        int failed = intParam(result, "failedCount");
+        int skipped = intParam(result, "skippedCount");
+        String status;
+        if (paused) status = TLAgentResult.STATUS_PENDING_APPROVAL;
+        else if (ok && failed == 0 && skipped == 0) status = TLAgentResult.STATUS_COMPLETED;
+        else if (ok) status = TLAgentResult.STATUS_PARTIAL;      // 有跳过节点但整体成功
+        else if (completed > 0) status = TLAgentResult.STATUS_PARTIAL;
+        else status = TLAgentResult.STATUS_FAILED;
+        String response = ret == null ? "" : ret.getStringParam(AI_P_RESPONSE, "");
+        List<Map<String, Object>> children = new ArrayList<>();
+        Map<String, TLMsg> outputs = context == null ? null : context.getNodeOutputs();
+        if (outputs != null && workflowNodes != null) {
+            for (String nid : workflowNodes.keySet()) {
+                TLWorkflowNode node = workflowNodes.get(nid);
+                if (node == null || node.getType() != TLWorkflowNodeType.AGENT) continue;
+                TLMsg out = outputs.get(nid);
+                if (out == null) continue;
+                Map<String, Object> env = TLAgentResult.asMap(out.getParam(AI_P_AGENTRESULT));
+                if (env == null) continue;
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("callId", nid);
+                entry.put("tool", nid);
+                entry.put("result", env);
+                children.add(entry);
+            }
+        }
+        List<Map<String, Object>> artifacts = null;
+        if (!children.isEmpty()) {
+            Map<String, Object> agg = TLAgentResult.aggregate(children);
+            Object arts = agg.get(TLAgentResult.F_ARTIFACTS);
+            if (arts instanceof List) artifacts = (List<Map<String, Object>>) arts;
+        }
+        Map<String, Object> error = null;
+        if (TLAgentResult.STATUS_PENDING_APPROVAL.equals(status)) {
+            error = TLAgentResult.error("pending_approval",
+                    "等待人工批准: " + String.valueOf(ret.getParam("pausedNode")), false);
+        } else if (TLAgentResult.STATUS_FAILED.equals(status)) {
+            String code = ret != null ? TLResultContract.errorCode(ret, ERRORCODE_WORKFLOW)
+                    : ERRORCODE_WORKFLOW;
+            error = TLAgentResult.error(code, response, false);
+        } else if (TLAgentResult.STATUS_PARTIAL.equals(status)) {
+            error = TLAgentResult.error(TLAgentResult.ERR_PARTIAL_FAILURE, response, false);
+        }
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("completedNodes", completed);
+        data.put("failedNodes", failed);
+        data.put("skippedNodes", skipped);
+        if (paused) {
+            data.put("pausedNode", ret.getParam("pausedNode"));
+            if (ret.getParam("pauseReason") != null)
+                data.put("pauseReason", ret.getParam("pauseReason"));
+        }
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("agent", name);
+        meta.put("elapsed", elapsed);
+        meta.put("completedNodes", completed);
+        meta.put("failedNodes", failed);
+        meta.put("skippedNodes", skipped);
+        if (directOutput) meta.put("directAnswer", true);
+        return TLAgentResult.build(status, response, response, data, artifacts, error, meta, children);
+    }
+
+    private static int intParam(TLMsg msg, String key) {
+        if (msg == null) return 0;
+        try { return msg.getIntParam(key, 0); } catch (Exception e) { return 0; }
+    }
+
+    /** 取/补工作流标准信封，合并宿主 msg 的会话/轮次信息与直出标记。 */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> ensureWorkflowEnvelope(TLMsg result, TLMsg msg,
+                                                       boolean paused, String pausedNode,
+                                                       String pauseReason, String output) {
+        Map<String, Object> env = result != null
+                ? TLAgentResult.asMap(result.getParam(AI_P_AGENTRESULT)) : null;
+        if (env == null) {
+            // 早退路径兜底：按 result 字段构一个合法信封（保持统一格式，不丢语义）
+            boolean cancelled = result != null && result.parseBoolean(AI_P_CANCELLED, false);
+            boolean ok = result != null && result.parseBoolean(RESULT, false);
+            String status = paused ? TLAgentResult.STATUS_PENDING_APPROVAL
+                    : cancelled ? TLAgentResult.STATUS_CANCELED
+                    : ok ? TLAgentResult.STATUS_COMPLETED : TLAgentResult.STATUS_FAILED;
+            Map<String, Object> error = null;
+            if (TLAgentResult.STATUS_FAILED.equals(status)) {
+                String code = result != null ? TLResultContract.errorCode(result, ERRORCODE_WORKFLOW)
+                        : ERRORCODE_WORKFLOW;
+                error = TLAgentResult.error(code, output, false);
+            } else if (TLAgentResult.STATUS_CANCELED.equals(status)) {
+                error = TLAgentResult.error("aborted", output, false);
+            } else if (TLAgentResult.STATUS_PENDING_APPROVAL.equals(status)) {
+                error = TLAgentResult.error("pending_approval",
+                        "等待人工批准: " + (pausedNode == null ? "" : pausedNode), false);
+            }
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("agent", name);
+            if (directOutput) meta.put("directAnswer", true);
+            env = TLAgentResult.build(status, output, output, null, null, error, meta, null);
+        } else {
+            env = new LinkedHashMap<>(env);
+        }
+        if (paused) {
+            env.put(TLAgentResult.F_STATUS, TLAgentResult.STATUS_PENDING_APPROVAL);
+            if (env.get(TLAgentResult.F_ERROR) == null) {
+                env.put(TLAgentResult.F_ERROR, TLAgentResult.error("pending_approval",
+                        "等待人工批准: " + (pausedNode == null ? "" : pausedNode), false));
+            }
+        }
+        Map<String, Object> meta = new LinkedHashMap<>();
+        Map<String, Object> baseMeta = TLAgentResult.asMap(env.get(TLAgentResult.F_META));
+        if (baseMeta != null) meta.putAll(baseMeta);
+        if (msg != null) {
+            if (!meta.containsKey("roundId"))
+                meta.put("roundId", String.valueOf(msg.getSystemParam(AI_P_ROUNDID, "")));
+            if (!meta.containsKey("sessionId"))
+                meta.put("sessionId", String.valueOf(msg.getSystemParam(AI_P_SESSIONID, "")));
+            Object uid = msg.getSystemParam("userId", null);
+            if (uid != null && !meta.containsKey("userId")) meta.put("userId", String.valueOf(uid));
+        }
+        if (directOutput) meta.put("directAnswer", true);
+        env.put(TLAgentResult.F_META, meta);
+        return env;
     }
 
     /** 按节点声明顺序拼接 AGENT 节点产出（buildWorkflowRet / workflowOutcome 共用）。 */

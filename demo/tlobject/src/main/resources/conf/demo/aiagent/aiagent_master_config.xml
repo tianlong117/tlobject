@@ -18,6 +18,16 @@
              子 Agent 不配也默认借用，需要关闭时在对应 agent 的 params 里写 false。 -->
         <borrowPublicTools value="true"/>
         <publicToolRegistry value="publicToolRegistry"/>
+        <!-- 业务 Agent：强制经内置 submit_result 提交标准结果信封（status/summary/content/data/artifacts/error） -->
+        <resultMode value="required"/>
+        <!-- 会话标题由人类入口 dialogAgent（人类会话）生成；主控在派生会话 biz:<sid> 上不再重复调 LLM 起名 -->
+        <autoSessionTitle value="false"/>
+        <!-- 主控作为工具被 dialogAgent 调用（SKILL_EXECUTE）时不走 beforeMsgTable 的 recallAgentMemory 钩子；
+             开启后在 prepareChat 兜底召回长期记忆（直接对话入口已有钩子注入，不会重复） -->
+        <autoRecallMemory value="true"/>
+        <!-- 业务 Agent 结果契约（injectConfigSystemMessage 前置到主系统提示）：
+             主控不再直接面对用户写寒暄文案，由对话 Agent（dialogAgent）读信封后组织人读回复 -->
+        <systemMessage value="【业务 Agent 结果契约】你是业务总控（不是面向用户的对话/呈现层）。完成用户任务后，必须调用 submit_result 工具提交最终结果：summary 必填（事实性摘要），content 可选（交付正文，如诗/报告/最终文本），data 可选（结构化结果数据，JSON 对象）；文件产物由框架自动归集为 artifacts。不要用普通回复文本代替 submit_result 收尾。&#10;【服务器状态询问】用户问「服务器状态 / 服务状态 / 健康检查」时，直接调用现成的 msgTool（getServerStatus / healthCheck / getConversationStats）并如实汇报其返回内容（服务是否在线、已注册的 Skills 与 Agent 列表、会话轮次等），不要把它理解成主机 CPU/内存/磁盘监控而声称缺少技能，也不要提议写代码或安装脚本；只有用户明确索要操作系统级指标（CPU/内存/磁盘等）且无对应工具时，才如实说明缺少此类监控能力。&#10;【诗歌工作流调用】调用 poemWorkflow 时 task 只写诗歌主题/风格等创作要求，不要附加“写入文件/文件名/自动加序号”指令——poemWorkflow 内部会把 task 透传给所有节点，附加写文件指令会干扰节点；poemWorkflow 只返回文本、不写文件，需要文件时再继续用 fileAgent 生成。"/>
         <!-- defaultLlmProvider: 默认LLM Provider模块名 -->
         <defaultLlmProvider value="openAiProvider"/>
         <!-- maxToolCallIterations: LLM tool-call最大迭代轮次。
@@ -54,6 +64,9 @@
         <schemaFailureMax value="3"/>
         <!-- defaultMemoryTopK: 记忆召回注入上下文的最大条数 -->
         <defaultMemoryTopK value="50"/>
+        <!-- 记忆块总长上限：主控作为对话入口时需容纳较早的用户偏好摘要（关键词命中排序靠后），
+             默认 4000 会在读到旧偏好前截断；提到 8000（约 2-3K tokens，在上下文预算内） -->
+        <memoryMaxChars value="8000"/>
         <!-- defaultMemoryStore: 默认长期记忆模块名 -->
         <defaultMemoryStore value="dbMemory" />
         <!-- defaultSkillPackageName: Skill类名简写默认包前缀 -->
@@ -277,7 +290,7 @@
                configfile="poemWorkflow_config.xml"
                displayName="诗歌创作评审工作流"
                summary="两位诗人并行创作、各由评委评审，汇总评审意见后终审出具结论（不写文件）"
-               description="诗歌创作与评审工作流，两个不同风格的诗人并行创作，各自经一位评委评审，汇总两位评委的评审意见（人工确认后）由终审给出最终评审结论。当用户要求写诗、创作诗歌时使用此Agent。只返回文本，不写文件。本 Agent 是直出工具（调用后本轮立即结束）：若用户还要求输出 Word/Excel/文件，调用后系统会要求你继续用 fileAgent 生成文件；也可以先自行创作诗句，再单独委托 fileAgent。"/>
+               description="诗歌创作与评审工作流，两个不同风格的诗人并行创作，各自经一位评委评审，汇总两位评委的评审意见（人工确认后）由终审给出最终评审结论。当用户要求写诗、创作诗歌时使用此Agent。只返回文本，不写文件。调用时 task 只写诗歌主题/风格/字数等创作要求，不要附加“写入文件/文件名/自动加序号”等指令——工作流会把 task 透传给每个节点，附加写文件指令会干扰节点。本 Agent 是直出工具（调用后本轮立即结束）：若用户还要求输出 Word/Excel/文件，调用后系统会要求你继续用 fileAgent 生成文件；也可以先自行创作诗句，再单独委托 fileAgent。"/>
 
         <agent name="dbAgent"
                sameClassAs="aiagent"

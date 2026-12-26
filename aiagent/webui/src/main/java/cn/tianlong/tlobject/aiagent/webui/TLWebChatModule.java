@@ -673,6 +673,9 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         // 结构化文件报告（非流式与流式 done 帧字段同名）
         if (result.containsParam(AI_P_TURN_FILES)) out.put("files", result.getParam(AI_P_TURN_FILES));
         if (result.containsParam(AI_P_TURN_DELETED_FILES)) out.put("deletedFiles", result.getParam(AI_P_TURN_DELETED_FILES));
+        // 标准结果信封（人读回复仍走 response；信封供程序化调用/排障）
+        if (result.containsParam(AI_P_AGENTRESULT))
+            out.put("agentResult", result.getParam(AI_P_AGENTRESULT));
         Map<String, Object> tokens = new LinkedHashMap<>();
         tokens.put("prompt", result.getIntParam(AI_P_PROMPTTOKENS, 0));
         tokens.put("completion", result.getIntParam(AI_P_COMPLETIONTOKENS, 0));
@@ -2074,7 +2077,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
     /** 该会话是否有未决审批（有 → 拦截新消息：批准/拒绝/放弃后才能继续） */
     private boolean hasPendingApproval(String userId, String sessionId) {
         for (Map<String, Object> m : pendingApprovalsOf(userId)) {
-            if (sessionId.equals(String.valueOf(m.get("sessionId")))) return true;
+            if (sessionId.equals(String.valueOf(m.get("sessionId")))
+                    || sessionId.equals(String.valueOf(m.get("rootSessionId")))) return true;
         }
         return false;
     }
@@ -2147,6 +2151,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             evt.put("description", String.valueOf(m.get("description")));
             String sid = String.valueOf(m.get("sessionId"));
             evt.put("sessionId", sid);
+            evt.put("rootSessionId", String.valueOf(m.getOrDefault("rootSessionId", "")));
             // 来自后台任务执行会话的审批：与 onApprovalEvent 对齐（前端提示"来自后台任务"并支持跳转）
             TaskSessionInfo tsi = taskSessions.get(sid);
             if (tsi != null) {
@@ -2478,6 +2483,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         evt.put("toolName", msg.getStringParam("toolName", ""));
         evt.put("description", msg.getStringParam("description", ""));
         evt.put("sessionId", sid);
+        evt.put("rootSessionId", msg.getStringParam("rootSessionId", ""));
         // 来自后台任务执行会话的审批：带上发起会话与任务标识（前端提示"来自后台任务"并支持跳转）
         TaskSessionInfo tsi = sid.isEmpty() ? null : taskSessions.get(sid);
         if (tsi != null) {
@@ -2565,6 +2571,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         evt.put("executionId", msg.getStringParam("executionId", ""));
         evt.put("roundId", msg.getStringParam("roundId", ""));
         evt.put("sessionId", msg.getStringParam("sessionId", ""));
+        evt.put("rootSessionId", msg.getStringParam("rootSessionId", ""));
         evt.put("userId", userId);
         evt.put("toolCallId", msg.getStringParam("toolCallId", ""));
         evt.put("toolName", msg.getStringParam("toolName", ""));
@@ -2646,6 +2653,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         evt.put("status", msg.getStringParam("status", ""));
         evt.put("sessionId", msg.getStringParam("sessionId", ""));           // 渲染目标（发起会话）
         evt.put("parentSessionId", msg.getStringParam("parentSessionId", ""));
+        evt.put("parentRootSessionId", msg.getStringParam("parentRootSessionId", ""));
         evt.put("creationSessionId", msg.getStringParam("creationSessionId", ""));
         if (msg.containsParam("progressKind")) evt.put("progressKind", msg.getStringParam("progressKind", ""));
         if (msg.containsParam("toolName")) evt.put("toolName", msg.getStringParam("toolName", ""));
@@ -2685,6 +2693,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         Map<String, Object> evt = new LinkedHashMap<>();
         evt.put("type", "todo");
         evt.put("sessionId", sid);
+        evt.put("rootSessionId", msg.getStringParam("rootSessionId", ""));
         evt.put("userId", userId);
         evt.put("text", msg.getStringParam("text", ""));
         evt.put("pendingCount", msg.getIntParam("pendingCount", 0));

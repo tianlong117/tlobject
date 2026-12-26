@@ -33,6 +33,10 @@ final class TurnRecord {
     final int toolCallCount;
     /** 本轮结构化文件变更归集器（工具写/删/输入） */
     final TLTurnFileTracker fileTracker;
+    /** 本轮 submit_result 提交的载荷（summary/content/data）；未调用为 null */
+    final java.util.Map<String, Object> submitPayload;
+    /** 本轮所有 agent 类工具返回的子信封（{callId, tool, result}，供聚合 children） */
+    final List<java.util.Map<String, Object>> children;
 
     TurnRecord(TurnIdentity id, TurnPlan plan, String userMessage,
                List<TLConversationHistory> history, int msgStartIdx,
@@ -41,7 +45,9 @@ final class TurnRecord {
                String reasoningMode, boolean reasoningVisible,
                int iterations, TurnOutcome.Tokens tokens, int finalAssistantIdx,
                String reasoning, long durationMs, int toolErrorCount,
-               int toolCallCount, TLTurnFileTracker fileTracker) {
+               int toolCallCount, TLTurnFileTracker fileTracker,
+               java.util.Map<String, Object> submitPayload,
+               List<java.util.Map<String, Object>> children) {
         this.id = id;
         this.plan = plan;
         this.userMessage = userMessage;
@@ -63,6 +69,8 @@ final class TurnRecord {
         this.toolErrorCount = toolErrorCount;
         this.toolCallCount = toolCallCount;
         this.fileTracker = fileTracker;
+        this.submitPayload = submitPayload;
+        this.children = children == null ? new ArrayList<>() : new ArrayList<>(children);
     }
 
     /** 本轮落盘消息 = 恢复轮原消息前缀 + 本轮增量；同一 roundId last-wins。 */

@@ -133,8 +133,7 @@ public class TLPersonalAgentAdapter extends TLBaseModule implements TLAiAgentPar
                     String gateErr = userToolManager.validatePersonalCall(userId, assetId,
                             assetVersion, TLUserToolService.KIND_AGENT);
                     if (gateErr != null) {
-                        return createMsg().setParam(RESULT, false)
-                                .setParam(AI_P_SKILLOUTPUT, "Error: " + gateErr);
+                        return failAgentResult("Error: " + gateErr);
                     }
                 }
                 Map<String, Object> input = msg.getMapParam(AI_P_SKILLINPUT, null);
@@ -144,15 +143,13 @@ public class TLPersonalAgentAdapter extends TLBaseModule implements TLAiAgentPar
                 if (task == null || task.trim().isEmpty())
                     task = msg.getStringParam(AI_P_USERMESSAGE, "");
                 if (host == null) {
-                    return createMsg().setParam(RESULT, false)
-                            .setParam(AI_P_SKILLOUTPUT, "Error: personal agent host unavailable");
+                    return failAgentResult("Error: personal agent host unavailable");
                 }
                 return TLPersonalAgentRunner.run(this, host, functionName, description,
                         instruction, narrowedProfile, task, msg);
             } catch (Throwable t) {
-                return createMsg().setParam(RESULT, false)
-                        .setParam(AI_P_SKILLOUTPUT, "Error: personal agent failed: "
-                                + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                return failAgentResult("Error: personal agent failed: "
+                        + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
             }
         }
         if (SKILL_GETINFO.equals(action)) {
@@ -161,5 +158,16 @@ public class TLPersonalAgentAdapter extends TLBaseModule implements TLAiAgentPar
                     .setParam(AI_P_SKILLPARAMS, delegateParameterSchema());
         }
         return null;
+    }
+
+    /** 个人 Agent 失败返回：带标准失败信封（agent 类型工具边界要求）。 */
+    private TLMsg failAgentResult(String text) {
+        TLMsg m = createMsg().setParam(RESULT, false).setParam(AI_P_SKILLOUTPUT, text);
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("agent", functionName == null || functionName.isEmpty() ? "personal_agent" : functionName);
+        m.setParam(AI_P_AGENTRESULT, TLAgentResult.build(TLAgentResult.STATUS_FAILED,
+                text, null, null, null,
+                TLAgentResult.error(ERRORCODE_AGENT, text, false), meta, null));
+        return m;
     }
 }

@@ -606,5 +606,29 @@ public interface TLAiAgentParamString extends TLParamString {
     String AI_P_ROUTER_STRATEGY = "strategy";
     /** 路由器命中的 tier 名称（simple/complex/default） */
     String AI_P_ROUTER_TIER = "routerTier";
+
+    // ======================== 标准结果信封 / 输入信封 ========================
+    /** Agent 标准结果信封（Map，见 TLAgentResult）挂在返回消息上的参数名 */
+    String AI_P_AGENTRESULT = "agentResult";
+    /** 标准输入信封见已有常量 AI_P_AGENTINPUT（"agentInput"）；格式为 Map，见 TLAgentInput */
+    /** 新错误码：agent 工具返回的不是合法标准信封（工具执行器判定该 Agent 执行失败） */
+    String ERRORCODE_INVALID_AGENT_RESULT = "invalid_agent_result";
+    /** 新错误码：输入信封不合法（拒绝执行） */
+    String ERRORCODE_INVALID_AGENT_INPUT = "invalid_agent_input";
+    /** 新错误码：业务 Agent（resultMode=required）未调用 submit_result 提交结果 */
+    String ERRORCODE_SUBMIT_RESULT_MISSING = "submit_result_missing";
+    /** 新错误码：submit_result 多次参数不合法/混批调用 */
+    String ERRORCODE_SUBMIT_RESULT_INVALID = "submit_result_invalid";
+    /** 业务 Agent 结果处理函数（内置，可由 Agent 个性化覆盖）：结果提交 */
+    String AGENT_SUBMITRESULT = "submit_result";
+    /** 自定义 submitResultHandler 模块约定的消息动作 */
+    String ACTION_SUBMITRESULT = "submitResult";
+    /** 内部派生会话前缀（隔离 sessionScope=isolated 的业务 Agent 会话，如 dialogAgent→主控 biz:<sid>） */
+    String INTERNAL_SESSION_PREFIX = "biz:";
+
+    /** 是否为内部派生会话 id（不应出现在用户会话列表、不参与用户级命名）。 */
+    static boolean isInternalSessionId(String sid) {
+        return sid != null && sid.startsWith(INTERNAL_SESSION_PREFIX);
+    }
 }
 

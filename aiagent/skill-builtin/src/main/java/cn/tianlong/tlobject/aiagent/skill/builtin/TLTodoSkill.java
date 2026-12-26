@@ -156,13 +156,19 @@ public class TLTodoSkill extends TLBaseSkill {
                 return err("Unknown operation: " + operation + " (valid: write, read)");
 
             // 会话/用户标识：执行器以 systemArgs 传（sessionId/userId），缺省 default；
-            // 两者都要净化——它们直接进文件路径，path injection（../、盘符、分隔符）必须挡在盘外
-            String sessionId = sanitizeId(asString(msg.getSystemParam(AI_P_SESSIONID, "default"), "default"), "default");
+            // 两者都要净化——它们直接进文件路径，path injection（../、盘符、分隔符）必须挡在盘外。
+            // 内部派生业务会话（biz:<sid>）的清单归到人类根会话（rootSessionId）：同一用户看到的
+            // 任务清单与前端视图（人类会话）保持连续，不分裂到内部会话名。
+            String rawSid = asString(msg.getSystemParam(AI_P_SESSIONID, "default"), "default");
+            String rawRoot = asString(msg.getSystemParam("rootSessionId", ""), "");
+            if (rawSid.startsWith(INTERNAL_SESSION_PREFIX) && !rawRoot.isEmpty()) rawSid = rawRoot;
+            String sessionId = sanitizeId(rawSid, "default");
+            String rootSessionId = rawRoot.isEmpty() ? "" : sanitizeId(rawRoot, "default");
             String userId = sanitizeId(asString(msg.getSystemParam("userId", "default"), "default"), "default");
             Path file = Paths.get(dataDir).resolve(userId).resolve("tasks").resolve(sessionId + ".md");
 
             if (op.equals("read")) return doRead(file);
-            return doWrite(file, sessionId, userId, input.get("items"));
+            return doWrite(file, sessionId, rootSessionId, userId, input.get("items"));
         } catch (Exception | IOError e) {
             // 顶层防御（基类 guard 是最后一道网，正常路径不依赖它）：IOError 是 Error（Windows 盘符
             // 相对路径等），catch(Exception) 接不住，逃出会经框架链 shutdown 整个应用
@@ -173,7 +179,7 @@ public class TLTodoSkill extends TLBaseSkill {
 
     // ======================== write / read ========================
 
-    private TLMsg doWrite(Path file, String sessionId, String userId, Object itemsRaw) {
+    private TLMsg doWrite(Path file, String sessionId, String rootSessionId, String userId, Object itemsRaw) {
         if (!(itemsRaw instanceof List))
             return err("items is required for write: a list of {text,status} (status: pending/in_progress/completed/failed)");
         List<TodoItem> items = parseItems((List<?>) itemsRaw);
@@ -186,7 +192,7 @@ public class TLTodoSkill extends TLBaseSkill {
             String content = "# 任务清单（sessionId=" + sessionId + ", userId=" + userId + "）\n\n" + rendered;
             atomicWrite(file, content);   // 同目录临时文件 + 原子替换，不留半截清单
             putLog("Todo list written: " + file + " (" + items.size() + " items)", LogLevel.DEBUG);
-            publishTodoEvent(rendered, sessionId, userId, counts);
+            publishTodoEvent(rendered, sessionId, rootSessionId, userId, counts);
             return ok(rendered);
         } catch (Exception | IOError e) {   // SecurityException/InvalidPathException 等也别逃出技能层
             return err("Todo write error: " + msgOf(e));
@@ -354,13 +360,15 @@ public class TLTodoSkill extends TLBaseSkill {
      * 整段 try/catch(Throwable)：发事件失败绝不能影响工具结果（无工厂环境 getModuleInFactory
      * 本身就会 NPE，也在吞掉之列）。
      */
-    private void publishTodoEvent(String text, String sessionId, String userId, int[] c) {
+    private void publishTodoEvent(String text, String sessionId, String rootSessionId,
+                                  String userId, int[] c) {
         try {
             Object bus = getModuleInFactory("msgBus");
             if (!(bus instanceof IObject)) return;
             TLMsg evt = createMsg().setAction("todoEvent")
                     .setParam("text", text)
                     .setParam("sessionId", sessionId)
+                    .setParam("rootSessionId", rootSessionId == null ? "" : rootSessionId)
                     .setParam("userId", userId)
                     .setParam("pendingCount", c[0])
                     .setParam("inProgressCount", c[1])

@@ -365,6 +365,7 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
             for (java.util.Map<String, Object> row : rows) {
                 Object sid = row.get("session_id");
                 if (sid != null && String.valueOf(sid).startsWith("task_")) continue;   // 内部任务执行会话
+                if (sid != null && TLAiAgentParamString.isInternalSessionId(String.valueOf(sid))) continue;  // 内部派生业务会话
                 sessions.add(metaFromSessRow(row));
             }
         } catch (Exception ignored) {}
@@ -375,22 +376,29 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
 
     @Override
     protected void deleteSessionData(String sessionId, String userId) {
-        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
-        p.put("session_id", sessionId);
         boolean scopedUser = userId != null && !userId.isEmpty();
-        if (scopedUser) p.put("user_id", userId);
-        String sql = "delete from [table] where session_id=?" + (scopedUser ? " and user_id=?" : "");
-        if (roundsTable != null)
-            putMsg(roundsTable, createMsg().setAction(DB_DELETE)
-                    .setParam(DB_P_SQL, sql)
-                    .setParam(DB_P_PARAMS, new LinkedHashMap<>(p)));
-        if (sessTable != null)
-            putMsg(sessTable, createMsg().setAction(DB_DELETE)
-                    .setParam(DB_P_SQL, sql)
-                    .setParam(DB_P_PARAMS, p));
-        // 内存序号缓存同步清掉：删除后以同 id 重建会话时从 1 重新起算，
-        // 否则 queryMaxRoundSeq=0 与缓存旧值不一致，seq 从旧 max+1 起跳
-        roundSeqCounters.remove(sessionId);
+        // 人类会话删除时级联删除其内部派生业务会话（biz:<sid>）
+        java.util.List<String> targets = new java.util.ArrayList<>();
+        targets.add(sessionId);
+        if (sessionId != null && !sessionId.isEmpty() && !TLAiAgentParamString.isInternalSessionId(sessionId))
+            targets.add(INTERNAL_SESSION_PREFIX + sessionId);
+        for (String target : targets) {
+            LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+            p.put("session_id", target);
+            if (scopedUser) p.put("user_id", userId);
+            String sql = "delete from [table] where session_id=?" + (scopedUser ? " and user_id=?" : "");
+            if (roundsTable != null)
+                putMsg(roundsTable, createMsg().setAction(DB_DELETE)
+                        .setParam(DB_P_SQL, sql)
+                        .setParam(DB_P_PARAMS, new LinkedHashMap<>(p)));
+            if (sessTable != null)
+                putMsg(sessTable, createMsg().setAction(DB_DELETE)
+                        .setParam(DB_P_SQL, sql)
+                        .setParam(DB_P_PARAMS, p));
+            // 内存序号缓存同步清掉：删除后以同 id 重建会话时从 1 重新起算，
+            // 否则 queryMaxRoundSeq=0 与缓存旧值不一致，seq 从旧 max+1 起跳
+            roundSeqCounters.remove(target);
+        }
     }
 
     // ======================== 用户级清理（彻底删除用户） ========================

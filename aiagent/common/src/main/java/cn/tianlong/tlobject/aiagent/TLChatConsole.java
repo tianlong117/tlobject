@@ -3223,6 +3223,7 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
         STAGE_CN.put("roundStart", "轮次开始");
         STAGE_CN.put("llmRequest", "发送LLM");
         STAGE_CN.put("llmResponse", "LLM返回");
+        STAGE_CN.put("autoDelegate", "框架自动委托");
         STAGE_CN.put("toolStart", "工具开始");
         STAGE_CN.put("toolEnd", "工具结束");
         STAGE_CN.put("approvalRequested", "请求审批");

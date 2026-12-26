@@ -855,12 +855,14 @@ const TOOL_PROGRESS_TERMINAL = new Set([
 
 /** 工具实时进度：按 executionId 分组、按 toolCallId upsert 的瞬时清单（不显示工具输出） */
 function applyToolProgress(evt) {
-  const sid = evt.sessionId;
+  let sid = evt.sessionId;
   if (!sid) return;
+  const knownSid = (s) => s === state.sessionId || !!(state.sessions && state.sessions[s]);
+  // 派生业务会话（biz:<sid>）的进度：按 rootSessionId 归到人类会话视图
+  if (!knownSid(sid) && evt.rootSessionId && knownSid(evt.rootSessionId)) sid = evt.rootSessionId;
   // 只渲染已知会话：当前会话或本标签页已打开的视图。不为侧栏/后台任务创建视图——
   // 否则空 box 里先塞进进度清单会让 switchSession 误判"已有内容"而跳过历史加载。
-  const known = sid === state.sessionId
-      || !!(state.sessions && state.sessions[sid]);
+  const known = knownSid(sid);
   if (!known) return;
   const v = viewOf(sid);
   // 只渲染本标签页正在运行的会话：/stop 的迟到 aborted、其他标签页、后台注入轮都不重建清单。
@@ -1767,9 +1769,14 @@ function renderTodoBar() {
 /** 落一条 todo 事件到其所属会话视图；命中当前显示会话才立即重渲染（非当前会话切过去时由
  *  switchSessionView 渲染；viewOf 对未知 sid 会建空视图——与 kicked 事件同一既有约定） */
 function applyTodoEvent(evt) {
-  if (!evt || !evt.sessionId) return;
-  viewOf(evt.sessionId).todo = evt;
-  if (evt.sessionId === state.sessionId) renderTodoBar();
+  if (!evt) return;
+  let sid = evt.sessionId;
+  const knownSid = (s) => s && (s === state.sessionId || !!(state.sessions && state.sessions[s]));
+  // 派生业务会话（biz:<sid>）的清单事件按 rootSessionId 归到人类会话视图
+  if (!knownSid(sid) && evt.rootSessionId && knownSid(evt.rootSessionId)) sid = evt.rootSessionId;
+  if (!sid) return;
+  viewOf(sid).todo = evt;
+  if (sid === state.sessionId) renderTodoBar();
 }
 function bindTodoBar() {
   $('#todoBar .todo-head').onclick = () => {
@@ -1916,7 +1923,8 @@ function openTaskDrawer(tid, sid) {
  * 按 sessionId 落到发起会话的视图分片；当前会话渲染卡片/系统消息，其他会话只标未读（侧栏 ○）。
  */
 function handleTaskEvent(evt) {
-  const sid = evt.sessionId || evt.parentSessionId || '';
+  let sid = evt.sessionId || evt.parentSessionId || '';
+  if (sid && sid.startsWith('biz:') && evt.parentRootSessionId) sid = evt.parentRootSessionId;
   if (!sid) return;
   const v = viewOf(sid);
   const t = v.tasks[evt.taskId] || (v.tasks[evt.taskId] = {});
@@ -3637,10 +3645,10 @@ async function resumeCheckpoint() {
 // 同会话还有未处置的审批时，自动续跑先挂起（见 maybeAutoResume/flushPendingAutoResume）
 const pendingAutoResume = new Set();
 
-/** 该会话是否还有未处置的审批（当前弹框或排队中） */
+/** 该会话是否还有未处置的审批（当前弹框或排队中；嵌套业务会话审批按 rootSessionId 归属人类会话） */
 function hasPendingApprovalFor(sid) {
-  return (currentApproval && currentApproval.sessionId === sid)
-      || approvalQueue.some(a => a.sessionId === sid);
+  const match = a => a && (a.sessionId === sid || a.rootSessionId === sid);
+  return match(currentApproval) || approvalQueue.some(match);
 }
 
 /** 队列前进后统一放行延迟续跑：同会话已无任何待批弹框/排队项的，才真正 resume。
@@ -3657,7 +3665,8 @@ function flushPendingAutoResume() {
 /** 断点态审批（deferred）决策后自动续跑：approve/reject/关框三处共用；非 deferred 不动 */
 function maybeAutoResume(r, evt) {
   if (!r || !r.deferred) return;              // 缺席=非 deferred，勿测 ===false
-  const sid = r.sessionId || (evt && evt.sessionId);
+  // 嵌套业务会话审批（approval 的 sessionId=biz:<sid>）：按 rootSessionId 回到人类会话续跑
+  const sid = r.rootSessionId || (evt && evt.rootSessionId) || r.sessionId || (evt && evt.sessionId);
   if (!sid) return;
   // 同批多个审批：本单决策后同会话还有待批，此刻 resume 会被服务端"待批操作"守卫拦下
   // （整批工具仍在等其余决策）→ 先记账，等该会话最后一单处理完再续跑，避免会话卡 thinking
@@ -4580,6 +4589,7 @@ async function testCmd(mode) {
 // ======================== 面板：追踪/统计 ========================
 // 环节英文 → 中文标签（服务层返回原始 stage，展示转换在 UI 层）
 const STAGE_CN = { roundStart: '轮次开始', llmRequest: '发送LLM', llmResponse: 'LLM返回',
+  autoDelegate: '框架自动委托',
   toolStart: '工具开始', toolEnd: '工具结束', approvalRequested: '请求审批', roundEnd: '轮次结束' };
 const TRACE_HEADERS = [['time', '时间'], ['stage', '环节'], ['agent', 'Agent'], ['dur', '耗时'], ['detail', '摘要']];
 // 最近一次查询的原始 stages（重放按钮按下标取环节）

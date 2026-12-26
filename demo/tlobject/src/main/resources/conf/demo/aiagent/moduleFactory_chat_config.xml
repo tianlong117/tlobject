@@ -19,7 +19,7 @@
         <controlCenterName value="controlCenter"/>
     </commonParams>
     <modulesParams>
-        <module name="agentService" agentModule="aiagent_master" sessionManager="dbSessionManager" />
+        <module name="agentService" agentModule="dialogAgent" sessionManager="dbSessionManager" />
         <module name="chatConsole" sessionManager="dbSessionManager" userModule="dbUserModule"
                 subscribeToolProgress="true" subscribeWorkflowProgress="true" />
         <module name="aiContext" defaultSystemMessage="你是一个有用的AI助手，可以使用工具来帮助用户完成任务。请用简洁清晰的语言回答问题!。"/>
@@ -51,6 +51,8 @@
                 configfile="controlCenter_config.xml"/>
         <!-- 主控Agent（独立模块名，避免递归） -->
         <module name="aiagent_master" sameClassAs="aiagent"  configfile="aiagent_master_config.xml"/>
+        <!-- 对话 Agent（人类入口）：调用业务总控 aiagent_master 并把标准结果信封转成人读回复 -->
+        <module name="dialogAgent" sameClassAs="aiagent" configfile="dialogAgent_config.xml"/>
         <module name="outputGuard" classfile="cn.tianlong.tlobject.aiagent.TLOutputGuard"/>
 
         <!-- 数据库用户模块：表为空时用 bootstrapUsers 初始化（含旧配置用户迁移）。

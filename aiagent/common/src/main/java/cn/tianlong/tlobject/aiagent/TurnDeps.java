@@ -20,6 +20,8 @@ final class TurnDeps {
     final StreamHandleRegistry streams;
     /** 轮内插话队列（null=不支持，旧测试兼容） */
     final TurnSteering steering;
+    /** 内置结果处理函数 submit_result 的控制器（null=不启用，旧测试兼容） */
+    final SubmitResultController submitResult;
 
     TurnDeps(TLObjectFactory factory, IObject parentAgent,
              IObject llmProvider, IObject toolManager, IObject toolExecutor,
@@ -27,7 +29,7 @@ final class TurnDeps {
              AttachmentPipeline attachments, ToolResultAppender appender,
              StreamHandleRegistry streams) {
         this(factory, parentAgent, llmProvider, toolManager, toolExecutor,
-                viewBuilder, committer, observer, attachments, appender, streams, null);
+                viewBuilder, committer, observer, attachments, appender, streams, null, null);
     }
 
     TurnDeps(TLObjectFactory factory, IObject parentAgent,
@@ -35,6 +37,16 @@ final class TurnDeps {
              TurnViewBuilder viewBuilder, TurnCommitter committer, TurnObserver observer,
              AttachmentPipeline attachments, ToolResultAppender appender,
              StreamHandleRegistry streams, TurnSteering steering) {
+        this(factory, parentAgent, llmProvider, toolManager, toolExecutor,
+                viewBuilder, committer, observer, attachments, appender, streams, steering, null);
+    }
+
+    TurnDeps(TLObjectFactory factory, IObject parentAgent,
+             IObject llmProvider, IObject toolManager, IObject toolExecutor,
+             TurnViewBuilder viewBuilder, TurnCommitter committer, TurnObserver observer,
+             AttachmentPipeline attachments, ToolResultAppender appender,
+             StreamHandleRegistry streams, TurnSteering steering,
+             SubmitResultController submitResult) {
         this.factory = factory;
         this.parentAgent = parentAgent;
         this.llmProvider = llmProvider;
@@ -47,5 +59,6 @@ final class TurnDeps {
         this.appender = appender;
         this.streams = streams;
         this.steering = steering;
+        this.submitResult = submitResult;
     }
 }

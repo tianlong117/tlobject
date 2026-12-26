@@ -631,6 +631,22 @@ public class TLAgentGroup extends TLBaseModule
         TLMsg ret = createMsg().setParam(AI_P_SKILLOUTPUT, result != null ? result.getStringParam(AI_P_RESPONSE, "") : "");
         // 结构化结果契约：组 chat 的 RESULT 如实上抛（串行中止/无成员等失败不再被吞成成功文本）
         TLResultContract.apply(result, ret, ERRORCODE_GROUP);
+        // 标准结果信封：chat/executeRun 已挂 agentResult（含成员 children/artifacts 聚合）；
+        // 早退路径（无成员/取消/校验错等）在此兜底构造，保证组作为工具返回的永远是标准信封。
+        Map<String, Object> env = result != null
+                ? TLAgentResult.asMap(result.getParam(AI_P_AGENTRESULT)) : null;
+        if (env == null) env = buildGroupEnvelope(null, result);
+        else env = new LinkedHashMap<>(env);
+        Map<String, Object> envMeta = new LinkedHashMap<>();
+        Map<String, Object> baseMeta = TLAgentResult.asMap(env.get(TLAgentResult.F_META));
+        if (baseMeta != null) envMeta.putAll(baseMeta);
+        if (!envMeta.containsKey("roundId"))
+            envMeta.put("roundId", String.valueOf(msg.getSystemParam(AI_P_ROUNDID, "")));
+        if (!envMeta.containsKey("sessionId"))
+            envMeta.put("sessionId", String.valueOf(msg.getSystemParam(AI_P_SESSIONID, "")));
+        if (directOutput) envMeta.put("directAnswer", true);
+        env.put(TLAgentResult.F_META, envMeta);
+        ret.setParam(AI_P_AGENTRESULT, env);
         if (result != null) {
             if (result.containsParam("threadId")) ret.setParam("threadId", result.getParam("threadId"));
             if (result.parseBoolean("resumed", false)) ret.setParam("resumed", true);
@@ -639,6 +655,64 @@ public class TLAgentGroup extends TLBaseModule
         }
         if (directOutput) ret.setParam(AI_P_FINALANSWER, true);
         return ret;
+    }
+
+    /** 组结果 → 标准信封（children 聚合成员信封、artifacts 合并、status 由组结果/失败成员映射）。 */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> buildGroupEnvelope(RunContext ctx, TLMsg result) {
+        boolean cancelled = result != null && result.parseBoolean(AI_P_CANCELLED, false);
+        boolean ok = result != null && result.parseBoolean(RESULT, false);
+        String status;
+        if (cancelled) status = TLAgentResult.STATUS_CANCELED;
+        else if (!ok) status = TLAgentResult.STATUS_FAILED;
+        else if (ctx != null && !ctx.failedMembers.isEmpty()) status = TLAgentResult.STATUS_PARTIAL;
+        else status = TLAgentResult.STATUS_COMPLETED;
+        String response = result == null ? "" : result.getStringParam(AI_P_RESPONSE, "");
+        List<Map<String, Object>> children = new ArrayList<>();
+        List<Map<String, Object>> artifacts = null;
+        if (ctx != null) {
+            for (Map.Entry<String, Map<String, Object>> e : ctx.memberEnvelopes.entrySet()) {
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("callId", e.getKey());
+                entry.put("tool", e.getKey());
+                entry.put("result", e.getValue());
+                children.add(entry);
+            }
+            if (!children.isEmpty()) {
+                Map<String, Object> agg = TLAgentResult.aggregate(children);
+                Object arts = agg.get(TLAgentResult.F_ARTIFACTS);
+                if (arts instanceof List) artifacts = (List<Map<String, Object>>) arts;
+            }
+        }
+        Map<String, Object> error = null;
+        if (TLAgentResult.STATUS_FAILED.equals(status)) {
+            String code = result != null ? TLResultContract.errorCode(result, ERRORCODE_GROUP)
+                    : ERRORCODE_GROUP;
+            error = TLAgentResult.error(code, response, false);
+        } else if (TLAgentResult.STATUS_CANCELED.equals(status)) {
+            error = TLAgentResult.error("aborted", response, false);
+        } else if (TLAgentResult.STATUS_PARTIAL.equals(status)) {
+            error = TLAgentResult.error(TLAgentResult.ERR_PARTIAL_FAILURE, response, false);
+        }
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("agent", name);
+        meta.put("mode", mode);
+        if (ctx != null) {
+            meta.put("roundId", ctx.roundId);
+            meta.put("sessionId", ctx.baseSession);
+            meta.put("durationMs", ctx.elapsed());
+            if (ctx.runId != null && !ctx.runId.isEmpty()) meta.put("threadId", ctx.runId);
+            meta.put("failedMemberCount", ctx.failedMembers.size());
+            Object winner = result != null ? result.getParam("voteWinner") : null;
+            if (winner != null) meta.put("voteWinner", winner);
+        }
+        return TLAgentResult.build(status, response, response, null, artifacts, error, meta, children);
+    }
+
+    private static void captureMemberEnvelope(RunContext ctx, String member, TLMsg r) {
+        if (ctx == null || r == null || member == null) return;
+        Map<String, Object> env = TLAgentResult.asMap(r.getParam(AI_P_AGENTRESULT));
+        if (env != null) ctx.memberEnvelopes.put(member, env);
     }
 
     /** 一次 chat 的运行上下文：会话/追踪参数 + 进度发布器 + 失败成员集合 + checkpoint 状态 */
@@ -674,6 +748,8 @@ public class TLAgentGroup extends TLBaseModule
         boolean terminal;
         /** checkpoint 写失败只 WARN 一次（可能每个成员边界都失败） */
         boolean checkpointWarned;
+        /** 成员返回的标准信封（callId=成员名），供 group 信封 children 聚合 */
+        final Map<String, Map<String, Object>> memberEnvelopes = new LinkedHashMap<>();
 
         RunContext(String baseSession, String rootSessionId, String roundId, String userId,
                    TLAgentGroupProgressPublisher progress) {
@@ -923,6 +999,8 @@ public class TLAgentGroup extends TLBaseModule
                         finishCheckpoint(ctx, "FAILED", err.getStringParam(AI_P_RESPONSE, ""));
                         if (ctx.progress != null)
                             ctx.progress.overall("FAILED", "sequential aborted", ctx.elapsed());
+                        if (!err.containsParam(AI_P_AGENTRESULT))
+                            err.setParam(AI_P_AGENTRESULT, buildGroupEnvelope(ctx, err));
                         return err;
                     }
                     String last = "";
@@ -942,6 +1020,9 @@ public class TLAgentGroup extends TLBaseModule
                 }
             }
             if (ctx.cancelled || ctx.stopRequested()) return cancelledResult(ctx);
+            if (result != null && !result.containsParam(AI_P_AGENTRESULT)) {
+                result.setParam(AI_P_AGENTRESULT, buildGroupEnvelope(ctx, result));
+            }
             finishCheckpoint(ctx,
                     result != null && result.parseBoolean(RESULT, false) ? "COMPLETED" : "FAILED",
                     result != null ? result.getStringParam(AI_P_RESPONSE, "") : "");
@@ -1049,10 +1130,12 @@ public class TLAgentGroup extends TLBaseModule
     private TLMsg cancelledResult(RunContext ctx) {
         ctx.cancelled = true;
         markInterrupted(ctx, "cancelled");
-        return createMsg().setParam(RESULT, false)
+        TLMsg m = createMsg().setParam(RESULT, false)
                 .setParam(AI_P_RESPONSE, "⏹ 组已被停止")
                 .setParam(AI_P_CANCELLED, true)
                 .setParam("threadId", ctx.runId == null ? "" : ctx.runId);
+        m.setParam(AI_P_AGENTRESULT, buildGroupEnvelope(ctx, m));
+        return m;
     }
 
     // ======================== Resume / outcome / findRuns ========================
@@ -1497,6 +1580,7 @@ public class TLAgentGroup extends TLBaseModule
                 putLog("Group member [" + mName + "] exception: " + t, LogLevel.WARN);
             }
             long duration = System.currentTimeMillis() - t0;
+            captureMemberEnvelope(ctx, mName, result);
             // 用户停止：成员的 Aborted 结果是 RESULT=true + cancelled=true，不能当成功继续
             if (result != null && result.parseBoolean(AI_P_CANCELLED, false)) {
                 markCancelledMember(ctx, mName, attempt, duration);
@@ -1738,6 +1822,7 @@ public class TLAgentGroup extends TLBaseModule
     private void processParallelResult(MemberHandle h, TLMsg r, RunContext ctx,
                                        LinkedHashMap<String, String> results) {
         String mn = h.name;
+        captureMemberEnvelope(ctx, mn, r);
         long dur = h.duration();
         if (h.dispatchError != null) {
             results.put(mn, "[错误] exception");

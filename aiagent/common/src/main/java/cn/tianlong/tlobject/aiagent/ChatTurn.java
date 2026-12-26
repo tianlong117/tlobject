@@ -10,6 +10,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -83,6 +84,16 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
     private final List<TLConversationHistory> transientSystems = new ArrayList<>();
     /** history 有新增但尚未落 checkpoint（如文件门禁草稿入史后 continue）：顶部安全点补写 */
     private boolean historyDirty;
+    /** submit_result 提交载荷（本轮）；未调用为 null */
+    private Map<String, Object> submitPayload;
+    /** required 模式：普通文本收尾未调用 submit_result 的提醒次数 */
+    private int submitMissingRetries;
+    /** submit_result 参数非法/混批的重试次数 */
+    private int submitInvalidRetries;
+    /** 本轮所有 agent 类工具返回的子信封（{callId, tool, result}） */
+    private final List<Map<String, Object>> childEntries = new ArrayList<>();
+    /** 自动委托是否已注入（仅普通用户轮首轮一次） */
+    private boolean autoDelegated;
 
     /** 生产构造器：带 factory（putLog 走日志模块）。 */
     ChatTurn(String name, TLObjectFactory factory, TurnSeed seed, TurnDeps deps) {
@@ -162,14 +173,30 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 deps.committer.checkpoint(record());
                 historyDirty = false;
             }
-            List<TLConversationHistory> sendList =
-                    deps.viewBuilder.build(history, memoryContext, msgStartIdx, transientSystems);
-            TLMsg llmMsg = buildLlmMsg(sendList);
-            deps.observer.traceStage(seed.sessionId, seed.rootSessionId, seed.roundId, seed.userId,
-                    "llmRequest", "iter=" + iteration + " model=" + seed.model, 0,
-                    deps.observer.formatHistory(sendList));
+            // 自动委托（如 dialogAgent → aiagent_master）：普通用户轮首轮不经 LLM 路由——
+            // 直接以用户原话构造一次 agent 工具调用（与正常 tool_calls 同一条执行/审批/结果
+            // 处理链路），随后再让 LLM 读取返回的标准结果信封写人读回复。
+            String autoTool = autoDelegateToolName();
+            TLMsg llmResponse;
             long llmStartTs = System.currentTimeMillis();
-            TLMsg llmResponse = invokeLlm(llmMsg);
+            boolean autoDelegateTurn = false;
+            if (iteration == 1 && !autoDelegated && seed.plan == TurnPlan.NORMAL
+                    && !autoTool.isEmpty() && hasFunctionDef(autoTool)) {
+                llmResponse = buildAutoDelegateResponse(autoTool);
+                autoDelegated = true;
+                autoDelegateTurn = true;
+                putLog("[turn:" + seed.roundId + "] auto-delegate → " + autoTool
+                        + "（跳过输入侧 LLM 路由轮）", LogLevel.INFO);
+            } else {
+                List<TLConversationHistory> sendList =
+                        deps.viewBuilder.build(history, memoryContext, msgStartIdx, transientSystems);
+                TLMsg llmMsg = buildLlmMsg(sendList);
+                deps.observer.traceStage(seed.sessionId, seed.rootSessionId, seed.roundId, seed.userId,
+                        "llmRequest", "iter=" + iteration + " model=" + seed.model, 0,
+                        deps.observer.formatHistory(sendList));
+                llmStartTs = System.currentTimeMillis();
+                llmResponse = invokeLlm(llmMsg);
+            }
 
             if (llmResponse == null) {
                 if (isCancelled())
@@ -189,19 +216,29 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 return finish(new TurnOutcome.Failed(errMsg));
             }
 
-            accumulateTokens(llmResponse);
-            deps.observer.reportTokenUsage(seed.sessionId, seed.rootSessionId, seed.userId,
-                    lastUsage, lastCache);
-            deps.observer.traceStage(seed.sessionId, seed.rootSessionId, seed.roundId, seed.userId,
-                    "llmResponse",
-                    "tokens=" + turnTokens[1] + "/" + turnTokens[2]
-                            + " cache=" + cacheTurn[1] + "/" + cacheTurn[0],
-                    System.currentTimeMillis() - llmStartTs,
-                    deps.observer.formatResponse(
-                            llmResponse.getStringParam(AI_P_RESPONSE, ""),
-                            llmResponse.parseBoolean("hasToolCalls", false)
-                                    ? (List<TLToolCall>) llmResponse.getListParam(AI_P_TOOLCALLS, null) : null,
-                            llmResponse.getStringParam(AI_P_REASONING, "")));
+            if (!autoDelegateTurn) {
+                accumulateTokens(llmResponse);
+                deps.observer.reportTokenUsage(seed.sessionId, seed.rootSessionId, seed.userId,
+                        lastUsage, lastCache);
+                deps.observer.traceStage(seed.sessionId, seed.rootSessionId, seed.roundId, seed.userId,
+                        "llmResponse",
+                        "tokens=" + turnTokens[1] + "/" + turnTokens[2]
+                                + " cache=" + cacheTurn[1] + "/" + cacheTurn[0],
+                        System.currentTimeMillis() - llmStartTs,
+                        deps.observer.formatResponse(
+                                llmResponse.getStringParam(AI_P_RESPONSE, ""),
+                                llmResponse.parseBoolean("hasToolCalls", false)
+                                        ? (List<TLToolCall>) llmResponse.getListParam(AI_P_TOOLCALLS, null) : null,
+                                llmResponse.getStringParam(AI_P_REASONING, "")));
+            } else {
+                // 框架代发委托不是 LLM 返回：记独立环节（避免 trace 里被当成「LLM返回」且 tokens=0/0）
+                deps.observer.traceStage(seed.sessionId, seed.rootSessionId, seed.roundId, seed.userId,
+                        "autoDelegate",
+                        "框架直接委托 → " + autoTool + "（用户原话直传，跳过输入侧 LLM）",
+                        0,
+                        deps.observer.formatResponse("",
+                                (List<TLToolCall>) llmResponse.getListParam(AI_P_TOOLCALLS, null), ""));
+            }
 
             // 推理文本要挂到 assistant 消息上回传（DeepSeek thinking 模式要求），
             // 与"是否展示给用户"无关——off 模式也要保留，只是不打印/不注入独立 reasoning 条目。
@@ -276,6 +313,29 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                             + fileDeliverableGateRetries + "/" + FILE_DELIVERABLE_GATE_MAX_RETRIES + ")", LogLevel.INFO);
                     continue;
                 }
+                // submit_result 门禁（required 模式）：业务 Agent 必须调用 submit_result 提交结果，
+                // 不能拿普通 assistant 文本充数。先提醒续跑；重试用尽 → Failed（submit_result_missing）。
+                if (deps.submitResult != null && deps.submitResult.enabled && deps.submitResult.required
+                        && submitPayload == null) {
+                    if (submitMissingRetries < deps.submitResult.maxRetries) {
+                        submitMissingRetries++;
+                        history.add(new TLConversationHistory(
+                                TLConversationHistory.Role.assistant, finalResponse));
+                        historyDirty = true;
+                        transientSystems.clear();
+                        transientSystems.add(new TLConversationHistory(
+                                TLConversationHistory.Role.system,
+                                "【结果未提交】你必须调用 submit_result 工具提交最终结果（summary 必填，"
+                                        + "可带 content / data）；不要直接用普通回复文本收尾。"));
+                        putLog("[turn:" + seed.roundId + "] submit_result gate 触发：未调用 submit_result，继续 ("
+                                + submitMissingRetries + "/" + deps.submitResult.maxRetries + ")",
+                                LogLevel.INFO);
+                        continue;
+                    }
+                    String fail = "未调用 submit_result 提交最终结果（已提醒 " + submitMissingRetries + " 次）";
+                    putLog("[turn:" + seed.roundId + "] submit_result gate 重试用尽，判定失败", LogLevel.WARN);
+                    return finish(new TurnOutcome.Failed(fail, ERRORCODE_SUBMIT_RESULT_MISSING));
+                }
                 if (todoReminder != null && !finalAnswerStreamed && !clarification) {
                     // 重试用尽：不伪装完成，终答明确标注仍有未完成项
                     finalResponse = finalResponse + "\n\n（注意：任务清单仍有未完成项，详见任务清单。）";
@@ -310,8 +370,23 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             if (assistantReasoning != null && !assistantReasoning.isEmpty())
                 aMsg.setReasoningContent(assistantReasoning);
             copyThinkingBlocks(llmResponse, aMsg);
+            if (autoDelegateTurn) {
+                Map<String, Object> autoMeta = new HashMap<>();
+                autoMeta.put("autoDelegate", true);
+                aMsg.setMetadata(autoMeta);
+            }
             history.add(aMsg);
             int aMsgIdx = history.size() - 1;
+
+            // ===== 内置结果处理函数 submit_result（Agent 内部拦截，不交给工具执行器）=====
+            if (deps.submitResult != null && deps.submitResult.enabled) {
+                TLToolCall submitCall = findSubmitResultCall(toolCalls);
+                if (submitCall != null) {
+                    TurnOutcome submitOutcome = handleSubmitResultCall(toolCalls, aMsg);
+                    if (submitOutcome != null) return finish(submitOutcome);
+                    continue;
+                }
+            }
 
             // 过程旁白要在工具执行前发出：首轮流式的正文已流进 UI 气泡，旁白事件让前端
             // 把它"封印"为过程气泡，终答另起气泡，不再混在一条里。
@@ -623,6 +698,109 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
 
     // ==================== 单步 ====================
 
+    // ==================== 自动委托（跳过输入侧 LLM 路由轮） ====================
+
+    private String autoDelegateToolName() {
+        if (deps != null && deps.parentAgent instanceof TLAiAgent pa) {
+            String t = pa.autoDelegateToolInternal();
+            if (t != null && !t.isEmpty()) return t;
+        }
+        if (seed.msg != null) return seed.msg.getStringParam("_autoDelegateTool", "");
+        return "";
+    }
+
+    private boolean hasFunctionDef(String name) {
+        if (toolDefs == null || name == null) return false;
+        for (TLFunctionDefinition d : toolDefs) {
+            if (d != null && name.equals(d.getName())) return true;
+        }
+        return false;
+    }
+
+    /** 构造首轮"系统代发"的 agent 工具调用（用户原话作为 task；与模型自发 tool_calls 同构）。 */
+    private TLMsg buildAutoDelegateResponse(String functionName) {
+        Map<String, Object> args = new LinkedHashMap<>();
+        args.put("task", seed.userMessage == null ? "" : seed.userMessage);
+        TLToolCall tc = new TLToolCall("auto_" + seed.roundId, functionName, args);
+        List<TLToolCall> calls = new ArrayList<>();
+        calls.add(tc);
+        return createMsg().setParam(RESULT, true)
+                .setParam("hasToolCalls", true)
+                .setParam(AI_P_TOOLCALLS, calls);
+    }
+
+    /** 内置 submit_result 调用拦截：返回 null 表示本轮继续（参数非法/混批，已回喂错误）；返回终态表示收尾/失败。 */
+    private TurnOutcome handleSubmitResultCall(List<TLToolCall> toolCalls, TLConversationHistory aMsg) {
+        SubmitResultController ctl = deps.submitResult;
+        if (toolCalls.size() > 1) {
+            for (TLToolCall tc : toolCalls) {
+                if (tc == null) continue;
+                boolean isSubmit = SubmitResultController.FUNCTION_NAME.equals(tc.getFunctionName());
+                appendSubmitToolMessage(tc, isSubmit
+                        ? "submit_result 必须单独调用，不能与其他工具同批；本批未执行，请单独调用 submit_result 提交最终结果。"
+                        : "未执行：同批包含 submit_result，提交结果必须单独调用。");
+            }
+            return bumpSubmitInvalid("submit_result 必须单独调用，不能与其他工具同批");
+        }
+        TLToolCall tc = toolCalls.get(0);
+        if (tc.isArgumentsInvalid() || tc.getArguments() == null) {
+            appendSubmitToolMessage(tc,
+                    "submit_result 参数 JSON 不完整，请重新调用并提交完整参数（summary 必填）。");
+            return bumpSubmitInvalid("submit_result 参数 JSON 不完整");
+        }
+        SubmitResultController.Validation v = ctl.validate(tc.getArguments());
+        if (v == null || !v.ok) {
+            String err = v == null ? "校验器无返回" : v.error;
+            appendSubmitToolMessage(tc,
+                    "submit_result 参数不合法：" + err + "。请修正后重新调用 submit_result。");
+            return bumpSubmitInvalid("submit_result 参数不合法：" + err);
+        }
+        // 收尾前看有没有用户插话：有则本轮不结束，把插话带入下一轮，让模型确认后再提交
+        if (drainSteeringIntoHistory() > 0) {
+            appendSubmitToolMessage(tc,
+                    "已收到用户插话，请结合新指令确认/修正结果后再调用 submit_result。");
+            return null;
+        }
+        submitPayload = v.payload;
+        appendSubmitToolMessage(tc, "结果已接收并提交。");
+        String response = TLAgentResult.strOrNull(v.payload.get("content"));
+        if (response == null) response = TLAgentResult.str(v.payload.get("summary"));
+        if (response.isEmpty()) response = "（无输出）";
+        history.add(new TLConversationHistory(TLConversationHistory.Role.assistant, response));
+        finalAssistantIdx = history.size() - 1;
+        finalAnswerStreamed = false;
+        putLog("[turn:" + seed.roundId + "] submit_result accepted", LogLevel.INFO);
+        return new TurnOutcome.Completed(response, iteration, tokens(), reasoningOut(),
+                finalAssistantIdx);
+    }
+
+    private TurnOutcome bumpSubmitInvalid(String reason) {
+        submitInvalidRetries++;
+        if (deps.submitResult.maxRetries > 0 && submitInvalidRetries > deps.submitResult.maxRetries) {
+            putLog("[turn:" + seed.roundId + "] submit_result invalid retries exhausted: " + reason,
+                    LogLevel.WARN);
+            return new TurnOutcome.Failed("submit_result 提交失败（重试 "
+                    + deps.submitResult.maxRetries + " 次）：" + reason,
+                    ERRORCODE_SUBMIT_RESULT_INVALID);
+        }
+        return null;
+    }
+
+    private static TLToolCall findSubmitResultCall(List<TLToolCall> toolCalls) {
+        if (toolCalls == null) return null;
+        for (TLToolCall tc : toolCalls) {
+            if (tc != null && SubmitResultController.FUNCTION_NAME.equals(tc.getFunctionName()))
+                return tc;
+        }
+        return null;
+    }
+
+    private void appendSubmitToolMessage(TLToolCall tc, String content) {
+        history.add(new TLConversationHistory(
+                tc.getId() != null ? tc.getId() : "",
+                SubmitResultController.FUNCTION_NAME, content));
+    }
+
     private TLMsg buildLlmMsg(List<TLConversationHistory> sendList) {
         TLMsg llmMsg = createMsg().setAction(LLM_COMPLETION)
                 .setParam(AI_P_MESSAGEHISTORY, sendList)
@@ -700,6 +878,54 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 seed.sink == null ? null
                         : (name, displayName, output) ->
                                 seed.sink.onToolEvent(name, displayName, output));
+        recordChildEnvelopes(tasks, results);
+    }
+
+    /**
+     * 多子结果聚合：收集本批 agent 类工具的子信封进本轮 children；同批 ≥2 个时生成
+     * 框架聚合摘要（status/summary/error/artifacts）作为瞬态 system 给父 LLM，避免模型
+     * 自行拼凑多结果；各子完整信封仍在对应工具结果中。
+     */
+    private void recordChildEnvelopes(List<TLToolExecutor.ToolTask> tasks,
+                                      List<TLToolExecutor.ToolResult> results) {
+        if (results == null || results.isEmpty()) return;
+        Map<String, TLToolExecutor.ToolTask> taskById = new HashMap<>();
+        if (tasks != null) {
+            for (TLToolExecutor.ToolTask t : tasks) {
+                if (t != null && t.toolCallId != null) taskById.putIfAbsent(t.toolCallId, t);
+            }
+        }
+        List<Map<String, Object>> batch = new ArrayList<>();
+        for (int i = 0; i < results.size(); i++) {
+            TLToolExecutor.ToolResult r = results.get(i);
+            if (r == null || r.envelope == null) continue;
+            TLToolExecutor.ToolTask task = r.toolCallId != null ? taskById.get(r.toolCallId) : null;
+            if (task == null && tasks != null && i < tasks.size()) task = tasks.get(i);
+            String tool = task == null ? "" : (task.functionName != null && !task.functionName.isEmpty()
+                    ? task.functionName : (task.moduleName != null ? task.moduleName : ""));
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("callId", r.toolCallId == null ? "" : r.toolCallId);
+            entry.put("tool", tool);
+            entry.put("result", r.envelope);
+            childEntries.add(entry);
+            batch.add(entry);
+        }
+        if (batch.size() >= 2) {
+            Map<String, Object> agg = TLAgentResult.aggregate(batch);
+            Map<String, Object> view = new LinkedHashMap<>();
+            view.put(TLAgentResult.F_STATUS, agg.get(TLAgentResult.F_STATUS));
+            view.put(TLAgentResult.F_SUMMARY, agg.get(TLAgentResult.F_SUMMARY));
+            if (agg.get(TLAgentResult.F_ERROR) != null)
+                view.put(TLAgentResult.F_ERROR, agg.get(TLAgentResult.F_ERROR));
+            if (agg.get(TLAgentResult.F_ARTIFACTS) != null)
+                view.put(TLAgentResult.F_ARTIFACTS, agg.get(TLAgentResult.F_ARTIFACTS));
+            transientSystems.removeIf(h -> h != null && h.getContent() != null
+                    && h.getContent().startsWith("【子任务结果汇总（框架生成"));
+            transientSystems.add(new TLConversationHistory(TLConversationHistory.Role.system,
+                    "【子任务结果汇总（框架生成，共 " + batch.size() + " 个子结果）】\n"
+                            + TLAgentResult.toJson(view)
+                            + "\n（各子结果的完整信封在对应工具结果中，按信封字段处理。）"));
+        }
     }
 
     /**
@@ -965,7 +1191,7 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 seed.maxTokens, seed.reasoningMode, seed.reasoningVisible,
                 iteration, tokens(), finalAssistantIdx, reasoningOut(),
                 System.currentTimeMillis() - turnStartTs, toolErrorCount, toolCallCount,
-                fileTracker);
+                fileTracker, submitPayload, childEntries);
     }
 
     /**

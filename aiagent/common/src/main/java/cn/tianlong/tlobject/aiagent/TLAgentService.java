@@ -476,6 +476,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         // 结构化文件报告（生成文件下载列表 + 已删除文件）
         if (result.containsParam(AI_P_TURN_FILES)) response.setParam(AI_P_TURN_FILES, result.getParam(AI_P_TURN_FILES));
         if (result.containsParam(AI_P_TURN_DELETED_FILES)) response.setParam(AI_P_TURN_DELETED_FILES, result.getParam(AI_P_TURN_DELETED_FILES));
+        // 标准结果信封（agentResult）：透传给 API/WebUI 调用方（AI 结果结构化契约）
+        if (result.containsParam(AI_P_AGENTRESULT))
+            response.setParam(AI_P_AGENTRESULT, result.getParam(AI_P_AGENTRESULT));
 
         return response;
     }
@@ -1851,11 +1854,15 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 if (r != null && r.parseBoolean("approvalEnded", false)) f.setParam("approvalEnded", true);
                 return f;
             }
-            // 断点审批（deferred）：回带 deferred + sessionId，前端据此自动续跑原会话
+            // 断点审批（deferred）：回带 deferred + 人类会话 id，前端据此自动续跑原会话；
+            // 嵌套业务会话审批（sessionId=biz:<sid>）以 rootSessionId 作为人类续跑入口
             TLMsg okMsg = ok("已批准: " + approvalId);
             if (r.parseBoolean(AI_P_APPROVAL_DEFERRED, false)) {
                 okMsg.setParam(AI_P_APPROVAL_DEFERRED, true);
-                okMsg.setParam("sessionId", r.getStringParam("sessionId", ""));
+                String rootSid = r.getStringParam("rootSessionId", "");
+                okMsg.setParam("rootSessionId", rootSid);
+                okMsg.setParam("sessionId", rootSid.isEmpty()
+                        ? r.getStringParam("sessionId", "") : rootSid);
             }
             return okMsg;
         } else if ("reject".equals(subAction)) {
@@ -1875,12 +1882,32 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             TLMsg okMsg = ok("已拒绝: " + approvalId + " (" + reason + ")");
             if (r.parseBoolean(AI_P_APPROVAL_DEFERRED, false)) {
                 okMsg.setParam(AI_P_APPROVAL_DEFERRED, true);
-                okMsg.setParam("sessionId", r.getStringParam("sessionId", ""));
+                String rootSid = r.getStringParam("rootSessionId", "");
+                okMsg.setParam("rootSessionId", rootSid);
+                okMsg.setParam("sessionId", rootSid.isEmpty()
+                        ? r.getStringParam("sessionId", "") : rootSid);
+                // 嵌套审批被拒：主控派生会话里残留的 pending_approval 开态轮清理掉
+                discardDerivedPendingRound(r.getStringParam("sessionId", ""), actor, msg);
             }
             return okMsg;
         } else {
             return fail("未知审批子操作: " + subAction + "，可用: approve, reject");
         }
+    }
+
+    /** 嵌套审批被拒/放弃：清理审批记录所属派生业务会话（biz:<sid>）残留的 pending_approval 开态轮。 */
+    private void discardDerivedPendingRound(String approvalSid, String userId, TLMsg reqMsg) {
+        if (approvalSid == null || !TLAiAgentParamString.isInternalSessionId(approvalSid)) return;
+        try {
+            String sm = targetSessionManager(reqMsg);
+            if (sm == null || sm.isEmpty()) return;
+            TLMsg d = createMsg().setAction("discardOpenRound")
+                    .setParam("sessionId", approvalSid)
+                    .setParam("userId", userId == null ? "" : userId)
+                    .setParam("state", SESSION_STATE_PENDING_APPROVAL);
+            d.setSystemParam(IGNOREMODULEISNULL, true);
+            putSafe(sm, d);
+        } catch (Exception ignored) { }
     }
 
     /**
@@ -1897,6 +1924,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         if (ownErr != null) return fail(ownErr);
 
         List<String> ids = new ArrayList<>();
+        java.util.LinkedHashSet<String> derivedSessions = new java.util.LinkedHashSet<>();
         if (!approvalId.isEmpty()) {
             ids.add(approvalId);
         } else {
@@ -1908,8 +1936,11 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 for (Object o : (List<?>) listObj) {
                     if (!(o instanceof Map)) continue;
                     Map<?, ?> m = (Map<?, ?>) o;
-                    if (sessionId.equals(String.valueOf(m.get("sessionId")))) {
+                    if (sessionId.equals(String.valueOf(m.get("sessionId")))
+                            || sessionId.equals(String.valueOf(m.get("rootSessionId")))) {
                         ids.add(String.valueOf(m.get("approvalId")));
+                        String ms = String.valueOf(m.get("sessionId"));
+                        if (TLAiAgentParamString.isInternalSessionId(ms)) derivedSessions.add(ms);
                     }
                 }
             }
@@ -1923,6 +1954,8 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             TLMsg r = putToApproval(ab);
             if (r != null && r.parseBoolean(RESULT, false)) abandoned++;
         }
+        // 嵌套审批被放弃：清理派生业务会话（biz:<sid>）残留的 pending_approval 开态轮
+        for (String ds : derivedSessions) discardDerivedPendingRound(ds, actor, msg);
         // 丢弃断点（把该会话的 pending_approval 轮改为 completed；按 state 限定，
         // 待批若已被别处解决则不误丢其后更新的普通 checkpoint）
         // 断点丢弃失败（会话已继续/落盘失败）不得被当成功——前端需要知道卡片还在

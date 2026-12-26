@@ -7,7 +7,9 @@ import cn.tianlong.tlobject.utils.TLMsgUtils;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 个人 Agent 的受限对话执行器（位于个人工具层，不进入 TLAiAgent）：
@@ -99,6 +101,17 @@ final class TLPersonalAgentRunner implements TLAiAgentParamString {
                 }
                 if (files != null && !files.isEmpty()) msg.setParam(AI_P_TURN_FILES, files);
                 if (deleted != null && !deleted.isEmpty()) msg.setParam(AI_P_TURN_DELETED_FILES, deleted);
+                // 标准结果信封：个人 Agent 也是 Agent 边界的一员
+                Map<String, Object> envMeta = new LinkedHashMap<>();
+                envMeta.put("agent", fn);
+                if (record != null && record.id != null) {
+                    envMeta.put("roundId", record.id.roundId());
+                    envMeta.put("sessionId", record.id.sessionId());
+                    envMeta.put("durationMs", record.durationMs);
+                }
+                TurnOutcome safeOutcome = outcome != null ? outcome : new TurnOutcome.Failed(finalText);
+                msg.setParam(AI_P_AGENTRESULT, TLAgentResult.buildForTurn(safeOutcome, finalText,
+                        record == null ? null : record.submitPayload, files, deleted, envMeta));
                 return new CommitResult(msg, finalText, files, deleted);
             }
         };
@@ -156,8 +169,14 @@ final class TLPersonalAgentRunner implements TLAiAgentParamString {
     }
 
     private static TLMsg error(String text) {
-        return new TLMsg().setParam(RESULT, false)
+        TLMsg m = new TLMsg().setParam(RESULT, false)
                 .setParam(AI_P_SKILLOUTPUT, text)
                 .setParam(AI_P_RESPONSE, text);
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("agent", "personal_agent");
+        m.setParam(AI_P_AGENTRESULT, TLAgentResult.build(TLAgentResult.STATUS_FAILED,
+                text, null, null, null,
+                TLAgentResult.error(ERRORCODE_AGENT, text, false), meta, null));
+        return m;
     }
 }
