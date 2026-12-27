@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<moduleConfig>
+    <!-- 动态任务执行单元（dynamic_agent 分解出的通用子任务执行者，由工作流节点按 sameClassAs/configfile 创建）。
+         每个工作流节点一个独立实例 + 独立会话（{workflow}_{nodeId}:{sid}），noHistory=true 保证每次白纸执行。
+         可用工具：借用公共工具注册中心（file_operation / browser / fileAgent 等）。 -->
+    <params>
+        <displayName value="动态任务执行单元"/>
+        <summary value="按任务指令独立执行一个子任务"/>
+        <defaultLlmProvider value="aiagent_master:openAiProvider"/>
+        <reasoningMode value="disabled"/>
+        <defaultTemperature value="0.4"/>
+        <defaultMaxTokens value="6144"/>
+        <maxToolCallIterations value="20"/>
+        <noHistory value="true"/>
+        <borrowPublicTools value="true"/>
+        <intentCache value="false"/>
+        <defaultSkillPackageName value="cn.tianlong.tlobject.aiagent.skill.builtin"/>
+        <defaultMemoryPackageName value="cn.tianlong.tlobject.aiagent.memory"/>
+        <systemMessage value="你是动态任务执行单元，负责独立完成一个子任务。任务指令在 user 消息开头给出（task 前缀）。要求：1) 严格围绕任务指令执行，满足其完成判据；2) 需要读写文件、访问网页或分析资料时，使用可用工具（file_operation / fileAgent / browser 等）；需要产出文件时写入当前用户的工作区目录（workspace/{userId}，不确定当前目录时先用工具查看）；3) 如果消息中带有上游任务结果，把它作为输入数据使用；4) 完成后用简洁的文字汇报：做了什么、关键结果、产出文件路径（如有）；不要复述任务指令，不要输出无关内容。5) 只访问任务明确给出的目录/文件或用户工作区内的相关路径，不要搜索上级目录或整个工作区（越界会触发人工路径审批而阻塞）；不要创建与任务无关的临时探测文件。6) 不要调用 request_clarification（工作流中的子任务没有人工交互，会被当成失败结果）；确实无法完成时，在汇报里直接说明原因与已完成部分。"/>
+    </params>
+</moduleConfig>

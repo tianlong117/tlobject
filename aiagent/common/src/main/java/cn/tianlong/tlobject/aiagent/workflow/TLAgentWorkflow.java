@@ -1211,7 +1211,10 @@ public class TLAgentWorkflow extends TLBaseModule
             // 只依赖 module= 的节点用工厂模块本身（文档语义"工厂同名模块兜底"），
             // 不能拿 getMyModule 当存在性检查——那会给每个 module= 节点尝试创建同名模块并打 ERROR
             if (isModuleOnlyNode(node)) continue;
-            if (getMyModule(nid) != null) continue; // 已存在（静态配置或之前创建过）
+            // 只查本地缓存：不能拿 getMyModule 当存在性检查——动态节点未配置同名类时
+            // 它会先触发一次必然失败的建模块尝试（ClassNotFoundException/ERROR 堆栈），
+            // 随后下面才按 sameClassAs/configfile 正确创建。静态/之前创建过的节点都在 modules 里。
+            if (modules.get(nid) != null) continue;
 
             if (node.getSameClassAs() != null) {
                 HashMap<String, String> nodeParams = new HashMap<>(node.getParams());

@@ -32,6 +32,11 @@
         <!-- 任务清单技能（函数名 todo）：write 全量重写 / read 读回；落盘 data/{userId}/tasks/{sessionId}.md -->
         <module name="todoSkill" classfile="cn.tianlong.tlobject.aiagent.skill.builtin.TLTodoSkill"
                 singleton="true"/>
+        <!-- 动态任务编排技能（函数名通常 dynamic_agent）：LLM 动态拆解复杂任务 → 计划落盘（JSON+todo md+事件）
+             → 把待执行子任务转成工作流动态节点/边并发调度（dynamicWorkflow）→ 回写进度、可续跑 -->
+        <module name="dynamicAgentSkill"
+                classfile="cn.tianlong.tlobject.aiagent.skill.builtin.TLDynamicAgentSkill"
+                singleton="true"/>
         <!-- 会话历史只读检索技能（函数名通常 session_history）：当前会话更早轮次的托底查询。
              检索/读取委托给 SessionManager，DB 版与文件版通用。 -->
         <module name="sessionHistorySkill"

@@ -73,6 +73,14 @@
         <module name="demoWorkflow"
                  sameClassAs="agentWorkflow"
                 configfile="demoWorkflow_config.xml"/>
+        <!-- 动态任务编排工作流：无静态图，节点/边由 dynamic_agent 技能按 LLM 分解出的任务计划经
+             doWorkflow 消息动态传入；供 TLDynamicAgentSkill（workflowModule=dynamicWorkflow）调用。
+             singleton="false"：每次编排新建一个工作流实例，动态节点模块随实例一起回收
+             （若复用单例，节点模块会永久留在工作流 modules 表里累积） -->
+        <module name="dynamicWorkflow"
+                sameClassAs="agentWorkflow"
+                singleton="false"
+                configfile="dynamicWorkflow_config.xml"/>
         <!-- 定时任务引擎（schedule_task 技能对接；poolSize 决定并发执行的任务数） -->
         <module name="taskScheduler" sameClassAs="msgTask" configfile="taskScheduler_config.xml" singleton="true"/>
         <!-- myopenAiProvider：应用级/评测裁判用的 provider（主对话 provider 在 aiagent_master_config.xml）。

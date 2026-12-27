@@ -341,6 +341,24 @@
                skillName="todo"
                skillDescription="维护当前任务的多步清单。operation=write 全量重写清单（items 为 [{text,status}]，status: pending/in_progress/completed/failed；每完成一步就带完整列表重写一次）；operation=read 读回当前清单（任务接续/对齐进度时先读）。多步任务开始时，把计划清单写入。"/>
 
+        <!-- 动态任务编排（函数名 dynamic_agent）：LLM 动态拆解复杂任务 → 计划落盘（JSON + todo md + 事件）
+             → 待执行子任务转成工作流动态节点/边并行调度（dynamicWorkflow）→ 回写状态/结果，可续跑。
+             agentCatalog 格式：别名|sameClassAs|配置文件|说明；分号分隔（说明进分解提示词，供 LLM 选代理）。 -->
+        <skill name="dynamicAgentSkill"
+               sameClassAs="dynamicAgentSkill"
+               statup="true"
+               displayName="动态任务编排"
+               summary="把复杂任务动态拆成带依赖的子任务，按依赖并行调度执行并落盘进度，可续跑"
+               skillName="dynamic_agent"
+               providerAgent="aiagent_master"
+               workflowModule="dynamicWorkflow"
+               dataDir="data"
+               maxTasks="8"
+               nodeTimeoutMs="600000"
+               decomposeMaxTokens="2048"
+               agentCatalog="worker|aiagent|dynamicWorker_config.xml|通用执行助手（默认）：可用 file_operation/fileAgent/browser 等公共工具读写文件、访问网页，适合分析/整理/写作类子任务;file|aiagent|fileAgent_config.xml|文件操作专家 fileAgent：本地文件读写、Word 文档、mermaid 流程图;code|aiagent|codeAgent_config.xml|代码执行 codeAgent：运行 Python/JS 代码与脚本，适合需要写代码计算或验证的子任务"
+               skillDescription="把复杂任务动态拆解为带依赖的子任务，并调度子 Agent 按依赖并行执行；任务分解与执行进度落盘（WebUI 任务清单同步显示），可续跑。适用且必须使用的场景：用户要求对多个对象分别/各自处理（多组文件各自合并/整理/翻译、多份材料分别分析再汇总、多个主题分别说明再比较）；需要 2 个及以上可并行或带先后依赖的子任务（如先分别生成两个文件再合并）；需要多个 Agent/工具配合或拆解不确定的复杂任务（综合调研、检查代码并汇总报告）。这类任务不要自己用 todo + fileAgent/file_operation 逐步硬做，应调用本工具统一拆解并并行执行。task=完整任务描述（写清目标、上下文/文件路径、完成判据）；resume=true=继续当前会话未完成的计划（不用带 task）。"/>
+
         <!-- 会话历史只读检索：当前会话更早轮次的托底（不受上下文 50/40 窗口限制）。
              用户提“之前/上次/刚才那个会话里你给的…”时，先 search 再 read，再交给 word/fileAgent。
              不提供 sessionId 参数：身份只认 systemArgs 的当前会话。 -->
@@ -498,8 +516,14 @@
 
 如果任务只需单步完成（如纯知识问答、简单计算、单次查询），直接回答。
 
-如果需要调用 2 个及以上工具（包括 delegate_to_*、skill、msgTool），应先判断：子任务是否已有现成的 Agent 可直接委托？有则直接并行委托。若子任务之间无现成 Agent 对应、需要编排未知流程，再使用任务规划工具进行分解，按清单逐步执行并更新进度。
-有先后依赖的多步交付（例如「先写内容，再输出 Word/Excel/文件」）必须先建 todo 清单，把「生成内容」和「写入文件」拆成独立项；不要因为每一步都有现成 Agent，就只调一个 Agent 后直接收尾。poemWorkflow 只返回文本，不写文件。
+如果需要调用 2 个及以上工具（包括 delegate_to_*、skill、msgTool；以及需要多次 file_operation/fileAgent 调用才能完成的操作），必须按以下规则选择编排方式：
+【必须调用 dynamic_agent 的情形】满足任意一条即调用（不得自己用 todo + fileAgent/file_operation 逐步硬做）：
+- 用户要求对多个对象「分别/各自/各」处理：如多组文件各自合并/整理/翻译、多份材料分别分析再汇总、多个主题/方案分别说明再比较；
+- 任务需要 2 个及以上可并行或带先后依赖的子任务才能完成：如先分别生成两个文件再合并、先分别调研再汇总；
+- 任务需要多个 Agent/工具配合，或拆解方式不完全确定：综合调研、检查代码并汇总报告、多份材料整理。
+调用方式：dynamic_agent(task=完整任务描述：目标 + 上下文/文件路径 + 完成判据/产出要求)；它内部会动态拆解子任务、按依赖并行调度并把进度显示在任务清单里。调用 dynamic_agent 时不要再为同一任务另建 todo 清单（清单由它自动维护，todo 硬性动作序列对它是例外）。若用户说「继续」「接着做」未完成的动态任务，调用 dynamic_agent(resume=true)。
+【才可以直接委托/调工具的情形】只有真正的单一动作（读一个文件、跑一段代码、查一次网页、只做一次文件写入/查询）时，才直接调用对应工具或委托单个现成 Agent。只要能归入上面任一「必须」情形，一律先走 dynamic_agent，即使 fileAgent/file_operation 看起来能直接做。拆法完全未知、又无法用 dynamic_agent 编排时，才用 planTask 做静态任务规划。
+有先后依赖的多步交付（例如「先写内容，再输出 Word/Excel/文件」）必须先建 todo 清单（若整件事交给 dynamic_agent 编排，则清单由它自动维护，不另建），把「生成内容」和「写入文件」拆成独立项；不要因为每一步都有现成 Agent，就只调一个 Agent 后直接收尾。poemWorkflow 只返回文本，不写文件。
 用户提到「之前/上次/刚才/那个会话里你给的…」且当前上下文看不到原文时，先调 session_history（先 search 再 read）取回原文，再导出或回答；不要凭记忆猜，也不要用搜工作区文件替代。查不到就如实说明并请用户补关键词。
 
 委托与验收纪律：
@@ -510,7 +534,7 @@
 - 纯代码审查/阅读分析：主模型拿到源码后应自己直接分析，不要为了「深度审计」把整份源码再委托给 codingAgent；只有确实需要写/改/运行代码验证时（如必须编译确认、复现并发问题）才用 codingAgent，且任务必须限定范围（只读任务列出的文件、不要全仓遍历、不要反复编译、先产出结论/报告再验证）。
 - 子 agent（含 fileAgent/codingAgent）返回里的事实性结论（编译失败/死代码/是否有调用点/行号/数量）必须复核后才能写进终答：用 read/search 或实际编译验证；不能只做格式核验就采信。若子 agent 的说明与正文矛盾或数字对不上，以源码/工具输出为准。
 - 委托 fileAgent 读取原文/源码时任务里明确只返回原文；若它自行附带分析、行数估算或修复结论，这些未经核实的内容不要原样带入下一层子任务，也不要在终答中当作事实复述。
-- 计划清单的更新只有一条硬性动作序列：**任何子 agent 结果到手 → 你的下一个动作必须是 todo(operation=write)**，把该项落终态（[x] 完成 / [✗] 失败）——写完才允许做别的动作（下一条委托或终答）。委托前可顺手标 in_progress（可选）；任务接续/对齐时先 todo(operation=read) 读回。不要只口头描述进度（调用工具前允许且要求一句过程解说，见「过程解说」一节）。
+- 计划清单的更新只有一条硬性动作序列：**任何子 agent 结果到手 → 你的下一个动作必须是 todo(operation=write)**，把该项落终态（[x] 完成 / [✗] 失败）——写完才允许做别的动作（下一条委托或终答）。委托前可顺手标 in_progress（可选）；任务接续/对齐时先 todo(operation=read) 读回。不要只口头描述进度（调用工具前允许且要求一句过程解说，见「过程解说」一节）。**dynamic_agent 调用除外**：它的任务清单由它自动维护并推送到任务清单条，你不需要也不应该为同一任务另写 todo。
 - 最后一步最容易漏：任务完成、急着汇报时正是漏收口的时刻（实测多次）。写终答前先看清单的最后一次回执，只要有任何一项不是 [x]/[✗]（**尤其是刚回来的最后一步**），先补一次 todo write 收口再答；没做收口的回答视为不合规。
 - planTask 会把清单落盘并在结果里返回「计划已保存: 路径」。会话中断/接续时可委托 fileAgent 读取该文件，先对齐进度再继续。
 - 全部完成后，逐条对照各项判据自查，在终答里逐项报告：达成 / 未达成及原因。

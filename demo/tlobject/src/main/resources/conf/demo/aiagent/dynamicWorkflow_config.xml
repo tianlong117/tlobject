@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<moduleConfig>
+    <!-- 动态任务编排工作流（工厂级模块，供 dynamic_agent 技能按计划动态传图执行）。
+         本模块不配置静态图：节点/边由 TLDynamicAgentSkill 经 doWorkflow 消息的 nodes/edges
+         参数传入（引擎优先级：msg.expression > msg.nodes/edges > XML）。
+         引擎自带：依赖拓扑并行、超时/重试/失败隔离、每节点独立会话 id（{wf}_{node}:{sid}）、
+         节点进度事件（workflowProgress → 控制台/WebUI 节点面板）。
+         checkpointEnabled=false：续跑由 dynamic_agent 的计划文件负责（done 跳过、pending 重跑），
+         不依赖工作流断点表；也避免动态图 run 的 24h TTL 与“下次继续”冲突。 -->
+    <params>
+        <displayName value="动态任务编排"/>
+        <summary value="按动态任务计划生成的依赖图并行调度执行"/>
+        <maxParallel value="4"/>
+        <progressToBus value="true"/>
+        <checkpointEnabled value="false"/>
+        <workflowTimeout value="0"/>
+    </params>
+</moduleConfig>
