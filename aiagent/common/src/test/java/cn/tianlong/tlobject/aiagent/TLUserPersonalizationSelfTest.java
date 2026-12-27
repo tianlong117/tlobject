@@ -871,9 +871,17 @@ public class TLUserPersonalizationSelfTest implements TLAiAgentParamString {
         }
     }
 
+    /** 模拟对话 Agent：通用 toolManager 不实现 AGENT_GETPUBLICTOOLCATALOG（无响应）。 */
+    static class FakeNoCatalogAgent extends TLBaseModule {
+        FakeNoCatalogAgent() { super("dialogAgent"); }
+        @Override protected TLBaseModule init() { return this; }
+        @Override protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) { return null; }
+    }
+
     static class TestAgentService extends TLAgentService {
         TestAgentService() { super("agentServicePersonalTest"); }
         void register(String name, Object m) { modules.put(name, m); }
+        void setParamsForTest(HashMap<String, String> p) { this.params = p; }
     }
 
     @SuppressWarnings("unchecked")
@@ -910,6 +918,39 @@ public class TLUserPersonalizationSelfTest implements TLAiAgentParamString {
                 .setParam("description", "d").setParam("instruction", "i"));
         check("71 开关关闭时 agentService 个人写操作被拒绝", denied != null
                 && !denied.parseBoolean("success", true));
+
+        // 加上 dialogAgent 后：默认目标 Agent 是对话 Agent（通用 toolManager 不实现公共目录查询），
+        // 通过 publicToolCatalogAgent 指向使用 userToolManager 的业务总控，个人工具页仍能读公共目录
+        svc.configSwitch = Boolean.TRUE;
+        TestAgentService asNoCatalog = new TestAgentService();
+        HashMap<String, String> p1 = new HashMap<>();
+        p1.put("agentModule", "dialogAgent");
+        asNoCatalog.setParamsForTest(p1);
+        asNoCatalog.setModuleParams();
+        asNoCatalog.register("userToolService", svc);
+        asNoCatalog.register("dialogAgent", new FakeNoCatalogAgent());
+        TLMsg failTools = asNoCatalog.checkMsgAction(null, asNoCatalog.createMsg().setAction("personalTools")
+                .setParam("userId", "tianlong"));
+        check("71b 默认目标为 dialogAgent（不实现公共目录）时 personalTools 失败（复现问题）",
+                failTools != null && !failTools.parseBoolean("success", true)
+                        && String.valueOf(failTools.getParam("error")).contains("目标 Agent 不可用"));
+
+        TestAgentService asCatalog = new TestAgentService();
+        HashMap<String, String> p2 = new HashMap<>();
+        p2.put("agentModule", "dialogAgent");
+        p2.put("publicToolCatalogAgent", "aiagent_master");
+        asCatalog.setParamsForTest(p2);
+        asCatalog.setModuleParams();
+        asCatalog.register("userToolService", svc);
+        asCatalog.register("dialogAgent", new FakeNoCatalogAgent());
+        asCatalog.register("aiagent_master", new FakeCatalogAgent());
+        TLMsg okTools = asCatalog.checkMsgAction(null, asCatalog.createMsg().setAction("personalTools")
+                .setParam("userId", "tianlong"));
+        Map<String, Object> okData = okTools == null ? null : (Map<String, Object>) okTools.getParam("data");
+        check("71c 配置 publicToolCatalogAgent 后，dialogAgent 为聊天目标仍能读公共工具目录",
+                okTools != null && okTools.parseBoolean("success", false) && okData != null
+                        && okData.get("publicTools") instanceof List
+                        && ((List<?>) okData.get("publicTools")).size() == 2);
     }
 
     static void testSecretCrypto(Path tmp) {

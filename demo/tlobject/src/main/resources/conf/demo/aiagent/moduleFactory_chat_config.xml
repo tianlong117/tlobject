@@ -19,7 +19,11 @@
         <controlCenterName value="controlCenter"/>
     </commonParams>
     <modulesParams>
-        <module name="agentService" agentModule="dialogAgent" sessionManager="dbSessionManager" />
+        <!-- publicToolCatalogAgent：『我的工具』公共工具目录查询目标 Agent。
+             dialogAgent 用通用 toolManager 不实现 AGENT_GETPUBLICTOOLCATALOG；改指向使用 userToolManager 的业务总控 -->
+        <module name="agentService" agentModule="dialogAgent"
+                publicToolCatalogAgent="aiagent_master"
+                sessionManager="dbSessionManager" />
         <module name="chatConsole" sessionManager="dbSessionManager" userModule="dbUserModule"
                 subscribeToolProgress="true" subscribeWorkflowProgress="true" />
         <module name="aiContext" defaultSystemMessage="你是一个有用的AI助手，可以使用工具来帮助用户完成任务。请用简洁清晰的语言回答问题!。"/>

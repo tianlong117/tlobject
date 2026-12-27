@@ -5,7 +5,7 @@
              outputValidator 由 toolExecutor 首次输出校验时懒创建，首次工具调用前 reload 会报"未运行" -->
         <reloadableModules value="outputValidator;controlCenter;urlMap;publicToolRegistry"/>
         <!-- 可查看配置文件/运行参数的模块白名单（/config /params）；空 = 全部禁止 -->
-        <viewableModules value="outputValidator;controlCenter;urlMap"/>
+        <viewableModules value="outputValidator;controlCenter;urlMap;publicToolRegistry"/>
         <auditLimit value="200"/>
         <!-- 用户个性化功能开关默认值（true/false）；管理页 ai_settings 覆盖优先 -->
         <userPersonalization value="true"/>

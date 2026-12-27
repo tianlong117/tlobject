@@ -34,6 +34,12 @@ import cn.tianlong.tlobject.aiagent.workflow.TLWorkflowRunSupport;
 public class TLAgentService extends TLBaseModule implements TLAiAgentParamString {
 
     private String agentModule = "aiagent";
+    /**
+     * 公共工具目录查询目标 Agent（配置参数 publicToolCatalogAgent；空=沿用目标 Agent）。
+     * 对话 Agent(dialogAgent) 用通用 toolManager 不实现 AGENT_GETPUBLICTOOLCATALOG，
+     * 需指向使用 userToolManager 的业务总控（如 aiagent_master）。
+     */
+    private String publicToolCatalogAgent = "";
 
     /** 审批模块名：默认 "approvalGate"，可由 params.approvalModule 覆盖 */
     private String approvalModule = "approvalGate";
@@ -117,6 +123,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         if (params != null) {
             controlCenterName = getParamNonEmpty(CONTROLCENTER_NAME);
             agentModule = getParamNonEmpty("agentModule", agentModule);
+            publicToolCatalogAgent = getParamNonEmpty("publicToolCatalogAgent", publicToolCatalogAgent);
             sessionManagerName = getParamNonEmpty("sessionManager", sessionManagerName);
             approvalModule = getParamNonEmpty("approvalModule", approvalModule);
             userToolServiceName = getParamNonEmpty("userToolService", userToolServiceName);
@@ -285,6 +292,18 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     /** 获取目标 agent 模块名（优先用消息参数 targetAgent，否则用配置的默认值） */
     private String targetAgent(TLMsg msg) {
         return msg.getStringParam("targetAgent", agentModule);
+    }
+
+    /**
+     * 公共工具目录查询目标：消息参数 catalogAgent > 配置 publicToolCatalogAgent > 默认目标 Agent。
+     * 与聊天目标解耦：dialogAgent 通用工具管理器不实现公共目录查询时仍能读公共工具目录。
+     */
+    private String publicCatalogAgent(TLMsg msg) {
+        String a = msg == null ? null : msg.getStringParam("catalogAgent", null);
+        if (a != null && !a.trim().isEmpty()) return a.trim();
+        if (publicToolCatalogAgent != null && !publicToolCatalogAgent.trim().isEmpty())
+            return publicToolCatalogAgent.trim();
+        return targetAgent(msg);
     }
 
     /** 从注册表（控制中心/旧 moduleRegistry）按家族名查找模块实例 */
@@ -2804,7 +2823,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
 
     @SuppressWarnings("unchecked")
     private List<String> publicToolNamesFromAgent(TLMsg msg) {
-        TLMsg r = putSafe(targetAgent(msg), createMsg().setAction(AGENT_GETPUBLICTOOLCATALOG));
+        TLMsg r = putSafe(publicCatalogAgent(msg), createMsg().setAction(AGENT_GETPUBLICTOOLCATALOG));
         if (r == null || !r.parseBoolean(RESULT, false)) return null;
         Object c = r.getParam("catalog");
         if (!(c instanceof List)) return null;
@@ -2830,7 +2849,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             data.put("enabled", false);
             return ok("用户个性化未启用", data);
         }
-        TLMsg catR = putSafe(targetAgent(msg), createMsg().setAction(AGENT_GETPUBLICTOOLCATALOG));
+        TLMsg catR = putSafe(publicCatalogAgent(msg), createMsg().setAction(AGENT_GETPUBLICTOOLCATALOG));
         if (catR == null || !catR.parseBoolean(RESULT, false))
             return fail("目标 Agent 不可用，无法读取公共工具目录");
         Object catalog = catR.getParam("catalog");

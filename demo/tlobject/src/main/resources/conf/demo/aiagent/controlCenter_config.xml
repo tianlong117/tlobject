@@ -4,7 +4,7 @@
         <!-- 可重载配置的模块白名单；分号分隔、不支持 *，空 = 全部禁止 -->
         <reloadableModules value="outputValidator;publicToolRegistry"/>
         <!-- 可查看配置文件/运行参数的模块白名单（/config /params）；空 = 全部禁止 -->
-        <viewableModules value="outputValidator"/>
+        <viewableModules value="outputValidator;publicToolRegistry"/>
         <auditLimit value="200"/>
         <!-- 用户个性化功能开关默认值（true/false）；管理页 ai_settings 覆盖优先 -->
         <userPersonalization value="true"/>
