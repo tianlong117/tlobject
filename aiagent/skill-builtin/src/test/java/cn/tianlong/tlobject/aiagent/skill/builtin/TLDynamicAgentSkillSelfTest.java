@@ -36,6 +36,7 @@ public class TLDynamicAgentSkillSelfTest extends TLDynamicAgentSkill {
     private final Deque<String> llmScript = new ArrayDeque<>();
     private final List<TLMsg> llmRequests = new ArrayList<>();
     private final List<TLMsg> workflowRequests = new ArrayList<>();
+    private final List<String> unregisteredKeys = new ArrayList<>();
     private final FakeBus bus = new FakeBus();
     private boolean llmFail;
     private String llmFailError = "";
@@ -56,6 +57,17 @@ public class TLDynamicAgentSkillSelfTest extends TLDynamicAgentSkill {
     @Override
     protected Object getModuleInFactory(String moduleName) {
         return "msgBus".equals(moduleName) ? bus : null;
+    }
+
+    /** 捕获注销动态节点实例时发往控制中心的 unregister 消息（不漏到真实模块解析）。 */
+    @Override
+    public TLMsg putMsg(String moduleName, TLMsg msg) {
+        if ("controlCenter".equals(moduleName) && msg != null
+                && REGISTRY_UNREGISTER.equals(msg.getAction())) {
+            unregisteredKeys.add(msg.getStringParam(REGISTRY_P_KEY, ""));
+            return new TLMsg().setParam(RESULT, true);
+        }
+        return super.putMsg(moduleName, msg);
     }
 
     private final IObject fakeProvider = new IObject() {
@@ -116,6 +128,9 @@ public class TLDynamicAgentSkillSelfTest extends TLDynamicAgentSkill {
         providerError();
         taskEmptyWithoutResume();
         envelopeNonCompletedMapsFailed();
+        providedTasksSkipsDecomposeLlm();
+        providedTasksInvalid();
+        maxTasksParamTunable();
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
@@ -158,6 +173,9 @@ public class TLDynamicAgentSkillSelfTest extends TLDynamicAgentSkill {
         check("节点 displayName=标题", "读取代码".equals(nodes.get(k1).get("displayName")));
         check("节点 noHistory/timeout", "true".equals(nodes.get(k1).get("noHistory"))
                 && "600000".equals(nodes.get(k1).get("timeout")));
+        check("节点注入 toolManagerClass=userToolManager（子任务可用个人工具）",
+                "userToolManager".equals(nodes.get(k1).get("toolManagerClass"))
+                        && "userToolManager".equals(nodes.get(k2).get("toolManagerClass")));
         List<Map<String, String>> edges = wfEdges(wf);
         boolean e1 = false, e2 = false;
         for (Map<String, String> e : edges) {
@@ -477,6 +495,129 @@ public class TLDynamicAgentSkillSelfTest extends TLDynamicAgentSkill {
         check("t3 请求确认判 failed", "failed".equals(taskStatus(pj, "t3"))
                 && taskString(pj, "t3", "error").contains("请求确认"));
         check("计划 partial", "partial".equals(pj.get("status").getAsString()));
+    }
+
+    private static void providedTasksSkipsDecomposeLlm() throws Exception {
+        section("15. 主控直传 tasks：跳过内部拆解 LLM，直接校验/落盘/建图/执行");
+        Path dir = Files.createTempDirectory("dynagent-15");
+        TLDynamicAgentSkillSelfTest s = newSkill(dir);
+        s.params.put("controlCenterName", "controlCenter");
+        s.setModuleParams();
+        List<Map<String, Object>> tasks = new ArrayList<>();
+        Map<String, Object> t1 = new LinkedHashMap<>();
+        t1.put("id", "t1");
+        t1.put("title", "第一步");
+        t1.put("instruction", "读取 workspace/a.java 概述结构");
+        t1.put("agent", "file");
+        Map<String, Object> t2 = new LinkedHashMap<>();
+        t2.put("id", "t2");
+        t2.put("title", "第二步");
+        t2.put("instruction", "基于上游结果写总结");
+        t2.put("deps", Arrays.asList("t1"));
+        t2.put("agent", "worker");
+        tasks.add(t1);
+        tasks.add(t2);
+        Map<String, Object> input = new LinkedHashMap<>();
+        input.put("task", "检查 a.java 并总结");
+        input.put("tasks", tasks);
+        TLMsg r = call(s, "webchat_u1_15", "webchat_u1_15", "u1", input);
+        check("直传 tasks：RESULT=true", r.parseBoolean(RESULT, false));
+        check("直传 tasks：未调用分解 LLM", s.llmRequests.isEmpty());
+        check("直传 tasks：调用一次工作流", s.workflowRequests.size() == 1);
+        Map<String, Map<String, String>> nodes = wfNodes(s.workflowRequests.get(0));
+        String k1 = keyOf(nodes, "t1"), k2 = keyOf(nodes, "t2");
+        check("直传 tasks：两节点按 catalog 映射配置", nodes.size() == 2 && k1 != null && k2 != null
+                && "fileAgent_config.xml".equals(nodes.get(k1).get("configfile"))
+                && "dynamicWorker_config.xml".equals(nodes.get(k2).get("configfile")));
+        check("直传 tasks：节点 task=instruction", "读取 workspace/a.java 概述结构".equals(nodes.get(k1).get("task")));
+        List<Map<String, String>> edges = wfEdges(s.workflowRequests.get(0));
+        check("直传 tasks：依赖边 t1→t2", edges.size() == 1
+                && k1.equals(edges.get(0).get("from")) && k2.equals(edges.get(0).get("to")));
+        JsonObject pj = readPlan(dir, "u1", "webchat_u1_15");
+        check("直传 tasks：goal=task、任务状态与结果回写", "检查 a.java 并总结".equals(pj.get("goal").getAsString())
+                && "done".equals(taskStatus(pj, "t1")) && "done".equals(taskStatus(pj, "t2")));
+        check("直传 tasks：输出含完成 2", r.getStringParam(AI_P_SKILLOUTPUT, "").contains("完成 2"));
+        check("直传 tasks：结束后注销动态节点实例（防控制中心注册表永久持有）",
+                s.unregisteredKeys.size() == 2
+                        && s.unregisteredKeys.stream().anyMatch(k -> k.startsWith("fakeWorkflow:") && k.endsWith("_t1"))
+                        && s.unregisteredKeys.stream().anyMatch(k -> k.startsWith("fakeWorkflow:") && k.endsWith("_t2")));
+    }
+
+    private static void providedTasksInvalid() throws Exception {
+        section("16. 主控直传 tasks 不合法 → 明确失败不执行（主控可修正重试）");
+        Object[][] cases = {
+                {"重复 id", Arrays.asList(taskMap("t1", "做一", null, null), taskMap("t1", "做二", null, null)),
+                        "任务 id 重复"},
+                {"未知 agent", Arrays.asList(taskMap("t1", "做一", null, "nope")), "agent 不在可用列表"},
+                {"依赖成环", Arrays.asList(taskMap("t1", "做一", Arrays.asList("t2"), null),
+                        taskMap("t2", "做二", Arrays.asList("t1"), null)), "环"}
+        };
+        for (Object[] c : cases) {
+            String name = (String) c[0];
+            @SuppressWarnings("unchecked")
+            List<Object> tasks = (List<Object>) c[1];
+            String expect = (String) c[2];
+            Path dir = Files.createTempDirectory("dynagent-16");
+            TLDynamicAgentSkillSelfTest s = newSkill(dir);
+            Map<String, Object> input = new LinkedHashMap<>();
+            input.put("task", "目标");
+            input.put("tasks", tasks);
+            TLMsg r = call(s, "webchat_u1_16", "webchat_u1_16", "u1", input);
+            String out = r.getStringParam(AI_P_SKILLOUTPUT, "");
+            check("非法 tasks（" + name + "）：RESULT=false 且指明原因",
+                    !r.parseBoolean(RESULT, true) && out.contains("tasks 不合法") && out.contains(expect));
+            check("非法 tasks（" + name + "）：不调 LLM/工作流、不落盘",
+                    s.llmRequests.isEmpty() && s.workflowRequests.isEmpty()
+                            && !Files.exists(dir.resolve("u1").resolve("tasks").resolve("webchat_u1_16.json")));
+        }
+    }
+
+    private static Map<String, Object> taskMap(String id, String instruction, List<String> deps, String agent) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", id);
+        m.put("instruction", instruction);
+        if (deps != null) m.put("deps", deps);
+        if (agent != null) m.put("agent", agent);
+        return m;
+    }
+
+    private static void maxTasksParamTunable() throws Exception {
+        section("17. maxTasks 由参数控制（无硬上限）");
+        Path dir1 = Files.createTempDirectory("dynagent-17a");
+        TLDynamicAgentSkillSelfTest s1 = newSkill(dir1);
+        Map<String, Object> in1 = new LinkedHashMap<>();
+        in1.put("task", "超限");
+        in1.put("tasks", manyTasks(9));
+        TLMsg r1 = call(s1, "webchat_u1_17a", "webchat_u1_17a", "u1", in1);
+        check("默认 maxTasks=8：9 个任务被拒", !r1.parseBoolean(RESULT, true)
+                && r1.getStringParam(AI_P_SKILLOUTPUT, "").contains("超过上限 8"));
+
+        Path dir2 = Files.createTempDirectory("dynagent-17b");
+        TLDynamicAgentSkillSelfTest s2 = newSkill(dir2);
+        s2.params.put("maxTasks", "20");
+        s2.setModuleParams();
+        Map<String, Object> in2 = new LinkedHashMap<>();
+        in2.put("task", "大计划");
+        in2.put("tasks", manyTasks(18));
+        TLMsg r2 = call(s2, "webchat_u1_17b", "webchat_u1_17b", "u1", in2);
+        check("maxTasks=20 参数生效：18 个任务通过且建 18 节点",
+                r2.parseBoolean(RESULT, false) && s2.workflowRequests.size() == 1
+                        && wfNodes(s2.workflowRequests.get(0)).size() == 18 && s2.llmRequests.isEmpty());
+        JsonObject pj = readPlan(dir2, "u1", "webchat_u1_17b");
+        check("大计划 18 个任务落盘", pj.getAsJsonArray("tasks").size() == 18);
+    }
+
+    private static List<Map<String, Object>> manyTasks(int n) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (int i = 1; i <= n; i++) {
+            Map<String, Object> t = new LinkedHashMap<>();
+            t.put("id", "t" + i);
+            t.put("title", "任务" + i);
+            t.put("instruction", "做" + i);
+            t.put("agent", "worker");
+            out.add(t);
+        }
+        return out;
     }
 
     // ======================== 工具 ========================

@@ -12,7 +12,7 @@
         <module name="sessionData"  classfile="cn.tianlong.tlobject.modules.TLSessionData" expire="30"/>
         <module name="msgScanner"  classfile="cn.tianlong.tlobject.modules.TLMsgScanner" />
         <module name="msgTaskConsole"  classfile="cn.tianlong.tlobject.modules.TLMsgTaskConsole" msgTaskModule="myTaskManger" />
-        <module name="threadPool" classfile="cn.tianlong.tlobject.modules.TLThreadPool" poolType="fixed" poolSize="10"/>
+        <module name="threadPool" classfile="cn.tianlong.tlobject.modules.TLThreadPool" poolType="fixed" poolSize="20"/>
         <module name="singleThreadPool" classfile="cn.tianlong.tlobject.modules.TLThreadPool" poolType="single" />
         <module name="cachedThreadPool" classfile="cn.tianlong.tlobject.modules.TLThreadPool" poolType="cached" />
         <module name="fixedThreadPool" classfile="cn.tianlong.tlobject.modules.TLThreadPool" poolType="fixed" poolSize="10"/>

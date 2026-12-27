@@ -2,7 +2,10 @@ package cn.tianlong.tlobject.aiagent.skill.builtin;
 
 import cn.tianlong.tlobject.aiagent.TLAiAgentParamString;
 import cn.tianlong.tlobject.aiagent.TLConversationHistory;
+import cn.tianlong.tlobject.aiagent.TLFunctionDefinition;
 import cn.tianlong.tlobject.aiagent.TLMockProvider;
+import cn.tianlong.tlobject.aiagent.TLPersonalAsset;
+import cn.tianlong.tlobject.aiagent.TLUserToolService;
 import cn.tianlong.tlobject.base.TLBaseModule;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
@@ -12,9 +15,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * 集成自测（runnable main）：真实 TLAgentWorkflow 动态图 + 动态节点 sameClassAs/configfile/task
@@ -94,11 +100,215 @@ public class DynamicAgentWorkflowIntegrationSelfTest implements TLAiAgentParamSt
         check("节点 prompt 含 task 前缀 + 工作流初始输入（源节点）", sawA && sawB);
         check("节点使用独立派生会话 id（workflow_<nid>:<sid>）", sidOk);
 
+        // 个人 skill 资产目录（场景 2/3 的 userToolManager 编译 profile 需要 scripts 目录存在）
+        Path personalSkillDir = Files.createTempDirectory("dyn-personal-skill-");
+        Files.createDirectories(personalSkillDir.resolve("scripts"));
+        Files.write(personalSkillDir.resolve("scripts/echo.py"),
+                "print('ok')\n".getBytes(StandardCharsets.UTF_8));
+        FakeUserToolService.skillDirPath = personalSkillDir;
+
         fullSkillFlow(factory, dir);
+        providedTasksFlow(factory, dir);
+        personalToolInDynamicNode(factory, dir);
 
         System.out.println("\n[DynamicAgentWorkflowIntegrationSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
         factory.shutdown(0);   // 工厂 shutdown 自带 System.exit(0)
+    }
+
+    /** 主控直传 tasks：无分解 LLM 请求，只有节点执行请求（1 次分解 + 2 节点 → 本次 2 次节点请求）。 */
+    private static void providedTasksFlow(TLObjectFactory factory, Path dir) throws Exception {
+        System.out.println("\n== 2b. 主控直传 tasks 全链路（无分解 LLM，仅节点 LLM）");
+        TLMockProvider mock = (TLMockProvider) factory.getModule("mockProvider");
+        mock.clearAllResponses();
+        mock.getCompletionRequests().clear();
+        mock.enqueueResponse(new TLMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, "节点A结果"));
+        mock.enqueueResponse(new TLMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, "节点B结果"));
+
+        TLBaseModule skill = (TLBaseModule) factory.getModule("dynamicSkill");
+        List<Map<String, Object>> tasks = new ArrayList<>();
+        Map<String, Object> t1 = new LinkedHashMap<>();
+        t1.put("id", "t1");
+        t1.put("title", "任务一");
+        t1.put("instruction", "子任务一：直接回答");
+        t1.put("agent", "worker");
+        Map<String, Object> t2 = new LinkedHashMap<>();
+        t2.put("id", "t2");
+        t2.put("title", "任务二");
+        t2.put("instruction", "子任务二：基于上游回答");
+        t2.put("deps", new ArrayList<>(Arrays.asList("t1")));
+        t2.put("agent", "worker");
+        tasks.add(t1);
+        tasks.add(t2);
+        Map<String, Object> input = new LinkedHashMap<>();
+        input.put("task", "主控自己拆好任务的目标");
+        input.put("tasks", tasks);
+        TLMsg req = skill.createMsg().setAction(SKILL_EXECUTE).setParam(AI_P_SKILLINPUT, input)
+                .setSystemParam(AI_P_SESSIONID, "biz:it_sess_2")
+                .setSystemParam("rootSessionId", "it_sess_2")
+                .setSystemParam("userId", "it_u")
+                .setSystemParam(AI_P_ROUNDID, "r_it3")
+                .setSystemParam(AI_P_AGENTNAME, "aiagent_master");
+        TLMsg out = factory.putMsg(skill, req);
+        check("tasks 直传：RESULT=true 且完成 2", out != null && out.parseBoolean(RESULT, false)
+                && out.getStringParam(AI_P_SKILLOUTPUT, "").contains("完成 2"));
+        List<TLMsg> reqs = mock.getCompletionRequests();
+        check("tasks 直传：mockProvider 仅 2 次节点请求（无分解 LLM 请求）", reqs != null && reqs.size() == 2);
+        check("tasks 直传：计划落盘", Files.exists(dir.resolve("it_u").resolve("tasks").resolve("it_sess_2.json")));
+        boolean nodeRegistered = false;
+        for (String k : FakeControlCenter.registeredKeys) {
+            if (k.startsWith("workflow:dp") && k.endsWith("_t1")) {
+                nodeRegistered = true;
+                break;
+            }
+        }
+        boolean nodeLeft = false;
+        for (String k : FakeControlCenter.registry.keySet()) {
+            if (k.startsWith("workflow:dp")) {
+                nodeLeft = true;
+                break;
+            }
+        }
+        check("动态节点注册进控制中心注册表且任务结束后注销清理（无残留实例）",
+                nodeRegistered && !nodeLeft);
+    }
+
+    /** 假控制中心注册表：验证动态节点注册 + 任务结束后注销（按 node familyName 级联删子模块）。 */
+    public static class FakeControlCenter extends TLBaseModule {
+        static final Map<String, Object> registry = new ConcurrentHashMap<>();
+        static final List<String> registeredKeys = new CopyOnWriteArrayList<>();
+        static final List<String> unregisteredKeys = new CopyOnWriteArrayList<>();
+
+        public FakeControlCenter() { super(); }
+        public FakeControlCenter(String name) { super(name); }
+        public FakeControlCenter(String name, TLObjectFactory factory) { super(name, factory); }
+
+        @Override protected TLBaseModule init() { return this; }
+
+        @Override
+        protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
+            String action = msg == null ? null : msg.getAction();
+            if (REGISTRY_REGISTER.equals(action)) {
+                String key = msg.getStringParam(REGISTRY_P_KEY, null);
+                Object inst = msg.getParam(INSTANCE);
+                if (key != null && !key.isEmpty() && inst != null) {
+                    registry.put(key, inst);
+                    registeredKeys.add(key);
+                }
+                return createMsg().setParam(RESULT, true);
+            }
+            if (REGISTRY_UNREGISTER.equals(action)) {
+                String key = msg.getStringParam(REGISTRY_P_KEY, null);
+                if (key != null && !key.isEmpty()) {
+                    unregisteredKeys.add(key);
+                    registry.remove(key);
+                    registry.keySet().removeIf(k -> k.startsWith(key + ":"));
+                }
+                return createMsg().setParam(RESULT, true);
+            }
+            return createMsg().setParam(RESULT, true);
+        }
+    }
+
+    /** 动态节点配 toolManagerClass=userToolManager：userId 透传到节点工具管理器 → 个人工具定义可见。 */
+    private static void personalToolInDynamicNode(TLObjectFactory factory, Path dir) throws Exception {
+        System.out.println("\n== 3. 动态节点 userToolManager 获取个人工具（身份透传）");
+        TLMockProvider mock = (TLMockProvider) factory.getModule("mockProvider");
+        mock.clearAllResponses();
+        mock.getCompletionRequests().clear();
+        Path skillDir = Files.createTempDirectory("dyn-personal-skill-");
+        Files.createDirectories(skillDir.resolve("scripts"));
+        Files.write(skillDir.resolve("scripts/echo.py"),
+                "print('ok')\n".getBytes(StandardCharsets.UTF_8));
+        FakeUserToolService.skillDirPath = skillDir;
+        mock.enqueueResponse(new TLMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, "个人工具节点完成"));
+
+        TLBaseModule wf = (TLBaseModule) factory.getModule("workflow");
+        Map<String, Map<String, String>> nodes = new LinkedHashMap<>();
+        Map<String, String> n = new LinkedHashMap<>();
+        n.put("sameClassAs", "aiagent");
+        n.put("configfile", "worker_personal_config.xml");
+        n.put("task", "子任务：使用个人工具 personal_echo");
+        n.put("displayName", "个人工具节点");
+        n.put("noHistory", "true");
+        n.put("timeout", "60000");
+        nodes.put("p1", n);
+        TLMsg msg = wf.createMsg().setAction(WORKFLOW_EXECUTE)
+                .setParam("userMessage", "原始任务：个人工具测试")
+                .setParam("nodes", nodes).setParam("edges", new ArrayList<>())
+                .setSystemParam(AI_P_SESSIONID, "biz:it_sess_p")
+                .setSystemParam("rootSessionId", "it_sess_p")
+                .setSystemParam("userId", "it_u")
+                .setSystemParam(AI_P_ROUNDID, "r_it_p");
+        TLMsg ret = factory.putMsg(wf, msg);
+        Map<?, ?> ns = ret != null && ret.getParam("nodeStatus") instanceof Map
+                ? (Map<?, ?>) ret.getParam("nodeStatus") : null;
+        check("个人工具节点 DONE", ret != null && ret.parseBoolean(RESULT, false)
+                && ns != null && "DONE".equals(ns.get("p1")));
+        List<TLMsg> reqs = mock.getCompletionRequests();
+        boolean defsOk = false;
+        if (reqs != null) {
+            for (TLMsg req : reqs) {
+                Object defsObj = req.getParam(AI_P_FUNCTIONDEFS);
+                if (!(defsObj instanceof List)) continue;
+                for (Object o : (List<?>) defsObj) {
+                    if (o instanceof TLFunctionDefinition
+                            && "personal_echo".equals(((TLFunctionDefinition) o).getName())) defsOk = true;
+                }
+            }
+        }
+        check("节点 LLM 请求工具定义含个人工具 personal_echo（userToolManager+userId 透传生效）", defsOk);
+    }
+
+    /** 假个性化服务：开关开、给用户 it_u 提供一个个人 skill 资产（不触 DB/进程）。 */
+    public static class FakeUserToolService extends TLUserToolService {
+        static volatile Path skillDirPath;
+
+        public FakeUserToolService() { super(); }
+        public FakeUserToolService(String name) { super(name); }
+        public FakeUserToolService(String name, TLObjectFactory factory) { super(name, factory); }
+
+        @Override protected Boolean readConfigSwitch() { return Boolean.TRUE; }
+        @Override protected Boolean readDbSwitch() { return null; }
+
+        private static TLPersonalAsset asset() {
+            TLPersonalAsset a = new TLPersonalAsset();
+            a.assetId = "personal:skill:it_u:personal_echo";
+            a.userId = "it_u";
+            a.kind = TLUserToolService.KIND_SKILL;
+            a.name = "个人回声";
+            a.functionName = "personal_echo";
+            a.description = "个人回声技能";
+            a.status = "active";
+            a.version = 1L;
+            return a;
+        }
+
+        @Override protected TLPersonalAsset storageGetAsset(String assetId) {
+            TLPersonalAsset a = asset();
+            return assetId != null && assetId.equals(a.assetId) ? a : null;
+        }
+
+        @Override protected List<TLPersonalAsset> storageLoadAssets(String userId) {
+            List<TLPersonalAsset> out = new ArrayList<>();
+            TLPersonalAsset a = asset();
+            if (a.userId.equals(userId)) out.add(a);
+            return out;
+        }
+
+        @Override protected List<Map<String, Object>> storageLoadPrefs(String userId) {
+            return new ArrayList<>();
+        }
+
+        @Override protected boolean storageSavePref(String userId, String assetId, boolean enabled) { return true; }
+        @Override protected boolean storageDeletePrefs(String userId) { return true; }
+        @Override protected String storageGetSetting(String key) { return null; }
+        @Override protected boolean storageSaveSetting(String key, String value, String operator) { return true; }
+        @Override protected boolean storageDeleteSetting(String key) { return true; }
+
+        @Override public Path personalSkillDir(String userId, String functionName) {
+            return skillDirPath;
+        }
     }
 
     /** 全链路：dynamic_agent 技能（真实模块）→ 动态计划 → 真实工作流节点 Agent（MockProvider 驱动）。 */
@@ -135,7 +345,7 @@ public class DynamicAgentWorkflowIntegrationSelfTest implements TLAiAgentParamSt
 
         List<TLMsg> reqs = mock.getCompletionRequests();
         check("mockProvider 共 3 次请求（1 次分解 + 2 次节点）", reqs != null && reqs.size() == 3);
-        boolean upOk = false, downOk = false;
+        boolean upOk = false, downOk = false, personalOk = false;
         if (reqs != null) {
             for (TLMsg r : reqs) {
                 Object histObj = r.getParam(AI_P_MESSAGEHISTORY);
@@ -149,10 +359,19 @@ public class DynamicAgentWorkflowIntegrationSelfTest implements TLAiAgentParamSt
                 String s = all.toString();
                 if (s.contains("子任务一：读取文件并概述") && s.contains("检查 foo.java 并写总结")) upOk = true;
                 if (s.contains("子任务二：基于上游写总结") && s.contains("节点1结果")) downOk = true;
+                Object defsObj = r.getParam(AI_P_FUNCTIONDEFS);
+                if (defsObj instanceof List) {
+                    for (Object o : (List<?>) defsObj) {
+                        if (o instanceof TLFunctionDefinition
+                                && "personal_echo".equals(((TLFunctionDefinition) o).getName()))
+                            personalOk = true;
+                    }
+                }
             }
         }
         check("源节点 prompt = task 前缀 + 原始任务", upOk);
         check("下游节点 prompt = task 前缀 + 上游输出", downOk);
+        check("节点注入 toolManagerClass=userToolManager 生效：节点工具定义含个人工具（userId it_u 透传）", personalOk);
     }
 
     private static Map<String, String> workerNode(String task, String displayName) {
@@ -170,11 +389,14 @@ public class DynamicAgentWorkflowIntegrationSelfTest implements TLAiAgentParamSt
         String factoryXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                 + "<moduleConfig>\n"
                 + "  <params><ifLog value=\"false\"/><defaultLogModule value=\"noSuchLogModule\"/></params>\n"
-                + "  <commonParams><ifLog value=\"false\"/></commonParams>\n"
+                + "  <commonParams><ifLog value=\"false\"/><controlCenterName value=\"controlCenter\"/></commonParams>\n"
                 + "  <modules>\n"
+                + "    <module name=\"controlCenter\" classfile=\"cn.tianlong.tlobject.aiagent.skill.builtin.DynamicAgentWorkflowIntegrationSelfTest$FakeControlCenter\" singleton=\"true\"/>\n"
                 + "    <module name=\"threadPool\" classfile=\"cn.tianlong.tlobject.modules.TLThreadPool\" singleton=\"true\" poolSize=\"4\"/>\n"
                 + "    <module name=\"toolExecutor\" classfile=\"cn.tianlong.tlobject.aiagent.TLToolExecutor\" singleton=\"true\"/>\n"
                 + "    <module name=\"toolManager\" classfile=\"cn.tianlong.tlobject.aiagent.TLToolManager\" singleton=\"false\"/>\n"
+                + "    <module name=\"userToolManager\" classfile=\"cn.tianlong.tlobject.aiagent.TLUserToolManager\" singleton=\"false\"/>\n"
+                + "    <module name=\"userToolService\" classfile=\"cn.tianlong.tlobject.aiagent.skill.builtin.DynamicAgentWorkflowIntegrationSelfTest$FakeUserToolService\" singleton=\"true\"/>\n"
                 + "    <module name=\"aiContext\" classfile=\"cn.tianlong.tlobject.aiagent.TLAiContext\" singleton=\"false\"/>\n"
                 + "    <module name=\"aiagent\" classfile=\"cn.tianlong.tlobject.aiagent.TLAiAgent\" singleton=\"false\"/>\n"
                 + "    <module name=\"mockProvider\" classfile=\"cn.tianlong.tlobject.aiagent.TLMockProvider\" singleton=\"true\" defaultModel=\"mock-model\"/>\n"
@@ -204,6 +426,11 @@ public class DynamicAgentWorkflowIntegrationSelfTest implements TLAiAgentParamSt
                 + "  </params>\n"
                 + "</moduleConfig>\n";
         Files.write(dir.resolve("worker_config.xml"), worker.getBytes(StandardCharsets.UTF_8));
+
+        String workerPersonal = worker.replace(
+                "<params>\n",
+                "<params>\n    <toolManagerClass value=\"userToolManager\"/>\n");
+        Files.write(dir.resolve("worker_personal_config.xml"), workerPersonal.getBytes(StandardCharsets.UTF_8));
 
         String wf = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                 + "<moduleConfig>\n"

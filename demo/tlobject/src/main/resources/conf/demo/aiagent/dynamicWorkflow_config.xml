@@ -10,7 +10,7 @@
     <params>
         <displayName value="动态任务编排"/>
         <summary value="按动态任务计划生成的依赖图并行调度执行"/>
-        <maxParallel value="4"/>
+        <maxParallel value="8"/>
         <progressToBus value="true"/>
         <checkpointEnabled value="false"/>
         <workflowTimeout value="0"/>

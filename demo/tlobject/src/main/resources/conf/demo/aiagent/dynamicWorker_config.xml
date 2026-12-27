@@ -6,6 +6,11 @@
     <params>
         <displayName value="动态任务执行单元"/>
         <summary value="按任务指令独立执行一个子任务"/>
+        <!-- 工具管理器：与主控一致用 userToolManager（用户个性化）——总开关开启时子任务节点也能用
+             用户的个人 Agent/Skill/MCP、公共工具遵循用户偏好；开关关闭时自动委托通用 toolManager。
+             节点身份（userId/rootSessionId/roundId + 节点独立 sessionId）由 dynamic_agent → 工作流 → 节点
+             经 systemArgs 透传，TLAiAgent 随 AGENT_GETFUNCTIONDEFS/AGENT_RESOLVETOOLCALLS 带给工具管理器。 -->
+        <toolManagerClass value="userToolManager"/>
         <defaultLlmProvider value="aiagent_master:openAiProvider"/>
         <reasoningMode value="disabled"/>
         <defaultTemperature value="0.4"/>
