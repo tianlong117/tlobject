@@ -143,6 +143,16 @@ public class HttpSkillSsrfSelfTest extends TLHttpRequestSkill {
                     !isAlwaysBlockedAddress(InetAddress.getByName("127.0.0.1")));
             check("始终拒绝不含公网 8.8.8.8",
                     !isAlwaysBlockedAddress(InetAddress.getByName("8.8.8.8")));
+            // 2026-12-28 审计：宽松模式「始终拒元数据」必须覆盖 CGNAT/ULA 段里的云元数据地址
+            check("始终拒绝：阿里云元数据 100.100.100.200",
+                    isAlwaysBlockedAddress(InetAddress.getByName("100.100.100.200")));
+            check("始终拒绝：AWS IPv6 元数据 fd00:ec2::254",
+                    isAlwaysBlockedAddress(InetAddress.getByName("fd00:ec2::254")));
+            check("始终拒绝不含普通 CGNAT 100.64.0.1（宽松模式仍放行内网）",
+                    !isAlwaysBlockedAddress(InetAddress.getByName("100.64.0.1")));
+            TLMsg defAli = call(skillDefault(), "http://100.100.100.200/latest/meta-data/");
+            check("默认仍拒绝阿里云元数据地址",
+                    !isOk(defAli) && out(defAli).contains("SSRF"), out(defAli));
 
             System.out.println("[HttpSkillSsrfSelfTest] pass=" + passed + " fail=" + failed);
         } finally {

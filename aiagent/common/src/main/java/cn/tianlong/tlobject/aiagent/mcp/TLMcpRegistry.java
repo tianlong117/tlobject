@@ -179,9 +179,17 @@ public class TLMcpRegistry {
             }
         }
 
-        // 从 npm registry 获取详情
+        // 从 npm registry 获取详情：包名完整 URL 编码（scope 的 @ 保留、/ 编成 %2F；
+        // 其他保留字符如空格/+ 也要编码，只替换 / 不完整）
         try {
-            String urlStr = "https://registry.npmjs.org/" + packageName.replace("/", "%2F");
+            String encodedPkg;
+            try {
+                encodedPkg = java.net.URLEncoder.encode(packageName, "UTF-8")
+                        .replace("+", "%20").replace("%40", "@");
+            } catch (Exception encErr) {
+                encodedPkg = packageName.replace("/", "%2F");
+            }
+            String urlStr = "https://registry.npmjs.org/" + encodedPkg;
             URL url = new URL(urlStr);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("GET");
@@ -448,8 +456,10 @@ public class TLMcpRegistry {
                 .setEnv(base.getEnv())
                 .setTools(base.getTools());
 
-        List<String> mergedArgs = new ArrayList<>(base.getArgs());
-        mergedArgs.addAll(Arrays.asList(extraArgs));
+        // SSE/远程条目没有 args（null）：直接 new ArrayList<>(null) 会 NPE
+        List<String> mergedArgs = new ArrayList<>();
+        if (base.getArgs() != null) mergedArgs.addAll(base.getArgs());
+        if (extraArgs != null) mergedArgs.addAll(Arrays.asList(extraArgs));
         merged.setArgs(mergedArgs);
         return merged;
     }

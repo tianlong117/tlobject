@@ -75,8 +75,8 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
      */
     protected abstract java.util.Map<String, Object> findIncompleteMeta(String userId, String sessionId);
 
-    /** 删除指定会话的所有数据 */
-    protected abstract void deleteSessionData(String sessionId, String userId);
+    /** 删除指定会话的所有数据；返回是否删除成功（false → 上层不得报"已删除"） */
+    protected abstract boolean deleteSessionData(String sessionId, String userId);
 
     /** 列出所有会话的元数据列表（每条含 title 字段，无标题为空串） */
     protected abstract java.util.List<java.util.Map<String, Object>> listSessionsMeta(String userId);
@@ -895,7 +895,9 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
             }
         } catch (Exception ignored) {}
         if (!exists) return createMsg().setParam(RESULT, false).setParam("error", "会话不存在: " + sessionId);
-        deleteSessionData(sessionId, userId);
+        boolean deleted = deleteSessionData(sessionId, userId);
+        if (!deleted)
+            return createMsg().setParam(RESULT, false).setParam("error", "删除会话数据失败: " + sessionId);
         return createMsg().setParam(RESULT, true);
     }
 

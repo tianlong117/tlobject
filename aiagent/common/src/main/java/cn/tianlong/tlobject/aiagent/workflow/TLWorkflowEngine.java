@@ -318,6 +318,10 @@ public class TLWorkflowEngine implements TLParamString {
                         // 不能无限 poll（旧实现错过顶部的 deadline 检查）
                         if (System.currentTimeMillis() >= deadline) {
                             timeoutRemaining("WORKFLOW_TIMEOUT");
+                            // 超时已是终态（_workflow=WORKFLOW_TIMEOUT）：清掉暂停标记，否则循环外
+                            // if (pausedAt != null) 会把终态覆写成 INTERRUPTED 并返回 pausedNode，
+                            // 宿主据此当成"可恢复暂停"（超时结果丢失）。
+                            pausedAt = null;
                             break;
                         }
                         pollRunningTasks(100);

@@ -2035,9 +2035,10 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
     }
 
     /**
-     * 会话是否属于该用户：webchat_ 前缀按命名规则；task_* 等执行会话查归属表
-     * （taskSessions 由技能启动任务时登记，sessionOwner 由 chat/任务登记写入）。
-     * 两者都是 ConcurrentHashMap，直接查。
+     * 会话是否属于该用户：task_* 等执行会话查归属表（taskSessions 由技能启动任务时登记，
+     * sessionOwner 由 chat/任务登记写入）；内存无归属（流结束清理/重启后）时查会话管理器
+     * 持久属主。不做 webchat_{userId}_ 字符串前缀推断——用户名含下划线时（alice 与 alice_2）
+     * 前缀 webchat_alice_ 会命中 alice_2 的会话（跨用户串号）。
      */
     private boolean sessionBelongsTo(String sid, String userId) {
         if (sid == null || sid.isEmpty() || userId == null || userId.isEmpty()) return false;
@@ -2045,7 +2046,25 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         if (tsi != null) return userId.equals(tsi.userId);
         String owner = sessionOwner.get(sid);
         if (owner != null) return userId.equals(owner);
-        return sid.startsWith("webchat_" + userId + "_");
+        String storeOwner = lookupPersistentSessionOwner(sid);
+        return storeOwner != null && userId.equals(storeOwner);
+    }
+
+    /** 查会话管理器里的持久属主；不存在/查询失败/未配置会话管理器返回 null */
+    private String lookupPersistentSessionOwner(String sid) {
+        if (serviceModule == null || serviceModule.isEmpty()) return null;
+        try {
+            TLMsg q = putMsg(serviceModule, createMsg().setAction("sessionOwner")
+                    .setSystemParam(IGNOREMODULEISNULL, true)
+                    .setParam(AI_P_SESSIONID, sid));
+            if (q == null || Boolean.FALSE.equals(q.getParam(IGNOREMODULEISNULL))) return null;
+            if (q.parseBoolean("error", false)) return null;
+            if (!q.parseBoolean("found", false)) return null;
+            String owner = q.getStringParam("owner", "");
+            return owner == null || owner.isEmpty() ? null : owner;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /** 查询 approvalGate 未决审批并按会话归属过滤，返回结构化列表 */
@@ -2856,7 +2875,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             return 0;
         }
 
-        /** 彻底删除用户：清空该用户消息箱；表不可用时视为无消息（返回 true）。 */
+        /** 彻底删除用户：清空该用户消息箱；表不可用时视为无消息（返回 true）。
+         *  fail-closed：无响应或未明确 RESULT=true 均视为失败（否则删除用户后残留个人信息）。 */
         boolean deleteAll(String userId) {
             TLBaseModule t = tbl();
             if (t == null) return true;
@@ -2868,8 +2888,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
                     .setParam(cn.tianlong.tlobject.base.TLParamString.DB_P_SQL,
                             "delete from [table] where user_id=?")
                     .setParam(cn.tianlong.tlobject.base.TLParamString.DB_P_PARAMS, p));
-            return r == null
-                    || r.parseBoolean(cn.tianlong.tlobject.base.TLParamString.RESULT, true);
+            return r != null
+                    && r.parseBoolean(cn.tianlong.tlobject.base.TLParamString.RESULT, false);
         }
 
         int unreadCount(String userId) {

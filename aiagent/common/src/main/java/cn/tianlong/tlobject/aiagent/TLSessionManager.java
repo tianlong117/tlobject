@@ -292,7 +292,8 @@ public class TLSessionManager extends TLBaseSessionManager {
     }
 
     @Override
-    protected void deleteSessionData(String sessionId, String userId) {
+    protected boolean deleteSessionData(String sessionId, String userId) {
+        boolean ok = true;
         try {
             // 删除该 sessionId 的全部 Agent 前缀文件（历史多文件不残留）；
             // 人类会话删除时级联删除内部派生业务会话 biz:<sid>
@@ -305,7 +306,11 @@ public class TLSessionManager extends TLBaseSessionManager {
                         findSessionFiles(getSessionStorePath(userId), target);
                 for (java.io.File file : files) {
                     if (file != null && file.exists()) {
-                        file.delete();
+                        if (!file.delete()) {
+                            ok = false;   // 删除失败不得让上层报"已删除"
+                            putLog("会话文件删除失败: " + file.getAbsolutePath(),
+                                    cn.tianlong.tlobject.modules.LogLevel.WARN);
+                        }
                         // 同 sessionId 重建会话时不能沿用旧行数：计数残留会让 roundSeq 跳号，
                         // 且 map 永久持有已删文件路径（慢性泄漏）。fileLocks 不删——删除锁对象
                         // 会让正在持锁的线程失去互斥。
@@ -313,16 +318,17 @@ public class TLSessionManager extends TLBaseSessionManager {
                     }
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) { ok = false; }
         // 顺带删标题/置顶：防 sidecar 留陈旧条目（会话 id 复用时会误显示旧标题/置顶）
         try {
             java.util.Map<String, String> titles = loadTitles(userId);
             if (titles.remove(sessionId) != null) saveTitles(userId, titles);
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) { ok = false; }
         try {
             java.util.Set<String> pins = loadPins(userId);
             if (pins.remove(sessionId)) savePins(userId, pins);
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) { ok = false; }
+        return ok;
     }
 
     // ======================== 用户级清理（彻底删除用户） ========================

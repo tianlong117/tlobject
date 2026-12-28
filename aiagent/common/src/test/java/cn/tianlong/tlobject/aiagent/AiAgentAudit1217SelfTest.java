@@ -33,6 +33,7 @@ public class AiAgentAudit1217SelfTest implements TLAiAgentParamString {
         final Map<String, String> owners = new HashMap<>();
         boolean fail = false;
         boolean hideOwner = false;
+        int deleteCalls = 0;
 
         FakeSM() {
             super("fakeSM");
@@ -44,6 +45,10 @@ public class AiAgentAudit1217SelfTest implements TLAiAgentParamString {
         @Override
         protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
             String action = msg.getAction() == null ? "" : msg.getAction();
+            if ("deleteSession".equals(action)) {
+                deleteCalls++;
+                return createMsg().setParam(RESULT, true);
+            }
             if ("sessionOwner".equals(action)) {
                 String sid = msg.getStringParam(AI_P_SESSIONID, "");
                 if (fail) {
@@ -72,6 +77,7 @@ public class AiAgentAudit1217SelfTest implements TLAiAgentParamString {
 
     static class FakeAgent extends TLBaseModule {
         int chatCalls = 0;
+        int clearContextCalls = 0;
 
         FakeAgent() {
             super("fakeAgent");
@@ -83,6 +89,10 @@ public class AiAgentAudit1217SelfTest implements TLAiAgentParamString {
         @Override
         protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
             String action = msg.getAction() == null ? "" : msg.getAction();
+            if (AGENT_CLEARCONTEXT.equals(action)) {
+                clearContextCalls++;
+                return createMsg().setParam(RESULT, true);
+            }
             if (AGENT_CHAT.equals(action) || AGENT_CHATSTREAM.equals(action)) {
                 chatCalls++;
                 return createMsg().setParam(RESULT, true)
@@ -205,6 +215,26 @@ public class AiAgentAudit1217SelfTest implements TLAiAgentParamString {
                         && String.valueOf(stopDenied.getParam("error")).contains("无权访问")
                         && steerDenied != null && !steerDenied.parseBoolean("success", true)
                         && String.valueOf(steerDenied.getParam("error")).contains("无权访问"));
+
+        // 2026-12-28 审计：deleteSession / clearContext 属主校验必须在任何副作用之前
+        //（旧实现先清 agent 内存上下文、再由 sessionManager 校验，跨用户也能清掉他人上下文）
+        TLMsg delDenied = svc.checkMsgAction(null, new TLMsg().setAction("deleteSession")
+                .setParam(AI_P_SESSIONID, "bob-s").setParam("userId", "alice"));
+        check("11a deleteSession 他人会话被拒且未清上下文",
+                delDenied != null && !delDenied.parseBoolean("success", true)
+                        && String.valueOf(delDenied.getParam("error")).contains("无权访问")
+                        && fa.clearContextCalls == 0 && sm.deleteCalls == 0);
+        TLMsg clearDenied = svc.checkMsgAction(null, new TLMsg().setAction("clear")
+                .setParam(AI_P_SESSIONID, "bob-s").setParam("userId", "alice"));
+        check("11b clearContext 他人会话被拒且未清上下文",
+                clearDenied != null && !clearDenied.parseBoolean("success", true)
+                        && String.valueOf(clearDenied.getParam("error")).contains("无权访问")
+                        && fa.clearContextCalls == 0);
+        TLMsg delOwn = svc.checkMsgAction(null, new TLMsg().setAction("deleteSession")
+                .setParam(AI_P_SESSIONID, "bob-s").setParam("userId", "bob"));
+        check("11c deleteSession 本人会话放行（先清上下文再删）",
+                delOwn != null && delOwn.parseBoolean("success", false)
+                        && fa.clearContextCalls == 1 && sm.deleteCalls == 1);
     }
 
     static void testSessionLockRetention() throws Exception {

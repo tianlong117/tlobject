@@ -1,17 +1,21 @@
 package cn.tianlong.tlobject.aiagent.browser;
 
+import com.sun.net.httpserver.HttpServer;
+
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Map;
 
 /**
- * 浏览器点击语义自测（headless 本机 file:// 页面，无网络）。
+ * 浏览器点击语义自测（headless 本机 HTTP 页面，无外网）。
  *
  * <p>守 2026-11-14 事故契约：
  * ① 普通链接点击必须 pageChanged=true 并导航；
  * ② target=_blank 必须接管新标签（tabOpened=true），不能停在旧页面还回 ok:true；
  * ③ 无变化点击连续 3 次必须硬失败（旧实现每次都 ok:true → 模型连点 8 次死链）。
+ *
+ * <p>页面走本机 HttpServer（navigate 已限制仅 http/https，不再允许 file://）。
  *
  * <p>直接运行（需本机已安装 Playwright 浏览器）：
  * <pre>
@@ -25,18 +29,24 @@ import java.util.Map;
 public class BrowserClickSemanticsSelfTest {
     static int pass = 0, fail = 0;
 
+    static void respond(com.sun.net.httpserver.HttpExchange ex, String html) throws java.io.IOException {
+        byte[] body = html.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "text/html; charset=utf-8");
+        ex.sendResponseHeaders(200, body.length);
+        try (OutputStream os = ex.getResponseBody()) { os.write(body); }
+    }
+
     public static void main(String[] args) throws Exception {
-        Path dir = Files.createTempDirectory("tl-browser-click-test");
-        Path a = dir.resolve("a.html");
-        Path b = dir.resolve("b.html");
-        Files.write(b, "<html><body><h1>page b</h1></body></html>".getBytes(StandardCharsets.UTF_8));
-        Files.write(a, ("<html><body>"
+        HttpServer srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        srv.createContext("/a.html", ex -> respond(ex, "<html><body>"
                 + "<a id=\"normal\" href=\"b.html\">go</a>"
                 + "<a id=\"blank\" href=\"b.html\" target=\"_blank\">blank</a>"
                 + "<span id=\"dead\">dead</span>"
-                + "</body></html>").getBytes(StandardCharsets.UTF_8));
-        String urlA = a.toUri().toString();
-        String urlB = b.toUri().toString();
+                + "</body></html>"));
+        srv.createContext("/b.html", ex -> respond(ex, "<html><body><h1>page b</h1></body></html>"));
+        srv.start();
+        String base = "http://127.0.0.1:" + srv.getAddress().getPort();
+        String urlA = base + "/a.html";
 
         JavaBrowserEngine.Config cfg = new JavaBrowserEngine.Config();
         cfg.headless = true;                 // ephemeral 形态（userDataDir/cdp 都为空）
@@ -51,13 +61,13 @@ public class BrowserClickSemanticsSelfTest {
             Map<String, Object> normal = engine.execute(
                     input("action", "click", "selector", "#normal"), 60000);
             check("普通链接 pageChanged=true", Boolean.TRUE.equals(normal.get("pageChanged")));
-            check("普通链接真的导航到 B", String.valueOf(normal.get("url")).endsWith("b.html"));
+            check("普通链接真的导航到 B", String.valueOf(normal.get("url")).endsWith("/b.html"));
 
             engine.execute(input("action", "navigate", "url", urlA), 60000);
             Map<String, Object> blank = engine.execute(
                     input("action", "click", "selector", "#blank"), 60000);
             check("target=_blank tabOpened=true", Boolean.TRUE.equals(blank.get("tabOpened")));
-            check("target=_blank 接管新标签并读 B", String.valueOf(blank.get("url")).endsWith("b.html"));
+            check("target=_blank 接管新标签并读 B", String.valueOf(blank.get("url")).endsWith("/b.html"));
             check("target=_blank pageChanged=true", Boolean.TRUE.equals(blank.get("pageChanged")));
 
             engine.execute(input("action", "navigate", "url", urlA), 60000);
@@ -74,13 +84,17 @@ public class BrowserClickSemanticsSelfTest {
             check("无变化点击 3：硬失败 ok=false",
                     Boolean.FALSE.equals(dead3.get("ok"))
                             && String.valueOf(dead3.get("error")).contains("repeated click"));
+
+            // navigate URL scheme 校验：file:// 等必须拒绝
+            check("navigate 拒绝 file://",
+                    JavaBrowserEngine.validateNavigateUrl("file:///C:/Windows/win.ini") != null);
+            check("navigate 拒绝 javascript:",
+                    JavaBrowserEngine.validateNavigateUrl("javascript:alert(1)") != null);
+            check("navigate 允许 https",
+                    JavaBrowserEngine.validateNavigateUrl("https://example.com/x") == null);
         } finally {
             engine.shutdown();
-            try {
-                Files.deleteIfExists(a);
-                Files.deleteIfExists(b);
-                Files.deleteIfExists(dir);
-            } catch (Exception ignored) { }
+            srv.stop(0);
         }
         System.out.println("\n[BrowserClickSemanticsSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);

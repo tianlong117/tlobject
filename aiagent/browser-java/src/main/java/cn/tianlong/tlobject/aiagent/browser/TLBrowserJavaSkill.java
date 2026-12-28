@@ -47,6 +47,8 @@ public class TLBrowserJavaSkill extends TLBaseSkill {
     private int maxExecutionTime = 60;
     private int idleTimeoutSeconds = 300;
     private int maxTextChars = 30000;
+    /** 按用户隔离引擎时同时保活的用户引擎上限（超出按 LRU 淘汰最久未用的） */
+    private int maxUserEngines = 4;
 
     // ======================== 浏览器形态（①有头 / ②持久化 / ③CDP接管） ========================
     /** ①有头开关（仅 ephemeral/persistent 生效） */
@@ -85,8 +87,17 @@ public class TLBrowserJavaSkill extends TLBaseSkill {
      * 双双失效。同时这也抹平了与 Python 版 json.dumps 的最后一个序列化差异。
      */
     private final Gson gson = new GsonBuilder().disableHtmlEscaping().create();
-    /** 懒建：每 skill 实例一个引擎（首次 execute 时创建） */
-    private volatile JavaBrowserEngine engine;
+    /**
+     * 引擎表：persistent/ephemeral 形态按用户隔离（key=userId，LRU 上限 maxUserEngines），
+     * 防共享工具下跨用户复用同一浏览器/profile 登录态；cdp 形态接管的是本机浏览器
+     * （人机同窗、单实例），共用 key "_cdp"。
+     */
+    private final LinkedHashMap<String, JavaBrowserEngine> engines =
+            new LinkedHashMap<String, JavaBrowserEngine>(8, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, JavaBrowserEngine> eldest) {
+                    return false;   // 淘汰在 ensureEngine 里显式做（需要 shutdown 旧引擎）
+                }
+            };
     private final Object engineLock = new Object();
     /** destroy 已置位：堵住 destroy 与首次 execute 的竞态（否则锁窗口内建出的引擎/driver 泄漏到进程退出） */
     private volatile boolean destroyed = false;
@@ -118,6 +129,15 @@ public class TLBrowserJavaSkill extends TLBaseSkill {
                 catch (NumberFormatException e) {
                     putLog("Browser(java) param maxTextChars parse failed, using default "
                             + maxTextChars, LogLevel.DEBUG);
+                }
+            }
+            if (params.get("maxUserEngines") != null) {
+                try {
+                    maxUserEngines = Integer.parseInt(params.get("maxUserEngines").trim());
+                    if (maxUserEngines < 1) maxUserEngines = 1;
+                } catch (NumberFormatException e) {
+                    putLog("Browser(java) param maxUserEngines parse failed, using default "
+                            + maxUserEngines, LogLevel.DEBUG);
                 }
             }
             if (params.get("headless") != null)
@@ -210,13 +230,15 @@ public class TLBrowserJavaSkill extends TLBaseSkill {
         // （/reload -s 走 getNewModule 换实例、不触发 destroy）——进程退出靠引擎自带的
         // ShutdownHook 保证；此处只覆盖"确实被调"的路径（如工厂 destroyModule）。
         destroyed = true;   // 先置位（锁外）：并发首次 execute 见位即不建引擎
-        JavaBrowserEngine e;
+        List<JavaBrowserEngine> toShutdown;
         synchronized (engineLock) {
             // 与 ensureEngine 的创建临界区互斥：要么这里看到已建引擎（关掉它），要么 execute
             // 在锁内先看到 destroyed（不建）——锁外裸读会留下"建出来的 driver 活到进程退出"窗口
-            e = engine;
+            toShutdown = new ArrayList<>(engines.values());
+            engines.clear();
         }
-        if (e != null) {
+        for (JavaBrowserEngine e : toShutdown) {
+            if (e == null) continue;
             e.shutdown();   // 先清理（幂等）；关闭路径上日志线程池可能已销毁，日志失败不能拦住清理
             try {
                 putLog("Browser(java) skill destroy: shutting down engine", LogLevel.DEBUG);
@@ -239,31 +261,57 @@ public class TLBrowserJavaSkill extends TLBaseSkill {
         return "";
     }
 
-    /** 懒建引擎（每实例一个）；创建即打形态/生效路径日志（配置值与生效值不一致是排障头号原因）。 */
-    private JavaBrowserEngine ensureEngine() {
-        JavaBrowserEngine e = engine;
-        if (e != null) return e;
+    /**
+     * 懒建/取引擎：persistent/ephemeral 形态按 userId 隔离（独立引擎 + 独立 profile 子目录，
+     * 防共享工具下跨用户复用登录态/Cookie）；cdp 形态接管本机浏览器，单实例共用。
+     */
+    private JavaBrowserEngine ensureEngine(String uid) {
+        boolean cdp = "cdp".equals(mode);
+        String safeUid = (uid == null || uid.isEmpty()) ? "default"
+                : cn.tianlong.tlobject.aiagent.TLPathSafety.safeSegment(uid, "default");
+        String key = cdp ? "_cdp" : safeUid;
+        List<JavaBrowserEngine> evicted = new ArrayList<>();
+        JavaBrowserEngine eng;
         synchronized (engineLock) {
-            if (engine != null) return engine;
+            JavaBrowserEngine existing = engines.get(key);
+            if (existing != null) return existing;
             if (destroyed) return null;   // destroy 已跑过：不再创建（否则引擎/driver 泄漏到进程退出）
             JavaBrowserEngine.Config cfg = new JavaBrowserEngine.Config();
             cfg.headless = headless;
             cfg.userDataDir = resolvedUserDataDir;
+            if (!cdp && !resolvedUserDataDir.isEmpty()) {
+                // 持久化 profile 按用户分子目录：data/browser_profile/{uid}
+                cfg.userDataDir = Paths.get(resolvedUserDataDir).resolve(safeUid).toString();
+            }
             cfg.cdpEndpoint = cdpEndpoint;
             cfg.cdpAutoLaunch = cdpAutoLaunch;
             cfg.cdpProfileDir = resolvedCdpProfileDir;
             cfg.browserExe = resolvedBrowserExe;
             cfg.maxTextChars = maxTextChars;
             cfg.idleTimeoutSeconds = idleTimeoutSeconds;
-            JavaBrowserEngine eng = new JavaBrowserEngine(cfg);
-            engine = eng;
+            eng = new JavaBrowserEngine(cfg);
+            engines.put(key, eng);
+            // 超过上限：按 LRU 淘汰最久未用的（绝不淘汰当前 key）
+            while (engines.size() > Math.max(1, maxUserEngines)) {
+                String eldestKey = null;
+                for (String k : engines.keySet()) {
+                    if (!key.equals(k)) { eldestKey = k; break; }
+                }
+                if (eldestKey == null) break;
+                JavaBrowserEngine old = engines.remove(eldestKey);
+                if (old != null) evicted.add(old);
+            }
             putLog("Browser(java) mode=" + mode + modeDesc()
-                    + ("cdp".equals(mode) ? "" : ", headless=" + headless)
+                    + ("cdp".equals(mode) ? "" : ", headless=" + headless + ", userEngine=" + key)
                     + ", maxTextChars=" + maxTextChars
                     + (resolvedBrowserExe.isEmpty() ? "" : ", browserExe=" + resolvedBrowserExe)
                     + ", timeoutMs=" + timeoutFor(eng.currentMode()), LogLevel.DEBUG);
-            return eng;
         }
+        // 锁外关闭被淘汰的旧引擎（shutdown 可能等 driver 退出数秒，不持锁）
+        for (JavaBrowserEngine old : evicted) {
+            try { old.shutdown(); } catch (Throwable ignored) { }
+        }
+        return eng;
     }
 
     /**
@@ -318,7 +366,7 @@ public class TLBrowserJavaSkill extends TLBaseSkill {
             // ensureEngine 必须在 try 内：手接线 classpath（bat）漏 Playwright jar 时，
             // `new JavaBrowserEngine(cfg)` 抛的是 NoClassDefFoundError（LinkageError），
             // 框架工具执行器不兜 Error——放 try 外工具结果会凭空消失（LLM 零反馈）。
-            JavaBrowserEngine eng = ensureEngine();
+            JavaBrowserEngine eng = ensureEngine(cn.tianlong.tlobject.aiagent.TLUserWorkspace.userId(msg));
             if (eng == null) {
                 // destroy 已置位（竞态）：不建引擎直接回失败，避免 driver 泄漏到进程退出
                 return createMsg().setParam(RESULT, false)

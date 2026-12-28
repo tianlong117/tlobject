@@ -100,6 +100,10 @@ public class StdioMcpTransport implements McpTransport, TLAiAgentParamString {
 
     @Override
     public synchronized void connect(String clientName, String clientVersion) throws Exception {
+        // 重连前先收掉旧进程/流：旧实现直接覆盖 process 字段，旧子进程留在 LIVE_PROCESSES 泄漏
+        if (process != null || writer != null || reader != null || connected) {
+            disconnect();
+        }
         String[] cmdArray = new String[args.length + 1];
         cmdArray[0] = command;
         System.arraycopy(args, 0, cmdArray, 1, args.length);

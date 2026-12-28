@@ -375,8 +375,9 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
     // ======================== deleteSessionData ========================
 
     @Override
-    protected void deleteSessionData(String sessionId, String userId) {
+    protected boolean deleteSessionData(String sessionId, String userId) {
         boolean scopedUser = userId != null && !userId.isEmpty();
+        boolean ok = true;
         // 人类会话删除时级联删除其内部派生业务会话（biz:<sid>）
         java.util.List<String> targets = new java.util.ArrayList<>();
         targets.add(sessionId);
@@ -387,18 +388,28 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
             p.put("session_id", target);
             if (scopedUser) p.put("user_id", userId);
             String sql = "delete from [table] where session_id=?" + (scopedUser ? " and user_id=?" : "");
-            if (roundsTable != null)
-                putMsg(roundsTable, createMsg().setAction(DB_DELETE)
+            if (roundsTable != null) {
+                TLMsg rr = putMsg(roundsTable, createMsg().setAction(DB_DELETE)
                         .setParam(DB_P_SQL, sql)
                         .setParam(DB_P_PARAMS, new LinkedHashMap<>(p)));
-            if (sessTable != null)
-                putMsg(sessTable, createMsg().setAction(DB_DELETE)
+                ok = deleteOk(rr) && ok;   // fail-closed：无响应/未明确成功都算失败
+            }
+            if (sessTable != null) {
+                TLMsg sr = putMsg(sessTable, createMsg().setAction(DB_DELETE)
                         .setParam(DB_P_SQL, sql)
                         .setParam(DB_P_PARAMS, p));
+                ok = deleteOk(sr) && ok;
+            }
             // 内存序号缓存同步清掉：删除后以同 id 重建会话时从 1 重新起算，
             // 否则 queryMaxRoundSeq=0 与缓存旧值不一致，seq 从旧 max+1 起跳
-            roundSeqCounters.remove(target);
+            if (ok) roundSeqCounters.remove(target);
         }
+        return ok;
+    }
+
+    /** 删除类消息的统一裁决：fail-closed（无响应或 RESULT 缺失/false 均为失败） */
+    private static boolean deleteOk(TLMsg r) {
+        return r != null && r.parseBoolean(RESULT, false);
     }
 
     // ======================== 用户级清理（彻底删除用户） ========================
@@ -479,7 +490,7 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
             p.put("uid", userId);
             TLMsg r = putMsg(table, createMsg().setAction(DB_DELETE)
                     .setParam(DB_P_SQL, sql).setParam(DB_P_PARAMS, p));
-            return r == null || r.parseBoolean(RESULT, true);
+            return deleteOk(r);   // fail-closed：旧实现 r==null||default true 把无响应当成功
         } catch (Exception e) { return false; }
     }
 
@@ -501,7 +512,7 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
             String sql = "delete from [table] where session_id in (" + placeholders(ids, p) + ")";
             TLMsg r = putMsg(table, createMsg().setAction(DB_DELETE)
                     .setParam(DB_P_SQL, sql).setParam(DB_P_PARAMS, p));
-            return r == null || r.parseBoolean(RESULT, true);
+            return deleteOk(r);
         } catch (Exception e) { return false; }
     }
 

@@ -267,6 +267,16 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
 
         TLMemoryEntry entry = cache.get(scopedKey);
         if (entry == null) {
+            // 缓存淘汰只从内存移除（数据仍在磁盘）：未命中时回落磁盘文件查找，避免"缓存没挤出去=
+            // 记忆永久查不到"。命中后放回缓存（并维持容量上限）。
+            entry = findEntryOnDisk(scopedKey);
+            if (entry != null && entry.isExpired()) entry = null;
+            if (entry != null) {
+                cache.put(entry.getKey(), entry);
+                ensureCapacity();
+            }
+        }
+        if (entry == null) {
             return createMsg().setParam(RESULT, false)
                     .setParam(AI_P_MEMORYRESULT, null);
         }
@@ -452,6 +462,10 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         String userId = msg.getStringParam("userId", msg.getStringParam(AI_P_SESSIONID, ""));
         if (userId.isEmpty()) {
             int size = cache.size();
+            // compact 以磁盘为基准合并：清空必须把缓存里与磁盘上的全部 key 标为已删除，
+            // 否则磁盘上的旧条目（含被缓存淘汰的）会被保留/复活
+            deletedKeys.addAll(cache.keySet());
+            addAllDiskKeysToDeleted();
             cache.clear();
             // 未写盘的条目同样要清，否则清空后异步 append 会把旧记忆写回
             if (pendingWrites != null) pendingWrites.clear();
@@ -466,6 +480,14 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
                     .filter(k -> userId.equals(extractUserId(k)))
                     .collect(Collectors.toList());
             toRemove.forEach(k -> { cache.remove(k); deletedKeys.add(k); });
+            // 磁盘上该用户被缓存淘汰的条目也要标删（不在 cache 里但仍在 JSONL 中）
+            List<TLMemoryEntry> disk = readEntries(getUserStorePath(userId));
+            if (disk != null) {
+                for (TLMemoryEntry e : disk) {
+                    if (e.getKey() != null && userId.equals(extractUserId(e.getKey())))
+                        deletedKeys.add(e.getKey());
+                }
+            }
             if (pendingWrites != null) {
                 pendingWrites.removeIf(e -> userId.equals(extractUserId(e.getKey())));
             }
@@ -661,34 +683,60 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
     }
 
     /**
-     * Compact：重写全文件，去除已删除和已过期的条目
+     * Compact：重写全文件，去除已删除和已过期的条目。
+     *
+     * <p><strong>以磁盘为基准</strong>：先读回各用户文件里的全部条目，去掉 deletedKeys（显式
+     * delete/clearAll）与过期条目，再用内存 cache 覆盖（最新值/尚未落盘的新条目）。
+     * 不能只从 cache.values() 重建——缓存淘汰（ensureCapacity）只把条目移出内存，
+     * 若以 cache 为唯一来源，一次 compact 就会把被淘汰的磁盘记忆整文件抹掉。</p>
      */
     protected synchronized void compact() {
         if (!loaded) return;
         boolean allOk = true;
         try {
-            // 清理过期条目
+            // 清理缓存里的过期条目（磁盘侧在下面按文件过滤）
             cache.values().removeIf(TLMemoryEntry::isExpired);
 
-            // 按 userId 分组，每个用户一个文件
-            Map<String, List<TLMemoryEntry>> userEntries = new LinkedHashMap<>();
-            for (TLMemoryEntry e : cache.values()) {
-                String uid = extractUserId(e.getKey());
-                userEntries.computeIfAbsent(uid, k -> new ArrayList<>()).add(e);
-            }
-
-            // 以磁盘为基准：cache 中已无条目的用户（clearAll / delete 最后一条）也必须在
-            // 本轮重写——条目为空则删除文件。只遍历 cache 会让旧 JSONL 原样保留，
-            // 重启 loadFromDisk 时已删除/已清空的记忆全部复活。
+            // 1) 磁盘全量：每个用户一个文件
+            Map<String, Map<String, TLMemoryEntry>> perUser = new LinkedHashMap<>();
+            java.util.Set<String> unreadableUsers = new java.util.HashSet<>();
             for (Path storeFile : listAllStoreFiles()) {
                 String uid = storeFileUserId(storeFile);
-                if (uid != null) userEntries.computeIfAbsent(uid, k -> new ArrayList<>());
+                if (uid == null) continue;
+                List<TLMemoryEntry> disk = readEntries(storeFile);
+                if (disk == null) {
+                    // 读失败的用户本轮不能重写（会把没读到的条目当已删抹掉）
+                    unreadableUsers.add(uid);
+                    allOk = false;
+                    continue;
+                }
+                Map<String, TLMemoryEntry> entries = perUser.computeIfAbsent(uid, k -> new LinkedHashMap<>());
+                for (TLMemoryEntry e : disk) {
+                    if (e != null && e.getKey() != null) entries.put(e.getKey(), e);
+                }
+            }
+            // 2) 应用显式删除与过期过滤
+            for (Map.Entry<String, Map<String, TLMemoryEntry>> ue : perUser.entrySet()) {
+                if (unreadableUsers.contains(ue.getKey())) continue;
+                ue.getValue().keySet().removeIf(k -> deletedKeys.contains(k));
+                ue.getValue().values().removeIf(TLMemoryEntry::isExpired);
+            }
+            // 3) 内存 cache 覆盖：最新值 + 尚未落盘的条目（被缓存淘汰的条目不在 cache 里，
+            //    但已在步骤 1 的 perUser 中保留）
+            for (TLMemoryEntry e : cache.values()) {
+                if (e == null || e.getKey() == null) continue;
+                if (e.isExpired() || deletedKeys.contains(e.getKey())) continue;
+                String uid = extractUserId(e.getKey());
+                if (unreadableUsers.contains(uid)) continue;
+                perUser.computeIfAbsent(uid, k -> new LinkedHashMap<>()).put(e.getKey(), e);
             }
 
-            for (Map.Entry<String, List<TLMemoryEntry>> ue : userEntries.entrySet()) {
+            // 4) 写回
+            for (Map.Entry<String, Map<String, TLMemoryEntry>> ue : perUser.entrySet()) {
+                if (unreadableUsers.contains(ue.getKey())) continue;
                 Path filePath = getUserStorePath(ue.getKey());
                 try {
-                    List<TLMemoryEntry> sorted = ue.getValue();
+                    List<TLMemoryEntry> sorted = new ArrayList<>(ue.getValue().values());
                     if (sorted.isEmpty()) {
                         Files.deleteIfExists(filePath);
                         continue;
@@ -709,9 +757,58 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
             }
 
             if (allOk) deletedKeys.clear();
-            putLog("Memory store compacted: " + cache.size() + " entries, " + userEntries.size() + " user(s)", LogLevel.DEBUG);
+            putLog("Memory store compacted: " + cache.size() + " entries cached, " + perUser.size() + " user(s)", LogLevel.DEBUG);
         } catch (Exception e) {
             putLog("Failed to compact memory: " + e.getMessage(), LogLevel.ERROR);
+        }
+    }
+
+    /**
+     * 读一个 store 文件里的全部条目（JSONL，按行序；同 key 后者覆盖前者由调用方处理）。
+     * 文件不存在返回空表；其他 IO 错误返回 null（调用方不得据此当作"文件为空"）。
+     */
+    private List<TLMemoryEntry> readEntries(Path filePath) {
+        List<TLMemoryEntry> out = new ArrayList<>();
+        try (BufferedReader reader = Files.newBufferedReader(filePath, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.trim().isEmpty()) continue;
+                try {
+                    TLMemoryEntry entry = gson.fromJson(line, TLMemoryEntry.class);
+                    if (entry != null && entry.getKey() != null) out.add(entry);
+                } catch (Exception e) {
+                    putLog("Skip corrupted line in memory store: " + e.toString(), LogLevel.WARN);
+                }
+            }
+            return out;
+        } catch (NoSuchFileException e) {
+            return out;
+        } catch (IOException e) {
+            putLog("Failed to read memory store " + filePath + ": " + e.getMessage(), LogLevel.ERROR);
+            return null;
+        }
+    }
+
+    /** 磁盘回落查找（retrieve 缓存未命中时）：按 key 的 userId 段找到对应用户文件，取最后一次出现。 */
+    private TLMemoryEntry findEntryOnDisk(String scopedKey) {
+        if (scopedKey == null) return null;
+        List<TLMemoryEntry> list = readEntries(getUserStorePath(extractUserId(scopedKey)));
+        if (list == null) return null;
+        TLMemoryEntry found = null;
+        for (TLMemoryEntry e : list) {
+            if (scopedKey.equals(e.getKey())) found = e;
+        }
+        return found;
+    }
+
+    /** 把所有用户文件里的 key 记入 deletedKeys（全局 clearAll 用：被缓存淘汰的磁盘条目也要清）。 */
+    private void addAllDiskKeysToDeleted() {
+        for (Path f : listAllStoreFiles()) {
+            List<TLMemoryEntry> list = readEntries(f);
+            if (list == null) continue;
+            for (TLMemoryEntry e : list) {
+                if (e.getKey() != null) deletedKeys.add(e.getKey());
+            }
         }
     }
 
@@ -724,16 +821,19 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
     }
 
     /**
-     * 确保缓存不超过maxCacheEntries，超出时驱逐最旧条目
+     * 确保缓存不超过maxCacheEntries，超出时驱逐最旧条目。
+     *
+     * <p>缓存淘汰只从内存移除，<strong>不</strong>记入 deletedKeys——否则 compact 会把
+     * 磁盘上的旧记忆整文件抹掉（淘汰 ≠ 用户删除）。磁盘数据由 compact 以磁盘为基准保留。</p>
      */
     private void ensureCapacity() {
-        if (cache.size() <= maxCacheEntries) return;
-        // 找到最旧的条目并移除
-        cache.values().stream()
-                .min(Comparator.comparingLong(TLMemoryEntry::getCreatedAt))
-                .ifPresent(oldest -> {
-                    cache.remove(oldest.getKey());
-                    deletedKeys.add(oldest.getKey());
-                });
+        int guard = 0;
+        while (cache.size() > maxCacheEntries && guard++ < 256) {
+            TLMemoryEntry oldest = cache.values().stream()
+                    .min(Comparator.comparingLong(TLMemoryEntry::getCreatedAt)).orElse(null);
+            if (oldest == null) return;
+            if (cache.remove(oldest.getKey(), oldest)) continue;
+            // 并发下同 key 刚被新值替换（remove(key, old) 失败）：换一个再试
+        }
     }
 }

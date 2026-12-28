@@ -48,13 +48,20 @@ public class TLScheduleTaskAllowlistSelfTest extends TLScheduleTaskSkill {
                     && out(notAllowed).contains("未授权"));
 
             // 3. 执行前复核：即使绕过 create（旧记录/改配置），runScheduledMessage 仍拒绝
+            //    先建一条白名单内记录（2026-12-28 起 runScheduledMessage 要求记录存在，不再转发无记录任务）
+            check("创建白名单内记录（复核用例前置）", create(s, "pubModule", "send", "t9").parseBoolean(RESULT, false));
             TLMsg direct = s.checkMsgAction(null, new TLMsg().setAction("runScheduledMessage")
-                    .setParam("taskId", "agent/none")
+                    .setParam("taskId", "testAgent/t9")
                     .setParam("destModule", "secretModule")
                     .setParam("destAction", "deleteAll"));
             check("执行路径复核拒绝未授权目标", direct != null
                     && !direct.parseBoolean(RESULT, true)
                     && direct.getStringParam("error", "").contains("not allowed"));
+            TLMsg missing = s.checkMsgAction(null, new TLMsg().setAction("runScheduledMessage")
+                    .setParam("taskId", "testAgent/none")
+                    .setParam("destModule", "pubModule")
+                    .setParam("destAction", "send"));
+            check("记录不存在时不转发（直接跳过）", missing == null);
         } finally {
             deleteRecursively(root);
         }

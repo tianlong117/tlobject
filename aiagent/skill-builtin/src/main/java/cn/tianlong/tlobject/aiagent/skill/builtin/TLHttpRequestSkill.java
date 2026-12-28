@@ -288,14 +288,17 @@ public class TLHttpRequestSkill extends TLBaseSkill {
      * 169.254.169.254（云元数据）属链路本地，天然命中。
      */
     /** 无论宽松/严格都拒绝：链路本地（含云元数据 169.254/16、fe80::/10）、任意本地、
-     *  组播、文档/基准/保留段。内网业务系统不会用这些地址。 */
+     *  组播、文档/基准/保留段，以及落在 CGNAT/ULA 段内的已知云元数据地址
+     *  （阿里云 100.100.100.200、AWS IPv6 fd00:ec2::254——宽松模式「始终拒元数据」必须覆盖它们）。
+     *  内网业务系统不会用这些地址。 */
     static boolean isAlwaysBlockedAddress(InetAddress a) {
         if (a == null) return true;
         if (a.isAnyLocalAddress() || a.isLinkLocalAddress() || a.isMulticastAddress()) return true;
         byte[] b = a.getAddress();
         if (b.length == 4) {
-            int b0 = b[0] & 0xff, b1 = b[1] & 0xff, b2 = b[2] & 0xff;
+            int b0 = b[0] & 0xff, b1 = b[1] & 0xff, b2 = b[2] & 0xff, b3 = b[3] & 0xff;
             if (b0 == 0) return true;                                  // 0.0.0.0/8
+            if (b0 == 100 && b1 == 100 && b2 == 100 && b3 == 200) return true; // 阿里云元数据
             if (b0 == 192 && b1 == 0 && b2 == 0) return true;          // 192.0.0/24
             if (b0 == 192 && b1 == 0 && b2 == 2) return true;          // 192.0.2/24 TEST-NET-1
             if (b0 == 198 && b1 == 51 && b2 == 100) return true;       // 198.51.100/24 TEST-NET-2
@@ -308,6 +311,12 @@ public class TLHttpRequestSkill extends TLBaseSkill {
             if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0d && b3 == 0xb8) return true; // 2001:db8::/32
             if (b0 == 0x20 && b1 == 0x02) return true;                 // 2002::/16 6to4
             if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) return true; // 2001::/32 Teredo
+            boolean ec2Meta = b0 == 0xfd && b1 == 0x00 && b2 == 0x0e && b3 == 0xc2;
+            if (ec2Meta) {
+                for (int i = 4; i < 14; i++) if (b[i] != 0) { ec2Meta = false; break; }
+                if (ec2Meta && (b[14] & 0xff) == 0x02 && (b[15] & 0xff) == 0x54)
+                    return true;                                       // AWS IPv6 元数据 fd00:ec2::254
+            }
             boolean mapped = true;
             for (int i = 0; i < 10; i++) if (b[i] != 0) { mapped = false; break; }
             if (mapped && (b[10] & 0xff) == 0xff && (b[11] & 0xff) == 0xff) {

@@ -423,7 +423,8 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
             case "list":   return listTasks(userId);
             case "remove": return removeTask(input, userId);
             case "update": return updateTask(input, userId);
-            default:       return fail("unknown op: " + op + " (use create/list/remove/update)");
+            case "stop":   return stopTask(input, userId);
+            default:       return fail("unknown op: " + op + " (use create/list/remove/update/stop)");
         }
     }
 
@@ -774,7 +775,13 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
     protected TLMsg runScheduledMessage(Object fromWho, TLMsg msg) {
         String taskId = msg.getStringParam("taskId", "?");
         TaskRecord rec = loadRecords().get(taskId);
-        if (rec != null && !rec.enabled) {
+        if (rec == null) {
+            // 与 runScheduledTask 同口径：记录不存在（被删/未落盘/残留触发）不能照发——
+            // 否则删掉的任务仍会执行 message 转发，且 updateRecordAfterRun 无记录可回写
+            putLog("任务 [" + taskId + "] 记录不存在（跳过）", LogLevel.WARN);
+            return null;
+        }
+        if (!rec.enabled) {
             putLog("定时任务 [" + taskId + "] 已停用（跳过本次触发）", LogLevel.DEBUG);
             return null;
         }
@@ -1039,8 +1046,15 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
         if (!taskId.matches("[0-9A-Za-z_\\u4e00-\\u9fa5-]+"))
             return fail("task_id 只允许字母/数字/下划线/中划线");
         String fullId = ownerAgent + "/" + taskId;
-        if (recordsOf(userId).containsKey(fullId))
+        // 查重必须是"全用户"：引擎/记录表键都是 ownerAgent/taskId（不含用户），
+        // loadRecords 按 fullId 合并时后读到的用户会覆盖前一个——跨用户同名会互相踩。
+        // 只查本人 recordsOf(userId) 时，另一用户的停用/未恢复任务不在引擎里，会漏判。
+        TaskRecord existing = loadRecords().get(fullId);
+        if (existing != null) {
+            if (!userId.equals(existing.userId))
+                return fail("任务ID已被占用: " + taskId + "（换一个 task_id）");
             return fail("任务已存在: " + taskId + "（换一个 task_id 或用 update）");
+        }
 
         // ---- 记录 + 注册 ----
         TaskRecord rec = new TaskRecord();
@@ -1074,10 +1088,6 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
         rec.createdAt = System.currentTimeMillis();
 
         if (background) {
-            // 跨用户唯一性：运行表/记录表键都是 owner/taskId（不含用户），重名会互相覆盖/泄露
-            TaskRecord clash = loadRecords().get(fullId);
-            if (clash != null && !userId.equals(clash.userId))
-                return fail("任务ID已被占用: " + taskId + "（换一个 task_id）");
             long running = runningCountOf(userId);
             if (running >= maxConcurrentTasks)
                 return fail("后台任务已达上限（" + maxConcurrentTasks + " 个并行）；先停止部分任务再试");
@@ -1099,13 +1109,20 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
         Map<String, TaskRecord> map = recordsOf(userId);
         map.put(fullId, rec);
         String warn = saveRecords(userId, map);
+        if (warn != null) {
+            // 持久化失败必须回滚：不回滚的话后台任务照跑/定时任务照注册，看似成功但重启即丢，
+            // 而调用方只收到一行警告——按失败处理并清理已做的注册/内存记录。
+            map.remove(fullId);
+            if (!background)
+                sendToEngine(createMsg().setAction("unRegistTask").setParam("taskid", fullId));
+            return fail("任务持久化失败，已回滚（未创建）: " + warn);
+        }
         if (background) {
             executeAsync(rec);                        // 落盘后执行（finishTask 依赖记录可查）
             StringBuilder out2 = new StringBuilder("已创建后台任务并开始执行\n")
                     .append("- 任务ID: ").append(taskId).append("\n")
                     .append("- 名称: ").append(rec.name).append("\n")
                     .append("- 说明: 结果完成后自动回到本会话（可随时用 op=list 查看状态、op=stop 停止）");
-            if (warn != null) out2.append("\n- ⚠ ").append(warn);
             return ok(out2.toString());
         }
         String next = nextFireText(fullId);
@@ -1115,7 +1132,6 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
                 .append("  ").append(rec.type.equals("agent") ? rec.prompt : rec.module + "." + rec.action).append("\n")
                 .append("- 调度: ").append(scheduleText(rec)).append("\n")
                 .append("- 下次执行: ").append(next == null ? "（已注册，等待引擎排期）" : next);
-        if (warn != null) out.append("\n- ⚠ ").append(warn);
         return ok(out.toString());
     }
 
@@ -1362,6 +1378,30 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
         if (!engineOk) out.append("\n（提示：引擎未响应或任务已不在引擎中，已清理本地记录）");
         if (warn != null) out.append("\n- ⚠ ").append(warn);
         return ok(out.toString());
+    }
+
+    /**
+     * 停止任务（工具路径 op=stop；与 /tasks 命令行的 stop 语义一致）：
+     * - 运行中的后台任务 → 请求停止执行（stopTaskRun，终态由 onTaskStream 回调收尾）；
+     * - 其余（定时任务 / 未在跑的后台任务）→ 引擎 stopTask + 记录 enabled=false（不恢复，重启不注册）。
+     */
+    private synchronized TLMsg stopTask(Map<String, Object> input, String userId) {
+        String taskId = str(input, "task_id", null);
+        if (taskId == null || taskId.isEmpty()) return fail("stop 需要 task_id（用 op=list 查看）");
+        String fullId = ownerAgent + "/" + taskId;
+        Map<String, TaskRecord> mine = recordsOf(userId);
+        TaskRecord rec = mine.get(fullId);
+        if (rec == null) return fail("任务不存在: " + taskId + "（用 op=list 查看）");
+        if ("background".equals(recKind(rec)) && runningTasks.containsKey(fullId)) {
+            stopTaskRun(rec);
+            return ok("已请求停止任务 " + taskId);
+        }
+        sendToEngine(createMsg().setAction("stopTask").setParam("taskid", fullId));
+        boolean changed = rec.enabled;
+        rec.enabled = false;
+        String warn = changed ? saveRecords(userId, mine) : null;
+        String out = "已停止任务 " + taskId + "（重启后不恢复；op=update enabled=true 可恢复）";
+        return warn == null ? ok(out) : ok(out + "\n- ⚠ " + warn);
     }
 
     /**

@@ -155,14 +155,17 @@ public class TLUserModule extends TLBaseModule {
             verifyPassword(password, DUMMY_HASH);   // 等时，避免用耗时判断账号是否存在
             return err("user_not_found", "用户ID或密码错误");
         }
-        if (u.status == 2) return err("pending_approval", "账号正在等待管理员审核");
-        if (u.status != 1) return err("disabled", "账号已被禁用，请联系管理员");
+        // 先校验密码、再判断状态：否则未认证攻击者可按错误码区分
+        // 「账号不存在 / 已禁用 / 待审核 / 密码错」枚举账号。密码正确时仍返回
+        // pending_approval / disabled（前端需据此提示待审核/禁用）。
         if (u.passwordHash == null || u.passwordHash.isEmpty())
             return err("empty_password", "用户ID或密码错误");
         if (password != null && password.length() > 256)
             return err("wrong_password", "用户ID或密码错误");
         if (!verifyPassword(password, u.passwordHash))
             return err("wrong_password", "用户ID或密码错误");
+        if (u.status == 2) return err("pending_approval", "账号正在等待管理员审核");
+        if (u.status != 1) return err("disabled", "账号已被禁用，请联系管理员");
         long now = System.currentTimeMillis();
         String ip = msg.getStringParam("clientIP", "");
         if (!updateLogin(userId, now, ip))
@@ -1208,6 +1211,10 @@ public class TLUserModule extends TLBaseModule {
         if (userId == null || !USER_ID_PATTERN.matcher(userId).matches())
             return "登录名需为 2-32 位字母、数字、下划线或短横线";
         if (WINDOWS_RESERVED.contains(userId.toUpperCase())) return "登录名不能使用系统保留名";
+        // 与 data 根下共享目录同名的用户名（documents/traces/evals/default/...）会被路径守卫
+        // 当作自己的 data/{uid} 可信区（TLUserWorkspace.isOwnData），从而读写共享目录——注册即拒绝
+        if (TLUserDataFilePurger.isReservedUserName(userId))
+            return "登录名不能与系统保留目录同名";
         return null;
     }
 

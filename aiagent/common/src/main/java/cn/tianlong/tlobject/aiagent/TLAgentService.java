@@ -1718,6 +1718,10 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         String sessionId = msg.getStringParam(AI_P_SESSIONID, null);
         if (sessionId == null || sessionId.isEmpty()) return fail("sessionId 参数必填");
         String userId = msg.getStringParam("userId", null);
+        // 属主校验必须在任何副作用之前：旧实现先清 agent 内存上下文、再由 sessionManager
+        // 做存在性/归属校验——跨用户传 sessionId 时删除虽被拒，内存上下文已被清掉
+        TLMsg denyOwner = denyForeignSession(msg, sessionId, userId);
+        if (denyOwner != null) return denyOwner;
         // 1. 清 agent 内存上下文（避免删除后残留）
         putSafe(targetAgent(msg), createMsg().setAction(AGENT_CLEARCONTEXT)
                 .setParam(AI_P_SESSIONID, sessionId));
@@ -1802,6 +1806,10 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     /** 清除会话上下文 */
     private TLMsg doClearContext(Object fromWho, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, "default");
+        String userId = msg.getStringParam("userId", null);
+        // 属主校验（与其他会话写路径同口径）：不能清他人的内存上下文
+        TLMsg denyOwner = denyForeignSession(msg, sessionId, userId);
+        if (denyOwner != null) return denyOwner;
         putSafe(targetAgent(msg), createMsg().setAction(AGENT_CLEARCONTEXT)
                 .setParam(AI_P_SESSIONID, sessionId));
         return ok("上下文已清除");
@@ -2061,9 +2069,10 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         return up == null ? "" : String.valueOf(up);
     }
 
-    /** 授权行是否属于调用方：webchat_ 前缀行必须带 webchat_<uid>_；其他前缀（控制台/测试）放行 */
-    private boolean grantRowVisibleTo(String uid, String sessionId) {
+    /** 授权行是否属于调用方：先按持久属主判定（覆盖同名下划线碰撞），再按 webchat_ 前缀；其他前缀（控制台/测试）放行 */
+    private boolean grantRowVisibleTo(TLMsg msg, String uid, String sessionId) {
         if (sessionId == null || sessionId.isEmpty()) return true;
+        if (denyForeignSession(msg, sessionId, uid) != null) return false;
         if (!sessionId.startsWith("webchat_")) return true;
         return uid != null && !uid.isEmpty() && sessionId.startsWith("webchat_" + uid + "_");
     }
@@ -2083,7 +2092,12 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
      */
     private String checkSessionOwnership(TLMsg msg, String sessionId) {
         String uid = resolveUid(msg);
-        if (sessionId != null && sessionId.startsWith("webchat_")
+        if (sessionId == null || sessionId.isEmpty()) return null;
+        // 先做持久属主校验（denyForeignSession）：已知会话按 sessionManager 属主精确判定，
+        // 修复 uid 前缀碰撞（alice vs alice_2 都能匹配 webchat_alice_）；其余按前缀规则兜底
+        TLMsg deny = denyForeignSession(msg, sessionId, uid);
+        if (deny != null) return deny.getStringParam("error", "会话不属于当前用户");
+        if (sessionId.startsWith("webchat_")
                 && (uid == null || uid.isEmpty() || !sessionId.startsWith("webchat_" + uid + "_"))) {
             return "会话不属于当前用户";
         }
@@ -2124,7 +2138,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 for (Object o : grants) {
                     if (!(o instanceof Map)) continue;
                     Map<String, Object> g = (Map<String, Object>) o;
-                    if (!grantRowVisibleTo(uid, String.valueOf(g.get("sessionId")))) continue;
+                    if (!grantRowVisibleTo(msg, uid, String.valueOf(g.get("sessionId")))) continue;
                     rows.add(g);
                 }
                 return ok(rows.isEmpty() ? "当前无授权" : "授权 " + rows.size() + " 条", rows);

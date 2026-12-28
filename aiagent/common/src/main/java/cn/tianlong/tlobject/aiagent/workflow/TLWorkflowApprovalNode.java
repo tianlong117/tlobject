@@ -193,12 +193,18 @@ public class TLWorkflowApprovalNode extends TLBaseModule {
                                   TLMsg merged) {
     }
 
+    private static final String TRUNCATE_MARKER = "\n……（已截断，完整内容见工作流快照）……\n";
+
     protected static String truncate(String value, int max) {
-        if (value == null || value.length() <= max || max <= 40) return value;
-        int head = max * 3 / 4;
-        int tail = max - head - 20;
+        if (value == null || value.length() <= max || max <= 0) return value;
+        // 按标记实际长度扣预算：旧实现硬编码 -20（标记实际 22 字），max 41~76 时 tail 为负直接
+        // StringIndexOutOfBoundsException；max>=81 时结果又超 max 2 字。预算不足放标记则直接截断。
+        int budget = max - TRUNCATE_MARKER.length();
+        if (budget <= 2) return value.substring(0, max);
+        int head = budget * 3 / 4;
+        int tail = budget - head;
         return value.substring(0, head)
-                + "\n……（已截断，完整内容见工作流快照）……\n"
+                + TRUNCATE_MARKER
                 + value.substring(value.length() - tail);
     }
 

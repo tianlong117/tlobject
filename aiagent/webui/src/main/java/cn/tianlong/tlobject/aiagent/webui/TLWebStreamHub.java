@@ -114,9 +114,13 @@ class TLWebStreamHub {
             if (done) {
                 toClose = new ArrayList<>();
                 if (primary != null) toClose.add(primary);
-                toClose.addAll(attaches);
+                // 正在回放的 attach：终态帧已进 replayBacklog，由回放线程按序写完后再自行
+                // 摘除/关闭——这里直接 close 会让回放中途被截断、队列里的终态帧丢失
+                for (TLWebChannel ch : attaches) {
+                    if (!replaying.contains(ch)) toClose.add(ch);
+                }
                 primary = null;
-                attaches.clear();
+                attaches.removeIf(ch -> !replaying.contains(ch));
                 frames.clear();
                 closed = true;
             }
@@ -163,7 +167,10 @@ class TLWebStreamHub {
         }
         try {
             for (String f : replay) channel.write(f);
-            // 排空回放期间积压的实时帧；仍标记 replaying，publish 继续入队，避免交错
+            // 排空回放期间积压的实时帧；仍标记 replaying，publish 继续入队，避免交错。
+            // 若流在回放期间结束（publish(done)/closeAll 已把终态帧排进 backlog）：
+            // 先把队列写完，再由本线程摘除并关闭通道（不再丢终态帧/半途截断）。
+            boolean closedDuringReplay = false;
             while (true) {
                 List<String> queued;
                 boolean isClosed;
@@ -176,6 +183,10 @@ class TLWebStreamHub {
                     if ((queued == null || queued.isEmpty()) && !overflow) {
                         // 同一把锁内摘掉 replaying：之后 publish 直接写通道，此前帧都已进快照/队列
                         replaying.remove(channel);
+                        if (isClosed) {
+                            attaches.remove(channel);
+                            closedDuringReplay = true;
+                        }
                         break;
                     }
                     if (overflow) {
@@ -184,7 +195,6 @@ class TLWebStreamHub {
                         snapshot = currentBody.toString();
                     }
                 }
-                if (isClosed) break;
                 if (overflow) {
                     Map<String, Object> snap = new LinkedHashMap<>();
                     snap.put("replace", snapshot);
@@ -193,11 +203,17 @@ class TLWebStreamHub {
                     for (String f : queued) channel.write(f);
                 }
             }
+            if (closedDuringReplay) {
+                // 回放 + 终态帧已按序写完：关闭连接，由调用方正常收尾（不报错）
+                closeQuietly(List.of(channel));
+                return null;
+            }
             synchronized (lock) {
                 if (closed) {
                     attaches.remove(channel);
                     replaying.remove(channel);
                     replayBacklog.remove(channel);
+                    backlogOverflow.remove(channel);
                     return "no_running_round";
                 }
             }
@@ -223,7 +239,9 @@ class TLWebStreamHub {
         }
     }
 
-    /** 停止/关闭：写 stopped 收尾帧（能写则写）→ 关闭全部通道 → 回调摘除 */
+    /** 停止/关闭：写 stopped 收尾帧（能写则写）→ 关闭全部通道 → 回调摘除。
+     *  正在回放的 attach 不直接写（会与回放线程交错）也不立即关闭：收尾帧排进其 backlog，
+     *  由回放线程按序写完（不丢帧）后自行关闭。 */
     void closeAll(String reason) {
         List<TLWebChannel> toClose;
         synchronized (lock) {
@@ -240,15 +258,19 @@ class TLWebStreamHub {
                 write(primary, json, false);
             }
             for (TLWebChannel ch : attaches) {
+                if (replaying.contains(ch)) {
+                    List<String> q = replayBacklog.computeIfAbsent(ch, k -> new ArrayList<>());
+                    if (q.size() < 5000) q.add(json);
+                    else backlogOverflow.add(ch);
+                    continue;
+                }
                 toClose.add(ch);
                 write(ch, json, true);
             }
             primary = null;
-            attaches.clear();
-            replaying.clear();
-            replayBacklog.clear();
-            backlogOverflow.clear();
+            attaches.removeIf(ch -> !replaying.contains(ch));
             frames.clear();
+            // 注意：不清 replaying/replayBacklog/backlogOverflow——回放线程还要消费终态帧
         }
         closeQuietly(toClose);
         if (onClosed != null) onClosed.accept(this);

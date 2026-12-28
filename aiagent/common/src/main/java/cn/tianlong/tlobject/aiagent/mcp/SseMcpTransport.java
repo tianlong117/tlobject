@@ -25,6 +25,9 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
     private final OkHttpClient httpClient;
     private final McpJsonRpc jsonRpc;
     private final McpTransport.LogCallback logCallback;
+    /** 运行时 SSRF 守卫（个人 MCP 远程 URL）：禁重定向 + Dns 守卫在每次连接解析时校验 IP（防 DNS rebinding） */
+    private final boolean ssrfGuard;
+    private final boolean ssrfAllowPrivate;
 
     /**
      * MCP 会话 ID（initialize 后由服务器返回在响应头 Mcp-Session-Id 中）。
@@ -52,15 +55,29 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
      *                      0 时完全交给工具自身的执行超时控制（连接断开不会自动感知）
      */
     public SseMcpTransport(String url, long readTimeoutMs, McpTransport.LogCallback logCallback) {
+        this(url, readTimeoutMs, logCallback, false, false);
+    }
+
+    /**
+     * @param ssrfGuard        true 时禁重定向并在每次连接 DNS 解析时复查目标 IP（个人 MCP 被动保存的 URL 使用）
+     * @param ssrfAllowPrivate ssrfGuard 下是否允许私有/本机地址（对应服务配置 allowPrivateMcpHosts）
+     */
+    public SseMcpTransport(String url, long readTimeoutMs, McpTransport.LogCallback logCallback,
+                           boolean ssrfGuard, boolean ssrfAllowPrivate) {
         this.url = url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
         this.jsonRpc = new McpJsonRpc();
         this.logCallback = logCallback;
-
-        this.httpClient = new OkHttpClient.Builder()
+        this.ssrfGuard = ssrfGuard;
+        this.ssrfAllowPrivate = ssrfAllowPrivate;
+        OkHttpClient.Builder b = new OkHttpClient.Builder()
                 .connectTimeout(30, TimeUnit.SECONDS)
                 .readTimeout(Math.max(0L, readTimeoutMs), TimeUnit.MILLISECONDS)
-                .writeTimeout(30, TimeUnit.SECONDS)
-                .build();
+                .writeTimeout(30, TimeUnit.SECONDS);
+        if (ssrfGuard) {
+            b.followRedirects(false).followSslRedirects(false);
+            b.dns(new SsrfGuardDns(Dns.SYSTEM, ssrfAllowPrivate));
+        }
+        this.httpClient = b.build();
     }
 
     /**
@@ -71,6 +88,95 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
         this.jsonRpc = new McpJsonRpc();
         this.httpClient = httpClient;
         this.logCallback = logCallback;
+        this.ssrfGuard = false;
+        this.ssrfAllowPrivate = false;
+    }
+
+    // ======================== 运行时 SSRF 守卫 ========================
+
+    /** 落地连接前按解析出的 IP 复查（防保存后 DNS 重绑定/服务器换地址）；每次新建连接都会走 lookup */
+    private static final class SsrfGuardDns implements Dns {
+        private final Dns delegate;
+        private final boolean allowPrivate;
+
+        SsrfGuardDns(Dns delegate, boolean allowPrivate) {
+            this.delegate = delegate;
+            this.allowPrivate = allowPrivate;
+        }
+
+        @Override
+        public java.util.List<java.net.InetAddress> lookup(String hostname) throws java.net.UnknownHostException {
+            java.util.List<java.net.InetAddress> addrs = delegate.lookup(hostname);
+            for (java.net.InetAddress a : addrs) {
+                if (isSsrfAlwaysBlocked(a))
+                    throw new java.net.UnknownHostException("SSRF blocked (metadata/link-local): " + hostname
+                            + " -> " + a.getHostAddress());
+                if (!allowPrivate && isSsrfPrivateAddress(a))
+                    throw new java.net.UnknownHostException("SSRF blocked (private host): " + hostname
+                            + " -> " + a.getHostAddress());
+            }
+            return addrs;
+        }
+    }
+
+    /** 无论是否允许私网都拒绝：链路本地（含 169.254.169.254）/任意本地/组播/已知云元数据地址 */
+    public static boolean isSsrfAlwaysBlocked(java.net.InetAddress a) {
+        if (a == null) return true;
+        if (a.isAnyLocalAddress() || a.isLinkLocalAddress() || a.isMulticastAddress()) return true;
+        byte[] b = a.getAddress();
+        if (b.length == 4) {
+            int b0 = b[0] & 0xff, b1 = b[1] & 0xff, b2 = b[2] & 0xff, b3 = b[3] & 0xff;
+            if (b0 == 100 && b1 == 100 && b2 == 100 && b3 == 200) return true;   // 阿里云元数据
+            return false;
+        }
+        if (b.length == 16) {
+            int b0 = b[0] & 0xff, b1 = b[1] & 0xff, b2 = b[2] & 0xff, b3 = b[3] & 0xff;
+            boolean ec2 = b0 == 0xfd && b1 == 0x00 && b2 == 0x0e && b3 == 0xc2;
+            if (ec2) {
+                for (int i = 4; i < 14; i++) if (b[i] != 0) { ec2 = false; break; }
+                if (ec2 && (b[14] & 0xff) == 0x02 && (b[15] & 0xff) == 0x54) return true; // AWS IPv6 元数据
+            }
+            boolean mapped = true;
+            for (int i = 0; i < 10; i++) if (b[i] != 0) { mapped = false; break; }
+            if (mapped && (b[10] & 0xff) == 0xff && (b[11] & 0xff) == 0xff) {
+                try {
+                    return isSsrfAlwaysBlocked(java.net.InetAddress.getByAddress(
+                            new byte[]{b[12], b[13], b[14], b[15]}));
+                } catch (java.net.UnknownHostException e) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 严格模式额外拒绝：环回/私有 RFC1918/CGNAT/ULA/基准段 */
+    public static boolean isSsrfPrivateAddress(java.net.InetAddress a) {
+        if (a == null || isSsrfAlwaysBlocked(a)) return true;
+        if (a.isLoopbackAddress() || a.isSiteLocalAddress()) return true;
+        byte[] b = a.getAddress();
+        if (b.length == 4) {
+            int b0 = b[0] & 0xff, b1 = b[1] & 0xff;
+            if (b0 == 0) return true;                              // 0.0.0.0/8
+            if (b0 == 100 && (b1 & 0xC0) == 64) return true;       // 100.64/10 CGNAT
+            if (b0 == 198 && (b1 == 18 || b1 == 19)) return true;  // 198.18/15 benchmark
+            return false;
+        }
+        if (b.length == 16) {
+            int b0 = b[0] & 0xff;
+            if ((b0 & 0xfe) == 0xfc) return true;                  // fc00::/7 ULA
+            boolean mapped = true;
+            for (int i = 0; i < 10; i++) if (b[i] != 0) { mapped = false; break; }
+            if (mapped && (b[10] & 0xff) == 0xff && (b[11] & 0xff) == 0xff) {
+                try {
+                    return isSsrfPrivateAddress(java.net.InetAddress.getByAddress(
+                            new byte[]{b[12], b[13], b[14], b[15]}));
+                } catch (java.net.UnknownHostException e) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     @Override

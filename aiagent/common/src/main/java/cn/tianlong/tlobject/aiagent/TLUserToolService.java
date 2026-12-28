@@ -1,5 +1,6 @@
 package cn.tianlong.tlobject.aiagent;
 
+import cn.tianlong.tlobject.aiagent.mcp.SseMcpTransport;
 import cn.tianlong.tlobject.aiagent.mcp.TLMcpAgent;
 import cn.tianlong.tlobject.base.TLBaseModule;
 import cn.tianlong.tlobject.base.TLMsg;
@@ -319,7 +320,12 @@ public class TLUserToolService extends TLBaseModule
         ensureStorage();
         if (assetsBean == null || assetId == null) return false;
         try {
-            assetsBean.remove(assetId);
+            // 必须检查删除行数：旧实现忽略 remove 返回值，永远报成功
+            int removed = assetsBean.remove(assetId);
+            if (removed <= 0) {
+                putLog("删除个人工具未命中记录: " + assetId, LogLevel.WARN);
+                return false;
+            }
             return true;
         } catch (Exception e) {
             putLog("删除个人工具失败: " + e, LogLevel.WARN);
@@ -370,12 +376,13 @@ public class TLUserToolService extends TLBaseModule
         ensureStorage();
         if (prefsBean == null) return false;
         try {
+            boolean ok = true;
             List<Map<String, Object>> rows = storageLoadPrefs(userId);
             for (Map<String, Object> r : rows) {
                 String key = TLPersonalAsset.str(r, "pref_key");
-                if (key != null) prefsBean.remove(key);
+                if (key != null && prefsBean.remove(key) <= 0) ok = false;
             }
-            return true;
+            return ok;
         } catch (Exception e) {
             return false;
         }
@@ -938,16 +945,16 @@ public class TLUserToolService extends TLBaseModule
             if (u.getUserInfo() != null) return "URL 不允许携带凭据信息";
             String h = host.toLowerCase(Locale.ROOT);
             if (h.equals("metadata.google.internal") || h.equals("169.254.169.254")
-                    || h.equals("169.254.170.2") || h.equals("localhost"))
+                    || h.equals("169.254.170.2") || h.equals("100.100.100.200") || h.equals("localhost"))
                 return "不允许访问该地址: " + host;
-            if (!allowPrivateMcpHosts) {
-                InetAddress[] addrs = InetAddress.getAllByName(host);
-                for (InetAddress addr : addrs) {
-                    if (addr.isAnyLocalAddress() || addr.isLoopbackAddress()
-                            || addr.isLinkLocalAddress() || addr.isSiteLocalAddress()
-                            || addr.isMulticastAddress())
-                        return "默认禁止访问本机/私网地址: " + host + "（管理员可用 allowPrivateMcpHosts 开启）";
-                }
+            InetAddress[] addrs = InetAddress.getAllByName(host);
+            for (InetAddress addr : addrs) {
+                if (SseMcpTransport.isSsrfAlwaysBlocked(addr))
+                    return "不允许访问该地址（云元数据/链路本地）: " + host;
+                if (!allowPrivateMcpHosts && (addr.isAnyLocalAddress() || addr.isLoopbackAddress()
+                        || addr.isSiteLocalAddress() || addr.isMulticastAddress()
+                        || SseMcpTransport.isSsrfPrivateAddress(addr)))
+                    return "默认禁止访问本机/私网地址: " + host + "（管理员可用 allowPrivateMcpHosts 开启）";
             }
         } catch (Exception e) {
             return "URL 不合法: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
@@ -1028,6 +1035,11 @@ public class TLUserToolService extends TLBaseModule
                 return fail("缺少技能描述（SKILL.md frontmatter description）");
             Path scripts = ex.skillRoot.resolve("scripts");
             List<Path> usable = TLToolManager.findUsableScripts(scripts);
+            if (usable.isEmpty()) {
+                // 旧实现直接 usable.get(0) → IndexOutOfBoundsException，被外层 catch 包装成
+                // "保存技能失败: Index 0 out of bounds for length 0"（暴露内部细节且不可读）
+                return fail("技能不可用：技能包 scripts 目录下没有可执行的脚本文件");
+            }
             String interpreter = TLToolManager.interpreterFor(usable.get(0));
             String slug = functionName;
             Path dest = userSkillDir(userId, slug);
@@ -1186,6 +1198,10 @@ public class TLUserToolService extends TLBaseModule
             Object url = asset.definition.get("url");
             if (url == null || String.valueOf(url).trim().isEmpty()) return null;
             p.put("url", String.valueOf(url).trim());
+            // 运行时 SSRF 守卫：保存时校验过的 IP 可能过期（DNS 重绑定/服务器换地址/302 重定向），
+            // 连接时按解析结果复查并禁重定向；allowPrivateMcpHosts 与保存时口径一致
+            p.put("ssrfGuard", "true");
+            p.put("ssrfAllowPrivate", String.valueOf(allowPrivateMcpHosts));
         } else {
             String templateId = asset.definition.get("templateId") != null
                     ? String.valueOf(asset.definition.get("templateId")) : "";
@@ -1360,21 +1376,32 @@ public class TLUserToolService extends TLBaseModule
         String userId = request.getStringParam("userId", "");
         if (userId.isEmpty()) return createMsg().setParam(RESULT, true).setParam("skipped", true);
         int dbEntries = 0;
+        int failedDeletes = 0;
         for (TLPersonalAsset a : storageLoadAssets(userId)) {
             if (storageDeleteAsset(a.assetId)) dbEntries++;
+            else failedDeletes++;
         }
         boolean prefs = storageDeletePrefs(userId);
+        boolean prefsAvailable = prefsBean != null;   // 未配置偏好表时无从可删（不算失败）
         closeMcpHolders(userId, null);
         int fileRemoved = 0;
+        boolean fileOk = true;
         Path root = personalRoot(userId);
         if (Files.exists(root)) {
             TLPersonalSkillPackage.deleteRecursively(root);
             fileRemoved = 1;
+            fileOk = !Files.exists(root);   // deleteRecursively 吞异常：以实际残留为准
         }
-        return createMsg().setParam(RESULT, true)
+        boolean ok = failedDeletes == 0 && (!prefsAvailable || prefs) && fileOk;
+        TLMsg r = createMsg().setParam(RESULT, ok)
                 .setParam("dbEntries", dbEntries)
                 .setParam("cacheCleared", prefs ? 1 : 0)
                 .setParam("fileRemoved", fileRemoved)
                 .setParam("pendingRemoved", 0);
+        if (!ok) {
+            r.setParam("error", "personal_tool_purge_failed: failedDeletes=" + failedDeletes
+                    + ", prefsOk=" + prefs + ", fileOk=" + fileOk);
+        }
+        return r;
     }
 }

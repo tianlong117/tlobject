@@ -64,16 +64,20 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
      */
     private boolean lazyConnect = true;
 
+    /** SSE transport 运行时 SSRF 守卫（个人 MCP 远程 URL 使用：禁重定向 + 连接时复查解析 IP） */
+    private boolean ssrfGuard = false;
+    private boolean ssrfAllowPrivate = false;
+
     // ======================== 运行时字段 ========================
 
     /** Transport 实例 */
     private McpTransport transport;
 
-    /** 已发现的工具：toolName → McpTool */
-    private Map<String, McpTool> tools;
+    /** 已发现的工具：toolName → McpTool。整表替换（refreshTools 构建新表后原子换引用，不原地 clear） */
+    private volatile Map<String, McpTool> tools;
 
-    /** function name → toolName（用于路由，functionName = agentName_toolName） */
-    private final Map<String, String> functionNameToTool;
+    /** function name → toolName（用于路由，functionName = agentName_toolName）。与 tools 同步整表替换 */
+    private volatile Map<String, String> functionNameToTool;
 
     /** JSON-RPC 工具 */
     private McpJsonRpc jsonRpc;
@@ -141,6 +145,10 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
                 pathRoot = params.get("pathRoot");
             if (params.get("lazyConnect") != null)
                 lazyConnect = Boolean.parseBoolean(params.get("lazyConnect"));
+            if (params.get("ssrfGuard") != null)
+                ssrfGuard = Boolean.parseBoolean(params.get("ssrfGuard"));
+            if (params.get("ssrfAllowPrivate") != null)
+                ssrfAllowPrivate = Boolean.parseBoolean(params.get("ssrfAllowPrivate"));
             if (params.get("retryIntervalMs") != null) {
                 try { retryIntervalMs = Long.parseLong(params.get("retryIntervalMs")); }
                 catch (NumberFormatException ignored) {}
@@ -213,9 +221,9 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
                 putLog("MCP Agent [" + agentName + "]: SSE transport requires 'url' parameter", LogLevel.ERROR);
                 return this;
             }
-            transport = readTimeoutMs >= 0
-                    ? new SseMcpTransport(url, readTimeoutMs, (msg, level) -> putLog(msg, level))
-                    : new SseMcpTransport(url, (msg, level) -> putLog(msg, level));
+            long sseTimeout = readTimeoutMs >= 0 ? readTimeoutMs : 120_000L;
+            transport = new SseMcpTransport(url, sseTimeout, (msg, level) -> putLog(msg, level),
+                    ssrfGuard, ssrfAllowPrivate);
         } else {
             // 默认 stdio
             if (command == null || command.isEmpty()) {
@@ -502,18 +510,22 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
                 }
             }
 
-            tools.clear();
-            functionNameToTool.clear();
+            // 构建新表后整表原子替换：旧实现先 clear 再逐条 put，并发 getToolDefinitions/callTool
+            // 会读到空表/半表（工具瞬间消失）
+            Map<String, McpTool> newTools = new ConcurrentHashMap<>();
+            Map<String, String> newRoutes = new ConcurrentHashMap<>();
             int filtered = 0;
             for (McpTool tool : toolList) {
                 if (whitelist != null && !whitelist.contains(tool.getName())) {
                     filtered++;
                     continue;
                 }
-                tools.put(tool.getName(), tool);
+                newTools.put(tool.getName(), tool);
                 String funcName = agentName + "_" + tool.getName();
-                functionNameToTool.put(funcName, tool.getName());
+                newRoutes.put(funcName, tool.getName());
             }
+            this.tools = newTools;
+            this.functionNameToTool = newRoutes;
 
             String msg = "MCP Agent [" + agentName + "] discovered " + toolList.size()
                     + " tools, exposed " + tools.size();

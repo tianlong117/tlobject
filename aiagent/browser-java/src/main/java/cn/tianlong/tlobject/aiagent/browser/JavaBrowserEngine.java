@@ -143,13 +143,16 @@ public class JavaBrowserEngine {
     private volatile boolean stale = false;
     /** 直连 HttpClient（绕系统代理探测本地 CDP 端点），worker 线程懒建 */
     private HttpClient probeClient;
+    /** 进程退出兜底钩子：shutdown() 时注销（否则每次热重载换实例都留下一个 hook + 旧引擎引用，泄漏到进程退出） */
+    private final Thread shutdownHook;
 
     public JavaBrowserEngine(Config cfg) {
         this.cfg = cfg == null ? new Config() : cfg;
         if (!this.cfg.cdpEndpoint.isEmpty()) mode = "cdp";
         else if (!this.cfg.userDataDir.isEmpty()) mode = "persistent";
         else mode = "ephemeral";
-        Runtime.getRuntime().addShutdownHook(new Thread(this::shutdown, "java-browser-shutdown"));
+        this.shutdownHook = new Thread(this::shutdown, "java-browser-shutdown");
+        Runtime.getRuntime().addShutdownHook(shutdownHook);
     }
 
     /** 生效形态：ephemeral | persistent | cdp（日志/诊断） */
@@ -517,6 +520,12 @@ public class JavaBrowserEngine {
             if (shutdown) return;
             shutdown = true;
         }
+        // 注销进程退出钩子（JVM 正在退出时 removeShutdownHook 抛 IllegalStateException，忽略即可）
+        if (shutdownHook != null && Thread.currentThread() != shutdownHook) {
+            try { Runtime.getRuntime().removeShutdownHook(shutdownHook); }
+            catch (IllegalStateException | SecurityException ignored) { }
+        }
+        probeClient = null;   // JDK 17 HttpClient 无 close()：去掉引用即可，下次重建
         try {
             Future<?> f = worker.submit(() -> {
                 closeBrowser();
@@ -540,7 +549,28 @@ public class JavaBrowserEngine {
 
     // ======================== 6 个 action（字段名/顺序与 Python 版逐字对齐） ========================
 
+    /**
+     * navigate URL 校验：只允许 http/https（file:// 可读本机任意文件、javascript:/data: 等可注入，
+     * 对 LLM 可控参数必须拦截）。包级可见供自测。
+     */
+    static String validateNavigateUrl(String url) {
+        if (url == null || url.trim().isEmpty()) return "navigate requires url";
+        try {
+            URI u = new URI(url.trim());
+            String scheme = u.getScheme();
+            if (scheme == null || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)))
+                return "navigate 只允许 http/https URL（拒绝 file:/javascript:/data: 等）: " + url;
+            if (u.getHost() == null || u.getHost().isEmpty())
+                return "navigate URL 缺少主机名: " + url;
+        } catch (Exception e) {
+            return "invalid URL: " + url + " (" + e.getMessage() + ")";
+        }
+        return null;
+    }
+
     private Map<String, Object> navigate(String url) {
+        String urlErr = validateNavigateUrl(url);
+        if (urlErr != null) return err(urlErr);
         String beforeUrl = page.url();
         String beforeText = getText();
         page.navigate(url, new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));

@@ -166,13 +166,22 @@ public class TLEvalGenSupport {
         }
     }
 
-    /** 一次生成 = 一个文件：<目标短名>-<stamp>.json（stamp 由调用方给，生成器用 yyyyMMdd-HHmmss） */
+    /**
+     * 一次生成 = 一个文件：<目标短名>-<hash6>-<stamp>.json（stamp 由调用方给，生成器用 yyyyMMdd-HHmmss）。
+     * 短名保留 Unicode 字母/数字（旧实现把中文全删成空、回落 "agent"，两个中文名 Agent 同一秒
+     * 生成会撞同名文件互相覆盖）；hash6 取完整 targetName 的 hashCode，净化后同名/空名的
+     * 不同目标也能区分。
+     */
     public static String buildFileName(String targetName, String stamp) {
-        String shortName = targetName == null ? "agent" : targetName;
+        String raw = targetName == null ? "agent" : targetName;
+        String shortName = raw;
         int colon = shortName.lastIndexOf(':');
         if (colon >= 0) shortName = shortName.substring(colon + 1);
-        shortName = shortName.replaceAll("[^A-Za-z0-9_-]", "");
+        shortName = shortName.replaceAll("[^\\p{L}\\p{N}_-]", "");
         if (shortName.isEmpty()) shortName = "agent";
-        return shortName + "-" + stamp + ".json";
+        if (shortName.length() > 40) shortName = shortName.substring(0, 40);
+        String hash = Integer.toHexString(raw.hashCode() & 0x7fffffff);
+        if (hash.length() > 6) hash = hash.substring(0, 6);
+        return shortName + "-" + hash + "-" + stamp + ".json";
     }
 }

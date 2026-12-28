@@ -510,9 +510,20 @@ public class JavaWordEngine {
                 Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (FileSystemException e) {
-            // Word 打开着文件时持有写锁；说清楚让模型/用户能自己解决
-            throw new IOException("cannot write " + p + " — the file is locked (is it open in Word?), "
-                    + "please close it and retry");
+            // Word 打开着文件时持有写锁（共享冲突/拒绝访问）；其他 FileSystemException（磁盘满/
+            // 路径过长/只读介质）不能一律报成"被 Word 锁定"，否则模型/用户按错误方向排查
+            String emsg = e.getMessage() == null ? "" : e.getMessage();
+            String lower = emsg.toLowerCase(java.util.Locale.ROOT);
+            boolean likelyLocked = lower.contains("being used by another process")
+                    || lower.contains("used by another process")
+                    || lower.contains("sharing violation")
+                    || (e instanceof java.nio.file.AccessDeniedException
+                        && System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win"));
+            if (likelyLocked) {
+                throw new IOException("cannot write " + p + " — the file is locked (is it open in Word?), "
+                        + "please close it and retry");
+            }
+            throw new IOException("cannot write " + p + " — " + (emsg.isEmpty() ? e.getClass().getSimpleName() : emsg));
         } finally {
             try { Files.deleteIfExists(tmp); } catch (IOException ignored) {}
         }

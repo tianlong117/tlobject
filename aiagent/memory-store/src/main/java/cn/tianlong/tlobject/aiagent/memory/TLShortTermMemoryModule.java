@@ -199,6 +199,43 @@ public class TLShortTermMemoryModule extends TLBaseMemory {
         }
     }
 
+    // ======================== 用户级清理（彻底删除用户） ========================
+
+    /**
+     * 按用户清理（彻底删除用户 memory 阶段）：本模块 key 是 sessionId 作用域
+     * （buildScopedKey(sessionId + ":" + key)），按该用户的每个 session 前缀删除；
+     * 未覆写时基类返回 unsupported → 编排器 memory 阶段失败、用户行保留成半删状态。
+     */
+    @Override
+    protected TLMsg purgeUser(String userId, List<String> sessionIds) {
+        if (userId == null || userId.isEmpty())
+            return createMsg().setParam(RESULT, false).setParam("error", "invalid_user_id");
+        int cleared = 0;
+        if (store != null) {
+            java.util.Set<String> ids = new java.util.LinkedHashSet<>();
+            if (sessionIds != null) ids.addAll(sessionIds);
+            ids.add(userId);   // 兼容以 userId 作 sessionId 存储的旧调用
+            List<String> prefixes = new ArrayList<>();
+            for (String sid : ids) {
+                if (sid != null && !sid.isEmpty()) prefixes.add(buildScopedKey(sid + ":"));
+            }
+            if (!prefixes.isEmpty()) {
+                List<String> toRemove = store.keySet().stream()
+                        .filter(k -> {
+                            for (String p : prefixes) if (k.startsWith(p)) return true;
+                            return false;
+                        })
+                        .collect(Collectors.toList());
+                toRemove.forEach(store::remove);
+                cleared = toRemove.size();
+            }
+        }
+        clearSummaryState(sessionIds);
+        return createMsg().setParam(RESULT, true)
+                .setParam("cacheCleared", cleared)
+                .setParam("pendingRemoved", 0);
+    }
+
     // ======================== 内部方法 ========================
 
     /**

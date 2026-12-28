@@ -639,8 +639,41 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         traceStage(sessionId, request.getRootSessionId(), request.getRoundId(), "approvalRequested",
                 "id=" + request.getApprovalId() + " tool=" + toolName + " risk=" + riskLevel, 0);
 
-        // 5. 委托给审查人
-        TLMsg reviewerResult = reviewer.requestApproval(request);
+        // 5. 委托给审查人：审查人异常/返回 null 不能让请求永久停在 PENDING
+        //（占满 500 容量后整个审批瘫痪），也不能让异常抛给上层造成无响应
+        TLMsg reviewerResult;
+        Throwable reviewerError = null;
+        try {
+            reviewerResult = reviewer != null ? reviewer.requestApproval(request) : null;
+            if (reviewerResult == null) reviewerError = new IllegalStateException("reviewer returned null");
+        } catch (Throwable t) {
+            reviewerResult = null;
+            reviewerError = t;
+        }
+        if (reviewerError != null) {
+            putLog("Approval reviewer failed: id=" + request.getApprovalId()
+                    + " — " + reviewerError, LogLevel.ERROR);
+            synchronized (request) {
+                if (TLApprovalRequest.PENDING.equals(request.getState())) {
+                    request.setState(TLApprovalRequest.UNAVAILABLE);
+                    request.setRejectionReason("审批审查人异常: " + reviewerError);
+                }
+            }
+            pendingApprovals.remove(request.getApprovalId(), request);
+            synchronized (decidedApprovals) {
+                decidedApprovals.put(request.getApprovalId(), request);
+                while (decidedApprovals.size() > MAX_DECIDED_APPROVALS) {
+                    java.util.Iterator<String> it = decidedApprovals.keySet().iterator();
+                    if (!it.hasNext()) break;
+                    it.next();
+                    it.remove();
+                }
+            }
+            timeoutTasks.remove(request.getApprovalId());
+            signalDecision(request.getApprovalId());
+            publishApprovalResolved(request);
+            return buildApprovalResponse(request, null);
+        }
 
         // 6. 同步审查人已直接返回结果，更新状态并返回
         String state = reviewerResult.getStringParam(AI_P_APPROVAL_STATE, TLApprovalRequest.PENDING);
@@ -1905,6 +1938,14 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
                 result.setParam(AI_P_APPROVAL_REJECTREASON, request.getRejectionReason());
                 result.setParam(AI_P_SKILLOUTPUT,
                         "⚠️ 审批已超时: " + request.getRejectionReason());
+                break;
+
+            case TLApprovalRequest.UNAVAILABLE:
+                result.setParam(RESULT, false);
+                result.setParam(AI_P_APPROVAL_REJECTREASON,
+                        request.getRejectionReason() != null ? request.getRejectionReason() : "审批系统不可用");
+                result.setParam(AI_P_SKILLOUTPUT,
+                        "⚠️ 审批系统异常，本次未执行（不是用户拒绝），请稍后重试。");
                 break;
         }
 

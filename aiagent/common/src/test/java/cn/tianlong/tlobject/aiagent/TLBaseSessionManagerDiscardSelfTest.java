@@ -247,7 +247,7 @@ public class TLBaseSessionManagerDiscardSelfTest implements TLAiAgentParamString
         @Override protected Map<String, Object> findIncompleteMeta(String userId, String sessionId) {
             return null;   // 修复后的 discard 不应依赖它
         }
-        @Override protected void deleteSessionData(String sessionId, String userId) { }
+        @Override protected boolean deleteSessionData(String sessionId, String userId) { return true; }
         @Override protected List<Map<String, Object>> listSessionsMeta(String userId) {
             return new ArrayList<>();
         }

@@ -35,7 +35,7 @@ public class TLBaseSessionManagerSearchHistorySelfTest implements TLAiAgentParam
         @Override protected Map<String, Object> findIncompleteMeta(String userId, String sessionId) {
             return null;
         }
-        @Override protected void deleteSessionData(String sessionId, String userId) { }
+        @Override protected boolean deleteSessionData(String sessionId, String userId) { return true; }
         @Override protected List<Map<String, Object>> listSessionsMeta(String userId) {
             return new ArrayList<>();
         }

@@ -46,6 +46,11 @@ public class TLUserModuleSelfTest {
         check("7 路径分隔符拒绝", TLUserModule.validateUserId("a/b") != null);
         check("8 超长拒绝", TLUserModule.validateUserId("a".repeat(33)) != null);
         check("18 系统保留名拒绝", TLUserModule.validateUserId("CON") != null);
+        // 2026-12-28：与 data 共享目录同名的用户名会绕过路径守卫（isOwnData 把它当自己的 data/{uid}）
+        check("18b 保留目录名 traces 拒绝", TLUserModule.validateUserId("traces") != null);
+        check("18c 保留目录名 documents 拒绝", TLUserModule.validateUserId("documents") != null);
+        check("18d 保留目录名大小写变体默认拒绝", TLUserModule.validateUserId("DEFAULT") != null);
+        check("18e 保留目录名 evals 拒绝", TLUserModule.validateUserId("evals") != null);
     }
 
     static void testPasswordHash() {
@@ -504,6 +509,13 @@ public class TLUserModuleSelfTest {
                 && "pending_approval".equals(pendingLogin.getStringParam("errorCode", "")));
         check("87 待审核登录文案", "账号正在等待管理员审核"
                 .equals(pendingLogin.getStringParam("error", "")));
+        // 2026-12-28：先验密码再判状态——错误密码不能暴露账号存在/待审/禁用（防枚举）
+        TLMsg pendingWrongPwd = call(m, "login", "userId", "pendinguser", "password", "wrongpw1");
+        check("87b 待审核账号错误密码返回 wrong_password（不泄露状态）",
+                "wrong_password".equals(pendingWrongPwd.getStringParam("errorCode", "")));
+        TLMsg reservedReg = call(m, "register", "userId", "traces", "password", "pw123456");
+        check("87c 保留目录名不可注册",
+                "invalid_user_id".equals(reservedReg.getStringParam("errorCode", "")));
 
         TLMsg approve = call(m, "updateUser", "operatorId", "admin", "userId", "pendinguser", "status", 1);
         check("88 审核通过后可登录", approve.parseBoolean("success", false)
@@ -515,6 +527,9 @@ public class TLUserModuleSelfTest {
         check("89 拒绝后为禁用态", reject.parseBoolean("success", false)
                 && m.rows.get("directuser").status == 0
                 && "disabled".equals(rejectedLogin.getStringParam("errorCode", "")));
+        TLMsg rejectedWrongPwd = call(m, "login", "userId", "directuser", "password", "wrongpw9");
+        check("89b 禁用账号错误密码返回 wrong_password（不泄露状态）",
+                "wrong_password".equals(rejectedWrongPwd.getStringParam("errorCode", "")));
 
         call(m, "register", "userId", "keepuser", "password", "pw123456");
         TLMsg keepPending = call(m, "updateUser", "operatorId", "admin", "userId", "keepuser",

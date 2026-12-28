@@ -220,6 +220,16 @@ public class TLWebStreamHubSelfTest {
         } catch (Exception e) {
             check("backlog 溢出用例异常: " + e, false);
         }
+        try {
+            doneDuringReplayDeliversAllFrames();
+        } catch (Exception e) {
+            check("回放中 done 用例异常: " + e, false);
+        }
+        try {
+            closeAllDuringReplayDeliversStoppedFrame();
+        } catch (Exception e) {
+            check("回放中 closeAll 用例异常: " + e, false);
+        }
 
         System.out.println("[TLWebStreamHubSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
@@ -275,6 +285,68 @@ public class TLWebStreamHubSelfTest {
             }
         }
         check("backlog 溢出后改用整段 replace 快照（不静默丢帧）", hasReplace);
+    }
+
+    /**
+     * 2026-12-28 审计：回放进行中流结束（publish(done)）。
+     * 旧实现直接把 attaches 全部 clear/close，回放线程丢帧或被截断；现终态帧入 backlog，
+     * 回放线程按序写完（attach→缓冲→实时→done）后自行关闭通道。
+     */
+    static void doneDuringReplayDeliversAllFrames() throws Exception {
+        AtomicInteger closed = new AtomicInteger();
+        TLWebStreamHub h = hub(false, 1024 * 1024, 5, closed);
+        h.publish(chunk("a"));
+        h.publish(chunk("b"));
+        BlockingChannel slow = new BlockingChannel();
+        final java.util.concurrent.atomic.AtomicReference<String> attachRet =
+                new java.util.concurrent.atomic.AtomicReference<>("unset");
+        Thread t = new Thread(() -> attachRet.set(h.attach(slow)), "done-during-replay");
+        t.start();
+        check("回放中 done：慢 attach 已开始", slow.firstWriteStarted.await(2, TimeUnit.SECONDS));
+        h.publish(chunk("c"));
+        h.publish(done());
+        slow.allowFirstWrite.countDown();
+        t.join(5000);
+        check("回放中 done：回放线程结束", !t.isAlive());
+        check("回放中 done：attach 正常返回（不报错）", attachRet.get() == null);
+        check("回放中 done：回放通道收到终态帧且被关闭",
+                !slow.open && hasFrame(slow, "\"done\":true"));
+        int ia = indexOfFrame(slow, "\"chunk\":\"a\"");
+        int ib = indexOfFrame(slow, "\"chunk\":\"b\"");
+        int ic = indexOfFrame(slow, "\"chunk\":\"c\"");
+        int id = indexOfFrame(slow, "\"done\":true");
+        check("回放中 done：帧按序且终态帧在最后（a<b<c<done）",
+                ia >= 0 && ib > ia && ic > ib && id > ic);
+    }
+
+    /** 2026-12-28 审计：回放进行中 closeAll（停止/清理）——stopped 帧同样排队不丢。 */
+    static void closeAllDuringReplayDeliversStoppedFrame() throws Exception {
+        AtomicInteger closed = new AtomicInteger();
+        TLWebStreamHub h = hub(false, 1024 * 1024, 5, closed);
+        h.publish(chunk("a"));
+        BlockingChannel slow = new BlockingChannel();
+        final java.util.concurrent.atomic.AtomicReference<String> attachRet =
+                new java.util.concurrent.atomic.AtomicReference<>("unset");
+        Thread t = new Thread(() -> attachRet.set(h.attach(slow)), "closeall-during-replay");
+        t.start();
+        check("回放中 closeAll：慢 attach 已开始", slow.firstWriteStarted.await(2, TimeUnit.SECONDS));
+        h.closeAll("stopped");
+        slow.allowFirstWrite.countDown();
+        t.join(5000);
+        check("回放中 closeAll：回放线程结束", !t.isAlive());
+        check("回放中 closeAll：stopped 帧送达且通道被关闭",
+                attachRet.get() == null && !slow.open && hasFrame(slow, "\"stopped\":true"));
+    }
+
+    static boolean hasFrame(BlockingChannel ch, String needle) {
+        return indexOfFrame(ch, needle) >= 0;
+    }
+
+    static int indexOfFrame(BlockingChannel ch, String needle) {
+        for (int i = 0; i < ch.frames.size(); i++) {
+            if (ch.frames.get(i).contains(needle)) return i;
+        }
+        return -1;
     }
 
     /** 第一次 write 阻塞（模拟慢客户端），其余正常。 */

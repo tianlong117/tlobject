@@ -55,6 +55,7 @@ public class WorkflowEngineHardeningSelfTest implements TLAiAgentParamString {
         ownerMatchFallsBackToSession();
         resumeExceptionWakesApprovalWaiter();
         pausedDrainHonorsWorkflowTimeout();
+        approvalTruncateBoundary();
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
     }
@@ -260,6 +261,16 @@ public class WorkflowEngineHardeningSelfTest implements TLAiAgentParamString {
                 r != null && !r.parseBoolean(RESULT, true)
                         && r.getStringParam("aiResponse", "").contains("节点异常：boom"));
         check("节点异常原因只消费一次", wf.nodeResultOrError(null, "n1") == null);
+
+        // 2026-12-28：errToken 隔离（同节点并发多 run 的异常不串）
+        TLAgentWorkflow wf2 = new TLAgentWorkflow("wf-hardening-probe2");
+        wf2.handleNodeException(wf2.createMsg().setAction(TLAgentWorkflow.NODE_ERROR_ACTION)
+                .setParam("nodeId", "n1").setParam("errToken", "tokA").setParam("exception", "boomA"));
+        check("errToken 隔离：其它 token 取不到该异常", wf2.nodeResultOrError(null, "tokB") == null);
+        TLMsg rA = wf2.nodeResultOrError(null, "tokA");
+        check("errToken 隔离：对应 token 取到异常且只消费一次",
+                rA != null && rA.getStringParam(AI_P_RESPONSE, "").contains("boomA")
+                        && wf2.nodeResultOrError(null, "tokA") == null);
     }
 
     // ==================== #12 空属主 ====================
@@ -361,6 +372,43 @@ public class WorkflowEngineHardeningSelfTest implements TLAiAgentParamString {
         Map<?, ?> status = statusObj instanceof Map ? (Map<?, ?>) statusObj : Map.of();
         check("超时在跑节点标 WORKFLOW_TIMEOUT",
                 "WORKFLOW_TIMEOUT".equals(String.valueOf(status.get("A"))));
+        // 2026-12-28：超时终态不得被循环外的暂停收口覆写（旧实现覆写 INTERRUPTED + 返回 pausedNode，
+        // 宿主据此当可恢复暂停、超时结果丢失）
+        check("暂停排空超时后 _workflow 保持 WORKFLOW_TIMEOUT（不被暂停收口覆写）",
+                "WORKFLOW_TIMEOUT".equals(String.valueOf(status.get("_workflow"))));
+        check("暂停排空超时结果不带 pausedNode（宿主不会当可恢复暂停）",
+                r.getParam("pausedNode") == null);
+    }
+
+    /** 2026-12-28：审批截断预算 41~80 时旧实现 tail 为负、substring 越界；总量裁剪不再抛异常。 */
+    static void approvalTruncateBoundary() {
+        String big = "x".repeat(1000);
+        boolean ok = true;
+        for (int max : new int[]{41, 45, 47, 60, 76, 77, 80, 81, 120, 2000}) {
+            try {
+                String t = TLWorkflowApprovalNode.truncate(big, max);
+                if (t == null || t.length() > max) ok = false;
+            } catch (Throwable e) {
+                ok = false;
+                System.out.println("  truncate max=" + max + " threw " + e);
+            }
+        }
+        check("审批截断边界 41~80 不越界且不超长", ok);
+
+        List<String> secs = java.util.Arrays.asList(
+                "a".repeat(1985), "b".repeat(1985), "c".repeat(1985), "d".repeat(1985), "e".repeat(1985));
+        boolean capOk = true;
+        try {
+            List<String> capped = TLWorkflowApprovalNode.capApprovalSections(secs);
+            int total = 0;
+            for (String s : capped) total += s.length();
+            // 4×1985 后预算剩 60（旧实现 truncate(s,60) 直接越界抛异常 / 超预算收录整段）
+            capOk = total <= 8000 && capped.size() == 5;
+        } catch (Throwable e) {
+            capOk = false;
+            System.out.println("  capApprovalSections threw " + e);
+        }
+        check("审批依据总量裁剪预算落入 41~80 不抛越界且不超 8000", capOk);
     }
 
     // ==================== 夹具 ====================

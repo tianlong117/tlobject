@@ -1,6 +1,7 @@
 package cn.tianlong.tlobject.aiagent.skill.builtin;
 
 import cn.tianlong.tlobject.aiagent.TLBaseSkill;
+import cn.tianlong.tlobject.aiagent.TLUserWorkspace;
 import cn.tianlong.tlobject.base.TLBaseModule;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
@@ -59,6 +60,12 @@ public class TLSkillInstallerSkill extends TLBaseSkill {
         EXT_INTERPRETER_MAP.put(".r", "Rscript");   // 查表前 ext 已 toLowerCase，key 必须小写
         EXT_INTERPRETER_MAP.put(".lua", "lua");
     }
+
+    /** 解释器白名单（小写）：LLM 传入的 interpreter 只能取这些脚本解释器，防止借安装器
+     *  把任意可执行文件（cmd/powershell 之外的 wscript/mshta/任意 exe 路径）配成技能解释器 */
+    private static final java.util.Set<String> ALLOWED_INTERPRETERS = java.util.Set.of(
+            "python", "python3", "node", "bash", "sh", "powershell", "pwsh",
+            "cmd", "ruby", "perl", "lua", "rscript");
 
     /** 二进制/不可安装的扩展名 */
     private static final java.util.Set<String> BINARY_EXTENSIONS = new java.util.HashSet<>();
@@ -211,10 +218,27 @@ public class TLSkillInstallerSkill extends TLBaseSkill {
             return fail("不支持的文件类型: " + ext + "（二进制/编译文件不能安装为 Skill）");
         }
 
+        // 4b. 路径守卫：脚本必须位于调用方自己的 workspace 内（realPath 解析符号链接后比较）。
+        // 不校验的话 LLM 可指定任意系统文件/他人 workspace 文件，被复制进 skills 后执行。
+        try {
+            Path wsReal = TLUserWorkspace.realPath(TLUserWorkspace.ensureUserRoot(msg));
+            Path srcReal = TLUserWorkspace.realPath(sourceScript.toAbsolutePath());
+            if (!TLUserWorkspace.isInside(srcReal, wsReal)) {
+                return fail("script_path 必须位于当前用户工作区（workspace/"
+                        + TLUserWorkspace.userId(msg) + "）内: " + scriptPath);
+            }
+        } catch (Exception e) {
+            return fail("script_path 无效: " + scriptPath + " ("
+                    + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()) + ")");
+        }
+
         // 5. 自动检测解释器
         if (interpreter.isEmpty()) {
             interpreter = EXT_INTERPRETER_MAP.getOrDefault(ext, DEFAULT_INTERPRETER);
             putLog("自动检测解释器: " + interpreter + " (扩展名: " + ext + ")", LogLevel.DEBUG);
+        }
+        if (!ALLOWED_INTERPRETERS.contains(interpreter.toLowerCase(java.util.Locale.ROOT))) {
+            return fail("interpreter 不在白名单: '" + interpreter + "'。可用: python/python3/node/bash/sh/powershell/pwsh/cmd/ruby/perl/lua/Rscript");
         }
 
         // 6. 构建目标路径

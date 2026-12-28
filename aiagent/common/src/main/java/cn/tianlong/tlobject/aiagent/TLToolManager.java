@@ -465,6 +465,8 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
         String interpreter = msg.getStringParam("interpreter", null);
         String skillDescription = msg.getStringParam("skillDescription", null);
         int maxExecutionTime = msg.getIntParam("maxExecutionTime", 120);
+        String timeoutStr = msg.getStringParam("timeout", null);   // 工具级超时（秒，同初始化路径 cfg 的 timeout）
+        if (timeoutStr != null && timeoutStr.trim().isEmpty()) timeoutStr = null;
         boolean persist = msg.parseBoolean(HOTLOAD_P_PERSIST, true);
 
         // 校验脚本目录与技能可用性（与 TLScriptExecutionSkill.resolveScriptDir 路径解析一致）
@@ -525,6 +527,7 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
         cfg.put(AI_P_SKILLNAME, skillName);
         cfg.put("interpreter", interpreter);
         cfg.put("maxExecutionTime", String.valueOf(maxExecutionTime));
+        if (timeoutStr != null) cfg.put("timeout", timeoutStr);
         cfg.put("allowedScriptDir", "skills/" + skillDir + "/scripts");
         if (skillDescription != null && !skillDescription.trim().isEmpty())
             cfg.put("skillDescription", skillDescription);
@@ -549,7 +552,12 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
                 // 模型工具描述必须用它，否则只看到函数名（本次可用性校验才真正生效）
                 String desc = skill.getSkillDescription();
                 if (desc == null || desc.isEmpty()) desc = skillName;
-                functions.put(skillName, new FunctionEntry(skillName, SKILL_EXECUTE, "skill", module, desc, null));
+                FunctionEntry fe = new FunctionEntry(skillName, SKILL_EXECUTE, "skill", module, desc, null);
+                // 与初始化路径 initFromConfig 同口径：从配置 timeout（秒）读工具级超时；
+                // 旧实现新建 FunctionEntry 不设 timeoutMs → 热加载技能没有超时保护
+                try { fe.timeoutMs = Long.parseLong(cfg.getOrDefault("timeout", "0")) * 1000; }
+                catch (NumberFormatException ignored) {}
+                functions.put(skillName, fe);
                 invalidateToolDefs();
             } finally {
                 functionsLock.writeLock().unlock();
@@ -559,7 +567,7 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
             // 持久化（本模块的 configFile 即 owner 的配置文件，由工厂创建时注入）
             if (persist && configFile != null) {
                 try {
-                    writeSkillToConfig(moduleName, skillName, interpreter, maxExecutionTime, skillDir, skillDescription);
+                    writeSkillToConfig(moduleName, skillName, interpreter, maxExecutionTime, skillDir, skillDescription, timeoutStr);
                 } catch (Exception e) {
                     putLog("persist skill config failed", LogLevel.ERROR, AGENT_HOTLOADSKILL);
                 }
@@ -772,13 +780,15 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
 
     /** 将 skill 配置写入 agent XML（DOM 操作，替换已有同名条目） */
     private void writeSkillToConfig(String moduleName, String skillName, String interpreter,
-                                     int maxExecutionTime, String skillDir, String skillDescription) throws IOException {
+                                     int maxExecutionTime, String skillDir, String skillDescription,
+                                     String timeoutStr) throws IOException {
         Map<String, String> attrs = new LinkedHashMap<>();
         attrs.put("sameClassAs", "scriptExecutionSkill");
         attrs.put("statup", "true");
         attrs.put("skillName", skillName);
         if (interpreter != null) attrs.put("interpreter", interpreter);
         attrs.put("maxExecutionTime", String.valueOf(maxExecutionTime));
+        if (timeoutStr != null) attrs.put("timeout", timeoutStr);
         attrs.put("allowedScriptDir", "skills/" + skillDir + "/scripts");
         if (skillDescription != null && !skillDescription.trim().isEmpty())
             attrs.put("skillDescription", skillDescription);

@@ -34,6 +34,20 @@ public class BrowserLaunchCmdSafetySelfTest {
                     + "' 被拒绝", rejected);
         }
 
+        // 2026-12-28 审计：navigate 只允许 http/https（防 file:// 读本机文件 / javascript:/data: 注入）
+        check("navigate 拒绝 file://",
+                JavaBrowserEngine.validateNavigateUrl("file:///C:/Windows/win.ini") != null);
+        check("navigate 拒绝 javascript:",
+                JavaBrowserEngine.validateNavigateUrl("javascript:alert(1)") != null);
+        check("navigate 拒绝 data:",
+                JavaBrowserEngine.validateNavigateUrl("data:text/html,<h1>x</h1>") != null);
+        check("navigate 拒绝空/相对 URL",
+                JavaBrowserEngine.validateNavigateUrl("") != null
+                        && JavaBrowserEngine.validateNavigateUrl("b.html") != null);
+        check("navigate 允许 http/https",
+                JavaBrowserEngine.validateNavigateUrl("https://example.com/a") == null
+                        && JavaBrowserEngine.validateNavigateUrl("http://127.0.0.1:8080/x") == null);
+
         System.out.println("[BrowserLaunchCmdSafetySelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

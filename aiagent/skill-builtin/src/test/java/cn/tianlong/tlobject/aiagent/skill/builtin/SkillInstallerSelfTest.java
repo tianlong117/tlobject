@@ -106,8 +106,17 @@ public class SkillInstallerSelfTest extends TLSkillInstallerSkill {
 
     public static void main(String[] args) throws Exception {
         tempDir = Files.createTempDirectory("installerskilltest");
-        Path pScript = tempDir.resolve("p.py");
+        // 2026-12-28 路径守卫：script_path 必须位于调用方 workspace 内 → 测试脚本放进临时 workspace/{uid}
+        Path wsRoot = tempDir.resolve("ws");
+        String prevWsProp = System.getProperty(cn.tianlong.tlobject.aiagent.TLUserWorkspace.P_WORKSPACE_ROOT);
+        System.setProperty(cn.tianlong.tlobject.aiagent.TLUserWorkspace.P_WORKSPACE_ROOT,
+                wsRoot.toAbsolutePath().toString());
+        Path userWs = wsRoot.resolve("default");
+        Files.createDirectories(userWs);
+        Path pScript = userWs.resolve("p.py");
         Files.write(pScript, "print(5)\n".getBytes(StandardCharsets.UTF_8));
+        Path outsideScript = tempDir.resolve("outside.py");
+        Files.write(outsideScript, "print(1)\n".getBytes(StandardCharsets.UTF_8));
 
         SkillInstallerSelfTest s = new SkillInstallerSelfTest();
         s.skillName = "install_skill";
@@ -188,6 +197,49 @@ public class SkillInstallerSelfTest extends TLSkillInstallerSkill {
         } finally {
             deleteRecursively(landed);
         }
+
+        // ---- 6 工作区外脚本拒绝（路径守卫：防 LLM 指定任意系统文件/他人文件被复制执行）----
+        String n6 = uniqueName();
+        try {
+            TLMsg r = call(s, new FakeAgent(), "script_path", outsideScript.toAbsolutePath().toString(),
+                    "skill_name", n6, "skill_description", "selftest");
+            check("6 工作区外 script_path 被拒绝",
+                    !isOk(r) && out(r).contains("必须位于当前用户工作区"), out(r));
+        } catch (Throwable t) {
+            check("6 工作区外 script_path 被拒绝", false, t.toString());
+        } finally {
+            deleteRecursively(skillDir(n6));
+        }
+
+        // ---- 7 interpreter 白名单：非白名单解释器拒绝 ----
+        String n7 = uniqueName();
+        try {
+            TLMsg r = call(s, new FakeAgent(), "script_path", pScript.toAbsolutePath().toString(),
+                    "skill_name", n7, "skill_description", "selftest", "interpreter", "wscript");
+            check("7 非白名单 interpreter 被拒绝",
+                    !isOk(r) && out(r).contains("interpreter 不在白名单"), out(r));
+        } catch (Throwable t) {
+            check("7 非白名单 interpreter 被拒绝", false, t.toString());
+        } finally {
+            deleteRecursively(skillDir(n7));
+        }
+
+        // ---- 8 白名单解释器放行 ----
+        String n8 = uniqueName();
+        try {
+            TLMsg r = call(s, new FakeAgent(), "script_path", pScript.toAbsolutePath().toString(),
+                    "skill_name", n8, "skill_description", "selftest", "interpreter", "python3");
+            check("8 白名单 interpreter python3 放行", isOk(r), out(r));
+        } catch (Throwable t) {
+            check("8 白名单 interpreter python3 放行", false, t.toString());
+        } finally {
+            deleteRecursively(skillDir(n8));
+        }
+
+        if (prevWsProp != null)
+            System.setProperty(cn.tianlong.tlobject.aiagent.TLUserWorkspace.P_WORKSPACE_ROOT, prevWsProp);
+        else
+            System.clearProperty(cn.tianlong.tlobject.aiagent.TLUserWorkspace.P_WORKSPACE_ROOT);
 
         System.out.println("\n== " + passed + " passed, " + failed + " failed ==");
 

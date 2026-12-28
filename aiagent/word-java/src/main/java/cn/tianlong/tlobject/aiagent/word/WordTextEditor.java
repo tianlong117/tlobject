@@ -416,13 +416,22 @@ public final class WordTextEditor {
         XWPFParagraph anchor = ps.get(index);
         XWPFParagraph np;
         if (before) {
-            np = doc.insertNewParagraph(anchor.getCTP().newCursor());
+            org.apache.xmlbeans.XmlCursor c0 = anchor.getCTP().newCursor();
+            try {
+                np = doc.insertNewParagraph(c0);
+            } finally {
+                c0.dispose();   // XmlCursor 持有底层 XML 存储引用：不 dispose 泄漏（同 unsafeRunReason/WordFormatter）
+            }
         } else {
             org.apache.xmlbeans.XmlCursor c = nextCursor(anchor);
             // 锚点是 body 最后一个元素时没有下一兄弟：toNextSibling 失败后游标仍停在锚点之前，
             // 再 insertNewParagraph 会把新段落到锚点**前面**（实测：末段后插跑到了文档开头，
             // 落盘 XML 也是错的）。此时改用末尾追加——句面等价，且 XML 位置正确（sectPr 之前）。
-            np = (c == null) ? WordFormatter.newParagraph(doc) : doc.insertNewParagraph(c);
+            try {
+                np = (c == null) ? WordFormatter.newParagraph(doc) : doc.insertNewParagraph(c);
+            } finally {
+                if (c != null) c.dispose();
+            }
         }
         if (np == null) throw new IllegalStateException("insertNewParagraph returned null");
 

@@ -443,10 +443,18 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
                 putLog("DB memory clearAll for session failed: " + sessionId, LogLevel.ERROR);
                 return createMsg().setParam(RESULT, false).setParam("error", "clear failed");
             }
-            cache.keySet().removeIf(k -> k.startsWith(sessionId + ":"));
+            // 缓存 key 与 store 同构：buildScopedKey(userId + ":[tag:]key")，前缀是 userId 不是
+            // sessionId（userId 优先，缺省回落 sessionId）——用错前缀清空后旧记忆仍能从缓存读回
+            String userId = msg.getStringParam("userId", sessionId);
+            cache.keySet().removeIf(k -> k.startsWith(cacheKeyPrefix(userId)));
             putLog("DB memory cleared for session: " + sessionId, LogLevel.DEBUG);
             return createMsg().setParam(RESULT, true).setParam("cleared", -1);
         }
+    }
+
+    /** 缓存 key 的 uid 前缀（与 store/retrieve/delete 同一构造规则：含 agentNamespace） */
+    private String cacheKeyPrefix(String userId) {
+        return buildScopedKey(userId + ":");
     }
 
     // ======================== 用户级清理（彻底删除用户） ========================

@@ -116,6 +116,44 @@ public class JavaDesktopEngine {
         return dpiScale > 1.02;
     }
 
+    /**
+     * 每次动作前轻量刷新屏幕尺寸/缩放：用户运行期改分辨率或系统缩放时，
+     * 构造期探测一次的结果会过期（坐标越界判定/DPI 拒绝文案跟着失真）。
+     * 只用轻量的 Toolkit/getDefaultTransform（不重复构造期的整屏截图探针）。
+     */
+    private void refreshDisplayMetrics() {
+        try {
+            Dimension d = Toolkit.getDefaultToolkit().getScreenSize();
+            int nw = d.width, nh = d.height;
+            double tx = 1.0;
+            try {
+                GraphicsConfiguration gc = GraphicsEnvironment.getLocalGraphicsEnvironment()
+                        .getDefaultScreenDevice().getDefaultConfiguration();
+                tx = gc.getDefaultTransform().getScaleX();
+            } catch (Throwable ignored) { }
+            boolean sizeChanged = nw != screenW || nh != screenH;
+            if (tx > 1.02) {
+                int npw = (int) Math.round(nw * tx), nph = (int) Math.round(nh * tx);
+                if (sizeChanged || Math.abs(tx - dpiScale) > 0.001) {
+                    dpiScale = tx;
+                    physW = npw;
+                    physH = nph;
+                    dpiSource = "transform";
+                }
+            } else if ("transform".equals(dpiSource)) {
+                // 系统缩放已恢复 100%：清掉旧的错位判定
+                dpiScale = 1.0;
+                dpiSource = "consistent";
+            }
+            screenW = nw;
+            screenH = nh;
+            if (!"transform".equals(dpiSource) && !"capture-probe".equals(dpiSource)) {
+                physW = nw;
+                physH = nh;
+            }
+        } catch (Throwable ignored) { }
+    }
+
     /** 错位时点按/输入类动作的统一拒绝文案（明确说清 + 给修复方法） */
     private Map<String, Object> dpiReject() {
         return err("JVM 未 DPI 感知而系统缩放约 " + Math.round((dpiScale - 1) * 100) + "%："
@@ -152,6 +190,7 @@ public class JavaDesktopEngine {
         }
         if (!locked) return err("desktop engine busy（等待动作锁 90s 超时）");
         try {
+        refreshDisplayMetrics();
         if (action == null || action.isEmpty()) return err("action is required. Valid: " + VALID_ACTIONS);
         try {
             switch (action) {
@@ -297,11 +336,15 @@ public class JavaDesktopEngine {
         int steps = 12;
         robot.mouseMove(x1, y1);
         robot.mousePress(InputEvent.BUTTON1_DOWN_MASK);
-        for (int i = 1; i <= steps; i++) {
-            robot.mouseMove(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps);
-            if (durationMs != null && durationMs > 0) Thread.sleep(Math.max(1, durationMs / steps));
+        try {
+            for (int i = 1; i <= steps; i++) {
+                robot.mouseMove(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps);
+                if (durationMs != null && durationMs > 0) Thread.sleep(Math.max(1, durationMs / steps));
+            }
+        } finally {
+            // 被工具超时/取消中断时也必须松开按键，否则鼠标保持按下、桌面停在拖拽态
+            robot.mouseRelease(InputEvent.BUTTON1_DOWN_MASK);
         }
-        robot.mouseRelease(InputEvent.BUTTON1_DOWN_MASK);
         Map<String, Object> out = ok();
         out.put("dragged", new int[]{x1, y1, x2, y2});
         return out;
@@ -429,15 +472,25 @@ public class JavaDesktopEngine {
         // 按键间隔：按下与释放之间留 30ms。零间隔（按下与抬起落在同一毫秒）会被部分控件忽略
         // ——典型受害场景：Win+R 运行框的"回车提交"（系统对话框对合成按键更敏感）。
         // 多键组合：修饰键先按下并保持（间隔 20ms），主键按下 → 30ms → 抬起，最后逆序释放修饰键。
-        for (int i = 0; i < codes.length - 1; i++) {
-            robot.keyPress(codes[i]);
-            Thread.sleep(20);
-        }
-        robot.keyPress(codes[codes.length - 1]);
-        Thread.sleep(30);
-        for (int i = codes.length - 1; i >= 0; i--) {
-            robot.keyRelease(codes[i]);   // 逆序释放
-            if (i > 0) Thread.sleep(20);
+        // try/finally：被中断（工具超时/取消）时已按下的键必须逆序释放，否则修饰键卡在按下态。
+        int pressed = 0;
+        try {
+            for (int i = 0; i < codes.length - 1; i++) {
+                robot.keyPress(codes[i]);
+                pressed = i + 1;
+                Thread.sleep(20);
+            }
+            robot.keyPress(codes[codes.length - 1]);
+            pressed = codes.length;
+            Thread.sleep(30);
+        } finally {
+            for (int i = pressed - 1; i >= 0; i--) {
+                robot.keyRelease(codes[i]);   // 逆序释放
+                if (i > 0) {
+                    try { Thread.sleep(20); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                }
+            }
         }
         Map<String, Object> out = ok();
         out.put("key", combo);
@@ -445,21 +498,37 @@ public class JavaDesktopEngine {
         return out;
     }
 
-    /** 剪贴板粘贴：写入文本 → Ctrl+V（中文/任意 Unicode 输入的正解） */
+    /** 剪贴板粘贴：写入文本 → Ctrl+V（中文/任意 Unicode 输入的正解）。粘贴后尽力还原系统剪贴板原内容。 */
     private Map<String, Object> paste(Map<String, Object> in) throws InterruptedException {
         if (dpiMismatch()) return dpiReject();
         String text = strOf(in, "text", "");
         if (text.isEmpty()) return err("paste requires text");
         Clipboard cb = Toolkit.getDefaultToolkit().getSystemClipboard();
+        java.awt.datatransfer.Transferable old = null;
+        try { old = cb.getContents(null); } catch (Throwable ignored) {}
         cb.setContents(new StringSelection(text), null);
-        Thread.sleep(80);   // 等剪贴板 owner 就绪（Windows 偶发竞争）
-        robot.keyPress(KeyEvent.VK_CONTROL);
-        Thread.sleep(20);
-        robot.keyPress(KeyEvent.VK_V);
-        Thread.sleep(30);   // 按下→30ms→抬起（与 key() 同款加固，避免零间隔丢键）
-        robot.keyRelease(KeyEvent.VK_V);
-        Thread.sleep(20);
-        robot.keyRelease(KeyEvent.VK_CONTROL);
+        try {
+            Thread.sleep(80);   // 等剪贴板 owner 就绪（Windows 偶发竞争）
+            robot.keyPress(KeyEvent.VK_CONTROL);
+            try {
+                Thread.sleep(20);
+                robot.keyPress(KeyEvent.VK_V);
+                try {
+                    Thread.sleep(30);   // 按下→30ms→抬起（与 key() 同款加固，避免零间隔丢键）
+                } finally {
+                    robot.keyRelease(KeyEvent.VK_V);
+                }
+            } finally {
+                robot.keyRelease(KeyEvent.VK_CONTROL);
+            }
+            Thread.sleep(20);
+        } finally {
+            // 尽力还原剪贴板（旧内容已不可取时至少清掉本次写入的文本），不把自动化文本留在用户剪贴板
+            try {
+                if (old != null) cb.setContents(old, null);
+                else cb.setContents(new StringSelection(""), null);
+            } catch (Throwable ignored) {}
+        }
         Map<String, Object> out = ok();
         out.put("pasted", text);
         return out;

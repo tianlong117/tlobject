@@ -1,0 +1,146 @@
+package cn.tianlong.tlobject.aiagent.skill.builtin;
+
+import cn.tianlong.tlobject.base.TLMsg;
+import cn.tianlong.tlobject.modules.LogLevel;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * schedule_task 2026-12-28 审计修复自测（runnable main，无 JUnit）。
+ *
+ * <p>覆盖：
+ * ① 工具路径 op=stop（schema 宣称支持但 execute switch 缺分支 → 旧实现静默失败）；
+ * ② 创建查重必须全用户扫描（另一用户停用/未恢复任务不在引擎内存里，旧实现漏判互相覆盖）；
+ * ③ 持久化失败必须回滚（旧实现只附一行警告仍注册/执行）；
+ * ④ runScheduledMessage 记录不存在时不转发（由 Allowlist 测试另测）。
+ */
+public class TLScheduleTaskAudit1228SelfTest extends TLScheduleTaskSkill {
+
+    private static int passed = 0, failed = 0;
+    static final List<String> engineActions = new ArrayList<>();
+
+    @Override public void putLog(String content, LogLevel logLevel) { }
+    @Override public void putLog(Exception e, LogLevel logLevel, String tag) { }
+    @Override public TLMsg putMsg(String moduleName, TLMsg msg) {
+        synchronized (engineActions) {
+            engineActions.add(msg != null ? String.valueOf(msg.getAction()) : "null");
+        }
+        return createMsg().setParam(RESULT, true);
+    }
+
+    static TLScheduleTaskAudit1228SelfTest newInstance(Object storageRoot) {
+        TLScheduleTaskAudit1228SelfTest s = new TLScheduleTaskAudit1228SelfTest();
+        s.skillName = "schedule_task";
+        s.params = new HashMap<>();
+        s.params.put("storageRoot", storageRoot.toString());
+        s.params.put("ownerAgent", "testAgent");
+        s.setModuleParams();
+        return s;
+    }
+
+    static TLMsg create(TLScheduleTaskAudit1228SelfTest s, String userId, String taskId) {
+        Map<String, Object> input = new LinkedHashMap<>();
+        input.put("op", "create");
+        input.put("prompt", "hello task");
+        input.put("delay", "60");
+        input.put("task_id", taskId);
+        return exec(s, userId, input);
+    }
+
+    static TLMsg exec(TLScheduleTaskAudit1228SelfTest s, String userId, Map<String, Object> input) {
+        TLMsg msg = new TLMsg().setAction(SKILL_EXECUTE)
+                .setParam(AI_P_SKILLINPUT, input)
+                .setSystemParam(AI_P_SESSIONID, "s-" + userId)
+                .setSystemParam("userId", userId);
+        return s.checkMsgAction(null, msg);
+    }
+
+    static String out(TLMsg r) { return r.getStringParam(AI_P_SKILLOUTPUT, ""); }
+
+    public static void main(String[] args) throws Exception {
+        Path root = Files.createTempDirectory("schedule_audit1228");
+
+        // ---- 1 op=stop：暂停定时任务（enabled=false），不再 unknown op ----
+        TLScheduleTaskAudit1228SelfTest s1 = newInstance(root.resolve("t1"));
+        TLMsg c1 = create(s1, "alice", "job1");
+        check("1a 创建定时任务成功", c1.parseBoolean(RESULT, false), out(c1));
+        Map<String, Object> stopIn = new LinkedHashMap<>();
+        stopIn.put("op", "stop");
+        stopIn.put("task_id", "job1");
+        TLMsg stop1 = exec(s1, "alice", stopIn);
+        check("1b op=stop 被支持且成功（旧实现 unknown op）",
+                stop1.parseBoolean(RESULT, false) && out(stop1).contains("已停止任务"), out(stop1));
+        Map<String, Object> listIn = new LinkedHashMap<>();
+        listIn.put("op", "list");
+        TLMsg list1 = exec(s1, "alice", listIn);
+        check("1c 停止后列表显示 paused", out(list1).contains("[paused]"), out(list1));
+        Map<String, Object> stopNone = new LinkedHashMap<>();
+        stopNone.put("op", "stop");
+        stopNone.put("task_id", "nope");
+        check("1d stop 不存在任务明确报错",
+                !exec(s1, "alice", stopNone).parseBoolean(RESULT, true));
+
+        // ---- 2 跨用户 taskId 冲突（另一用户已停用任务不在引擎，旧实现仅查本人+引擎漏判） ----
+        TLScheduleTaskAudit1228SelfTest s2 = newInstance(root.resolve("t2"));
+        check("2a alice 创建 jobX", create(s2, "alice", "jobX").parseBoolean(RESULT, false));
+        TLMsg bStop = exec(s2, "alice", stopInWith("jobX"));
+        check("2b alice 停用 jobX（引擎不再持有）", bStop.parseBoolean(RESULT, false), out(bStop));
+        // 模拟引擎内存查不到该任务（假引擎无 getTasks 返回）→ 只剩记录表，必须全用户扫描才能判冲突
+        TLMsg bobCreate = create(s2, "bob", "jobX");
+        check("2c bob 同名 taskId 被拒绝（跨用户占用）",
+                !bobCreate.parseBoolean(RESULT, true) && out(bobCreate).contains("已被占用"), out(bobCreate));
+
+        // ---- 3 持久化失败必须回滚 ----
+        Path badRoot = root.resolve("badroot");
+        Files.write(badRoot, "not-a-directory".getBytes());   // storageRoot 是文件 → mkdirs/写文件必败
+        TLScheduleTaskAudit1228SelfTest s3 = newInstance(badRoot);
+        engineActions.clear();
+        TLMsg failCreate = create(s3, "carol", "jobFail");
+        check("3a 持久化失败返回失败并回滚",
+                !failCreate.parseBoolean(RESULT, true) && out(failCreate).contains("回滚"), out(failCreate));
+        check("3b 回滚时向引擎注销了已注册任务",
+                engineActions.contains("registTask") && engineActions.contains("unRegistTask"),
+                "engineActions=" + engineActions);
+        check("3c 回滚后记录不存在", create(s3, "carol", "jobFail").getStringParam("error", "")
+                .contains("持久化失败") || !exec(s3, "carol", listInWith()).getStringParam(AI_P_SKILLOUTPUT, "")
+                .contains("jobFail"));
+
+        deleteRecursively(root);
+        System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
+        if (failed > 0) System.exit(1);
+    }
+
+    static Map<String, Object> stopInWith(String taskId) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("op", "stop");
+        m.put("task_id", taskId);
+        return m;
+    }
+
+    static Map<String, Object> listInWith() {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("op", "list");
+        return m;
+    }
+
+    static void check(String name, boolean ok) { check(name, ok, ""); }
+
+    static void check(String name, boolean ok, String extra) {
+        if (ok) { passed++; System.out.println("[PASS] " + name); }
+        else { failed++; System.out.println("[FAIL] " + name + " | " + extra); }
+    }
+
+    static void deleteRecursively(Path p) {
+        try (java.util.stream.Stream<Path> walk = Files.walk(p)) {
+            walk.sorted(java.util.Comparator.reverseOrder()).forEach(x -> {
+                try { Files.deleteIfExists(x); } catch (Exception ignored) { }
+            });
+        } catch (Exception ignored) { }
+    }
+}
