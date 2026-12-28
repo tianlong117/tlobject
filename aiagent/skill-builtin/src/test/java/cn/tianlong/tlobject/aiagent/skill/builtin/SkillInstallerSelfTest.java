@@ -127,14 +127,16 @@ public class SkillInstallerSelfTest extends TLSkillInstallerSkill {
         Path skillsRoot = Paths.get("skills");
         boolean skillsRootExisted = Files.exists(skillsRoot);
 
-        // ---- 1 非法字符（*）：Paths.get 抛 InvalidPathException（曾逃出 execute 杀应用）----
+        // ---- 1 非法字符（*）：Windows 下 Paths.get 抛 InvalidPathException → "script_path 无效"；
+        // Linux 下 `*` 是合法文件名字符 → 走到 "脚本文件不存在"。两者都算优雅失败（不抛异常/不崩）----
         String n1 = uniqueName();
         try {
             TLMsg r = call(s, null, "script_path", "a*b.py", "skill_name", n1);
-            check("1 非法字符不抛异常且报 script_path 无效",
-                    !isOk(r) && out(r).contains("script_path 无效"), out(r));
+            check("1 非法字符不抛异常且优雅失败",
+                    !isOk(r) && (out(r).contains("script_path 无效") || out(r).contains("脚本文件不存在")),
+                    out(r));
         } catch (Throwable t) {
-            check("1 非法字符不抛异常且报 script_path 无效", false, t.toString());
+            check("1 非法字符不抛异常且优雅失败", false, t.toString());
         } finally {
             deleteRecursively(skillDir(n1));
         }

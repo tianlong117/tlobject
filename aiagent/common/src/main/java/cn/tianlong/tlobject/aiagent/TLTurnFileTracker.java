@@ -225,8 +225,11 @@ final class TLTurnFileTracker implements TLAiAgentParamString {
 
     // ======================== 路径与文本解析 ========================
 
+    // 2026-12-28：路径前缀补 POSIX 绝对路径（/...）——Linux 上脚本输出/旧历史里的绝对路径
+    // 以前匹配不到（只认盘符与 workspace/ 相对路径）；负向后顾已排除 : / . 字母数字，
+    // URL 里的 /x.png 不会误命中
     private static final Pattern OUTPUT_PATH_RE = Pattern.compile(
-            "(?<![A-Za-z0-9_./:\\\\-])((?:[A-Za-z]:[\\\\/]|workspace[\\\\/])"
+            "(?<![A-Za-z0-9_./:\\\\-])((?:[A-Za-z]:[\\\\/]|workspace[\\\\/]|/)"
                     + "[^\\s\"'<>，。；：、（）()]+?\\.(?:html?|png|jpe?g|gif|webp|svg|pdf|"
                     + "docx?|xlsx?|pptx?|md|txt|csv|json|zip|rar|7z))"
                     + "(?=[\\s\"'`，。；：、（）()]|$)",

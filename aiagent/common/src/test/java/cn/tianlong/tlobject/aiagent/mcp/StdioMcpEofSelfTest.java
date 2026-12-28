@@ -12,14 +12,12 @@ public class StdioMcpEofSelfTest {
     static int pass = 0, fail = 0;
 
     public static void main(String[] args) throws Exception {
-        Process exited = new ProcessBuilder("cmd", "/c", "exit", "3")
-                .redirectErrorStream(true).start();
+        Process exited = startExit3();
         exited.waitFor();
         String d1 = StdioMcpTransport.eofDiagnosis(exited, "boom");
         check("已退出进程：报告 exit code", d1.contains("code 3") && d1.contains("boom"));
 
-        Process live = new ProcessBuilder("cmd", "/c", "ping", "-n", "10", "127.0.0.1")
-                .redirectErrorStream(true).start();
+        Process live = startLive();
         try {
             Thread.sleep(100);
             String d2 = StdioMcpTransport.eofDiagnosis(live, null);
@@ -34,6 +32,25 @@ public class StdioMcpEofSelfTest {
 
         System.out.println("[StdioMcpEofSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
+    }
+
+    /** 跨平台：Windows 用 cmd，Linux/macOS 用 sh（CI ubuntu 没有 cmd） */
+    static boolean isWindows() {
+        return System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win");
+    }
+
+    static Process startExit3() throws Exception {
+        return (isWindows()
+                ? new ProcessBuilder("cmd", "/c", "exit", "3")
+                : new ProcessBuilder("sh", "-c", "exit 3"))
+                .redirectErrorStream(true).start();
+    }
+
+    static Process startLive() throws Exception {
+        return (isWindows()
+                ? new ProcessBuilder("cmd", "/c", "ping", "-n", "10", "127.0.0.1")
+                : new ProcessBuilder("sh", "-c", "sleep 5"))
+                .redirectErrorStream(true).start();
     }
 
     static void check(String name, boolean ok) {

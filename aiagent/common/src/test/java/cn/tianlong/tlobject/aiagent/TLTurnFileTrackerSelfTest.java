@@ -32,6 +32,7 @@ public class TLTurnFileTrackerSelfTest implements TLAiAgentParamString {
             testWord();
             testMcp();
             testScriptFallback();
+            testPosixPathExtraction();
             testViewImageAndNoise();
             testAnswerMentionPreference();
             testSubagentStructuredPassThrough();
@@ -139,6 +140,26 @@ public class TLTurnFileTrackerSelfTest implements TLAiAgentParamString {
         t2.recordBatch(List.of(rt),
                 List.of(ok("m2", "文件内容：<" + f.toAbsolutePath() + ">")), "alice");
         check("9 MCP read_file 不产生生成文件", t2.report("mcp.txt", "alice").files.isEmpty());
+    }
+
+    /** 2026-12-28：Linux 兼容——POSIX 绝对路径必须能从输出文本兜底提取；URL 不误命中。 */
+    @SuppressWarnings("unchecked")
+    static void testPosixPathExtraction() throws Exception {
+        java.lang.reflect.Method ex = TLTurnFileTracker.class.getDeclaredMethod(
+                "extractOutputPaths", String.class);
+        ex.setAccessible(true);
+        List<String> posix = (List<String>) ex.invoke(null,
+                "实际：/home/runner/work/tlobject/tlobject/ws/chart.png");
+        check("20 POSIX 绝对路径（Linux）被兜底识别",
+                posix.size() == 1 && posix.get(0).equals(
+                        "/home/runner/work/tlobject/tlobject/ws/chart.png"));
+        List<String> url = (List<String>) ex.invoke(null,
+                "下载 https://example.com/a/b.png 与 http://host/x.txt");
+        check("21 URL 中的路径不被误识别为本地文件", url.isEmpty());
+        List<String> win = (List<String>) ex.invoke(null,
+                "输出：D:\\work\\a\\out.png");
+        check("22 Windows 盘符路径仍被识别",
+                win.size() == 1 && win.get(0).equals("D:\\work\\a\\out.png"));
     }
 
     static void testScriptFallback() {
