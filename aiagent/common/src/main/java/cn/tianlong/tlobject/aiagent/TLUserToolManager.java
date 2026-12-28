@@ -545,6 +545,7 @@ public class TLUserToolManager extends TLBaseModule implements TLAiAgentParamStr
         task.functionName = fn;
         task.displayName = b.displayName != null && !b.displayName.trim().isEmpty()
                 ? b.displayName.trim() : fn;
+        task.policy = TLToolManager.policyForModule(b.module, b.type);
         if (MCP_CALLTOOL.equals(action)) task.nativeName = b.nativeName;
         task.authExempt = true;
         if (TLPersonalToolBinding.KIND_SKILL.equals(b.kind)

@@ -27,6 +27,21 @@
              未配置 approvalModule 时守卫会 WARN；越界路径的 NEED_APPROVAL 退化为放行
              （未配置审批 = 功能未启用），跨用户仍硬拒绝。 -->
         <pathGuard value="true"/>
+        <!-- 工具策略守卫（2026-12-28 守卫集中化）：off|warn|enforce（默认 off）。
+             warn：仅对未声明 ToolPolicySpec 的工具记录一次 policy_missing 告警；
+             enforce：已声明工具按声明做路径/网络守卫（无需 pathGuard 开关），未声明工具含
+             敏感参数（path/url/script_path/command 等）时默认走 policy_unclassified 审批。
+             内置技能（file_operation/word/install_skill/http_request/browser/view_image/
+             scriptExecution/codeExecution/desktop/MCP/agent 工具）已带默认声明。
+             稳定后可切 enforce。 -->
+        <toolPolicyMode value="warn"/>
+        <!-- 工具副作用幂等（2026-12-28，默认 false 灰度）：开启后仅对注入了幂等作用域的调用
+             （workflow 节点/Agent 组派发，值如 wf:<threadId>:<nodeId>）生效——写类工具重跑时
+             同 scope+function+args 直接重放上次成功结果（避免重复副作用）。普通聊天轮不注入 scope。
+        <idempotencyEnabled value="true"/>
+        <idempotencyTtlMs value="86400000"/>
+        <idempotencyMaxEntries value="2000"/>
+        -->
         <!-- 工具输出客观校验：规则见 outputValidator_config.xml；不配置 = 不校验 -->
         <outputValidator value="outputValidator"/>
 

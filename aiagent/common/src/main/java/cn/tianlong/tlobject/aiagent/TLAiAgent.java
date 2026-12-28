@@ -1791,6 +1791,8 @@ public class TLAiAgent extends TLBaseModule
         TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, "userId");
         // 全链追踪：上游 roundId 透传——子 agent 的一轮就是上游的一轮
         TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, AI_P_ROUNDID);
+        // 副作用幂等作用域透传（workflow 节点/Agent 组内的嵌套 agent 工具调用共享同一 scope）
+        TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, AI_P_IDEMPOTENCY_SCOPE);
         // 嵌套审批恢复：对话 Agent 恢复其 pending 工具调用（本 Agent 的 SKILL_EXECUTE）时，
         // 执行器带 approvalDecision=approved。本 Agent 自己的会话里可能存着待批断点
         // （pending_approval）——加载自身会话断点并走标准 pending_approval 恢复路径。
@@ -2430,16 +2432,20 @@ public class TLAiAgent extends TLBaseModule
                                 + " tasks; 免复批 bypass covers single-task batches only", LogLevel.WARN);
                     }
                     String execId2 = sessionId + "_resume_" + System.nanoTime();
+                    Object resumeIdemScope = msg.getSystemParam(AI_P_IDEMPOTENCY_SCOPE, null);
+                    TLMsg resumeExecMsg = createMsg().setAction(TODOOLEXECUTE)
+                            .setParam("tasks", singleTask)
+                            .setSystemParam("executionId", execId2)
+                            .setSystemParam(AI_P_SESSIONID, sessionId)
+                            .setSystemParam("userId", ctx.userId)
+                            .setSystemParam("rootSessionId", ctx.rootSid)
+                            .setSystemParam(AI_P_ROUNDID, ctx.roundId)
+                            .setSystemParam(AI_P_APPROVAL_DECISION, "approved")   // 免复批
+                            .setSystemParam(AI_P_APPROVAL_ORIGIN, approvalOrigin);  // 只跳过来源门禁
+                    if (resumeIdemScope != null && !String.valueOf(resumeIdemScope).trim().isEmpty())
+                        resumeExecMsg.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, String.valueOf(resumeIdemScope));
                     TLMsg singleExecResult = singleTask.isEmpty() ? null
-                            : putMsg(toolExecutor, createMsg().setAction(TODOOLEXECUTE)
-                                    .setParam("tasks", singleTask)
-                                    .setSystemParam("executionId", execId2)
-                                    .setSystemParam(AI_P_SESSIONID, sessionId)
-                                    .setSystemParam("userId", ctx.userId)
-                                    .setSystemParam("rootSessionId", ctx.rootSid)
-                                    .setSystemParam(AI_P_ROUNDID, ctx.roundId)
-                                    .setSystemParam(AI_P_APPROVAL_DECISION, "approved")   // 免复批
-                                    .setSystemParam(AI_P_APPROVAL_ORIGIN, approvalOrigin));  // 只跳过来源门禁
+                            : putMsg(toolExecutor, resumeExecMsg);
                     List<TLAttachmentRef> pendingImages = new ArrayList<>();
                     TLToolExecutor.ToolResult singleResult = null;
                     if (singleExecResult != null) {

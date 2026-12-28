@@ -255,6 +255,13 @@ public interface TLAiAgentParamString extends TLParamString {
     String AI_P_ROOTSESSIONID = "rootSessionId";
     /** 轮次 ID（doChat 每轮生成，SessionManager 按轮落盘；全链追踪的关联键） */
     String AI_P_ROUNDID = "roundId";
+    /**
+     * 副作用幂等作用域（2026-12-28）：框架在 workflow 节点/Agent 组成员派发时注入
+     * （如 {@code wf:<threadId>}、{@code grp_<runId>}），TLAiAgent 透传到工具执行消息，
+     * TLToolExecutor 按 {@code scope|function|sha256(args)} 做重复调用重放/冲突保护。
+     * 普通聊天轮不注入（不启用幂等）。
+     */
+    String AI_P_IDEMPOTENCY_SCOPE = "idempotencyScope";
     /** LLM 消息直入（trace 定点重放等）：调用方提供完整 messages 列表，agent 直接以其为历史进入迭代循环，不追加用户消息 */
     String AI_P_LLMINPUT = "llmInput";
     String AI_P_USERMESSAGE = "userMessage";

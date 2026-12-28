@@ -1,0 +1,147 @@
+package cn.tianlong.tlobject.aiagent.policy;
+
+import java.net.InetAddress;
+import java.net.URI;
+import java.net.UnknownHostException;
+import java.util.Locale;
+
+/**
+ * 统一的 SSRF / 地址分类策略（2026-12-28 守卫集中化）。
+ *
+ * <p>此前同一套判定分散在 {@code TLHttpRequestSkill}、{@code SseMcpTransport}、
+ * {@code TLUserToolService} 三处各自拷贝，改一处漏两处。现集中到这里，各自改为调用本类。</p>
+ *
+ * <ul>
+ *   <li>{@link #isAlwaysBlocked}：无论宽松/严格模式都拒绝——链路本地（含云元数据
+ *       169.254/16、fe80::/10）、任意本地、组播、文档/基准/保留段，以及落在 CGNAT/ULA
+ *       段内的已知云元数据地址（阿里云 100.100.100.200、AWS IPv6 fd00:ec2::254）；</li>
+ *   <li>{@link #isPrivateOrLoopback}：严格模式额外拒绝——回环、RFC1918 私网、CGNAT、
+ *       IPv6 ULA、基准段、0.0.0.0/8。</li>
+ * </ul>
+ */
+public final class TLSsrfPolicy {
+
+    private TLSsrfPolicy() { }
+
+    /** 无论宽松/严格都拒绝：链路本地（含云元数据 169.254/16、fe80::/10）、任意本地、
+     *  组播、文档/基准/保留段，以及落在 CGNAT/ULA 段内的已知云元数据地址。 */
+    public static boolean isAlwaysBlocked(InetAddress a) {
+        if (a == null) return true;
+        if (a.isAnyLocalAddress() || a.isLinkLocalAddress() || a.isMulticastAddress()) return true;
+        byte[] b = a.getAddress();
+        if (b.length == 4) {
+            int b0 = b[0] & 0xff, b1 = b[1] & 0xff, b2 = b[2] & 0xff, b3 = b[3] & 0xff;
+            if (b0 == 0) return true;                                  // 0.0.0.0/8
+            if (b0 == 100 && b1 == 100 && b2 == 100 && b3 == 200) return true; // 阿里云元数据
+            if (b0 == 192 && b1 == 0 && b2 == 0) return true;          // 192.0.0/24
+            if (b0 == 192 && b1 == 0 && b2 == 2) return true;          // 192.0.2/24 TEST-NET-1
+            if (b0 == 198 && b1 == 51 && b2 == 100) return true;       // 198.51.100/24 TEST-NET-2
+            if (b0 == 203 && b1 == 0 && b2 == 113) return true;        // 203.0.113/24 TEST-NET-3
+            if (b0 >= 224) return true;                                // 组播 + 240/4 保留
+            return false;
+        }
+        if (b.length == 16) {
+            int b0 = b[0] & 0xff, b1 = b[1] & 0xff, b2 = b[2] & 0xff, b3 = b[3] & 0xff;
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0d && b3 == 0xb8) return true; // 2001:db8::/32
+            if (b0 == 0x20 && b1 == 0x02) return true;                 // 2002::/16 6to4
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) return true; // 2001::/32 Teredo
+            boolean ec2Meta = b0 == 0xfd && b1 == 0x00 && b2 == 0x0e && b3 == 0xc2;
+            if (ec2Meta) {
+                for (int i = 4; i < 14; i++) if (b[i] != 0) { ec2Meta = false; break; }
+                if (ec2Meta && (b[14] & 0xff) == 0x02 && (b[15] & 0xff) == 0x54)
+                    return true;                                       // AWS IPv6 元数据 fd00:ec2::254
+            }
+            boolean mapped = true;
+            for (int i = 0; i < 10; i++) if (b[i] != 0) { mapped = false; break; }
+            if (mapped && (b[10] & 0xff) == 0xff && (b[11] & 0xff) == 0xff) {
+                try {
+                    return isAlwaysBlocked(InetAddress.getByAddress(
+                            new byte[]{b[12], b[13], b[14], b[15]}));
+                } catch (UnknownHostException e) {
+                    return true;                                        // 解析不了按拒绝（fail-closed）
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 严格模式额外拒绝：环回/私有 RFC1918/CGNAT/ULA/基准段 */
+    public static boolean isPrivateOrLoopback(InetAddress a) {
+        if (a == null || isAlwaysBlocked(a)) return true;
+        if (a.isLoopbackAddress() || a.isSiteLocalAddress()) return true;
+        byte[] b = a.getAddress();
+        if (b.length == 4) {
+            int b0 = b[0] & 0xff, b1 = b[1] & 0xff;
+            if (b0 == 0) return true;                              // 0.0.0.0/8
+            if (b0 == 100 && (b1 & 0xC0) == 64) return true;       // 100.64/10 CGNAT
+            if (b0 == 198 && (b1 == 18 || b1 == 19)) return true;  // 198.18/15 benchmark
+            return false;
+        }
+        if (b.length == 16) {
+            int b0 = b[0] & 0xff;
+            if ((b0 & 0xfe) == 0xfc) return true;                  // fc00::/7 ULA
+            boolean mapped = true;
+            for (int i = 0; i < 10; i++) if (b[i] != 0) { mapped = false; break; }
+            if (mapped && (b[10] & 0xff) == 0xff && (b[11] & 0xff) == 0xff) {
+                try {
+                    return isPrivateOrLoopback(InetAddress.getByAddress(
+                            new byte[]{b[12], b[13], b[14], b[15]}));
+                } catch (UnknownHostException e) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 当前配置下是否拒绝：宽松模式只拒链路本地/保留；严格模式连私有/环回一起拒 */
+    public static boolean isBlocked(InetAddress a, boolean allowPrivateNetwork) {
+        return allowPrivateNetwork ? isAlwaysBlocked(a) : isPrivateOrLoopback(a);
+    }
+
+    /**
+     * 解析 IP 字面量（IPv4 点分/IPv6/整数/十六进制写法）；普通域名返回 null 交给 DNS 守卫。
+     */
+    public static InetAddress parseIpLiteral(String host) {
+        if (host == null || host.isEmpty()) return null;
+        String h = host;
+        if (h.startsWith("[") && h.endsWith("]")) h = h.substring(1, h.length() - 1);
+        boolean numeric = h.indexOf(':') >= 0
+                || h.matches("[0-9.]+")
+                || h.matches("(?i)0x[0-9a-f.]+");
+        if (!numeric) return null;
+        try { return InetAddress.getByName(h); }
+        catch (Exception e) { return null; }
+    }
+
+    /**
+     * 执行器级网络兜底（不做 DNS 解析——各工具自身的 DNS 守卫负责解析后检查）：
+     * 校验 URL 语法（仅 http/https、必须有主机名）与字面 IP 是否命中始终拒绝段。
+     * 宽松/严格私网策略由调用方工具自己按配置决定，这里只管"任何配置都不该访问"的地址。
+     *
+     * @return null=通过；否则为拒绝文案
+     */
+    public static String checkUrlLiteral(String url) {
+        if (url == null || url.trim().isEmpty()) return null;
+        String raw = url.trim();
+        try {
+            URI u = new URI(raw);
+            String scheme = u.getScheme();
+            if (scheme == null || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)))
+                return "只允许 http/https URL: " + raw;
+            String host = u.getHost();
+            if (host == null || host.trim().isEmpty())
+                return "URL 缺少主机名: " + raw;
+            String h = host.toLowerCase(Locale.ROOT);
+            if (h.equals("metadata.google.internal") || h.equals("169.254.169.254")
+                    || h.equals("169.254.170.2") || h.equals("100.100.100.200"))
+                return "不允许访问该地址: " + host;
+            InetAddress lit = parseIpLiteral(host);
+            if (lit != null && isAlwaysBlocked(lit))
+                return "不允许访问该地址（云元数据/链路本地/保留段）: " + host;
+        } catch (Exception e) {
+            return "URL 不合法: " + raw;
+        }
+        return null;
+    }
+}

@@ -865,6 +865,10 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 .setSystemParam("userId", seed.userId)
                 .setSystemParam(AI_P_ROUNDID, seed.roundId)
                 .setSystemParam(AI_P_AGENTNAME, seed.agentName);
+        // 副作用幂等作用域（workflow 节点/Agent 组派发时注入在入口消息上）：透传到工具执行消息
+        Object idemScope = seed.msg != null ? seed.msg.getSystemParam(AI_P_IDEMPOTENCY_SCOPE, null) : null;
+        if (idemScope != null && !String.valueOf(idemScope).trim().isEmpty())
+            execMsg.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, String.valueOf(idemScope));
         execMsg.setSource(seed.agentName);
         return putMsg(deps.toolExecutor, execMsg);
     }

@@ -1097,7 +1097,12 @@ public class TLAgentGroup extends TLBaseModule
             checkpoint(ctx, "TERMINAL");
         }
         try {
-            if (ctx.store != null) ctx.store.finishRun(ctx.runId, status, output);
+            if (ctx.store != null) {
+                // 终态 CAS：仅 RUNNING → 终态（防与中断/清扫/并发收尾互相覆盖）
+                boolean cas = ctx.store.casStatus(ctx.runId, status, output, "RUNNING");
+                if (!cas) putLog("Group [" + name + "] finish CAS 未命中（run 已被并发收口）: " + ctx.runId,
+                        LogLevel.WARN);
+            }
         } catch (Throwable t) {
             putLog("Group [" + name + "] checkpoint finish failed: " + t, LogLevel.WARN);
         }
@@ -1120,7 +1125,7 @@ public class TLAgentGroup extends TLBaseModule
             checkpoint(ctx, "INTERRUPTED");
         }
         try {
-            if (ctx.store != null) ctx.store.finishRun(ctx.runId, "INTERRUPTED", "");
+            if (ctx.store != null) ctx.store.casStatus(ctx.runId, "INTERRUPTED", "", "RUNNING");
         } catch (Throwable ignored) {
             // checkpoint 是旁路，中断路径不能因存储异常改变返回
         }
@@ -1311,7 +1316,7 @@ public class TLAgentGroup extends TLBaseModule
         }
         if (checkpointTtlMs > 0 && run.updatedAt > 0
                 && System.currentTimeMillis() - run.updatedAt > checkpointTtlMs) {
-            try { store.finishRun(threadId, "EXPIRED", run.finalOutput); } catch (Throwable ignored) {}
+            try { store.casStatus(threadId, "EXPIRED", run.finalOutput, status); } catch (Throwable ignored) {}
             return createMsg().setParam(RESULT, false)
                     .setParam("errorCode", "group_run_expired")
                     .setParam(AI_P_RESPONSE, "组运行已过期（超过 checkpointTtlMs），无法恢复；如需重做请重新调用本组");
@@ -1321,7 +1326,6 @@ public class TLAgentGroup extends TLBaseModule
                     .setParam("errorCode", "group_resuming")
                     .setParam(AI_P_RESPONSE, "该组运行正在恢复中，请稍后重试");
         }
-
         String baseSession = runSid.isEmpty() ? callSid : runSid;
         String rootSid = run.rootSessionId == null ? baseSession : run.rootSessionId;
         String owner = run.ownerUserId == null ? "" : run.ownerUserId;
@@ -1342,6 +1346,13 @@ public class TLAgentGroup extends TLBaseModule
                 return createMsg().setParam(RESULT, false)
                         .setParam("errorCode", "group_snapshot_unavailable")
                         .setParam(AI_P_RESPONSE, "组运行快照不可用（可能写入失败），无法恢复");
+            }
+            // 跨进程/并发恢复 CAS 抢占（快照校验通过后再抢占，避免校验失败把 run 置成 RUNNING）：
+            // 仅观察到的状态可转 RUNNING（另一实例已抢占/终态 → 冲突）
+            if (!store.casStatus(threadId, "RUNNING", run.finalOutput, status)) {
+                return createMsg().setParam(RESULT, false)
+                        .setParam("errorCode", "group_resume_conflict")
+                        .setParam(AI_P_RESPONSE, "组运行状态已被并发修改，恢复冲突：请稍后重试");
             }
             // 崩溃瞬间在跑的成员：记 UNCERTAIN 并重跑（at-least-once）
             for (String m : state.memberNames) {
@@ -1393,8 +1404,7 @@ public class TLAgentGroup extends TLBaseModule
                     .setParam("agentName", getName());
             monitorReg.setSystemParam(IGNOREMODULEISNULL, true);
             putMsg(M_AGENTMONITOR, monitorReg);
-            // 恢复期间 run 行置 RUNNING（本进程活跃判据仍是 activeRuns）
-            try { store.finishRun(threadId, "RUNNING", run.finalOutput); } catch (Throwable ignored) {}
+            // 恢复期间 run 行已由入口 CAS 置 RUNNING（本进程活跃判据仍是 activeRuns）
             if (ctx.stopRequested()) {
                 ctx.cancelled = true;
                 return cancelledResult(ctx);
@@ -1411,6 +1421,10 @@ public class TLAgentGroup extends TLBaseModule
         } catch (RuntimeException e) {
             putLog("Group resume failed: " + e, LogLevel.WARN);
             if (ctx != null) markInterrupted(ctx, "error: " + e);
+            else {
+                // 抢占后、ctx 建立前失败：把 RUNNING 回退 INTERRUPTED（否则该 run 因 RUNNING 永不恢复）
+                try { store.casStatus(threadId, "INTERRUPTED", "", "RUNNING"); } catch (Throwable ignored) { }
+            }
             return createMsg().setParam(RESULT, false)
                     .setParam("errorCode", "group_resume_failed")
                     .setParam(AI_P_RESPONSE, "组恢复失败: " + e);
@@ -1568,12 +1582,16 @@ public class TLAgentGroup extends TLBaseModule
             TLMsg result;
             boolean threw = false;
             try {
-                result = putMsg(member, createMsg().setAction(AGENT_CHAT)
+                TLMsg memberMsg = createMsg().setAction(AGENT_CHAT)
                         .setParam(AI_P_USERMESSAGE, currentInput)
                         .setSystemParam(AI_P_SESSIONID, sid)
                         .setSystemParam("rootSessionId", ctx.rootSessionId)
                         .setSystemParam(AI_P_ROUNDID, ctx.roundId)
-                        .setSystemParam(AI_P_USERID, ctx.userId));
+                        .setSystemParam(AI_P_USERID, ctx.userId);
+                // 副作用幂等：同一组 run（checkpoint runId）内成员重跑共用 scope（成员进工具调用）
+                if (ctx.runId != null && !ctx.runId.isEmpty())
+                    memberMsg.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, ctx.runId + ":" + mName);
+                result = putMsg(member, memberMsg);
             } catch (Throwable t) {
                 threw = true;
                 result = null;
@@ -1715,6 +1733,9 @@ public class TLAgentGroup extends TLBaseModule
                     // 成员表与实例表脱节时不关停应用
                     .setSystemParam(IGNOREMODULEISNULL, true)
                     .setDestination(mName);
+            // 副作用幂等：同一组 run 内成员重跑共用 scope（并行成员各自一份 scope）
+            if (ctx.runId != null && !ctx.runId.isEmpty())
+                msg.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, ctx.runId + ":" + mName);
             if (ctx.progress != null)
                 ctx.progress.member(mName, TLAgentGroupProgressPublisher.TYPE_MEMBER,
                         "RUNNING", attempt, 0, "");

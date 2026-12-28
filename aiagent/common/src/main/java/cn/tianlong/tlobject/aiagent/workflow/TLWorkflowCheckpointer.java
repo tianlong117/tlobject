@@ -36,6 +36,9 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
     /** threadId → 已写入的最大 seq（beginRun/loadRun 时播种） */
     private final Map<String, Integer> lastSeq = new ConcurrentHashMap<>();
 
+    /** ai_workflow_runs.version 列是否已就绪（老库幂等迁移；2026-12-28） */
+    private volatile boolean versionColumnReady = false;
+
     public TLWorkflowCheckpointer(TLBaseModule caller, IObject runsTable, IObject checkpointsTable) {
         if (caller == null || runsTable == null || checkpointsTable == null) {
             throw new IllegalArgumentException("checkpointer 依赖 caller/runsTable/checkpointsTable");
@@ -142,9 +145,17 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
         up.put("last_seq", seq);
         up.put("updated_at", now);
         up.put("thread_id", threadId);
-        caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
-                .setParam(DB_P_SQL, "update [table] set last_seq=?,updated_at=? where thread_id=?")
+        // CAS 附加条件：只有仍在 RUNNING 的 run 才推进 last_seq（本实例被清扫/他处收口后
+        // 不再写游标，避免覆盖终态行）；表实现不返回影响行数（-1）时保持旧判据。
+        TLMsg upR = caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
+                .setParam(DB_P_SQL, "update [table] set last_seq=?,updated_at=? where thread_id=? and status='RUNNING'")
                 .setParam(DB_P_PARAMS, up));
+        int upAffected = affectedRows(upR);
+        if (upAffected == 0) {
+            caller.putLog("checkpoint: run " + threadId + " 已非 RUNNING，快照 seq=" + seq
+                    + " 不再推进游标（run 已被收口/清扫）", cn.tianlong.tlobject.modules.LogLevel.WARN);
+            return false;
+        }
 
         if (!degradedFields.isEmpty()) {
             // 产出字段有不可序列化项：run 行标记，恢复时明确告警
@@ -166,14 +177,90 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
 
     public synchronized boolean abort(String threadId) {
         if (threadId == null) return false;
+        // CAS：仅非 RUNNING 且非终态可放弃（RUNNING 由执行引擎收尾；终态拒绝覆盖）
+        return casStatus(threadId, "ABORTED", "aborted",
+                "INTERRUPTED", "TIMEOUT", "PARTIAL", "FAILED");
+    }
+
+    /**
+     * 状态迁移 CAS（条件 UPDATE + version+1 + 影响行数判定）。跨进程防双恢复：
+     * resume 抢占使用 {@code fromStatuses=观察到的状态}，两实例只有一个 UPDATE 命中行。
+     */
+    @Override
+    public synchronized boolean casStatus(String threadId, String toStatus, String message,
+                                          String... fromStatuses) {
+        if (threadId == null || toStatus == null) return false;
+        boolean hasVer = versionColumnReady || ensureVersionColumn();
+        StringBuilder sql = new StringBuilder("update [table] set status=?");
         LinkedHashMap<String, Object> p = new LinkedHashMap<>();
-        p.put("status", "ABORTED");
+        p.put("status", toStatus);
+        if (hasVer) sql.append(",version=version+1");
+        sql.append(",updated_at=?");
         p.put("updated_at", System.currentTimeMillis());
+        sql.append(" where thread_id=?");
         p.put("thread_id", threadId);
+        int n = 0;
+        if (fromStatuses != null) {
+            StringBuilder in = new StringBuilder();
+            for (String fs : fromStatuses) {
+                if (fs == null) continue;
+                if (in.length() > 0) in.append(',');
+                in.append('?');
+                p.put("fs" + (n++), fs);
+            }
+            if (in.length() > 0) sql.append(" and status in (").append(in).append(')');
+        }
         TLMsg r = caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
-                .setParam(DB_P_SQL, "update [table] set status=?,updated_at=? where thread_id=?")
+                .setParam(DB_P_SQL, sql.toString())
                 .setParam(DB_P_PARAMS, p));
-        return ok(r);
+        int affected = affectedRows(r);
+        if (affected >= 0) return ok(r) && affected > 0;
+        return ok(r);   // 表实现不回影响行数：退化为状态条件 UPDATE 的 RESULT
+    }
+
+    /** UPDATE 影响行数（DB_R_RESULT）；未返回时 -1（调用方退化为 RESULT 判据） */
+    static int affectedRows(TLMsg r) {
+        if (r == null) return -1;
+        Object v = r.getParam(DB_R_RESULT);
+        if (v instanceof Number) return ((Number) v).intValue();
+        if (v != null) {
+            try { return Integer.parseInt(String.valueOf(v)); } catch (NumberFormatException ignored) { }
+        }
+        return -1;
+    }
+
+    /**
+     * 老库幂等迁移：ai_workflow_runs 补 version 列（仿 ai_sessions.pinned 的 pragma/select 探测）。
+     * 失败不抛（返回 false → casStatus 退化为不带 version 的状态条件 UPDATE，仍能防双恢复）。
+     */
+    private boolean ensureVersionColumn() {
+        try {
+            boolean has = false;
+            TLMsg probe = caller.putMsg(runsTable, caller.createMsg().setAction(DB_QUERY)
+                    .setParam(DB_P_SQL, "pragma table_info([table])")
+                    .setParam(DB_P_RESULTTYPE, cn.tianlong.tlobject.db.TLDatabase.RESULT_TYPE.MAPLIST));
+            List<Map<String, Object>> cols = rowsOf(probe);
+            if (cols == null) {
+                TLMsg p2 = caller.putMsg(runsTable, caller.createMsg().setAction(DB_QUERY)
+                        .setParam(DB_P_SQL, "select version from [table] limit 1")
+                        .setParam(DB_P_RESULTTYPE, cn.tianlong.tlobject.db.TLDatabase.RESULT_TYPE.MAPLIST));
+                has = rowsOf(p2) != null;
+            } else {
+                for (Map<String, Object> c : cols) {
+                    Object n = c.get("name");
+                    if (n != null && "version".equalsIgnoreCase(String.valueOf(n))) { has = true; break; }
+                }
+            }
+            if (!has) {
+                TLMsg r = caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
+                        .setParam(DB_P_SQL, "alter table [table] add column version integer not null default 0"));
+                if (!ok(r)) return false;
+            }
+            versionColumnReady = true;
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** 启动清扫：上一个进程遗留的 RUNNING 行收口为 INTERRUPTED（单实例部署前提）。 */
@@ -212,6 +299,7 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
         rec.inputJson = str(row, "input_json");
         rec.status = str(row, "status");
         rec.lastSeq = num(row, "last_seq", 0);
+        rec.version = num(row, "version", 0);
         rec.degraded = num(row, "degraded", 0) != 0;
         rec.maxParallel = num(row, "max_parallel", 0);
         rec.workflowTimeout = num(row, "workflow_timeout", 0L);

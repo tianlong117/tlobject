@@ -872,6 +872,9 @@ public class TLWorkflowEngine implements TLParamString {
                 input.setSystemParam("userId", initial.getSystemParam("userId", ""));
             if (initial.containsSystemParam("roundId"))
                 input.setSystemParam("roundId", initial.getSystemParam("roundId", ""));
+            // 副作用幂等作用域（2026-12-28）：透传 run 级 scope 给节点（宿主在 runAgentNode 拼 nodeId）
+            if (initial.containsSystemParam("idempotencyScope"))
+                input.setSystemParam("idempotencyScope", initial.getSystemParam("idempotencyScope", ""));
         }
         return input;
     }

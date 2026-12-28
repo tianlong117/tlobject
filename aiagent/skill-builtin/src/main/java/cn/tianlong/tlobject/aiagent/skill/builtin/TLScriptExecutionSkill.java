@@ -33,6 +33,14 @@ import java.util.concurrent.TimeUnit;
  * 作者:tianlong
  */
 public class TLScriptExecutionSkill extends TLBaseSkill {
+    /** 工具策略声明（守卫集中化；配置 pathArgs/networkArgs/risk/domain 可覆盖） */
+    @Override
+    protected cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec declaredToolPolicy() {
+        return cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.of(
+                cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.RISK_EXEC,
+                java.util.List.of("script_path"), null);
+    }
+
 
     /** 解释器命令（如 python, python3, bash, node） */
     private String interpreter = "python";

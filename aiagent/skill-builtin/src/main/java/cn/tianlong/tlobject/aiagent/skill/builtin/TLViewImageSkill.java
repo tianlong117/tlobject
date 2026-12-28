@@ -29,6 +29,14 @@ import java.util.stream.Stream;
  * 作者:tianlong
  */
 public class TLViewImageSkill extends TLBaseSkill {
+    /** 工具策略声明（守卫集中化；配置 pathArgs/networkArgs/risk/domain 可覆盖） */
+    @Override
+    protected cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec declaredToolPolicy() {
+        return cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.of(
+                cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.RISK_READ,
+                java.util.List.of("path"), null);
+    }
+
 
     private final Gson gson = new GsonBuilder().disableHtmlEscaping().create();
     /** 附加允许根（null = 仅本用户 workspace/data，由 TLUserWorkspace 判定） */

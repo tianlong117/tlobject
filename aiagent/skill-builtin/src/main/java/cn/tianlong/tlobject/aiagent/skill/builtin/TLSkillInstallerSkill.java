@@ -37,6 +37,14 @@ import java.util.Map;
  * @since 2026/7/29
  */
 public class TLSkillInstallerSkill extends TLBaseSkill {
+    /** 工具策略声明（守卫集中化；配置 pathArgs/networkArgs/risk/domain 可覆盖） */
+    @Override
+    protected cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec declaredToolPolicy() {
+        return cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.of(
+                cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.RISK_WRITE,
+                java.util.List.of("script_path"), null);
+    }
+
 
     /** 默认解释器 */
     private static final String DEFAULT_INTERPRETER = "python";

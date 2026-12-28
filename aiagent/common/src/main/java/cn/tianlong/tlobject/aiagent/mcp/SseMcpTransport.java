@@ -1,6 +1,7 @@
 package cn.tianlong.tlobject.aiagent.mcp;
 
 import cn.tianlong.tlobject.aiagent.TLAiAgentParamString;
+import cn.tianlong.tlobject.aiagent.policy.TLSsrfPolicy;
 import cn.tianlong.tlobject.modules.LogLevel;
 import okhttp3.*;
 
@@ -119,64 +120,15 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
         }
     }
 
-    /** 无论是否允许私网都拒绝：链路本地（含 169.254.169.254）/任意本地/组播/已知云元数据地址 */
+    /** 无论是否允许私网都拒绝：链路本地（含 169.254.169.254）/任意本地/组播/已知云元数据地址。
+     *  统一实现见 {@link TLSsrfPolicy}（与 http_request/个人工具共用一份规则）。 */
     public static boolean isSsrfAlwaysBlocked(java.net.InetAddress a) {
-        if (a == null) return true;
-        if (a.isAnyLocalAddress() || a.isLinkLocalAddress() || a.isMulticastAddress()) return true;
-        byte[] b = a.getAddress();
-        if (b.length == 4) {
-            int b0 = b[0] & 0xff, b1 = b[1] & 0xff, b2 = b[2] & 0xff, b3 = b[3] & 0xff;
-            if (b0 == 100 && b1 == 100 && b2 == 100 && b3 == 200) return true;   // 阿里云元数据
-            return false;
-        }
-        if (b.length == 16) {
-            int b0 = b[0] & 0xff, b1 = b[1] & 0xff, b2 = b[2] & 0xff, b3 = b[3] & 0xff;
-            boolean ec2 = b0 == 0xfd && b1 == 0x00 && b2 == 0x0e && b3 == 0xc2;
-            if (ec2) {
-                for (int i = 4; i < 14; i++) if (b[i] != 0) { ec2 = false; break; }
-                if (ec2 && (b[14] & 0xff) == 0x02 && (b[15] & 0xff) == 0x54) return true; // AWS IPv6 元数据
-            }
-            boolean mapped = true;
-            for (int i = 0; i < 10; i++) if (b[i] != 0) { mapped = false; break; }
-            if (mapped && (b[10] & 0xff) == 0xff && (b[11] & 0xff) == 0xff) {
-                try {
-                    return isSsrfAlwaysBlocked(java.net.InetAddress.getByAddress(
-                            new byte[]{b[12], b[13], b[14], b[15]}));
-                } catch (java.net.UnknownHostException e) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return TLSsrfPolicy.isAlwaysBlocked(a);
     }
 
-    /** 严格模式额外拒绝：环回/私有 RFC1918/CGNAT/ULA/基准段 */
+    /** 严格模式额外拒绝：环回/私有 RFC1918/CGNAT/ULA/基准段。统一实现见 {@link TLSsrfPolicy}。 */
     public static boolean isSsrfPrivateAddress(java.net.InetAddress a) {
-        if (a == null || isSsrfAlwaysBlocked(a)) return true;
-        if (a.isLoopbackAddress() || a.isSiteLocalAddress()) return true;
-        byte[] b = a.getAddress();
-        if (b.length == 4) {
-            int b0 = b[0] & 0xff, b1 = b[1] & 0xff;
-            if (b0 == 0) return true;                              // 0.0.0.0/8
-            if (b0 == 100 && (b1 & 0xC0) == 64) return true;       // 100.64/10 CGNAT
-            if (b0 == 198 && (b1 == 18 || b1 == 19)) return true;  // 198.18/15 benchmark
-            return false;
-        }
-        if (b.length == 16) {
-            int b0 = b[0] & 0xff;
-            if ((b0 & 0xfe) == 0xfc) return true;                  // fc00::/7 ULA
-            boolean mapped = true;
-            for (int i = 0; i < 10; i++) if (b[i] != 0) { mapped = false; break; }
-            if (mapped && (b[10] & 0xff) == 0xff && (b[11] & 0xff) == 0xff) {
-                try {
-                    return isSsrfPrivateAddress(java.net.InetAddress.getByAddress(
-                            new byte[]{b[12], b[13], b[14], b[15]}));
-                } catch (java.net.UnknownHostException e) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return TLSsrfPolicy.isPrivateOrLoopback(a);
     }
 
     @Override

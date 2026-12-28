@@ -338,7 +338,20 @@ public final class TLUserWorkspace implements TLAiAgentParamString {
      */
     public static Decision evaluate(String toolName, Map<String, Object> args, TLMsg msg) {
         List<String> keys = toolName == null ? null : PATH_ARGS.get(toolName);
-        if (keys == null || args == null) return Decision.allow();
+        return evaluatePaths(keys, args, msg);
+    }
+
+    /** 旧登记表查路径参数键（兼容用；新工具改为声明式 ToolPolicySpec.pathArgs） */
+    public static List<String> legacyPathArgs(String toolName) {
+        return toolName == null ? null : PATH_ARGS.get(toolName);
+    }
+
+    /**
+     * 按显式路径参数键列表评估（声明式策略入口）：与 {@link #evaluate(String, Map, TLMsg)}
+     * 同一套解析/归属判定逻辑，参数键由调用方（工具策略声明）给出。
+     */
+    public static Decision evaluatePaths(List<String> keys, Map<String, Object> args, TLMsg msg) {
+        if (keys == null || keys.isEmpty() || args == null) return Decision.allow();
         String uid = userId(msg);
         List<Path> all = new ArrayList<>();
         List<Path> outside = new ArrayList<>();

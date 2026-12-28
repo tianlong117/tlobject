@@ -1,0 +1,16 @@
+# Self-test categories (one "<tag> <regex>" per line; matched against FQCN)
+# Tests without any tag are "fast" (run by default and by --tag fast).
+# Tags:
+#   needs-browser  requires Playwright browsers installed (skip in CI fast)
+#   needs-python   spawns python / platform shell (skip in CI fast; run locally where available)
+#   needs-network  requires external network access
+#   slow           takes > 1 minute
+#
+# 2026-12-28: initial classification from local (Windows + python) pass run.
+needs-browser BrowserClickSemanticsSelfTest
+needs-python CodeExecutionEncodingSelfTest
+needs-python CodeExecutionEnvIsolationSelfTest
+needs-python ScriptCrossUserSelfTest
+needs-python ScriptSkillSelfTest
+needs-python WorkspaceModeExecutionSelfTest
+needs-python TLProcessRegistrySelfTest

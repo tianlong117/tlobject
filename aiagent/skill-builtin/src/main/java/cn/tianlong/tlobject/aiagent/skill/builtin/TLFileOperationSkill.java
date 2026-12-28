@@ -27,6 +27,14 @@ import java.util.regex.Pattern;
  * 作者:tianlong
  */
 public class TLFileOperationSkill extends TLBaseSkill {
+    /** 工具策略声明（守卫集中化；配置 pathArgs/networkArgs/risk/domain 可覆盖） */
+    @Override
+    protected cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec declaredToolPolicy() {
+        return cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.of(
+                cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.RISK_WRITE,
+                java.util.List.of("path"), null);
+    }
+
 
     /** 允许操作的根目录（安全限制） */
     private String allowedRootPath = ".";

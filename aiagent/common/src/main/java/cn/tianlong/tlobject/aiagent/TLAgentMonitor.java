@@ -1,5 +1,7 @@
 package cn.tianlong.tlobject.aiagent;
 
+import cn.tianlong.tlobject.aiagent.trace.TLTraceEvent;
+import cn.tianlong.tlobject.aiagent.trace.TLTraceExporterHub;
 import cn.tianlong.tlobject.base.IObject;
 import cn.tianlong.tlobject.base.TLBaseModule;
 import cn.tianlong.tlobject.base.TLMsg;
@@ -112,6 +114,10 @@ public class TLAgentMonitor extends TLBaseModule implements TLAiAgentParamString
 
     /** 是否落盘 JSONL（agentMonitor 配置 enableTrace，默认 false——不落盘但内存保留最新轮） */
     private boolean enableTrace = false;
+
+    /** 可观测导出（2026-12-28）：traceExporter=off|jsonl|otlp（默认 off 不创建）；由 recordStage 统一喂事件 */
+    private volatile TLTraceExporterHub traceExporterHub;
+    private final java.util.Map<String, String> traceExportParams = new LinkedHashMap<>();
 
     // ======================== 进程级 Token 总累计（内存态，重启清零） ========================
     /** 本模块为工厂单例，以下计数器即进程级；AtomicLong 保证多 agent 多线程安全累加 */
@@ -249,6 +255,19 @@ public class TLAgentMonitor extends TLBaseModule implements TLAiAgentParamString
                 putLog("init: getTable(aiTokenStats) failed: " + e, LogLevel.WARN);
             }
         }
+        // 可观测导出（默认 off = 不创建 hub/不占线程）
+        if (traceExporterHub == null && !traceExportParams.isEmpty()) {
+            try {
+                traceExporterHub = TLTraceExporterHub.fromParams(traceExportParams,
+                        warn -> putLog(warn, LogLevel.WARN));
+                if (traceExporterHub != null) {
+                    putLog("trace exporter enabled: " + traceExportParams.get("traceExporter"),
+                            LogLevel.INFO);
+                }
+            } catch (Throwable t) {
+                putLog("trace exporter init failed: " + t, LogLevel.WARN);
+            }
+        }
         return this;
     }
 
@@ -256,6 +275,14 @@ public class TLAgentMonitor extends TLBaseModule implements TLAiAgentParamString
     protected void setModuleParams() {
         if (params != null && params.get("enableTrace") != null) {
             enableTrace = "true".equals(params.get("enableTrace"));
+        }
+        if (params != null) {
+            for (String k : new String[]{"traceExporter", "traceExportFile", "otlpEndpoint",
+                    "otlpHeaders", "traceExportServiceName", "traceExportTimeoutMs",
+                    "traceExportQueueSize"}) {
+                String v = params.get(k);
+                if (v != null && !v.trim().isEmpty()) traceExportParams.put(k, v.trim());
+            }
         }
         if (params != null && params.get("persistTokenStats") != null) {
             persistTokenStats = "true".equals(params.get("persistTokenStats"));
@@ -320,7 +347,36 @@ public class TLAgentMonitor extends TLBaseModule implements TLAiAgentParamString
                 putLog("recordStage: write trace failed: " + e.toString(), LogLevel.WARN);
             }
         }
+        // 可观测导出（异步有界队列，fail-open；off 时 hub 为 null 零开销）
+        TLTraceExporterHub hub = traceExporterHub;
+        if (hub != null) {
+            try {
+                TLTraceEvent ev = new TLTraceEvent();
+                ev.ts = rec.ts;
+                ev.agentName = rec.agentName;
+                ev.sessionId = rec.sessionId;
+                ev.rootSessionId = rootSid;
+                ev.roundId = rec.roundId;
+                ev.userId = msg.getStringParam("userId", "");
+                ev.stage = rec.stage;
+                ev.detail = rec.detail;
+                ev.durationMs = rec.durationMs;
+                hub.emit(ev);
+            } catch (Throwable ignored) {
+                // 导出是旁路：任何异常不影响 recordStage 返回
+            }
+        }
         return createMsg().setParam(RESULT, true);
+    }
+
+    @Override
+    protected TLMsg destroy(Object fromWho, TLMsg msg) {
+        TLTraceExporterHub hub = traceExporterHub;
+        if (hub != null) {
+            try { hub.close(); } catch (Throwable ignored) { }
+            traceExporterHub = null;
+        }
+        return super.destroy(fromWho, msg);
     }
 
     /** 查询某会话最新一轮的环节记录 */

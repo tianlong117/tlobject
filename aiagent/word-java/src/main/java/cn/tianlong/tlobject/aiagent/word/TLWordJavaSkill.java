@@ -35,6 +35,14 @@ import java.util.concurrent.locks.ReentrantLock;
  * 创建日期：2026/10/07 作者:tianlong
  */
 public class TLWordJavaSkill extends TLBaseSkill {
+    /** 工具策略声明（守卫集中化；配置 pathArgs/networkArgs/risk/domain 可覆盖） */
+    @Override
+    protected cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec declaredToolPolicy() {
+        return cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.of(
+                cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.RISK_WRITE,
+                java.util.List.of("path", "output"), null);
+    }
+
 
     private String allowedRootPath = ".";
     private String workDir = "data/documents";

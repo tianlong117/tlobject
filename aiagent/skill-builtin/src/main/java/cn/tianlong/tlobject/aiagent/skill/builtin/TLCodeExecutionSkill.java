@@ -27,6 +27,14 @@ import java.util.concurrent.TimeUnit;
  * 作者:tianlong
  */
 public class TLCodeExecutionSkill extends TLBaseSkill {
+    /** 工具策略声明（守卫集中化；配置 pathArgs/networkArgs/risk/domain 可覆盖） */
+    @Override
+    protected cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec declaredToolPolicy() {
+        return cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.of(
+                cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.RISK_EXEC,
+                null, null);
+    }
+
 
     /** 最大执行时间（秒） */
     private int maxExecutionTime = 30;

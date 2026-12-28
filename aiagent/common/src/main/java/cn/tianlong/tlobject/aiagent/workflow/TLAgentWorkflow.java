@@ -1178,6 +1178,12 @@ public class TLAgentWorkflow extends TLBaseModule
             engine.setCheckpointSink(snapshot -> store.appendSnapshot(tid, snapshot));
         }
 
+        // 副作用幂等作用域：同一 run（threadId；无 checkpoint 时用匿名 run scope）内的节点重跑
+        // 共用同一 scope，TLToolExecutor 据此对工具调用重放/防重（见 AI_P_IDEMPOTENCY_SCOPE）。
+        String idemRunScope = (threadId != null && !threadId.isEmpty())
+                ? threadId : ("wf_" + name + "_" + System.nanoTime());
+        input.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, idemRunScope);
+
         putLog("Workflow [" + name + "] starting: " + workflowNodes.size()
                 + " nodes, " + workflowEdges.size() + " edges", LogLevel.INFO);
 
@@ -1186,7 +1192,7 @@ public class TLAgentWorkflow extends TLBaseModule
         try {
             result = engine.execute();
         } catch (RuntimeException e) {
-            if (store != null) store.finishRun(threadId, "FAILED", String.valueOf(e));
+            if (store != null) store.casStatus(threadId, "FAILED", String.valueOf(e), "RUNNING");
             for (String w : engine.drainWarnings()) {
                 putLog("Workflow [" + name + "] " + w, LogLevel.WARN);
             }
@@ -1202,7 +1208,12 @@ public class TLAgentWorkflow extends TLBaseModule
         TLMsg ret = buildWorkflowRet(result, context, workflowNodes, elapsed);
         if (store != null) {
             ret.setParam("threadId", threadId);
-            store.finishRun(threadId, runStatusOf(result), result.getStringParam("message", ""));
+            // 终态 CAS：仅 RUNNING → 终态（防与超时/暂停收口/并发收尾互相覆盖）
+            if (!store.casStatus(threadId, runStatusOf(result),
+                    result.getStringParam("message", ""), "RUNNING")) {
+                putLog("Workflow [" + name + "] finish CAS 未命中（run 已被并发收口）: " + threadId,
+                        LogLevel.WARN);
+            }
         }
 
         putLog("Workflow [" + name + "] done in " + elapsed + "ms: "
@@ -1546,7 +1557,7 @@ public class TLAgentWorkflow extends TLBaseModule
         }
         if ("INTERRUPTED".equals(st) && checkpointTtlMs > 0
                 && System.currentTimeMillis() - run.updatedAt > checkpointTtlMs) {
-            store.finishRun(threadId, "EXPIRED", "ttl expired");
+            store.casStatus(threadId, "EXPIRED", "ttl expired", st);
             return createMsg().setParam(RESULT, false).setParam("error", "暂停已过期（EXPIRED）");
         }
 
@@ -1602,29 +1613,43 @@ public class TLAgentWorkflow extends TLBaseModule
         // 续跑异常时交回工具等待者的失败结果（finally 兜底唤醒，防 approvalWaitMs=0 永久等待）
         TLMsg waiterFailure = null;
         try {
-            // 进行中状态对外可见（列表/其他标签页）；并发恢复也会被上面的 RUNNING 检查挡住
-            store.finishRun(threadId, "RUNNING", "resume started");
-            ensureNodeModules(graph.nodes);
-            TLWorkflowContext context = snapshot.toContext(input);
-            TLWorkflowEngine engine = new TLWorkflowEngine(graph.nodes, graph.edges, context, this);
-            engine.setMaxParallel(run.maxParallel > 0 ? run.maxParallel : maxParallel);
-            engine.setWorkflowTimeout(run.workflowTimeout);
-            if (progressToBus) {
-                engine.setProgressListener(new NodeProgressPublisher(input, graph.nodes,
-                        name + "_" + System.nanoTime()));
+            // 进行中状态对外可见（列表/其他标签页）；跨进程/并发恢复由 CAS 抢占
+            // （仅观察到的状态 st 可转 RUNNING；另一实例已抢占/终态时影响 0 行 → 冲突拒绝）
+            if (!store.casStatus(threadId, "RUNNING", "resume started", st)) {
+                resumingThreadIds.remove(threadId);
+                return createMsg().setParam(RESULT, false)
+                        .setParam("error", "run status changed concurrently (resume conflict): "
+                                + threadId + " (was " + st + ")");
             }
-            WorkflowCheckpointStore finalStore = store;
-            engine.setCheckpointSink(s -> finalStore.appendSnapshot(threadId, s));
-            engine.restore(snapshot);
-            // 显式批准：只放行本次审批节点；未经批准的恢复不允许通过审批节点
-            if (explicitApproval) engine.passApproval(snapshot.nodeId);
+            TLWorkflowContext context;
+            TLWorkflowEngine engine;
+            try {
+                ensureNodeModules(graph.nodes);
+                context = snapshot.toContext(input);
+                engine = new TLWorkflowEngine(graph.nodes, graph.edges, context, this);
+                engine.setMaxParallel(run.maxParallel > 0 ? run.maxParallel : maxParallel);
+                engine.setWorkflowTimeout(run.workflowTimeout);
+                if (progressToBus) {
+                    engine.setProgressListener(new NodeProgressPublisher(input, graph.nodes,
+                            name + "_" + System.nanoTime()));
+                }
+                WorkflowCheckpointStore finalStore = store;
+                engine.setCheckpointSink(s -> finalStore.appendSnapshot(threadId, s));
+                engine.restore(snapshot);
+                // 显式批准：只放行本次审批节点；未经批准的恢复不允许通过审批节点
+                if (explicitApproval) engine.passApproval(snapshot.nodeId);
+            } catch (RuntimeException setupErr) {
+                // 抢占成功但引擎初始化失败：回退到观察状态（否则 RUNNING 会阻塞后续恢复）
+                try { store.casStatus(threadId, st, "", "RUNNING"); } catch (Throwable ignored) { }
+                throw setupErr;
+            }
 
             long t0 = System.currentTimeMillis();
             TLMsg result;
             try {
                 result = engine.execute();
             } catch (RuntimeException e) {
-                store.finishRun(threadId, "FAILED", String.valueOf(e));
+                store.casStatus(threadId, "FAILED", String.valueOf(e), "RUNNING");
                 for (String w : engine.drainWarnings()) {
                     putLog("Workflow [" + name + "] resume " + w, LogLevel.WARN);
                 }
@@ -1653,7 +1678,11 @@ public class TLAgentWorkflow extends TLBaseModule
                     .setParam(AI_P_USERID, run.ownerUserId == null ? "" : run.ownerUserId)
                     .setParam("workflowName", name)
                     .setParam("workflowFamilyName", getFamilyName());
-            store.finishRun(threadId, runStatusOf(result), result.getStringParam("message", ""));
+            if (!store.casStatus(threadId, runStatusOf(result),
+                    result.getStringParam("message", ""), "RUNNING")) {
+                putLog("Workflow [" + name + "] resume finish CAS 未命中（run 已被并发收口）: " + threadId,
+                        LogLevel.WARN);
+            }
             // 有工具等待者：把续跑结果交回（工具线程负责唤醒后继续/发布下一个审批点）；
             // 手动路径若又停在下一个审批点，由本方法发布事件。
             ApprovalWaiter waiter = explicitApproval ? approvalWaiters.get(threadId) : null;
@@ -2230,6 +2259,13 @@ public class TLAgentWorkflow extends TLBaseModule
         // 全链追踪：上游 roundId 透传——工作流节点的一轮就是上游（控制台）的一轮
         if (nodeInput != null && nodeInput.containsSystemParam(AI_P_ROUNDID)) {
             msg.setSystemParam(AI_P_ROUNDID, nodeInput.getSystemParam(AI_P_ROUNDID, ""));
+        }
+        // 副作用幂等：run scope + 节点 id（同 run 内该节点重跑/恢复重放共用同一 scope）
+        if (nodeInput != null) {
+            Object idemScopeObj = nodeInput.getSystemParam(AI_P_IDEMPOTENCY_SCOPE, null);
+            String idemScope = idemScopeObj == null ? "" : String.valueOf(idemScopeObj).trim();
+            if (!idemScope.isEmpty() && !"null".equals(idemScope))
+                msg.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, idemScope + ":" + nid);
         }
 
         // 节点 id 即模块名（<modules> 中定义），优先用已建好的私有实例；

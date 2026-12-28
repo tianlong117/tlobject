@@ -5,5 +5,15 @@
         <enableTrace value="true"/>
         <!-- 每轮结束时将会话 token 累计同步 upsert 到 ai_token_stats（默认 false：仅进程内统计） -->
         <persistTokenStats value="true"/>
+        <!-- 可观测导出（2026-12-28，默认 off 不创建线程）：traceExporter=off|jsonl|otlp
+             jsonl: 每行一个标准 span JSON（traceExportFile 默认 ./data/traces/tlobject_trace_events.jsonl）
+             otlp : OTLP/HTTP JSON POST <otlpEndpoint>/v1/traces（默认 http://localhost:4318）；
+                    可选 otlpHeaders="Authorization=Bearer xxx"、traceExportServiceName、traceExportTimeoutMs、
+                    traceExportQueueSize（默认 2048，队列满丢弃不影响业务）。
+             映射 OTel GenAI 语义约定：invoke_agent/chat/execute_tool/approval + gen_ai.* 属性。
+        <traceExporter value="off"/>
+        <otlpEndpoint value="http://localhost:4318"/>
+        <traceExportServiceName value="tlobject-aiagent"/>
+        -->
     </params>
 </moduleConfig>

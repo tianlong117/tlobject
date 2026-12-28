@@ -29,6 +29,14 @@ import java.util.Map;
  * 创建日期：2026/10/04 作者:tianlong
  */
 public class TLDesktopJavaSkill extends TLBaseSkill {
+    /** 工具策略声明（守卫集中化；配置 pathArgs/networkArgs/risk/domain 可覆盖） */
+    @Override
+    protected cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec declaredToolPolicy() {
+        return cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.of(
+                cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.RISK_EXEC,
+                null, null);
+    }
+
 
     /** 截图最大高度（像素）；超出按比例缩小。默认 0：坐标与屏幕一致（缩放会拒绝点击） */
     private int maxShotHeight = 0;

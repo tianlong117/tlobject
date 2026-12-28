@@ -378,6 +378,30 @@ public abstract class TLBaseSkill extends TLBaseModule implements TLAiAgentParam
         return String.valueOf(raw);
     }
 
+    // ======================== 工具策略（守卫集中化，不进 LLM schema） ========================
+
+    /**
+     * 子类声明的默认工具策略（路径/网络参数、风险级别、域、强制审批提示）。
+     * 配置 params 的 {@code pathArgs} / {@code networkArgs} / {@code risk} / {@code domain} /
+     * {@code requiresApproval} 会覆盖这里的默认值；都未声明 = 未分类工具（enforce 模式下敏感参数走审批）。
+     */
+    protected cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec declaredToolPolicy() {
+        return null;
+    }
+
+    /** 生效的工具策略（默认声明 + 配置覆盖）；仅供框架安全守卫使用，绝不进入 LLM function definitions。 */
+    public cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec getToolPolicy() {
+        cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec def = declaredToolPolicy();
+        cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec cfg =
+                cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.fromParams(params);
+        if (def == null) {
+            return cfg != null ? cfg : cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.unclassified();
+        }
+        // 注意：overrideWithParams 需看到原始 params（空串也是显式覆盖——清空默认 pathArgs），
+        // 不能只靠 fromParams 的结果（空串被 trim 成 null 会被当成未配置）
+        return def.overrideWithParams(params);
+    }
+
     // ======================== getters/setters ========================
 
     public String getSkillName() { return skillName; }

@@ -36,6 +36,9 @@ public class TLGroupCheckpointer implements GroupCheckpointStore, TLParamString 
     /** threadId → 已写入的最大 seq */
     private final Map<String, Integer> lastSeq = new ConcurrentHashMap<>();
 
+    /** ai_group_runs.version 列是否已就绪（老库幂等迁移；2026-12-28） */
+    private volatile boolean versionColumnReady = false;
+
     public TLGroupCheckpointer(TLBaseModule caller, IObject runsTable, IObject checkpointsTable) {
         if (caller == null || runsTable == null || checkpointsTable == null) {
             throw new IllegalArgumentException("checkpointer 依赖 caller/runsTable/checkpointsTable");
@@ -135,9 +138,16 @@ public class TLGroupCheckpointer implements GroupCheckpointStore, TLParamString 
         up.put("last_seq", seq);
         up.put("updated_at", now);
         up.put("thread_id", threadId);
-        caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
-                .setParam(DB_P_SQL, "update [table] set last_seq=?,updated_at=? where thread_id=?")
+        // CAS 附加条件：仅 RUNNING 的 run 推进 last_seq（被清扫/他处收口后不再写游标）
+        TLMsg upR = caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
+                .setParam(DB_P_SQL, "update [table] set last_seq=?,updated_at=? where thread_id=? and status='RUNNING'")
                 .setParam(DB_P_PARAMS, up));
+        int upAffected = affectedRows(upR);
+        if (upAffected == 0) {
+            caller.putLog("checkpoint: group run " + threadId + " 已非 RUNNING，快照 seq=" + seq
+                    + " 不再推进游标", cn.tianlong.tlobject.modules.LogLevel.WARN);
+            return false;
+        }
         return true;
     }
 
@@ -153,6 +163,83 @@ public class TLGroupCheckpointer implements GroupCheckpointStore, TLParamString 
                 .setParam(DB_P_SQL, "update [table] set status=?,final_output=?,updated_at=?"
                         + " where thread_id=?")
                 .setParam(DB_P_PARAMS, p));
+    }
+
+    /**
+     * 状态迁移 CAS（条件 UPDATE + version+1 + 影响行数判定）：跨进程防双恢复/防状态互相覆盖。
+     */
+    @Override
+    public synchronized boolean casStatus(String threadId, String toStatus, String finalOutput,
+                                          String... fromStatuses) {
+        if (threadId == null || toStatus == null) return false;
+        boolean hasVer = versionColumnReady || ensureVersionColumn();
+        StringBuilder sql = new StringBuilder("update [table] set status=?");
+        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+        p.put("status", toStatus);
+        if (hasVer) sql.append(",version=version+1");
+        sql.append(",final_output=?,updated_at=?");
+        p.put("final_output", finalOutput == null ? "" : finalOutput);
+        p.put("updated_at", System.currentTimeMillis());
+        sql.append(" where thread_id=?");
+        p.put("thread_id", threadId);
+        int n = 0;
+        if (fromStatuses != null) {
+            StringBuilder in = new StringBuilder();
+            for (String fs : fromStatuses) {
+                if (fs == null) continue;
+                if (in.length() > 0) in.append(',');
+                in.append('?');
+                p.put("fs" + (n++), fs);
+            }
+            if (in.length() > 0) sql.append(" and status in (").append(in).append(')');
+        }
+        TLMsg r = caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
+                .setParam(DB_P_SQL, sql.toString())
+                .setParam(DB_P_PARAMS, p));
+        int affected = affectedRows(r);
+        if (affected >= 0) return ok(r) && affected > 0;
+        return ok(r);
+    }
+
+    private static int affectedRows(TLMsg r) {
+        if (r == null) return -1;
+        Object v = r.getParam(DB_R_RESULT);
+        if (v instanceof Number) return ((Number) v).intValue();
+        if (v != null) {
+            try { return Integer.parseInt(String.valueOf(v)); } catch (NumberFormatException ignored) { }
+        }
+        return -1;
+    }
+
+    /** 老库幂等迁移：ai_group_runs 补 version 列（探测同 TLWorkflowCheckpointer；失败退化为无 version 条件 UPDATE） */
+    private boolean ensureVersionColumn() {
+        try {
+            boolean has = false;
+            TLMsg probe = caller.putMsg(runsTable, caller.createMsg().setAction(DB_QUERY)
+                    .setParam(DB_P_SQL, "pragma table_info([table])")
+                    .setParam(DB_P_RESULTTYPE, cn.tianlong.tlobject.db.TLDatabase.RESULT_TYPE.MAPLIST));
+            List<Map<String, Object>> cols = rowsOf(probe);
+            if (cols == null) {
+                TLMsg p2 = caller.putMsg(runsTable, caller.createMsg().setAction(DB_QUERY)
+                        .setParam(DB_P_SQL, "select version from [table] limit 1")
+                        .setParam(DB_P_RESULTTYPE, cn.tianlong.tlobject.db.TLDatabase.RESULT_TYPE.MAPLIST));
+                has = rowsOf(p2) != null;
+            } else {
+                for (Map<String, Object> c : cols) {
+                    Object n = c.get("name");
+                    if (n != null && "version".equalsIgnoreCase(String.valueOf(n))) { has = true; break; }
+                }
+            }
+            if (!has) {
+                TLMsg r = caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
+                        .setParam(DB_P_SQL, "alter table [table] add column version integer not null default 0"));
+                if (!ok(r)) return false;
+            }
+            versionColumnReady = true;
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** 启动清扫：上一个进程遗留的 RUNNING 行收口为 INTERRUPTED（单实例部署前提）。 */
@@ -196,6 +283,7 @@ public class TLGroupCheckpointer implements GroupCheckpointStore, TLParamString 
         rec.status = str(row, "status");
         rec.finalOutput = str(row, "final_output");
         rec.lastSeq = num(row, "last_seq", 0);
+        rec.version = num(row, "version", 0);
         rec.degraded = num(row, "degraded", 0) != 0;
         rec.createdAt = num(row, "created_at", 0L);
         rec.updatedAt = num(row, "updated_at", 0L);

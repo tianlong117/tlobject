@@ -1,5 +1,6 @@
 package cn.tianlong.tlobject.aiagent;
 
+import cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec;
 import cn.tianlong.tlobject.aiagent.workflow.TLAgentWorkflow;
 import cn.tianlong.tlobject.base.*;
 import cn.tianlong.tlobject.modules.LogLevel;
@@ -1437,6 +1438,7 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
             task.sessionScope = fn.sessionScope;
             // 审批规则按 LLM 函数名匹配（如 file_operation:delete），模块名是部署实现细节
             task.functionName = functionName;
+            task.policy = policyForFunction(fn);
             task.displayName = displayNameOf(fn.module, functionName);
             if (MCP_CALLTOOL.equals(action)) {
                 task.nativeName = fn.nativeName;
@@ -1449,6 +1451,27 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
             tasks.add(task);
         }
         return tasks;
+    }
+
+    /** 工具策略汇总（守卫集中化）：技能类走 TLBaseSkill.getToolPolicy()；agent/mcp 等按类型给默认声明 */
+    static ToolPolicySpec policyForFunction(FunctionEntry fn) {
+        return fn == null ? ToolPolicySpec.unclassified() : policyForModule(fn.module, fn.type);
+    }
+
+    static ToolPolicySpec policyForModule(TLBaseModule module, String type) {
+        if (module instanceof TLBaseSkill) {
+            return ((TLBaseSkill) module).getToolPolicy();
+        }
+        if (module instanceof TLPersonalSkillAdapter) {
+            return ToolPolicySpec.of(ToolPolicySpec.RISK_EXEC, null, null);
+        }
+        if (module instanceof TLPersonalMcpAdapter) {
+            return ToolPolicySpec.of(ToolPolicySpec.RISK_WRITE, null, null, "mcp", false);
+        }
+        if ("agent".equals(type)) return ToolPolicySpec.of(ToolPolicySpec.RISK_AGENT, null, null);
+        if ("mcp".equals(type)) return ToolPolicySpec.of(ToolPolicySpec.RISK_WRITE, null, null, "mcp", false);
+        if ("msgTool".equals(type)) return ToolPolicySpec.of(ToolPolicySpec.RISK_META, null, null);
+        return ToolPolicySpec.unclassified();
     }
 
     /** 工具人读显示名：模块配置 displayName 优先，未配置回落函数名（不展示内部模块名） */

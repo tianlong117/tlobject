@@ -28,6 +28,7 @@ public interface WorkflowCheckpointStore {
         public boolean degraded;
         public int maxParallel;
         public long workflowTimeout;
+        public int version;
         public long createdAt;
         public long updatedAt;
     }
@@ -57,6 +58,19 @@ public interface WorkflowCheckpointStore {
 
     /** 收尾：更新运行状态。 */
     void finishRun(String threadId, String status, String message);
+
+    /**
+     * 状态迁移 CAS（2026-12-28，跨进程防双恢复/防状态互相覆盖）：仅当当前状态属于
+     * fromStatuses（为空=不限）时原子置 toStatus；返回 false = 状态已被并发修改
+     * （另一实例已抢占/已终态/行不存在）。
+     *
+     * <p>默认实现退化为 {@link #finishRun}（内存 fake store 保持旧行为）；DB 实现
+     * {@code TLWorkflowCheckpointer} 走条件 UPDATE（状态谓词 + version+1）并按影响行数判定。</p>
+     */
+    default boolean casStatus(String threadId, String toStatus, String message, String... fromStatuses) {
+        finishRun(threadId, toStatus, message);
+        return true;
+    }
 
     /** 放弃：status=ABORTED。 */
     boolean abort(String threadId);

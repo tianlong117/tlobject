@@ -1,10 +1,16 @@
 package cn.tianlong.tlobject.aiagent;
 
 import cn.tianlong.tlobject.aiagent.approval.TLApprovalRequest;
+import cn.tianlong.tlobject.aiagent.policy.TLMemoryIdempotencyStore;
+import cn.tianlong.tlobject.aiagent.policy.TLSsrfPolicy;
+import cn.tianlong.tlobject.aiagent.policy.TLToolIdempotencyStore;
+import cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec;
 import cn.tianlong.tlobject.base.*;
 import cn.tianlong.tlobject.modules.LogLevel;
 import cn.tianlong.tlobject.utils.TLMsgUtils;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -47,6 +53,27 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
     private boolean pathGuard = false;
     /** "pathGuard 已启用但未配置审批模块"的 WARN 只打一次（未配置审批模块 = NEED_APPROVAL 放行，跨用户仍硬拒绝） */
     private boolean pathGuardWarned = false;
+
+    // ======================== 工具策略守卫（2026-12-28 守卫集中化） ========================
+    /** toolPolicyMode：0=off（默认，行为与旧版完全一致） 1=warn（未声明告警） 2=enforce（敏感参数默认审批/路径+网络兜底） */
+    private static final int TOOL_POLICY_OFF = 0;
+    private static final int TOOL_POLICY_WARN = 1;
+    private static final int TOOL_POLICY_ENFORCE = 2;
+    private int toolPolicyMode = TOOL_POLICY_OFF;
+    /** 同一 (工具|敏感参数) 的 policy_missing 告警只打一次 */
+    private final java.util.Set<String> policyWarnedFns = ConcurrentHashMap.newKeySet();
+    /** enforce 模式下"未声明策略的工具"含这些顶层参数键即视为敏感（默认审批） */
+    private static final java.util.Set<String> POLICY_SENSITIVE_ARGS = Set.of(
+            "path", "file", "filepath", "file_path", "filename", "script_path", "output",
+            "output_path", "dir", "directory", "folder", "url", "uri", "endpoint",
+            "host", "command", "cmd", "script", "target_path", "save_path");
+
+    // ======================== 副作用幂等（2026-12-28） ========================
+    /** 是否启用工具副作用幂等（默认关）。开启后仅对注入了 idempotencyScope 的调用生效
+     *  （workflow 节点 / Agent 组重跑重放）；普通聊天轮不注入 scope → 不启用。 */
+    private boolean idempotencyEnabled = false;
+    private long idempotencyTtlMs = 24L * 3600 * 1000;
+    private TLToolIdempotencyStore idempotencyStore = new TLMemoryIdempotencyStore();
 
     // ======================== 健康度/熔断 ========================
     /** 是否启用跨轮工具健康度（默认关闭，行为与现状完全一致） */
@@ -95,6 +122,10 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         public String approvalDescription;
         /** 通用执行提示：工具管理器已完成本任务授权（按模块名的通用授权钩子跳过本任务） */
         public boolean authExempt;
+        /** 工具策略声明（由工具管理器按技能/工具类型汇总；null=未分类）。仅供安全守卫，不进 LLM schema */
+        public ToolPolicySpec policy;
+        /** 副作用幂等键（执行前由执行器按 scope+function+args 计算；null=不参与幂等） */
+        public String idempotencyKey;
         /** 人读显示名（供进度/结果卡片展示）；未设置时按 module.displayName → functionName 回退 */
         public String displayName;
         /** 人读显示名解析：显式 displayName > 模块配置 displayName > 函数名 */
@@ -243,6 +274,26 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                 staleStateTimeoutMs = Long.parseLong(params.get("staleStateTimeoutMs"));
             if (params.get("pathGuard") != null)
                 pathGuard = Boolean.parseBoolean(params.get("pathGuard"));
+            if (params.get("toolPolicyMode") != null) {
+                String mode = params.get("toolPolicyMode").trim().toLowerCase(Locale.ROOT);
+                if ("warn".equals(mode)) toolPolicyMode = TOOL_POLICY_WARN;
+                else if ("enforce".equals(mode)) toolPolicyMode = TOOL_POLICY_ENFORCE;
+                else if ("off".equals(mode) || mode.isEmpty()) toolPolicyMode = TOOL_POLICY_OFF;
+                else putLog("invalid toolPolicyMode: " + params.get("toolPolicyMode")
+                        + "（可用 off|warn|enforce，保持 off）", LogLevel.WARN);
+            }
+            if (params.get("idempotencyEnabled") != null)
+                idempotencyEnabled = Boolean.parseBoolean(params.get("idempotencyEnabled"));
+            if (params.get("idempotencyTtlMs") != null) {
+                try { idempotencyTtlMs = Math.max(1000L, Long.parseLong(params.get("idempotencyTtlMs"))); }
+                catch (NumberFormatException ignored) {}
+            }
+            if (params.get("idempotencyMaxEntries") != null) {
+                try {
+                    int n = Integer.parseInt(params.get("idempotencyMaxEntries"));
+                    if (n > 0) idempotencyStore = new TLMemoryIdempotencyStore(n);
+                } catch (NumberFormatException ignored) {}
+            }
             if (params.get("healthEnabled") != null)
                 healthEnabled = Boolean.parseBoolean(params.get("healthEnabled"));
             if (params.get("healthFailureThreshold") != null) {
@@ -274,6 +325,22 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
 
     @Override
     protected TLBaseModule init() { return this; }
+
+    /** 未声明策略的工具：顶层参数键里命中的敏感键（用于 warn 告警与 enforce 默认审批） */
+    private static List<String> sensitiveArgKeys(Map<String, Object> args) {
+        if (args == null || args.isEmpty()) return Collections.emptyList();
+        List<String> hits = new ArrayList<>();
+        for (Map.Entry<String, Object> e : args.entrySet()) {
+            String k = e.getKey();
+            if (k == null) continue;
+            if (!POLICY_SENSITIVE_ARGS.contains(k.toLowerCase(Locale.ROOT))) continue;
+            Object v = e.getValue();
+            if (v == null) continue;
+            if (v instanceof String && ((String) v).trim().isEmpty()) continue;
+            hits.add(k);
+        }
+        return hits;
+    }
 
     /** 懒解析输出校验模块（按名；模块不存在时记录 ERROR 并跳过） */
     private IObject resolveOutputValidator() {
@@ -805,6 +872,114 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         if (result != null && status != null) result.finalStatus = status;
         if (status != null) st.finalStatuses.put(idx, status);
         notifyProgress(st, task, idx, status, durationMs, message);
+        recordIdempotency(task, status, result);
+    }
+
+    /** 幂等收口：仅成功（status=DONE 且 result 无控制态/错误）记 DONE 供重放；其余删除占位允许重试 */
+    private void recordIdempotency(ToolTask task, String status, ToolResult result) {
+        if (task == null || task.idempotencyKey == null || idempotencyStore == null) return;
+        if (TOOL_STATUS_DONE.equals(status)) {
+            idempotencyStore.complete(task.idempotencyKey,
+                    result != null ? result.output : "");
+        } else {
+            idempotencyStore.fail(task.idempotencyKey);
+        }
+    }
+
+    /** 幂等键：scope|function|sha256(canonical(args))；scope 由 workflow 节点/Agent 组框架注入 */
+    private String computeIdempotencyKey(ToolTask task, TLMsg msg) {
+        Object scopeObj = msg.getSystemParam(AI_P_IDEMPOTENCY_SCOPE, null);
+        if (scopeObj == null) return null;
+        String scope = String.valueOf(scopeObj).trim();
+        if (scope.isEmpty() || "null".equals(scope)) return null;
+        if (!isWriteLikeCall(task)) return null;
+        String fn = task.functionName != null && !task.functionName.isEmpty()
+                ? task.functionName : task.moduleName;
+        return scope + "|" + fn + "|" + sha256Hex(canonicalObject(task.args));
+    }
+
+    /** 只有写/删/执行类（有副作用）调用参与幂等；读写混合工具按动作参数排除只读动作 */
+    private static boolean isWriteLikeCall(ToolTask task) {
+        ToolPolicySpec p = task.policy != null ? task.policy : ToolPolicySpec.unclassified();
+        String risk = p.risk == null ? "" : p.risk;
+        if (!(ToolPolicySpec.RISK_WRITE.equals(risk) || ToolPolicySpec.RISK_DELETE.equals(risk)
+                || ToolPolicySpec.RISK_EXEC.equals(risk))) return false;
+        Map<String, Object> a = task.args != null ? task.args : Collections.emptyMap();
+        String fn = task.functionName != null && !task.functionName.isEmpty()
+                ? task.functionName : task.moduleName;
+        if ("file_operation".equals(fn)) {
+            String op = String.valueOf(a.getOrDefault("operation", "")).toLowerCase(Locale.ROOT);
+            return !(op.isEmpty() || "read".equals(op) || "list".equals(op)
+                    || "exists".equals(op) || "info".equals(op));
+        }
+        if ("word".equals(fn)) {
+            String act = String.valueOf(a.getOrDefault("action", "")).toLowerCase(Locale.ROOT);
+            return !(act.isEmpty() || "read".equals(act) || "outline".equals(act)
+                    || "tables".equals(act) || "info".equals(act));
+        }
+        if ("http_request".equals(fn)) {
+            String m = String.valueOf(a.getOrDefault("method", "GET")).toUpperCase(Locale.ROOT);
+            return !("GET".equals(m) || "HEAD".equals(m) || "OPTIONS".equals(m));
+        }
+        if ("mcp".equals(task.type)) {
+            String nat = task.nativeName == null ? "" : task.nativeName.toLowerCase(Locale.ROOT);
+            return nat.contains("write") || nat.contains("edit") || nat.contains("delete")
+                    || nat.contains("create") || nat.contains("move") || nat.contains("remove")
+                    || nat.contains("update") || nat.contains("append") || nat.contains("insert")
+                    || nat.contains("mkdir") || nat.contains("rename");
+        }
+        if ("agent".equals(task.type)) return false;
+        return true;
+    }
+
+    /** 参数确定性序列化（Map 按 key 排序递归；用于稳定 hash，避免键序差异导致幂等不命中） */
+    private static String canonicalObject(Object o) {
+        if (o == null) return "null";
+        if (o instanceof Map) {
+            TreeMap<String, Object> sorted = new TreeMap<>();
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) o).entrySet())
+                sorted.put(String.valueOf(e.getKey()), e.getValue());
+            StringBuilder sb = new StringBuilder("{");
+            boolean first = true;
+            for (Map.Entry<String, Object> e : sorted.entrySet()) {
+                if (!first) sb.append(',');
+                first = false;
+                sb.append(e.getKey()).append('=').append(canonicalObject(e.getValue()));
+            }
+            return sb.append('}').toString();
+        }
+        if (o instanceof Iterable) {
+            StringBuilder sb = new StringBuilder("[");
+            boolean first = true;
+            for (Object x : (Iterable<?>) o) {
+                if (!first) sb.append(',');
+                first = false;
+                sb.append(canonicalObject(x));
+            }
+            return sb.append(']').toString();
+        }
+        if (o instanceof Object[]) {
+            StringBuilder sb = new StringBuilder("[");
+            Object[] arr = (Object[]) o;
+            for (int i = 0; i < arr.length; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(canonicalObject(arr[i]));
+            }
+            return sb.append(']').toString();
+        }
+        return String.valueOf(o);
+    }
+
+    private static String sha256Hex(String s) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(s.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(d.length * 2);
+            for (byte b : d) sb.append(String.format("%02x", b & 0xff));
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(s.hashCode());
+        }
     }
 
     /**
@@ -934,20 +1109,39 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             // 空 origin（旧调用方）按 static 处理：跳过静态门禁，路径门禁照常评估。
             String approvalOrigin = String.valueOf(msg.getSystemParam(AI_P_APPROVAL_ORIGIN, ""));
             boolean preApprovedPath = preApproved && "path_access".equals(approvalOrigin);
-            boolean preApprovedStatic = preApproved && !preApprovedPath;
+            boolean preApprovedPolicy = preApproved && "policy_unclassified".equals(approvalOrigin);
+            boolean preApprovedStatic = preApproved && !preApprovedPath && !preApprovedPolicy;
             String approvalToolName = task.functionName != null && !task.functionName.isEmpty()
                     ? task.functionName : task.moduleName;
 
+            // ==== 工具策略守卫（2026-12-28 集中化：路径 + 网络 + 未声明收紧；legacy pathGuard 语义兼容）====
+            ToolPolicySpec policy = task.policy != null ? task.policy : ToolPolicySpec.unclassified();
+            List<String> policyPathArgs = (policy.classified && !policy.pathArgs.isEmpty())
+                    ? policy.pathArgs : TLUserWorkspace.legacyPathArgs(task.functionName);
+            boolean policyEnforce = toolPolicyMode >= TOOL_POLICY_ENFORCE;
+            boolean pathCheckOn = pathGuard || (policyEnforce && policy.classified
+                    && policyPathArgs != null && !policyPathArgs.isEmpty());
+            if (toolPolicyMode >= TOOL_POLICY_WARN && !policy.classified) {
+                List<String> susWarn = sensitiveArgKeys(task.args);
+                String warnKey = approvalToolName + "|" + susWarn;
+                if (policyWarnedFns.add(warnKey)) {
+                    putLog("tool policy missing: function=" + approvalToolName
+                            + (susWarn.isEmpty() ? "" : " suspiciousArgs=" + susWarn)
+                            + "（未声明 ToolPolicySpec；toolPolicyMode="
+                            + (policyEnforce ? "enforce" : "warn") + "）", LogLevel.WARN);
+                }
+            }
+
             // ==== 路径守卫（先于静态审批）====
-            if (pathGuard) {
-                if (!pathGuardWarned && approvalModule == null
+            if (pathCheckOn && policyPathArgs != null && !policyPathArgs.isEmpty()) {
+                if (pathGuard && !pathGuardWarned && approvalModule == null
                         && (approvalModuleName == null || approvalModuleName.isEmpty())) {
                     pathGuardWarned = true;
                     putLog("pathGuard 已启用但未配置 approvalModule：越界路径的 NEED_APPROVAL 将放行"
                             + "（跨用户仍硬拒绝；未配置审批 = 功能未启用）", LogLevel.WARN);
                 }
                 TLUserWorkspace.Decision pd =
-                        TLUserWorkspace.evaluate(task.functionName, task.args, msg);
+                        TLUserWorkspace.evaluatePaths(policyPathArgs, task.args, msg);
                 if (pd.kind == TLUserWorkspace.Decision.Kind.DENY) {
                     putLog("Path guard DENY: tool=" + approvalToolName + " paths=" + pd.outsidePaths
                             + " reason=" + pd.error, LogLevel.INFO);
@@ -992,6 +1186,60 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                         if (blockedByApproval(state, task, idx, pathApproval)) return null;
                     } finally {
                         state.approvalWaiters.decrementAndGet();
+                    }
+                }
+            }
+
+            // ==== 网络守卫（enforce 模式）：声明了 networkArgs 的工具按统一 SSRF 策略兜底 ====
+            // 不做 DNS 解析（各工具自身 Dns 守卫负责解析后检查）；这里拦非 http(s)、缺主机、字面 IP
+            // 落在始终拒绝段（云元数据/链路本地/保留段）——任何配置都不该放行的地址。
+            if (policyEnforce && policy.classified && !policy.networkArgs.isEmpty()) {
+                for (String netKey : policy.networkArgs) {
+                    Object nv = task.args == null ? null : task.args.get(netKey);
+                    if (!(nv instanceof String)) continue;
+                    String nvRaw = ((String) nv).trim();
+                    if (nvRaw.isEmpty()) continue;
+                    String netErr = TLSsrfPolicy.checkUrlLiteral(nvRaw);
+                    if (netErr != null) {
+                        putLog("Tool policy network DENY: tool=" + approvalToolName + " " + netErr, LogLevel.INFO);
+                        finishTask(state, task, idx,
+                                new ToolResult(task.toolCallId, "⚠️ 网络访问被拒绝：" + netErr, "error", "网络策略拒绝"),
+                                TOOL_STATUS_ERROR, 0L, "网络策略拒绝");
+                        return null;
+                    }
+                }
+            }
+
+            // ==== 未声明策略 + 敏感参数（enforce 模式）：默认走审批（policy_unclassified）====
+            if (policyEnforce && !policy.classified) {
+                List<String> sus = sensitiveArgKeys(task.args);
+                if (!sus.isEmpty()) {
+                    if (preApprovedPolicy) {
+                        putLog("Policy approval bypassed (pre-approved resume, origin=policy_unclassified): "
+                                + approvalToolName + " toolCallId=" + task.toolCallId, LogLevel.INFO);
+                    } else {
+                        state.approvalWaiters.incrementAndGet();
+                        try {
+                            Map<String, Object> extra = new LinkedHashMap<>();
+                            extra.put(AI_P_APPROVAL_FORCE, true);
+                            extra.put(AI_P_APPROVAL_RULEID, "policy_unclassified");
+                            extra.put("operation", "*");
+                            extra.put("description", "工具未声明策略且含敏感参数 " + sus
+                                    + "，执行需要审批: " + approvalToolName);
+                            putLog("Tool policy NEED_APPROVAL (unclassified): tool=" + approvalToolName
+                                    + " args=" + sus, LogLevel.INFO);
+                            TLMsg polApproval = checkApprovalGate(
+                                    task.toolCallId, task.args, "policy_unclassified",
+                                    String.valueOf(msg.getSystemParam(AI_P_SESSIONID, "default")),
+                                    String.valueOf(msg.getSystemParam("userId", "default")),
+                                    String.valueOf(msg.getSystemParam(AI_P_ROUNDID, "")),
+                                    String.valueOf(msg.getSystemParam("rootSessionId",
+                                            String.valueOf(msg.getSystemParam(AI_P_SESSIONID, "default")))),
+                                    extra);
+                            if (blockedByApproval(state, task, idx, polApproval)) return null;
+                        } finally {
+                            state.approvalWaiters.decrementAndGet();
+                        }
                     }
                 }
             }
@@ -1041,6 +1289,35 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             String toolName = MCP_CALLTOOL.equals(task.action) && task.nativeName != null
                     ? task.nativeName : functionName;
             putLog(">>> [Function] " + functionName + " → " + task.module.getName(), LogLevel.DEBUG);
+
+            // ==== 副作用幂等（2026-12-28）：workflow 节点/Agent 组重跑重放 ====
+            // 同 scope + function + args 的写类调用：上次已成功 → 直接返回缓存结果；正在执行 → 拒绝重复。
+            if (idempotencyEnabled) {
+                String idemKey = computeIdempotencyKey(task, msg);
+                if (idemKey != null) {
+                    TLToolIdempotencyStore.BeginResult ib =
+                            idempotencyStore.begin(idemKey, approvalToolName, idempotencyTtlMs);
+                    if (ib.status == TLToolIdempotencyStore.BeginStatus.REPLAY) {
+                        putLog("<<< [Function] " + approvalToolName
+                                + " 幂等重放（相同调用已成功执行过，返回缓存结果）", LogLevel.INFO);
+                        finishTask(state, task, idx,
+                                new ToolResult(task.toolCallId, ib.output),
+                                TOOL_STATUS_DONE, 0L, "幂等重放");
+                        return null;
+                    }
+                    if (ib.status == TLToolIdempotencyStore.BeginStatus.IN_PROGRESS) {
+                        putLog("<<< [Function] " + approvalToolName
+                                + " 幂等冲突（相同调用正在执行，拒绝重复执行）", LogLevel.WARN);
+                        finishTask(state, task, idx,
+                                new ToolResult(task.toolCallId,
+                                        "[重复调用] 相同操作正在执行中，已拒绝重复执行: " + approvalToolName,
+                                        "error", "幂等冲突"),
+                                TOOL_STATUS_ERROR, 0L, "幂等冲突");
+                        return null;
+                    }
+                    task.idempotencyKey = idemKey;
+                }
+            }
 
             // ==== 真正开始执行：先发 starting ====
             startTs = System.currentTimeMillis();

@@ -949,11 +949,11 @@ public class TLUserToolService extends TLBaseModule
                 return "不允许访问该地址: " + host;
             InetAddress[] addrs = InetAddress.getAllByName(host);
             for (InetAddress addr : addrs) {
-                if (SseMcpTransport.isSsrfAlwaysBlocked(addr))
+                if (cn.tianlong.tlobject.aiagent.policy.TLSsrfPolicy.isAlwaysBlocked(addr))
                     return "不允许访问该地址（云元数据/链路本地）: " + host;
                 if (!allowPrivateMcpHosts && (addr.isAnyLocalAddress() || addr.isLoopbackAddress()
                         || addr.isSiteLocalAddress() || addr.isMulticastAddress()
-                        || SseMcpTransport.isSsrfPrivateAddress(addr)))
+                        || cn.tianlong.tlobject.aiagent.policy.TLSsrfPolicy.isPrivateOrLoopback(addr)))
                     return "默认禁止访问本机/私网地址: " + host + "（管理员可用 allowPrivateMcpHosts 开启）";
             }
         } catch (Exception e) {

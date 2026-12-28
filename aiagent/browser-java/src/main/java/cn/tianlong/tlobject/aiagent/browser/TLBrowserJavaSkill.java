@@ -43,6 +43,14 @@ import java.util.Map;
  * 作者:tianlong
  */
 public class TLBrowserJavaSkill extends TLBaseSkill {
+    /** 工具策略声明（守卫集中化；配置 pathArgs/networkArgs/risk/domain 可覆盖） */
+    @Override
+    protected cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec declaredToolPolicy() {
+        return cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.of(
+                cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec.RISK_WRITE,
+                null, java.util.List.of("url"), "net", false);
+    }
+
 
     private int maxExecutionTime = 60;
     private int idleTimeoutSeconds = 300;

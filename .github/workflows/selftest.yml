@@ -1,0 +1,29 @@
+name: selftests
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  fast-selftests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Build and compile tests
+        run: mvn -B -q -DskipTests install
+      - name: Run fast self tests
+        run: bash tools/selftest/run-selftests.sh --tag fast --timeout 180
+      - name: Upload selftest report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-report
+          path: target/selftest-report.txt

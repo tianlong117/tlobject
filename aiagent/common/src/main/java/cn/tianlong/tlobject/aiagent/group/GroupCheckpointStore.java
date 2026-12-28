@@ -33,6 +33,7 @@ public interface GroupCheckpointStore {
         public String finalOutput;
         public int lastSeq;
         public boolean degraded;
+        public int version;
         public long createdAt;
         public long updatedAt;
     }
@@ -59,6 +60,16 @@ public interface GroupCheckpointStore {
 
     /** 收尾：更新运行状态与终答。 */
     void finishRun(String threadId, String status, String finalOutput);
+
+    /**
+     * 状态迁移 CAS（2026-12-28）：仅当当前状态属于 fromStatuses（为空=不限）时原子置 toStatus；
+     * 返回 false = 状态已被并发修改（另一实例已抢占/已终态/行不存在）。
+     * 默认实现退化为 {@link #finishRun}（内存 fake store 保持旧行为）。
+     */
+    default boolean casStatus(String threadId, String toStatus, String finalOutput, String... fromStatuses) {
+        finishRun(threadId, toStatus, finalOutput);
+        return true;
+    }
 
     RunRecord loadRun(String threadId);
 
