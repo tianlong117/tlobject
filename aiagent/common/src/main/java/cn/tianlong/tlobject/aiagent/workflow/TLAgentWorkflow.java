@@ -1143,11 +1143,6 @@ public class TLAgentWorkflow extends TLBaseModule
         TLWorkflowEngine engine = new TLWorkflowEngine(workflowNodes, workflowEdges, context, this);
         engine.setMaxParallel(maxParallel);
         engine.setWorkflowTimeout(workflowTimeout);
-        if (progressToBus) {
-            // 每次运行一个 publisher：runId/input/节点表快照，并发工作流互不串
-            engine.setProgressListener(new NodeProgressPublisher(input, workflowNodes,
-                    name + "_" + System.nanoTime()));
-        }
 
         // checkpoint：登记运行 + 挂全量快照 sink。未启用/不可用时 store=null，
         // 引擎行为与改造前完全一致。
@@ -1157,6 +1152,15 @@ public class TLAgentWorkflow extends TLBaseModule
             threadId = requestedThreadId != null && !requestedThreadId.isEmpty()
                     ? requestedThreadId
                     : "wf_" + name + "_" + userIdOf(input) + "_" + System.currentTimeMillis();
+        }
+        if (progressToBus) {
+            // 每次运行一个 publisher：runId/input/节点表快照，并发工作流互不串。
+            // checkpoint run 用 threadId 作 runId：审批/断点恢复（resumeInternal）沿用同一 runId，
+            // 否则 WebUI 按 runId 分的进度面板收到恢复后 DONE 事件会落到另一个面板，
+            // 原面板审批节点行永远停在 READY（2026-12-29 真机「确认评审 READY 不变绿」）。
+            String progressRunId = (threadId != null && !threadId.isEmpty())
+                    ? threadId : name + "_" + System.nanoTime();
+            engine.setProgressListener(new NodeProgressPublisher(input, workflowNodes, progressRunId));
         }
         // 副作用幂等作用域：同一 run（threadId；无 checkpoint 时用匿名 run scope）内的节点重跑
         // 共用同一 scope，TLToolExecutor 据此对工具调用重放/防重（见 AI_P_IDEMPOTENCY_SCOPE）。
@@ -1643,8 +1647,9 @@ public class TLAgentWorkflow extends TLBaseModule
                 engine.setMaxParallel(run.maxParallel > 0 ? run.maxParallel : maxParallel);
                 engine.setWorkflowTimeout(run.workflowTimeout);
                 if (progressToBus) {
-                    engine.setProgressListener(new NodeProgressPublisher(input, graph.nodes,
-                            name + "_" + System.nanoTime()));
+                    // 恢复沿用首轮 runId（=threadId）：WebUI 进度面板按 runId 分组，换了 runId
+                    // 恢复后的节点 DONE 事件会建/落到另一个面板，原面板审批节点行永远停在 READY
+                    engine.setProgressListener(new NodeProgressPublisher(input, graph.nodes, threadId));
                 }
                 WorkflowCheckpointStore finalStore = store;
                 engine.setCheckpointSink(s -> finalStore.appendSnapshot(threadId, s));
