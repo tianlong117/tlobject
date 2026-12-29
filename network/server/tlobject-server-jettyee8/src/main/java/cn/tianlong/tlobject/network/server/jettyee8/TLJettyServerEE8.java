@@ -1,5 +1,6 @@
 package cn.tianlong.tlobject.network.server.jettyee8;
 
+import cn.tianlong.tlobject.base.IShutdownLast;
 import cn.tianlong.tlobject.base.TLBaseModule;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
@@ -36,7 +37,7 @@ import static java.lang.Thread.sleep;
  *
  * @author tianlong
  */
-public class TLJettyServerEE8 extends TLBaseModule {
+public class TLJettyServerEE8 extends TLBaseModule implements IShutdownLast {
     protected String host = "0.0.0.0";
     protected int port = 8080;
     protected int httpsPort = 8443;
@@ -500,12 +501,18 @@ public class TLJettyServerEE8 extends TLBaseModule {
             if (servletdispatch != null) {
                 servletdispatch.setIsStartup(false);
                 int number = servletdispatch.getNowRequestNumber();
+                if (number > 0)
+                    putLog("等待在途请求结束后再停止 Jetty: 剩余 " + number + " 个请求", LogLevel.INFO);
                 long startTime = System.currentTimeMillis();
                 while (number > 0) {
                     try {
                         sleep(2000);
-                        if ((System.currentTimeMillis() - startTime) > 180000)
+                        if ((System.currentTimeMillis() - startTime) > 180000) {
+                            putLog("等待在途请求超时(180s)，剩余 "
+                                    + servletdispatch.getNowRequestNumber()
+                                    + " 个请求将随 Jetty 停止被中断", LogLevel.WARN);
                             break;
+                        }
                         number = servletdispatch.getNowRequestNumber();
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();

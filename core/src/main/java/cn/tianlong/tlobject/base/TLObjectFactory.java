@@ -323,12 +323,27 @@ public class TLObjectFactory extends TLBaseModule {
         Object module;
         // 每个模块一条独立消息：putMsg 会就地改写 previous/source，
         // 复用同一个 TLMsg 会让后一个模块看到前一个模块的上下文。
-        // 先销毁普通模块，跳过日志相关模块（留到最后）
+        // 分三段销毁，不依赖 ConcurrentHashMap 的哈希桶遍历顺序（表扩容重排会变）：
+        // 1) 普通业务模块：先销毁它们，让 webui 等持有 SSE/长连接的模块先释放连接；
+        // 2) IShutdownLast 模块（Jetty/Tomcat 服务器）：最后再停服务器——doStop() 等待在途请求排空，
+        //    而 SSE 请求线程阻塞在 awaitClosed()，只有 webui.destroy 关通道才释放；
+        //    若服务器排在业务模块前（旧实现哈希序随机），会一直等到 180s 排空超时；
+        // 3) 日志模块。
         for (String key : modules.keySet()) {
             if (key.equals(DEFAULTLOGTTHREADPOOL) || key.equals(DEFAULTLOG))
                 continue;
             module = modules.get(key);
-            if (module instanceof IObject) {
+            if (module instanceof IObject && !(module instanceof IShutdownLast)) {
+                putMsg((IObject) module, createMsg().setAction(MODULE_DESTROY).setWaitFlag(true));
+                putLog(((IObject) module).getName() + " is destroyed", LogLevel.DEBUG);
+            }
+        }
+        // 第二段：标记为最后销毁的模块（如 HTTP 服务器）
+        for (String key : modules.keySet()) {
+            if (key.equals(DEFAULTLOGTTHREADPOOL) || key.equals(DEFAULTLOG))
+                continue;
+            module = modules.get(key);
+            if (module instanceof IObject && module instanceof IShutdownLast) {
                 putMsg((IObject) module, createMsg().setAction(MODULE_DESTROY).setWaitFlag(true));
                 putLog(((IObject) module).getName() + " is destroyed", LogLevel.DEBUG);
             }
