@@ -69,6 +69,8 @@ public class TLAgentGroup extends TLBaseModule
 
     /** 暂停态（INTERRUPTED）的恢复 TTL，毫秒（配置 checkpointTtlMs，默认 24h） */
     protected long checkpointTtlMs = 86_400_000L;
+    /** 启动清扫开关（配置 sweepStaleRunsOnStart，默认 true=单实例前提；多实例共享检查点库设为 false） */
+    protected boolean sweepStaleRunsOnStart = true;
 
     protected volatile GroupCheckpointStore checkpointStore;
     protected boolean checkpointStoreInitFailed;
@@ -155,6 +157,10 @@ public class TLAgentGroup extends TLBaseModule
                 try { checkpointTtlMs = Long.parseLong(params.get("checkpointTtlMs").trim()); }
                 catch (NumberFormatException ignored) {}
             }
+            // 多实例共享检查点库时设 false：启动清扫按"本进程启动前的 RUNNING"启发式会误杀
+            // 其它实例上的活运行（延迟快照的长节点）→ 收口 INTERRUPTED，与该实例 CAS 冲突
+            if (params.get("sweepStaleRunsOnStart") != null)
+                sweepStaleRunsOnStart = "true".equalsIgnoreCase(params.get("sweepStaleRunsOnStart").trim());
         }
         if (!"sequential".equals(mode) && !"parallel".equals(mode) && !"vote".equals(mode)) {
             putLog("Group " + name + " unknown mode '" + mode + "', fallback to sequential",
@@ -193,7 +199,7 @@ public class TLAgentGroup extends TLBaseModule
                             LogLevel.WARN);
                     return null;
                 }
-                created.sweepStaleRuns();
+                if (sweepStaleRunsOnStart) created.sweepStaleRuns();
                 checkpointStore = created;
                 return created;
             } catch (Throwable t) {
@@ -1306,15 +1312,16 @@ public class TLAgentGroup extends TLBaseModule
                     .setParam("errorCode", "group_run_not_resumable")
                     .setParam(AI_P_RESPONSE, "组运行状态为 " + status + "，不可续跑；如需重做请重新调用本组");
         }
+        // RUNNING 无条件拒绝（与 workflow 一致）：跨进程/重启后另一实例上的活运行不可二次抢占，
+        // 否则 casStatus(from=RUNNING) 的 RUNNING→RUNNING 自迁移必命中、双实例并行执行同一 run
         if ("RUNNING".equals(status)) {
-            RunContext active = activeRuns.get(runSid.isEmpty() ? callSid : runSid);
-            if (active != null && threadId.equals(active.runId)) {
-                return createMsg().setParam(RESULT, false)
-                        .setParam("errorCode", "group_run_running")
-                        .setParam(AI_P_RESPONSE, "该组运行仍在进行中，请等待其结束或稍后重试");
-            }
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "group_run_running")
+                    .setParam(AI_P_RESPONSE, "该组运行仍在进行中，请等待其结束或稍后重试");
         }
-        if (checkpointTtlMs > 0 && run.updatedAt > 0
+        // TTL 仅对暂停态 INTERRUPTED 生效：RUNNING 的 updated_at 可能在长节点期间很旧，
+        // 旧实现对 RUNNING 也判 TTL → 会把正在跑的组 CAS 置 EXPIRED
+        if ("INTERRUPTED".equals(status) && checkpointTtlMs > 0 && run.updatedAt > 0
                 && System.currentTimeMillis() - run.updatedAt > checkpointTtlMs) {
             try { store.casStatus(threadId, "EXPIRED", run.finalOutput, status); } catch (Throwable ignored) {}
             return createMsg().setParam(RESULT, false)

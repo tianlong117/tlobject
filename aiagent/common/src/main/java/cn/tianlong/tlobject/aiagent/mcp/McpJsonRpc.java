@@ -222,6 +222,20 @@ public class McpJsonRpc {
         return sb.toString();
     }
 
+    /**
+     * MCP 规范：tools/call 的 result.isError=true 表示工具执行失败（输入校验/API/业务错误），
+     * 不是传输层故障。旧实现完全忽略该字段、无条件按成功返回（2026-12-29 审计）。
+     */
+    public boolean isToolCallError(JsonObject result) {
+        if (result == null) return false;
+        try {
+            JsonElement el = result.get("isError");
+            return el != null && el.isJsonPrimitive() && el.getAsBoolean();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     // ======================== 内部类 ========================
 
     /**

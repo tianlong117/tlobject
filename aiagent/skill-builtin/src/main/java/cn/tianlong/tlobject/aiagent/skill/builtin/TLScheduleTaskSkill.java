@@ -1400,8 +1400,16 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
         boolean changed = rec.enabled;
         rec.enabled = false;
         String warn = changed ? saveRecords(userId, mine) : null;
+        if (warn != null) {
+            // 持久化失败必须回滚（与 createTask 同口径）：不回滚的话内存/引擎已停但磁盘仍 enabled，
+            // 重启后任务复活——调用方却只收到一行警告当成功
+            rec.enabled = changed;
+            if (changed)
+                sendToEngine(createMsg().setAction("startTask").setParam("taskid", fullId));
+            return fail("停止任务持久化失败，已回滚（任务未停止）: " + warn);
+        }
         String out = "已停止任务 " + taskId + "（重启后不恢复；op=update enabled=true 可恢复）";
-        return warn == null ? ok(out) : ok(out + "\n- ⚠ " + warn);
+        return ok(out);
     }
 
     /**
@@ -1514,8 +1522,13 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
                 sendToEngine(createMsg().setAction("stopTask").setParam("taskid", fullId));
                 rec.enabled = false;
                 String warn = saveRecords(userId, mine);
+                if (warn != null) {
+                    rec.enabled = true;
+                    sendToEngine(createMsg().setAction("startTask").setParam("taskid", fullId));
+                    return fail("暂停任务持久化失败，已回滚（任务未暂停）: " + warn);
+                }
                 String out = "已暂停任务 " + taskId + "（重启后不恢复；op=update enabled=true 恢复）";
-                return warn == null ? ok(out) : ok(out + "\n- ⚠ " + warn);
+                return ok(out);
             }
         }
         return fail("update 需要至少一个改动：enabled 或 cron/delay/unit/times/begin");
@@ -1633,8 +1646,9 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
         return map;
     }
 
-    /** 写某个用户的任务文件（原子替换）；成功返回 null，失败返回错误文本（调用方附在回执里） */
-    private synchronized String saveRecords(String userId, Map<String, TaskRecord> map) {
+    /** 写某个用户的任务文件（原子替换）；成功返回 null，失败返回错误文本（调用方附在回执里）。
+     *  protected 供自测覆盖模拟持久化失败（不真改磁盘权限）。 */
+    protected synchronized String saveRecords(String userId, Map<String, TaskRecord> map) {
         File f = storageFile(userId);
         File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
         try {

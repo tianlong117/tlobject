@@ -61,11 +61,13 @@ public class TLWebStreamHubSelfTest {
                 && a1.frames.get(0).contains("\"mode\":\"replay\"")
                 && a1.frames.get(0).contains("本轮提问"));
         check("1c 缓冲按序重放", a1.frames.get(1).contains("你") && a1.frames.get(2).contains("好"));
+        h1.awaitIdle(3000);   // 通道写线程异步发送（2026-12-29 起）
         check("1d primary 同步收到", primary.frames.size() == 2);
 
         // 2) primary 死亡：hub 存活，attach 仍能收到后续帧
         primary.close();
         h1.publish(chunk("续"));
+        h1.awaitIdle(3000);
         check("2a primary 死后 attach 仍收帧", a1.frames.get(3).contains("续"));
 
         // 3) 缓冲溢出 → truncated → live 模式：首帧不再带 userMessage，快照以 replace 下发
@@ -117,6 +119,7 @@ public class TLWebStreamHubSelfTest {
         h6.setPrimary(p6);
         h6.attach(a6);
         h6.publish(done());
+        h6.awaitIdle(3000);   // 终态帧写入并关闭通道由写线程完成
         check("7a done 广播到 primary", p6.frames.get(p6.frames.size() - 1).contains("\"done\":true"));
         check("7b done 广播到 attach", a6.frames.get(a6.frames.size() - 1).contains("\"done\":true"));
         check("7c 通道全部关闭", !p6.isOpen() && !a6.isOpen());
@@ -130,6 +133,7 @@ public class TLWebStreamHubSelfTest {
         FakeChannel a7 = new FakeChannel();
         h7.attach(a7);
         h7.closeAll("stopped");
+        h7.awaitIdle(3000);
         check("8a stop 帧", a7.frames.get(a7.frames.size() - 1).contains("\"stopped\":true"));
         check("8b stop 关闭", !a7.isOpen() && closed7.get() == 1);
 
@@ -175,6 +179,7 @@ public class TLWebStreamHubSelfTest {
                             .setParam("sseType", "attach").setParam("channel", new FakeChannel()));
             check("10c attach 回调不占 primary", r3 != null && r3.parseBoolean("result", false));
             h8.publish(chunk("x"));
+            h8.awaitIdle(3000);
             check("10d primary 收到帧", p1.frames.size() == 1);
         } catch (Exception e) {
             check("10 反射自测异常", false);
@@ -230,9 +235,79 @@ public class TLWebStreamHubSelfTest {
         } catch (Exception e) {
             check("回放中 closeAll 用例异常: " + e, false);
         }
+        try {
+            slowPrimaryDoesNotBlockCloseAll();
+        } catch (Exception e) {
+            check("慢 primary 用例异常: " + e, false);
+        }
+        try {
+            sinkOverflowKeepsControlFrames();
+        } catch (Exception e) {
+            check("sink 溢出用例异常: " + e, false);
+        }
+        try {
+            replayBacklogOverflowKeepsDoneFrame();
+        } catch (Exception e) {
+            check("回放 backlog 溢出终态用例异常: " + e, false);
+        }
 
         System.out.println("[TLWebStreamHubSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
+    }
+
+    /** 2026-12-29 审计 P1：primary 写阻塞（慢客户端）时 publish/closeAll 不得被卡住 */
+    static void slowPrimaryDoesNotBlockCloseAll() throws Exception {
+        AtomicInteger closed = new AtomicInteger();
+        TLWebStreamHub h = hub(false, 1024 * 1024, 5, closed);
+        BlockingChannel slow = new BlockingChannel();
+        h.setPrimary(slow);
+        h.publish(chunk("first"));
+        check("慢 primary：首帧写已阻塞", slow.firstWriteStarted.await(2, TimeUnit.SECONDS));
+        long t0 = System.currentTimeMillis();
+        h.publish(chunk("second"));
+        h.closeAll("stopped");
+        long elapsed = System.currentTimeMillis() - t0;
+        check("慢 primary：publish/closeAll 不被阻塞（" + elapsed + "ms）", elapsed < 500);
+        slow.allowFirstWrite.countDown();
+        check("慢 primary：队列排空并关闭通道", h.awaitIdle(5000) && !slow.open);
+        check("慢 primary：终态 stopped 帧不丢", hasFrame(slow, "\"stopped\":true"));
+    }
+
+    /** 2026-12-29 审计 P1：回放 backlog 正文溢出时终态 done 帧（控制帧）不得丢 */
+    static void replayBacklogOverflowKeepsDoneFrame() throws Exception {
+        AtomicInteger closed = new AtomicInteger();
+        TLWebStreamHub h = hub(false, 4 * 1024 * 1024, 5, closed);
+        h.publish(chunk("pre"));
+        BlockingChannel slow = new BlockingChannel();
+        final java.util.concurrent.atomic.AtomicReference<String> attachRet =
+                new java.util.concurrent.atomic.AtomicReference<>("unset");
+        Thread t = new Thread(() -> attachRet.set(h.attach(slow)), "overflow-done-attach");
+        t.start();
+        check("回放溢出+done：慢 attach 已开始", slow.firstWriteStarted.await(2, TimeUnit.SECONDS));
+        for (int i = 0; i < 5010; i++) h.publish(chunk("x" + i));
+        h.publish(done());
+        slow.allowFirstWrite.countDown();
+        t.join(6000);
+        check("回放溢出+done：回放线程正常结束并关闭通道",
+                !t.isAlive() && attachRet.get() == null && !slow.open);
+        check("回放溢出+done：正文因溢出降级为 replace 快照", hasFrame(slow, "\"replace\""));
+        check("回放溢出+done：终态 done 帧仍送达", hasFrame(slow, "\"done\":true"));
+    }
+
+    /** 2026-12-29 审计 P1：发送队列正文本地溢出用 replace 快照替代，控制帧/终态帧不得丢 */
+    static void sinkOverflowKeepsControlFrames() throws Exception {
+        AtomicInteger closed = new AtomicInteger();
+        TLWebStreamHub h = hub(false, 1024 * 1024, 5, closed);
+        BlockingChannel slow = new BlockingChannel();
+        h.setPrimary(slow);
+        h.publish(chunk("0"));
+        check("sink 溢出：首帧写已阻塞", slow.firstWriteStarted.await(2, TimeUnit.SECONDS));
+        for (int i = 1; i <= 2100; i++) h.publish(chunk("x" + i));
+        h.publish(done());
+        slow.allowFirstWrite.countDown();
+        check("sink 溢出：排空并关闭通道", h.awaitIdle(8000) && !slow.open);
+        check("sink 溢出：正文合并为 replace 快照", hasFrame(slow, "\"replace\""));
+        check("sink 溢出：终态 done 帧不丢", hasFrame(slow, "\"done\":true"));
     }
 
     /** P2：attach 回放 1MB 时不能持 hub 锁把 agent 的 publish 一起阻塞。 */
@@ -360,7 +435,7 @@ public class TLWebStreamHubSelfTest {
             if (!open) throw new IllegalStateException("closed");
             if (first.compareAndSet(true, false)) {
                 firstWriteStarted.countDown();
-                try { allowFirstWrite.await(2, TimeUnit.SECONDS); }
+                try { allowFirstWrite.await(5, TimeUnit.SECONDS); }
                 catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             }
             frames.add(data);

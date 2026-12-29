@@ -151,7 +151,7 @@ public class StdioMcpTransport implements McpTransport, TLAiAgentParamString {
             Map<String, Object> initParams = jsonRpc.buildInitializeParams(clientName, clientVersion);
             String initRequest = jsonRpc.buildRequest("initialize", initParams);
             String initResponse = send(initRequest);
-            jsonRpc.parseResponse(initResponse);
+            jsonRpc.parseResponse(initResponse, jsonRpc.idOf(initRequest));
             log("MCP initialize successful", LogLevel.DEBUG);
         } catch (Exception e) {
             // 握手失败（含进程提前退出等 IOException）：清理连接，惰性重连可重新拉起进程

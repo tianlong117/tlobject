@@ -64,11 +64,10 @@ public interface GroupCheckpointStore {
     /**
      * 状态迁移 CAS（2026-12-28）：仅当当前状态属于 fromStatuses（为空=不限）时原子置 toStatus；
      * 返回 false = 状态已被并发修改（另一实例已抢占/已终态/行不存在）。
-     * 默认实现退化为 {@link #finishRun}（内存 fake store 保持旧行为）。
+     * 默认实现 fail-closed 返回 false（未实现 CAS 的 fake store 必须自行按状态实现条件迁移）。
      */
     default boolean casStatus(String threadId, String toStatus, String finalOutput, String... fromStatuses) {
-        finishRun(threadId, toStatus, finalOutput);
-        return true;
+        return false;
     }
 
     RunRecord loadRun(String threadId);

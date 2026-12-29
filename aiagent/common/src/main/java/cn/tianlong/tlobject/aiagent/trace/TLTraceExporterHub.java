@@ -24,11 +24,13 @@ public class TLTraceExporterHub {
     private final AtomicLong dropped = new AtomicLong();
     private final java.util.concurrent.atomic.AtomicInteger inFlight = new java.util.concurrent.atomic.AtomicInteger();
     private volatile boolean closed = false;
+    private final Object lifecycleLock = new Object();
 
     public TLTraceExporterHub(TLTraceExporter exporter, int queueSize) {
         if (exporter == null) throw new IllegalArgumentException("exporter required");
         this.exporter = exporter;
-        this.queue = new ArrayBlockingQueue<>(Math.max(16, queueSize));
+        // 队列大小硬上限：配置错误（极大/负数）不拖垮内存（负数按最小 16）
+        this.queue = new ArrayBlockingQueue<>(Math.max(16, Math.min(queueSize, 100_000)));
         this.worker = new Thread(this::drainLoop, "tl-trace-exporter");
         this.worker.setDaemon(true);
         this.worker.start();
@@ -59,12 +61,15 @@ public class TLTraceExporterHub {
         return new TLTraceExporterHub(exporter, qsize);
     }
 
-    /** 非阻塞入队；队列满丢最旧侧计数（返回 false） */
+    /** 非阻塞入队；队列满丢最旧侧计数（返回 false）；与 close 互斥（关闭后不再入队） */
     public boolean emit(TLTraceEvent event) {
-        if (closed || event == null) return false;
-        if (queue.offer(event)) return true;
-        dropped.incrementAndGet();
-        return false;
+        if (event == null) return false;
+        synchronized (lifecycleLock) {
+            if (closed) return false;
+            if (queue.offer(event)) return true;
+            dropped.incrementAndGet();
+            return false;
+        }
     }
 
     public long droppedCount() { return dropped.get(); }
@@ -102,11 +107,18 @@ public class TLTraceExporterHub {
         return queue.isEmpty() && inFlight.get() == 0;
     }
 
-    /** 幂等关闭：停止线程并把队列剩余事件导出完毕后关闭 exporter */
+    /** 幂等关闭：停止接收新事件，把队列剩余事件导出完毕后关闭 exporter */
     public void close() {
-        if (closed) return;
-        closed = true;
+        synchronized (lifecycleLock) {
+            if (closed) return;
+            closed = true;
+        }
         try { worker.join(2000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        if (worker.isAlive()) {
+            // join 超时（慢 exporter）：中断后台线程并短暂等待，避免线程泄漏继续写已关闭的 exporter
+            worker.interrupt();
+            try { worker.join(500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
         try { exporter.close(); } catch (Throwable ignored) { }
     }
 }

@@ -314,8 +314,14 @@ public class JavaDesktopEngine {
         int mask = buttonMask(button);
         robot.mouseMove(x, y);
         for (int i = 0; i < clicks; i++) {
-            robot.mousePress(mask);
-            robot.mouseRelease(mask);
+            // 被工具超时/取消中断（RuntimeException/Error/中断）也必须松开按键，避免鼠标卡在按下态
+            boolean down = false;
+            try {
+                robot.mousePress(mask);
+                down = true;
+            } finally {
+                if (down) robot.mouseRelease(mask);
+            }
             if (i + 1 < clicks) Thread.sleep(60);   // 双击间隔（系统阈值内）
         }
         Map<String, Object> out = ok();
@@ -384,6 +390,8 @@ public class JavaDesktopEngine {
         int iv = intervalMs != null ? Math.max(0, intervalMs) : 20;
         StringBuilder dropped = new StringBuilder();
         for (char c : text.toCharArray()) {
+            // 上一个字符 sleep 被中断后不再继续盲打剩余字符
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException("type interrupted");
             if (!typeChar(c)) dropped.append(c);
             if (iv > 0) Thread.sleep(iv);
         }
@@ -440,20 +448,30 @@ public class JavaDesktopEngine {
             int baseCode = KeyEvent.getExtendedKeyCodeForChar(base);
             if (baseCode == KeyEvent.VK_UNDEFINED) return false;
             robot.keyPress(KeyEvent.VK_SHIFT);
-            robot.keyPress(baseCode);
-            try { Thread.sleep(10); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-            robot.keyRelease(baseCode);
-            robot.keyRelease(KeyEvent.VK_SHIFT);
+            boolean baseDown = false;
+            try {
+                robot.keyPress(baseCode);
+                baseDown = true;
+                try { Thread.sleep(10); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            } finally {
+                if (baseDown) robot.keyRelease(baseCode);
+                robot.keyRelease(KeyEvent.VK_SHIFT);
+            }
             return true;
         }
         boolean upper = Character.isUpperCase(c);
         int code = KeyEvent.getExtendedKeyCodeForChar(c);
         if (code == KeyEvent.VK_UNDEFINED) return false;
         if (upper) robot.keyPress(KeyEvent.VK_SHIFT);
-        robot.keyPress(code);
-        try { Thread.sleep(10); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-        robot.keyRelease(code);   // 按下→10ms→抬起：避免零间隔丢键（同 key() 的加固）
-        if (upper) robot.keyRelease(KeyEvent.VK_SHIFT);
+        boolean down = false;
+        try {
+            robot.keyPress(code);
+            down = true;
+            try { Thread.sleep(10); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        } finally {
+            if (down) robot.keyRelease(code);   // 按下→10ms→抬起：避免零间隔丢键（同 key() 的加固）
+            if (upper) robot.keyRelease(KeyEvent.VK_SHIFT);
+        }
         return true;
     }
 

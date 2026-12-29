@@ -62,11 +62,12 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
     private int toolPolicyMode = TOOL_POLICY_OFF;
     /** 同一 (工具|敏感参数) 的 policy_missing 告警只打一次 */
     private final java.util.Set<String> policyWarnedFns = ConcurrentHashMap.newKeySet();
-    /** enforce 模式下"未声明策略的工具"含这些顶层参数键即视为敏感（默认审批） */
+    /** enforce 模式下"未声明策略的工具"含这些参数键即视为敏感（默认审批）。
+     *  比较前统一归一化（小写 + 去下划线/连字符）：camelCase 变体（outputPath/scriptPath）同样命中。 */
     private static final java.util.Set<String> POLICY_SENSITIVE_ARGS = Set.of(
-            "path", "file", "filepath", "file_path", "filename", "script_path", "output",
-            "output_path", "dir", "directory", "folder", "url", "uri", "endpoint",
-            "host", "command", "cmd", "script", "target_path", "save_path");
+            "path", "file", "filepath", "filename", "scriptpath", "output",
+            "outputpath", "dir", "directory", "folder", "url", "uri", "endpoint",
+            "host", "command", "cmd", "script", "targetpath", "savepath");
 
     // ======================== 副作用幂等（2026-12-28） ========================
     /** 是否启用工具副作用幂等（默认关）。开启后仅对注入了 idempotencyScope 的调用生效
@@ -126,6 +127,8 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         public ToolPolicySpec policy;
         /** 副作用幂等键（执行前由执行器按 scope+function+args 计算；null=不参与幂等） */
         public String idempotencyKey;
+        /** 幂等执行代次 token（begin NEW 返回；complete/fail 必须带回，防旧执行覆盖新执行） */
+        public String idempotencyToken;
         /** 人读显示名（供进度/结果卡片展示）；未设置时按 module.displayName → functionName 回退 */
         public String displayName;
         /** 人读显示名解析：显式 displayName > 模块配置 displayName > 函数名 */
@@ -326,20 +329,35 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
     @Override
     protected TLBaseModule init() { return this; }
 
-    /** 未声明策略的工具：顶层参数键里命中的敏感键（用于 warn 告警与 enforce 默认审批） */
+    /** 未声明策略的工具：参数键里命中的敏感键（用于 warn 告警与 enforce 默认审批）。
+     *  支持 camelCase/snake_case（统一归一化匹配），并向下扫描一层嵌套 Map
+     *  （如 {"params":{"path":...}} → params.path）。 */
     private static List<String> sensitiveArgKeys(Map<String, Object> args) {
         if (args == null || args.isEmpty()) return Collections.emptyList();
         List<String> hits = new ArrayList<>();
-        for (Map.Entry<String, Object> e : args.entrySet()) {
-            String k = e.getKey();
-            if (k == null) continue;
-            if (!POLICY_SENSITIVE_ARGS.contains(k.toLowerCase(Locale.ROOT))) continue;
+        collectSensitiveArgKeys(args, "", 0, hits);
+        return hits;
+    }
+
+    private static void collectSensitiveArgKeys(Map<?, ?> map, String prefix, int depth, List<String> hits) {
+        if (map == null || map.isEmpty() || depth > 1) return;
+        for (Map.Entry<?, ?> e : map.entrySet()) {
+            if (e.getKey() == null) continue;
+            String k = String.valueOf(e.getKey());
             Object v = e.getValue();
             if (v == null) continue;
-            if (v instanceof String && ((String) v).trim().isEmpty()) continue;
-            hits.add(k);
+            String norm = k.toLowerCase(Locale.ROOT).replace("_", "").replace("-", "");
+            if (POLICY_SENSITIVE_ARGS.contains(norm)) {
+                if (!(v instanceof String) || !((String) v).trim().isEmpty()) {
+                    String display = prefix.isEmpty() ? k : prefix + "." + k;
+                    if (!hits.contains(display)) hits.add(display);
+                }
+            }
+            if (v instanceof Map && depth < 1) {
+                String p = prefix.isEmpty() ? k : prefix + "." + k;
+                collectSensitiveArgKeys((Map<?, ?>) v, p, depth + 1, hits);
+            }
         }
-        return hits;
     }
 
     /** 懒解析输出校验模块（按名；模块不存在时记录 ERROR 并跳过） */
@@ -553,6 +571,10 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                 sessionId + "_" + System.nanoTime());
         String rootSessionId = TLMsgUtils.getSystemParamNonEmpty(msg, "rootSessionId", sessionId);
         String roundId = String.valueOf(msg.getSystemParam(AI_P_ROUNDID, ""));
+        // 副作用幂等作用域/调用序号：必须透传到内部 _toolExecInternal 消息——computeIdempotencyKey
+        // 读的是内部消息的 systemParam。旧实现只拷了身份字段，scope 在此丢失 → 幂等恒不生效。
+        String idemScope = TLMsgUtils.getSystemParamNonEmpty(msg, AI_P_IDEMPOTENCY_SCOPE, null);
+        String idemSeqBase = TLMsgUtils.getSystemParamNonEmpty(msg, AI_P_IDEMPOTENCY_SEQ, null);
 
         if (tasks == null || tasks.isEmpty()) {
             return createMsg().setParam(RESULT, true)
@@ -603,6 +625,14 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                         .setSystemParam("userId", userId)
                         .setSystemParam("rootSessionId", rootSessionId)
                         .setSystemParam(AI_P_ROUNDID, roundId);
+                // 无工厂的单测/嵌入环境没有 threadPool 模块：走 ThreadTask 直启（生产保持线程池）
+                if (moduleFactory == null) execMsg.setSystemParam(INTHREADPOOL, false);
+                if (idemScope != null) {
+                    execMsg.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, idemScope);
+                    // 批次序号 + 批内下标：区分同 scope 内参数完全相同的多次合法调用
+                    String seq = idemSeqBase == null ? String.valueOf(idx) : idemSeqBase + ":" + idx;
+                    execMsg.setSystemParam(AI_P_IDEMPOTENCY_SEQ, seq);
+                }
                 // 每个 task 可单独设超时，传给 ThreadTask
                 if (task.timeoutMs > 0)
                     execMsg.setSystemParam(TASKTIMEOUT, task.timeoutMs);
@@ -693,6 +723,9 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                     } else {
                         state.finalStatuses.put(i, TOOL_STATUS_ERROR);
                         notifyProgress(state, missTask, i, TOOL_STATUS_ERROR, 0L, "未返回结果");
+                        // 超时兜底也释放幂等占位（记失败墓碑，允许重试；真实 worker 稍后成功时
+                        // 其 finishTask 仍会带同一 token complete 恢复 DONE）
+                        recordIdempotency(missTask, TOOL_STATUS_ERROR, fallback);
                         tr = fallback;
                     }
                 }
@@ -860,33 +893,77 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         }
     }
 
-    /** 写结果 + 发终态事件（同一入口，保证不会漏发/重发） */
+    /** 写结果 + 发终态事件（同一入口，保证不会漏发/重发）。
+     *  幂等收口独立于 UI 结果：超时兜底已占位时迟到的真实 worker 结果仍要 complete/fail
+     *  （否则真实成功被 fallback 吞掉、幂等占位挂到 TTL）。 */
     private void finishTask(ExecutionState st, ToolTask task, int idx, ToolResult result,
                             String status, long durationMs, String message) {
         // 同一 idx 只收口一次：超时兜底与 worker 迟到结果可能并发，二次 put + notifyProgress
         // 会让 UI 收到两条互相矛盾的终态事件（先兜底 error，后真实结果/超时）
-        if (st.results.putIfAbsent(idx, result) != null) {
+        ToolResult existing = st.results.putIfAbsent(idx, result);
+        if (result != null && status != null) result.finalStatus = status;
+        recordIdempotency(task, status, result);
+        if (existing != null) {
             putLog("late tool result ignored (idx already finalized): idx=" + idx, LogLevel.DEBUG);
             return;
         }
-        if (result != null && status != null) result.finalStatus = status;
         if (status != null) st.finalStatuses.put(idx, status);
         notifyProgress(st, task, idx, status, durationMs, message);
-        recordIdempotency(task, status, result);
     }
 
-    /** 幂等收口：仅成功（status=DONE 且 result 无控制态/错误）记 DONE 供重放；其余删除占位允许重试 */
+    /** 幂等收口：仅真正成功（status=DONE 且非 HITL 暂停等控制态）记 DONE 供重放；其余 fail 释放占位。
+     *  store 侧按执行代次 token 校验：旧执行迟到回调不会覆盖新执行的状态。 */
     private void recordIdempotency(ToolTask task, String status, ToolResult result) {
         if (task == null || task.idempotencyKey == null || idempotencyStore == null) return;
-        if (TOOL_STATUS_DONE.equals(status)) {
-            idempotencyStore.complete(task.idempotencyKey,
-                    result != null ? result.output : "");
+        String token = task.idempotencyToken;
+        if (token == null) return;
+        boolean cacheable = TOOL_STATUS_DONE.equals(status) && result != null
+                && (result.pausedNode == null || result.pausedNode.isEmpty())
+                && (result.state == null || "final".equals(result.state));
+        if (cacheable) {
+            idempotencyStore.complete(task.idempotencyKey, token,
+                    snapshotToolResult(result), result.output == null ? "" : result.output);
         } else {
-            idempotencyStore.fail(task.idempotencyKey);
+            idempotencyStore.fail(task.idempotencyKey, token);
         }
     }
 
-    /** 幂等键：scope|function|sha256(canonical(args))；scope 由 workflow 节点/Agent 组框架注入 */
+    /** 深拷贝可重放的 ToolResult（不含 toolCallId；列表/信封浅拷贝防复用串改） */
+    private static ToolResult snapshotToolResult(ToolResult r) {
+        if (r == null) return null;
+        ToolResult c = new ToolResult();
+        c.output = r.output;
+        c.state = r.state;
+        c.stateExtra = r.stateExtra;
+        c.approvalId = r.approvalId;
+        c.finalStatus = r.finalStatus;
+        c.errorCode = r.errorCode;
+        c.pausedNode = r.pausedNode;
+        c.pauseReason = r.pauseReason;
+        c.files = r.files == null ? null : new ArrayList<>(r.files);
+        c.deletedFiles = r.deletedFiles == null ? null : new ArrayList<>(r.deletedFiles);
+        c.envelope = r.envelope;
+        return c;
+    }
+
+    /** 重放：优先用缓存的结构化 ToolResult 载荷（保留 files/deletedFiles/envelope/final 态），
+     *  旧格式/无载荷时退回纯文本输出；toolCallId 用本次调用的 ID。 */
+    private static ToolResult restoreToolResult(Object payload, String toolCallId, String fallbackOutput) {
+        if (payload instanceof ToolResult) {
+            ToolResult c = snapshotToolResult((ToolResult) payload);
+            c.toolCallId = toolCallId;
+            if (c.output == null) c.output = fallbackOutput == null ? "" : fallbackOutput;
+            if (c.finalStatus == null) c.finalStatus = TOOL_STATUS_DONE;
+            return c;
+        }
+        ToolResult tr = new ToolResult(toolCallId, fallbackOutput == null ? "" : fallbackOutput);
+        tr.finalStatus = TOOL_STATUS_DONE;
+        return tr;
+    }
+
+    /** 幂等键：scope|function|callSeq|sha256(canonical(args))；
+     *  scope 由 workflow 节点/Agent 组框架注入；callSeq=批次序号:批内下标（ChatTurn 注入，
+     *  区分同 scope 内参数完全相同的合法重复调用；重跑时序号一致仍能命中重放）。 */
     private String computeIdempotencyKey(ToolTask task, TLMsg msg) {
         Object scopeObj = msg.getSystemParam(AI_P_IDEMPOTENCY_SCOPE, null);
         if (scopeObj == null) return null;
@@ -895,7 +972,9 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         if (!isWriteLikeCall(task)) return null;
         String fn = task.functionName != null && !task.functionName.isEmpty()
                 ? task.functionName : task.moduleName;
-        return scope + "|" + fn + "|" + sha256Hex(canonicalObject(task.args));
+        Object seqObj = msg.getSystemParam(AI_P_IDEMPOTENCY_SEQ, null);
+        String seq = seqObj == null ? "" : String.valueOf(seqObj).trim();
+        return scope + "|" + fn + "|" + seq + "|" + sha256Hex(canonicalObject(task.args));
     }
 
     /** 只有写/删/执行类（有副作用）调用参与幂等；读写混合工具按动作参数排除只读动作 */
@@ -910,7 +989,8 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         if ("file_operation".equals(fn)) {
             String op = String.valueOf(a.getOrDefault("operation", "")).toLowerCase(Locale.ROOT);
             return !(op.isEmpty() || "read".equals(op) || "list".equals(op)
-                    || "exists".equals(op) || "info".equals(op));
+                    || "exists".equals(op) || "info".equals(op) || "search".equals(op)
+                    || "glob".equals(op));
         }
         if ("word".equals(fn)) {
             String act = String.valueOf(a.getOrDefault("action", "")).toLowerCase(Locale.ROOT);
@@ -926,15 +1006,31 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             return nat.contains("write") || nat.contains("edit") || nat.contains("delete")
                     || nat.contains("create") || nat.contains("move") || nat.contains("remove")
                     || nat.contains("update") || nat.contains("append") || nat.contains("insert")
-                    || nat.contains("mkdir") || nat.contains("rename");
+                    || nat.contains("mkdir") || nat.contains("rename")
+                    || nat.contains("copy") || nat.contains("set") || nat.contains("post")
+                    || nat.contains("upload") || nat.contains("save") || nat.contains("patch")
+                    || nat.contains("put") || nat.contains("export");
         }
         if ("agent".equals(task.type)) return false;
         return true;
     }
 
-    /** 参数确定性序列化（Map 按 key 排序递归；用于稳定 hash，避免键序差异导致幂等不命中） */
+    /**
+     * 参数确定性规范序列化（键排序递归 + 类型标记 + 字符串转义）——幂等 hash 输入。
+     * 旧实现直接拼接（{a=x,b=y}）无转义/无类型标记：{"a":"x,b=y"} 与 {"a":"x","b":"y"}、
+     * ["a,b"] 与 ["a","b"]、null 与 "null"、1 与 "1" 都会碰撞成同一幂等键（2026-12-29 审计）。
+     */
     private static String canonicalObject(Object o) {
         if (o == null) return "null";
+        if (o instanceof String) return quoteJson((String) o);
+        if (o instanceof Boolean) return ((Boolean) o) ? "true" : "false";
+        if (o instanceof Number) {
+            if (o instanceof Double || o instanceof Float) {
+                double d = ((Number) o).doubleValue();
+                if (Double.isNaN(d) || Double.isInfinite(d)) return "n:" + quoteJson(String.valueOf(o));
+            }
+            return "n:" + o.toString();
+        }
         if (o instanceof Map) {
             TreeMap<String, Object> sorted = new TreeMap<>();
             for (Map.Entry<?, ?> e : ((Map<?, ?>) o).entrySet())
@@ -944,7 +1040,7 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             for (Map.Entry<String, Object> e : sorted.entrySet()) {
                 if (!first) sb.append(',');
                 first = false;
-                sb.append(e.getKey()).append('=').append(canonicalObject(e.getValue()));
+                sb.append(quoteJson(e.getKey())).append(':').append(canonicalObject(e.getValue()));
             }
             return sb.append('}').toString();
         }
@@ -967,7 +1063,29 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             }
             return sb.append(']').toString();
         }
-        return String.valueOf(o);
+        return "o:" + quoteJson(String.valueOf(o));
+    }
+
+    private static String quoteJson(String s) {
+        if (s == null) return "null";
+        StringBuilder sb = new StringBuilder(s.length() + 2);
+        sb.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"': sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
+                default:
+                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
+                    else sb.append(c);
+            }
+        }
+        return sb.append('"').toString();
     }
 
     private static String sha256Hex(String s) {
@@ -1222,14 +1340,17 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                         try {
                             Map<String, Object> extra = new LinkedHashMap<>();
                             extra.put(AI_P_APPROVAL_FORCE, true);
-                            extra.put(AI_P_APPROVAL_RULEID, "policy_unclassified");
+                            // ruleId 按工具成键（policy_unclassified:<tool>）：授权"本会话免审"不跨工具
+                            // 放行（固定 ruleId + operation=* + matchesGrant 不比较 toolName 会跨工具超发）
+                            extra.put(AI_P_APPROVAL_RULEID, "policy_unclassified:" + approvalToolName);
                             extra.put("operation", "*");
                             extra.put("description", "工具未声明策略且含敏感参数 " + sus
                                     + "，执行需要审批: " + approvalToolName);
                             putLog("Tool policy NEED_APPROVAL (unclassified): tool=" + approvalToolName
                                     + " args=" + sus, LogLevel.INFO);
+                            // toolName 传真实工具名（不是占位串）：审批记录校验/恢复靠它匹配
                             TLMsg polApproval = checkApprovalGate(
-                                    task.toolCallId, task.args, "policy_unclassified",
+                                    task.toolCallId, task.args, approvalToolName,
                                     String.valueOf(msg.getSystemParam(AI_P_SESSIONID, "default")),
                                     String.valueOf(msg.getSystemParam("userId", "default")),
                                     String.valueOf(msg.getSystemParam(AI_P_ROUNDID, "")),
@@ -1300,8 +1421,8 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                     if (ib.status == TLToolIdempotencyStore.BeginStatus.REPLAY) {
                         putLog("<<< [Function] " + approvalToolName
                                 + " 幂等重放（相同调用已成功执行过，返回缓存结果）", LogLevel.INFO);
-                        finishTask(state, task, idx,
-                                new ToolResult(task.toolCallId, ib.output),
+                        ToolResult replayed = restoreToolResult(ib.payload, task.toolCallId, ib.output);
+                        finishTask(state, task, idx, replayed,
                                 TOOL_STATUS_DONE, 0L, "幂等重放");
                         return null;
                     }
@@ -1316,6 +1437,7 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                         return null;
                     }
                     task.idempotencyKey = idemKey;
+                    task.idempotencyToken = ib.token;
                 }
             }
 
@@ -1347,6 +1469,9 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             execMsg.setSystemParam(AI_P_SESSIONID, toolSid);
             execMsg.setSystemParam("rootSessionId", msg.getSystemParam("rootSessionId", parentSid));
             execMsg.setSystemParam(AI_P_ROUNDID, msg.getSystemParam(AI_P_ROUNDID, ""));
+            // 嵌套 agent 工具共享幂等 scope（子 Agent 作为工具时按同一 scope 重放/防重）
+            Object execIdemScope = msg.getSystemParam(AI_P_IDEMPOTENCY_SCOPE, null);
+            if (execIdemScope != null) execMsg.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, execIdemScope);
             // 调用方 Agent 名：共享黑板等技能用于记录 producer（身份只信 systemArgs）
             if (state.agentName != null && !state.agentName.isEmpty())
                 execMsg.setSystemParam(AI_P_AGENTNAME, state.agentName);

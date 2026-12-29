@@ -42,6 +42,7 @@ public class ToolPolicyGuardSelfTest implements TLAiAgentParamString {
         int forcedCalls;
         String state = TLApprovalRequest.APPROVED;
         String lastRuleId = "";
+        String lastToolName = "";
         String lastDescription = "";
         String lastOperation = "";
 
@@ -50,6 +51,7 @@ public class ToolPolicyGuardSelfTest implements TLAiAgentParamString {
         @Override public TLMsg getMsg(Object fromWho, TLMsg msg) {
             calls++;
             lastRuleId = String.valueOf(msg.getParam("ruleId", ""));
+            lastToolName = String.valueOf(msg.getParam("toolName", ""));
             lastDescription = msg.getStringParam("description", "");
             lastOperation = String.valueOf(msg.getParam("operation", ""));
             if ("true".equals(String.valueOf(msg.getParam("forceApproval", "")))) forcedCalls++;
@@ -123,6 +125,14 @@ public class ToolPolicyGuardSelfTest implements TLAiAgentParamString {
                 ps != null && ps.networkArgs.equals(List.of("url"))
                         && "write".equals(ps.risk) && "file".equals(ps.domain));
 
+        Map<String, String> onlyReq = new LinkedHashMap<>();
+        onlyReq.put("requiresApproval", "false");
+        check("3b 仅 requiresApproval 不能单独构成声明（返回 null）",
+                ToolPolicySpec.fromParams(onlyReq) == null);
+        Map<String, String> onlyReqTrue = new LinkedHashMap<>();
+        onlyReqTrue.put("requiresApproval", "true");
+        check("3c 仅 requiresApproval=true 同样不构成声明", ToolPolicySpec.fromParams(onlyReqTrue) == null);
+
         PolicySkill sk = new PolicySkill();
         ToolPolicySpec d = sk.getToolPolicy();
         check("4 技能默认声明生效（classified + pathArgs=[path] + risk=write）",
@@ -161,6 +171,18 @@ public class ToolPolicyGuardSelfTest implements TLAiAgentParamString {
                         && TLSsrfPolicy.checkUrlLiteral("file:///etc/passwd") != null
                         && TLSsrfPolicy.checkUrlLiteral("https://example.com/a") == null
                         && TLSsrfPolicy.checkUrlLiteral("http://127.0.0.1:8080/x") == null);
+        // 2026-12-29：非 ASCII/含空格 URL 不误杀（旧实现严格 URI 解析失败直接拒绝合法 URL）
+        check("11b 非 ASCII/含空格 URL 宽容解析不误杀",
+                TLSsrfPolicy.checkUrlLiteral("http://example.com/我的 文档.docx") == null
+                        && TLSsrfPolicy.checkUrlResolved("http://169.254.169.254/x") != null);
+        // IPv4-compatible IPv6（::x.x.x.x）覆盖
+        try {
+            check("11c IPv4-compatible ::169.254.169.254 始终拒绝、::127.0.0.1 严格拒绝",
+                    TLSsrfPolicy.isAlwaysBlocked(java.net.InetAddress.getByName("::169.254.169.254"))
+                            && TLSsrfPolicy.isPrivateOrLoopback(java.net.InetAddress.getByName("::127.0.0.1")));
+        } catch (Exception e) {
+            check("11c IPv4-compatible ::169.254.169.254 始终拒绝、::127.0.0.1 严格拒绝", false);
+        }
     }
 
     static void testEnforcePathGuardWithoutLegacySwitch(Path tmp) throws Exception {
@@ -222,8 +244,10 @@ public class ToolPolicyGuardSelfTest implements TLAiAgentParamString {
         StubSkill skill = new StubSkill();
         Result r = run(approval, skill, null, 2, false, "", "mystery_tool",
                 argsMap("path", "/tmp/x", "mode", "w"));
-        check("18 enforce 未声明+敏感参数 → policy_unclassified 审批（pending 阻断）",
-                approval.forcedCalls == 1 && "policy_unclassified".equals(approval.lastRuleId)
+        check("18 enforce 未声明+敏感参数 → policy_unclassified 审批（pending 阻断；ruleId 按工具成键）",
+                approval.forcedCalls == 1
+                        && "policy_unclassified:mystery_tool".equals(approval.lastRuleId)
+                        && "mystery_tool".equals(approval.lastToolName)
                         && !skill.called && TLApprovalRequest.PENDING.equals(r.resultState));
 
         approval = new ApprovalStub();
@@ -246,6 +270,23 @@ public class ToolPolicyGuardSelfTest implements TLAiAgentParamString {
         r = run(approval, skill, null, 2, false, "", "plain_tool", argsMap("query", "hello"));
         check("21 enforce 未声明+无敏感参数正常执行（不额外审批）",
                 skill.called && approval.forcedCalls == 0);
+
+        // 嵌套 + camelCase 敏感键（旧实现只看顶层键、漏 outputPath/scriptPath 变体）
+        ApprovalStub nestedAppr = new ApprovalStub();
+        nestedAppr.state = TLApprovalRequest.PENDING;
+        StubSkill nestedSkill = new StubSkill();
+        Result nestedR = run(nestedAppr, nestedSkill, null, 2, false, "", "nested_tool",
+                argsMap("params", argsMap("outputPath", "/tmp/x")));
+        check("21b enforce 嵌套+camelCase 敏感参数触发 policy 审批",
+                nestedAppr.forcedCalls == 1 && !nestedSkill.called
+                        && nestedAppr.lastDescription.contains("params.outputPath"));
+
+        // 审批恢复来源按 ruleId 三分支（旧实现只认 path_access，policy_unclassified 被当 static）
+        check("21c approvalResumeOrigin 按 ruleId 三分支",
+                "path_access".equals(TLAiAgent.approvalResumeOrigin(new TLMsg().setParam("ruleId", "path_access")))
+                        && "policy_unclassified".equals(TLAiAgent.approvalResumeOrigin(
+                                new TLMsg().setParam("ruleId", "policy_unclassified:mystery_tool")))
+                        && "static".equals(TLAiAgent.approvalResumeOrigin(new TLMsg().setParam("ruleId", "my_rule"))));
     }
 
     static void testWarnAndOff() throws Exception {
@@ -257,6 +298,14 @@ public class ToolPolicyGuardSelfTest implements TLAiAgentParamString {
         check("22 warn 模式不拦截但告警一次（policy missing）",
                 skill.called && approval.forcedCalls == 0
                         && r.output.contains("tool policy missing"));
+
+        ApprovalStub nAppr = new ApprovalStub();
+        StubSkill nSkill = new StubSkill();
+        Result nR = run(nAppr, nSkill, null, 1, false, "", "nested_warn_tool",
+                argsMap("params", argsMap("scriptPath", "/tmp/a.sh")));
+        check("22b warn 模式识别嵌套+camelCase 敏感键",
+                nR.output.contains("tool policy missing")
+                        && nR.output.contains("params.scriptPath"));
 
         // off：未声明敏感参数不审批（与旧版一致）
         approval = new ApprovalStub();

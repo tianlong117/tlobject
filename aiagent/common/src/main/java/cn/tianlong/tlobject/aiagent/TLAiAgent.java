@@ -2385,7 +2385,6 @@ public class TLAiAgent extends TLBaseModule
                 // 防止拿同用户其他会话的 approvalId / 伪造 pendingToolCall 重放。
                 TLMsg approvalState = queryApproval(savedApprovalId);
                 String decision;
-                boolean isPathAccessApproval = false;
                 if (approvalState == null) {
                     decision = "pending";
                 } else {
@@ -2399,11 +2398,12 @@ public class TLAiAgent extends TLBaseModule
                                 .setParam(AI_P_SESSIONID, sessionId);
                         return;
                     }
-                    isPathAccessApproval = isPathAccessApproval(approvalState);
                     decision = approvalState.getStringParam("decision", "pending");
                 }
-                // 查询失败/gate 不可用 → 按 static：静态门禁按已批准跳过，路径门禁照常评估（兼容旧调用方）
-                String approvalOrigin = isPathAccessApproval ? "path_access" : "static";
+                // 免复批来源按审批记录 ruleId 三分支回填：path_access / policy_unclassified / static。
+                // 旧实现只认 path_access，其余一律 static——policy_unclassified 批准后恢复既会再触发
+                // 一次 policy 审批（死循环），又会误跳过静态审批门禁。查询失败/gate 不可用按 static 兼容。
+                String approvalOrigin = approvalResumeOrigin(approvalState);
                 if ("approved".equals(decision) && savedTc != null) {
                     @SuppressWarnings("unchecked")
                     java.util.Map<String, Object> modifiedArgs = approvalState != null
@@ -3888,8 +3888,10 @@ public class TLAiAgent extends TLBaseModule
         String approvalUserId = approvalState.getStringParam("userId", "");
         boolean uidOk = approvalUserId.isEmpty() || approvalUserId.equals(userId);
         boolean pathAccess = isPathAccessApproval(approvalState);
+        boolean policyUnclassified = isPolicyUnclassifiedApproval(approvalState);
         String approvalTool = approvalState.getStringParam(AI_P_APPROVAL_TOOLNAME, "");
-        boolean toolOk = derivedApproval || pathAccess || approvalTool.isEmpty() || savedTc == null
+        boolean toolOk = derivedApproval || pathAccess || policyUnclassified
+                || approvalTool.isEmpty() || savedTc == null
                 || approvalTool.equals(savedTc.getFunctionName());
         if (sidOk && tcOk && toolOk && uidOk) return null;
         return "sidOk=" + sidOk + " tcOk=" + tcOk + " toolOk=" + toolOk + " uidOk=" + uidOk;
@@ -3901,6 +3903,21 @@ public class TLAiAgent extends TLBaseModule
         String ruleId = approvalState.getStringParam("ruleId", "");
         if (ruleId != null && !ruleId.isEmpty()) return "path_access".equals(ruleId);
         return "path_access".equals(approvalState.getStringParam(AI_P_APPROVAL_TOOLNAME, ""));
+    }
+
+    /** 审批来源是否为"未声明策略+敏感参数"门禁（ruleId=policy_unclassified 或 policy_unclassified:<tool>） */
+    static boolean isPolicyUnclassifiedApproval(TLMsg approvalState) {
+        if (approvalState == null) return false;
+        String ruleId = approvalState.getStringParam("ruleId", "");
+        return ruleId != null && (ruleId.equals("policy_unclassified")
+                || ruleId.startsWith("policy_unclassified:"));
+    }
+
+    /** 断点恢复时的免复批来源：path_access / policy_unclassified / static（分支只跳过来源门禁） */
+    static String approvalResumeOrigin(TLMsg approvalState) {
+        if (isPathAccessApproval(approvalState)) return "path_access";
+        if (isPolicyUnclassifiedApproval(approvalState)) return "policy_unclassified";
+        return "static";
     }
 
     /**

@@ -1,6 +1,7 @@
 package cn.tianlong.tlobject.aiagent.mcp;
 
 import com.google.gson.JsonObject;
+import cn.tianlong.tlobject.base.TLMsg;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -25,9 +26,124 @@ public class McpRpcIdSelfTest {
         jsonRpcIdChecks();
         sseEventMatchingChecks();
         sseIncrementalReadCheck();
+        mcpAgentToolOutcomeChecks();
+        sseNotificationFailureFailsConnect();
 
         System.out.println("[McpRpcIdSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
+    }
+
+    static final class FakeTransport implements McpTransport {
+        java.util.function.Function<String, String> responder;
+        boolean connected = true;
+        boolean connectCalled;
+        @Override public void connect(String clientName, String clientVersion) { connectCalled = true; }
+        @Override public String send(String req) { return responder.apply(req); }
+        @Override public void disconnect() { connected = false; }
+        @Override public boolean isConnected() { return connected; }
+
+        static String idOf(String req) {
+            return new McpJsonRpc().idOf(req);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    static TLMcpAgent newAgent(FakeTransport transport, String responseJson) throws Exception {
+        TLMcpAgent agent = new TLMcpAgent("mcpAuditTest") {
+            @Override public void putLog(String content, cn.tianlong.tlobject.modules.LogLevel logLevel) { }
+            @Override public void putLog(String content, cn.tianlong.tlobject.modules.LogLevel logLevel, String tag) { }
+        };
+        java.lang.reflect.Field tf = TLMcpAgent.class.getDeclaredField("transport");
+        tf.setAccessible(true);
+        tf.set(agent, transport);
+        java.lang.reflect.Field jf = TLMcpAgent.class.getDeclaredField("jsonRpc");
+        jf.setAccessible(true);
+        jf.set(agent, new McpJsonRpc());
+        java.lang.reflect.Field inf = TLMcpAgent.class.getDeclaredField("initialized");
+        inf.setAccessible(true);
+        inf.setBoolean(agent, true);
+        java.lang.reflect.Field toolsF = TLMcpAgent.class.getDeclaredField("tools");
+        toolsF.setAccessible(true);
+        java.util.Map<String, McpTool> tools = new java.util.concurrent.ConcurrentHashMap<>();
+        tools.put("echo", new McpTool("echo", "echo tool", new java.util.LinkedHashMap<>()));
+        toolsF.set(agent, tools);
+        java.lang.reflect.Field routesF = TLMcpAgent.class.getDeclaredField("functionNameToTool");
+        routesF.setAccessible(true);
+        routesF.set(agent, new java.util.concurrent.ConcurrentHashMap<String, String>());
+        transport.responder = req -> responseJson.replace("__ID__", FakeTransport.idOf(req));
+        return agent;
+    }
+
+    @SuppressWarnings("unchecked")
+    static void mcpAgentToolOutcomeChecks() throws Exception {
+        // isError=true：工具执行失败必须 RESULT=false（旧实现无条件 RESULT=true）
+        FakeTransport t1 = new FakeTransport();
+        TLMcpAgent a1 = newAgent(t1, "{\"jsonrpc\":\"2.0\",\"id\":__ID__,\"result\":{\"isError\":true,"
+                + "\"content\":[{\"type\":\"text\",\"text\":\"disk full: write failed\"}]}}");
+        TLMsg r1 = a1.callTool("echo", new java.util.LinkedHashMap<>());
+        check("isError=true → RESULT=false + mcp_tool_error + 文本保留",
+                r1 != null && !r1.parseBoolean("result", true)
+                        && "mcp_tool_error".equals(r1.getStringParam("errorCode", ""))
+                        && String.valueOf(r1.getParam("skillOutput", "")).contains("disk full")
+                        && t1.isConnected());
+
+        // 普通成功 isError 缺失 → 仍成功
+        FakeTransport t2 = new FakeTransport();
+        TLMcpAgent a2 = newAgent(t2, "{\"jsonrpc\":\"2.0\",\"id\":__ID__,\"result\":{\"content\":"
+                + "[{\"type\":\"text\",\"text\":\"ECHO\"}]}}");
+        TLMsg r2 = a2.callTool("echo", new java.util.LinkedHashMap<>());
+        check("isError 缺失 → 仍 RESULT=true 输出文本",
+                r2 != null && r2.parseBoolean("result", false)
+                        && String.valueOf(r2.getParam("skillOutput", "")).contains("ECHO"));
+
+        // 普通 JSON 错 id：必须拒绝（旧实现 parseResponse 不传 expectedId 直接接受）
+        FakeTransport t3 = new FakeTransport();
+        TLMcpAgent a3 = newAgent(t3, "{\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{\"content\":"
+                + "[{\"type\":\"text\",\"text\":\"WRONG\"}]}}");
+        TLMsg r3 = a3.callTool("echo", new java.util.LinkedHashMap<>());
+        check("普通 JSON 响应 id 不匹配 → 拒绝",
+                r3 != null && !r3.parseBoolean("result", true)
+                        && String.valueOf(r3.getParam("skillOutput", "")).contains("id mismatch"));
+
+        McpJsonRpc rpc = new McpJsonRpc();
+        check("isToolCallError 解析", rpc.isToolCallError(com.google.gson.JsonParser.parseString(
+                "{\"isError\":true}").getAsJsonObject())
+                && !rpc.isToolCallError(com.google.gson.JsonParser.parseString(
+                "{\"content\":[]}").getAsJsonObject()));
+    }
+
+    /** initialized 通知失败（HTTP 500）：connect 必须失败且不置 connected=true */
+    static void sseNotificationFailureFailsConnect() throws Exception {
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/mcp", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            boolean notification = !body.contains("\"id\"");
+            if (notification) {
+                exchange.sendResponseHeaders(500, -1);
+                exchange.close();
+                return;
+            }
+            com.google.gson.JsonObject req = com.google.gson.JsonParser.parseString(body).getAsJsonObject();
+            String json = "{\"jsonrpc\":\"2.0\",\"id\":" + req.get("id") + ",\"result\":{}}";
+            byte[] out = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, out.length);
+            try (OutputStream os = exchange.getResponseBody()) { os.write(out); }
+        });
+        server.start();
+        try {
+            SseMcpTransport t = new SseMcpTransport("http://127.0.0.1:"
+                    + server.getAddress().getPort() + "/mcp", 2000, (m, l) -> { });
+            boolean failed = false;
+            try { t.connect("selftest", "1.0"); }
+            catch (Exception e) { failed = true; }
+            check("initialized 通知非 2xx → connect 失败且 connected=false",
+                    failed && !t.isConnected());
+        } finally {
+            server.stop(0);
+        }
     }
 
     static void jsonRpcIdChecks() throws Exception {

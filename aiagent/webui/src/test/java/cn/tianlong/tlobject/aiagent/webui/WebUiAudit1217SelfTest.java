@@ -51,6 +51,7 @@ public class WebUiAudit1217SelfTest implements TLAiAgentParamString {
         String deny = checkOwnership();
         check("1 chat 入口属主校验（他人/本人/新会话/查询失败/内存属主）", "ok".equals(deny));
         testHubRegistrationRace();
+        testPurgeGhostSessionLogin();
         System.out.println("[WebUiAudit1217SelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }
@@ -84,6 +85,31 @@ public class WebUiAudit1217SelfTest implements TLAiAgentParamString {
                 && d != null && d.contains("归属校验失败")
                 && e != null && e.contains("无权访问");
         return ok ? "ok" : "a=" + a + " b=" + b + " c=" + c + " d=" + d + " e=" + e;
+    }
+
+    /** 2026-12-29：彻底删除用户时 sessionLogin 幽灵占用（流已结束、sessionOwner 已摘）必须清掉 */
+    @SuppressWarnings("unchecked")
+    static void testPurgeGhostSessionLogin() throws Exception {
+        TestWeb web = new TestWeb();
+        Field lf = TLWebChatModule.class.getDeclaredField("sessionLogin");
+        lf.setAccessible(true);
+        Field of = TLWebChatModule.class.getDeclaredField("sessionLoginOwner");
+        of.setAccessible(true);
+        Map<String, String> login = (Map<String, String>) lf.get(web);
+        Map<String, String> owner = (Map<String, String>) of.get(web);
+        login.put("s-ghost", "loginA");
+        owner.put("s-ghost", "alice");
+        login.put("s-other", "loginB");
+        owner.put("s-other", "bob");
+        Method purge = TLWebChatModule.class.getDeclaredMethod("doPurgeUserLocal", TLMsg.class);
+        purge.setAccessible(true);
+        TLMsg resp = (TLMsg) purge.invoke(web, new TLMsg()
+                .setSystemParam("_internalPurge", true)
+                .setParam("phase", "begin").setParam("userId", "alice"));
+        check("2 删除用户清幽灵 sessionLogin 占用（他人保留）",
+                resp != null && resp.parseBoolean("result", false)
+                        && !login.containsKey("s-ghost") && !owner.containsKey("s-ghost")
+                        && login.containsKey("s-other") && owner.containsKey("s-other"));
     }
 
     static TLWebStreamHub newHub(String user, String sid) {

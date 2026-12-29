@@ -78,6 +78,7 @@ public class AiAgentAudit1217SelfTest implements TLAiAgentParamString {
     static class FakeAgent extends TLBaseModule {
         int chatCalls = 0;
         int clearContextCalls = 0;
+        int running = 0;
 
         FakeAgent() {
             super("fakeAgent");
@@ -89,6 +90,9 @@ public class AiAgentAudit1217SelfTest implements TLAiAgentParamString {
         @Override
         protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
             String action = msg.getAction() == null ? "" : msg.getAction();
+            if ("getSessionRunState".equals(action)) {
+                return createMsg().setParam(RESULT, true).setParam("running", running);
+            }
             if (AGENT_CLEARCONTEXT.equals(action)) {
                 clearContextCalls++;
                 return createMsg().setParam(RESULT, true);
@@ -232,9 +236,19 @@ public class AiAgentAudit1217SelfTest implements TLAiAgentParamString {
                         && fa.clearContextCalls == 0);
         TLMsg delOwn = svc.checkMsgAction(null, new TLMsg().setAction("deleteSession")
                 .setParam(AI_P_SESSIONID, "bob-s").setParam("userId", "bob"));
-        check("11c deleteSession 本人会话放行（先清上下文再删）",
+        check("11c deleteSession 本人会话放行（确认删除后清上下文）",
                 delOwn != null && delOwn.parseBoolean("success", false)
                         && fa.clearContextCalls == 1 && sm.deleteCalls == 1);
+
+        // 2026-12-29：运行中会话删除会复活（在跑轮次继续写会话行/文件）——前置运行态守卫
+        fa.running = 1;
+        TLMsg delRunning = svc.checkMsgAction(null, new TLMsg().setAction("deleteSession")
+                .setParam(AI_P_SESSIONID, "bob-s").setParam("userId", "bob"));
+        fa.running = 0;
+        check("11d 运行中会话删除被拒（不删记录不清上下文）",
+                delRunning != null && !delRunning.parseBoolean("success", true)
+                        && String.valueOf(delRunning.getParam("error")).contains("运行中")
+                        && sm.deleteCalls == 1 && fa.clearContextCalls == 1);
     }
 
     static void testSessionLockRetention() throws Exception {

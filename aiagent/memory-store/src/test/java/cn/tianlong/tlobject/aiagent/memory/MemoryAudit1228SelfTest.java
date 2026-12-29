@@ -31,6 +31,7 @@ public class MemoryAudit1228SelfTest {
         try {
             testLongTermEvictionKeepsDisk(base.resolve("lt1"));
             testLongTermRetrieveFallsBackToDisk(base.resolve("lt2"));
+            testLongTermDeleteEvictedEntry(base.resolve("lt3"));
             testShortTermPurgeUser(base.resolve("st1"));
         } finally {
             deleteRecursively(base);
@@ -74,6 +75,43 @@ public class MemoryAudit1228SelfTest {
         cache(m).clear();
         boolean afterClear = has(m, "bob", "k2");
         check("6 缓存清空后 retrieve 仍从磁盘取回", afterClear);
+    }
+
+    /** 2026-12-29 审计：已被缓存淘汰的条目 delete 必须生效并落盘，retrieve 磁盘回落不得复活已删条目。 */
+    static void testLongTermDeleteEvictedEntry(Path base) throws Exception {
+        TLLongTermMemoryModule m = newModule(base, 10);
+        store(m, "alice", "k1", "v1");
+        store(m, "alice", "k2", "v2");
+        m.persistPending();
+        // 手动把 k1 从缓存移除（模拟 ensureCapacity 淘汰：磁盘仍在，缓存不在）
+        String k1Key = null;
+        for (Object k : cache(m).keySet()) {
+            if (String.valueOf(k).contains("k1")) { k1Key = String.valueOf(k); break; }
+        }
+        check("10 定位 k1 缓存键", k1Key != null);
+        cache(m).remove(k1Key);
+        TLMsg d = m.delete(null, new TLMsg().setParam("userId", "alice").setParam("memoryKey", "k1"));
+        check("11 淘汰后的条目 delete 生效（旧实现 removed==null 返回失败）",
+                d != null && d.parseBoolean("result", false));
+        check("12 已删的淘汰条目 retrieve 不再复活", !has(m, "alice", "k1"));
+        Path f = base.resolve("alice").resolve("longterm_memory").resolve("memory_store.jsonl");
+        check("13 磁盘同步删除 k1 且保留 k2", lineCount(f) == 1 && has(m, "alice", "k2"));
+
+        // 模拟"删除后 compact 尚未覆盖磁盘"的窗口：deletedKeys 保留时磁盘回落也不得复活
+        store(m, "bob", "b1", "vb");
+        m.persistPending();
+        deletedKeys(m).add(keyOf(m, "bob", "b1"));
+        check("14 deletedKeys 命中时 retrieve 磁盘回落不复活",
+                !has(m, "bob", "b1"));
+    }
+
+    static String keyOf(TLLongTermMemoryModule m, String user, String k) throws Exception {
+        // 先 retrieve 一下让条目回到缓存，再从缓存键里定位完整 scoped key
+        m.retrieve(null, new TLMsg().setParam("userId", user).setParam("memoryKey", k));
+        for (Object key : cache(m).keySet()) {
+            if (String.valueOf(key).contains(":" + k)) return String.valueOf(key);
+        }
+        return user + ":" + k;
     }
 
     /** 短期记忆 purgeUser：按会话前缀清，其它会话不受影响，RESULT=true。 */

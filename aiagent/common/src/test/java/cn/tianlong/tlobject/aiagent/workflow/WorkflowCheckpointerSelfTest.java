@@ -109,8 +109,12 @@ public class WorkflowCheckpointerSelfTest implements TLParamString, TLAiAgentPar
                 : okResult();
         boolean ok = f.cp.appendSnapshot("th-4", simpleSnapshot("NODE_DONE", "a"));
         check("写入失败返回 false", !ok);
-        TLMsg degradedUpdate = f.runs.firstOf(DB_UPDATE);
-        Map<String, Object> params = paramsOf(degradedUpdate);
+        Map<String, Object> params = null;
+        for (TLMsg m : f.runs.received) {
+            if (!DB_UPDATE.equals(m.getAction())) continue;
+            Map<String, Object> p = paramsOf(m);
+            if (p != null && p.get("degraded") != null) params = p;
+        }
         check("失败后标记 degraded", params != null
                 && ((Number) params.getOrDefault("degraded", 0)).intValue() == 1);
     }
@@ -242,7 +246,7 @@ public class WorkflowCheckpointerSelfTest implements TLParamString, TLAiAgentPar
         f.runs.responder = m -> {
             if (DB_QUERY.equals(m.getAction())) {
                 Map<String, Object> row = new LinkedHashMap<>();
-                row.put("cnt", 2);
+                row.put("thread_id", "th-purge");
                 return okResult().setParam(DB_R_RESULT, listOf(row));
             }
             return okResult();

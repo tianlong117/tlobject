@@ -123,6 +123,8 @@ public class TLAgentWorkflow extends TLBaseModule
 
     /** 暂停态（INTERRUPTED）的恢复 TTL，毫秒（配置 checkpointTtlMs，默认 24h）。 */
     protected long checkpointTtlMs = 86_400_000L;
+    /** 启动清扫开关（配置 sweepStaleRunsOnStart，默认 true=单实例前提；多实例共享检查点库设为 false） */
+    protected boolean sweepStaleRunsOnStart = true;
 
     /** 审批节点暂停原因 */
     static final String PAUSE_APPROVAL_REQUIRED = "APPROVAL_REQUIRED";
@@ -249,6 +251,10 @@ public class TLAgentWorkflow extends TLBaseModule
                 try { checkpointTtlMs = Long.parseLong(params.get("checkpointTtlMs").trim()); }
                 catch (NumberFormatException ignored) {}
             }
+            // 多实例共享检查点库时设 false：启动清扫按"本进程启动前的 RUNNING"启发式会误杀
+            // 其它实例上的活运行（低频快照的长节点），与其 CAS 目标矛盾
+            if (params.get("sweepStaleRunsOnStart") != null)
+                sweepStaleRunsOnStart = "true".equalsIgnoreCase(params.get("sweepStaleRunsOnStart").trim());
             if (params.get("approvalWaitMs") != null) {
                 try { approvalWaitMs = Long.parseLong(params.get("approvalWaitMs").trim()); }
                 catch (NumberFormatException ignored) {}
@@ -1151,6 +1157,16 @@ public class TLAgentWorkflow extends TLBaseModule
             threadId = requestedThreadId != null && !requestedThreadId.isEmpty()
                     ? requestedThreadId
                     : "wf_" + name + "_" + userIdOf(input) + "_" + System.currentTimeMillis();
+        }
+        // 副作用幂等作用域：同一 run（threadId；无 checkpoint 时用匿名 run scope）内的节点重跑
+        // 共用同一 scope，TLToolExecutor 据此对工具调用重放/防重（见 AI_P_IDEMPOTENCY_SCOPE）。
+        // 必须在 inputJson 编码之前设置：旧实现编码后才设 → 持久化 input 不含 scope，
+        // resume/fork 解码后丢失 → 重跑节点拿不到 scope（幂等失效）。
+        String idemRunScope = (threadId != null && !threadId.isEmpty())
+                ? threadId : ("wf_" + name + "_" + System.nanoTime());
+        input.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, idemRunScope);
+
+        if (store != null) {
             String graphJson = TLWorkflowGraphCodec.encode(workflowNodes, workflowEdges);
             String graphHash = TLWorkflowGraphCodec.hashJson(graphJson);
             List<String> degraded = new ArrayList<>();
@@ -1177,12 +1193,6 @@ public class TLAgentWorkflow extends TLBaseModule
             final String tid = threadId;
             engine.setCheckpointSink(snapshot -> store.appendSnapshot(tid, snapshot));
         }
-
-        // 副作用幂等作用域：同一 run（threadId；无 checkpoint 时用匿名 run scope）内的节点重跑
-        // 共用同一 scope，TLToolExecutor 据此对工具调用重放/防重（见 AI_P_IDEMPOTENCY_SCOPE）。
-        String idemRunScope = (threadId != null && !threadId.isEmpty())
-                ? threadId : ("wf_" + name + "_" + System.nanoTime());
-        input.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, idemRunScope);
 
         putLog("Workflow [" + name + "] starting: " + workflowNodes.size()
                 + " nodes, " + workflowEdges.size() + " edges", LogLevel.INFO);
@@ -1499,7 +1509,7 @@ public class TLAgentWorkflow extends TLBaseModule
                             LogLevel.WARN);
                     return null;
                 }
-                created.sweepStaleRuns();
+                if (sweepStaleRunsOnStart) created.sweepStaleRuns();
                 checkpointStore = created;
                 return created;
             } catch (Throwable t) {
@@ -1604,6 +1614,9 @@ public class TLAgentWorkflow extends TLBaseModule
             return createMsg().setParam(RESULT, false)
                     .setParam("error", "checkpoint 输入损坏: " + e.getMessage());
         }
+        // 续跑/fork 后按当前 threadId 重注入幂等 scope（旧快照 input 里可能没有 scope；
+        // fork 新 run 必须用新 threadId 的 scope，不能沿用源 run 的）
+        input.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, threadId);
 
         // 进程内防并发：双击/多标签同时恢复同一 threadId 只允许一个
         if (!resumingThreadIds.add(threadId)) {

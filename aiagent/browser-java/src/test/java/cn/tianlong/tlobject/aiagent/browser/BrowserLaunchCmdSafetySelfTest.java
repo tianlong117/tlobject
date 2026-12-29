@@ -48,6 +48,15 @@ public class BrowserLaunchCmdSafetySelfTest {
                 JavaBrowserEngine.validateNavigateUrl("https://example.com/a") == null
                         && JavaBrowserEngine.validateNavigateUrl("http://127.0.0.1:8080/x") == null);
 
+        // 2026-12-29 审计：navigate 运行时 SSRF 复核（字面/解析后元数据与保留段拒绝）
+        check("navigate SSRF 拒绝云元数据字面 IP",
+                JavaBrowserEngine.checkNavigateSsrf("http://169.254.169.254/latest/meta-data/") != null
+                        && JavaBrowserEngine.checkNavigateSsrf("http://100.100.100.200/latest") != null);
+        check("navigate SSRF 拒绝非 http(s)",
+                JavaBrowserEngine.checkNavigateSsrf("file:///etc/passwd") != null);
+        check("navigate SSRF 允许本机测试地址（宽松模式）",
+                JavaBrowserEngine.checkNavigateSsrf("http://127.0.0.1:8080/x") == null);
+
         System.out.println("[BrowserLaunchCmdSafetySelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

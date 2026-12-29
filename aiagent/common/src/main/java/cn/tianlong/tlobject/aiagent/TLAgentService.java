@@ -1722,15 +1722,22 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         // 做存在性/归属校验——跨用户传 sessionId 时删除虽被拒，内存上下文已被清掉
         TLMsg denyOwner = denyForeignSession(msg, sessionId, userId);
         if (denyOwner != null) return denyOwner;
-        // 1. 清 agent 内存上下文（避免删除后残留）
-        putSafe(targetAgent(msg), createMsg().setAction(AGENT_CLEARCONTEXT)
+        // 运行中会话不能删：在跑轮次会继续写会话行/文件把已删会话复活，且运行态因 busy 清不掉
+        TLMsg runState = putSafe(targetAgent(msg), createMsg().setAction("getSessionRunState")
                 .setParam(AI_P_SESSIONID, sessionId));
-        // 2. 删除会话记录（DB 版：ai_sessions + ai_session_rounds；文件版：对应文件）
+        if (runState != null && runState.parseBoolean(RESULT, false)
+                && runState.getIntParam("running", 0) > 0) {
+            return fail("会话正在运行中，请先停止后再删除: " + sessionId);
+        }
+        // 1. 删除会话记录（DB 版：ai_sessions + ai_session_rounds；文件版：对应文件）
         TLMsg result = putSafe(targetSessionManager(msg), createMsg()
                 .setAction("deleteSession")
                 .setParam("sessionId", sessionId)
                 .setParam("userId", userId));
         if (result != null && result.parseBoolean(RESULT, false)) {
+            // 2. 确认删除成功后再清 agent 内存上下文（旧实现先清上下文、删除失败时白清）
+            putSafe(targetAgent(msg), createMsg().setAction(AGENT_CLEARCONTEXT)
+                    .setParam(AI_P_SESSIONID, sessionId));
             // 3. 广播所有 Agent 清理该会话的运行态 map。子 agent 与父共享 sid，各实例都留了一份
             //    cancelFlags/sessionTokenUsage/...；只在“彻底删用户”清会让普通删会话长期残留
             //    （会话数 × agent 数）。Agent 侧只清空闲会话，在跑返回 busy 不动。

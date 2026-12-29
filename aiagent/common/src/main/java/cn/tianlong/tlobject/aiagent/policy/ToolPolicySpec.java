@@ -84,7 +84,10 @@ public final class ToolPolicySpec {
         String risk = trim(params.get("risk"));
         String domain = trim(params.get("domain"));
         String req = trim(params.get("requiresApproval"));
-        if (pathArgs == null && networkArgs == null && risk == null && domain == null && req == null)
+        // 必须至少声明 pathArgs/networkArgs/risk/domain 之一才构成"已声明策略"；
+        // 仅 requiresApproval 不能把工具标成 classified——否则 enforce 下会跳过
+        // "未声明 + 敏感参数默认审批"门禁（与自身注释相反，2026-12-29 审计）
+        if (pathArgs == null && networkArgs == null && risk == null && domain == null)
             return null;
         List<String> paths = splitList(pathArgs);
         List<String> nets = splitList(networkArgs);

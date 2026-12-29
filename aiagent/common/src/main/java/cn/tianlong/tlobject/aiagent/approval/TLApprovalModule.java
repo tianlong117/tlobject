@@ -1081,6 +1081,7 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
             case TLApprovalRequest.APPROVED: return "approved";
             case TLApprovalRequest.REJECTED: return "rejected";
             case TLApprovalRequest.EXPIRED:  return "lost";
+            case TLApprovalRequest.UNAVAILABLE: return "lost";   // 审查人异常收口：同失效，不得当未决继续等/重放
             default:                          return "pending";
         }
     }
@@ -1747,13 +1748,17 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
                 break;
             if (!TLApprovalRequest.PENDING.equals(e.getValue().getState())
                     && pendingApprovals.remove(e.getKey(), e.getValue())) {
-                // 终态决策转存：断点恢复 handleQuery 仍要读 approved/rejected，不能丢
-                decidedApprovals.put(e.getKey(), e.getValue());
-                while (decidedApprovals.size() > MAX_DECIDED_APPROVALS) {
-                    java.util.Iterator<String> it = decidedApprovals.keySet().iterator();
-                    if (!it.hasNext()) break;
-                    it.next();
-                    it.remove();
+                // 终态决策转存：断点恢复 handleQuery 仍要读 approved/rejected，不能丢。
+                // decidedApprovals 是 synchronizedMap：复合操作（put + 迭代淘汰）必须持同一锁，
+                // 否则与审查人失败路径/purge 并发迭代时 CME（被上层 catch 成"审批系统不可用"）
+                synchronized (decidedApprovals) {
+                    decidedApprovals.put(e.getKey(), e.getValue());
+                    while (decidedApprovals.size() > MAX_DECIDED_APPROVALS) {
+                        java.util.Iterator<String> it = decidedApprovals.keySet().iterator();
+                        if (!it.hasNext()) break;
+                        it.next();
+                        it.remove();
+                    }
                 }
             }
         }

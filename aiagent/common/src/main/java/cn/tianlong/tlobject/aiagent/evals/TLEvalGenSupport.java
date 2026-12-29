@@ -179,7 +179,12 @@ public class TLEvalGenSupport {
         if (colon >= 0) shortName = shortName.substring(colon + 1);
         shortName = shortName.replaceAll("[^\\p{L}\\p{N}_-]", "");
         if (shortName.isEmpty()) shortName = "agent";
-        if (shortName.length() > 40) shortName = shortName.substring(0, 40);
+        if (shortName.length() > 40) {
+            // 不劈开代理对（emoji 等增补字符）：截断点前是高位代理时回退一位
+            int end = 40;
+            if (Character.isHighSurrogate(shortName.charAt(end - 1))) end--;
+            shortName = shortName.substring(0, end);
+        }
         String hash = Integer.toHexString(raw.hashCode() & 0x7fffffff);
         if (hash.length() > 6) hash = hash.substring(0, 6);
         return shortName + "-" + hash + "-" + stamp + ".json";

@@ -117,6 +117,27 @@ public class TLGroupCheckpointer implements GroupCheckpointStore, TLParamString 
             return false;
         }
         long now = System.currentTimeMillis();
+        // 1) 先 CAS 推进游标（仅 RUNNING 可推进）；失败/无响应不插快照，避免孤儿行主键冲突
+        LinkedHashMap<String, Object> up = new LinkedHashMap<>();
+        up.put("last_seq", seq);
+        up.put("updated_at", now);
+        up.put("thread_id", threadId);
+        TLMsg upR = caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
+                .setParam(DB_P_SQL, "update [table] set last_seq=?,updated_at=? where thread_id=? and status='RUNNING'")
+                .setParam(DB_P_PARAMS, up));
+        if (!ok(upR)) {
+            markDegraded(threadId);
+            return false;
+        }
+        int upAffected = affectedRows(upR);
+        if (upAffected == 0) {
+            caller.putLog("checkpoint: group run " + threadId + " 已非 RUNNING，快照 seq=" + seq
+                    + " 不再推进游标", cn.tianlong.tlobject.modules.LogLevel.WARN);
+            return false;
+        }
+        lastSeq.put(threadId, seq);
+
+        // 2) 插入全量快照
         LinkedHashMap<String, Object> p = new LinkedHashMap<>();
         p.put("thread_id", threadId);
         p.put("seq", seq);
@@ -129,26 +150,30 @@ public class TLGroupCheckpointer implements GroupCheckpointStore, TLParamString 
                         + " values (?,?,?,?,?,?)")
                 .setParam(DB_P_PARAMS, p));
         if (!ok(r)) {
+            int maxSeq = maxSnapshotSeq(threadId);
+            if (maxSeq > seq) lastSeq.put(threadId, maxSeq);
             markDegraded(threadId);
             return false;
         }
-        lastSeq.put(threadId, seq);
-
-        LinkedHashMap<String, Object> up = new LinkedHashMap<>();
-        up.put("last_seq", seq);
-        up.put("updated_at", now);
-        up.put("thread_id", threadId);
-        // CAS 附加条件：仅 RUNNING 的 run 推进 last_seq（被清扫/他处收口后不再写游标）
-        TLMsg upR = caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
-                .setParam(DB_P_SQL, "update [table] set last_seq=?,updated_at=? where thread_id=? and status='RUNNING'")
-                .setParam(DB_P_PARAMS, up));
-        int upAffected = affectedRows(upR);
-        if (upAffected == 0) {
-            caller.putLog("checkpoint: group run " + threadId + " 已非 RUNNING，快照 seq=" + seq
-                    + " 不再推进游标", cn.tianlong.tlobject.modules.LogLevel.WARN);
-            return false;
-        }
         return true;
+    }
+
+    /** 快照表当前最大 seq（只在插入失败时回查；失败返回 -1） */
+    private int maxSnapshotSeq(String threadId) {
+        try {
+            LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+            p.put("thread_id", threadId);
+            TLMsg q = caller.putMsg(checkpointsTable, caller.createMsg().setAction(DB_QUERY)
+                    .setParam(DB_P_SQL, "select max(seq) as max_seq from [table] where thread_id=?")
+                    .setParam(DB_P_PARAMS, p));
+            List<Map<String, Object>> rows = rowsOf(q);
+            if (rows != null && !rows.isEmpty()) {
+                Object v = rows.get(0).get("max_seq");
+                if (v instanceof Number) return ((Number) v).intValue();
+                if (v != null) return Integer.parseInt(String.valueOf(v));
+            }
+        } catch (Exception ignored) { }
+        return -1;
     }
 
     @Override

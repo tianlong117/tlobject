@@ -262,6 +262,12 @@ public interface TLAiAgentParamString extends TLParamString {
      * 普通聊天轮不注入（不启用幂等）。
      */
     String AI_P_IDEMPOTENCY_SCOPE = "idempotencyScope";
+    /**
+     * 幂等调用序号（2026-12-29）：ChatTurn 每批工具调用递增的批次号，与批内下标组合为
+     * "批次:下标"，并入幂等键——区分同一 scope 内两次参数完全相同的合法调用
+     * （如连续创建两笔相同订单）；重跑时 ChatTurn 从头开始序号一致，已成功调用仍能命中重放。
+     */
+    String AI_P_IDEMPOTENCY_SEQ = "idempotencyCallSeq";
     /** LLM 消息直入（trace 定点重放等）：调用方提供完整 messages 列表，agent 直接以其为历史进入迭代循环，不追加用户消息 */
     String AI_P_LLMINPUT = "llmInput";
     String AI_P_USERMESSAGE = "userMessage";

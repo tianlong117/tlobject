@@ -166,6 +166,10 @@ public class TLUserModule extends TLBaseModule {
             return err("wrong_password", "用户ID或密码错误");
         if (u.status == 2) return err("pending_approval", "账号正在等待管理员审核");
         if (u.status != 1) return err("disabled", "账号已被禁用，请联系管理员");
+        // 存量保留目录名账号（修复前注册的 documents/traces 等）：仍能登录会访问共享 data 目录，
+        // 且 purge 侧 isReservedUserName 拒绝清理 → 登录即拒绝（唯一出口：管理员改名/删除）
+        if (TLUserDataFilePurger.isReservedUserName(userId))
+            return err("reserved_username", "该登录名与系统保留目录同名，无法登录，请联系管理员");
         long now = System.currentTimeMillis();
         String ip = msg.getStringParam("clientIP", "");
         if (!updateLogin(userId, now, ip))

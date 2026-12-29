@@ -1,5 +1,6 @@
 package cn.tianlong.tlobject.aiagent.browser;
 
+import cn.tianlong.tlobject.aiagent.policy.TLSsrfPolicy;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.microsoft.playwright.Browser;
@@ -35,10 +36,13 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -281,7 +285,73 @@ public class JavaBrowserEngine {
             page = browser.newPage();
         }
         page.setDefaultTimeout(DEFAULT_PAGE_TIMEOUT_MS);
+        installSsrfRoute(page);
         startIdleKiller();
+    }
+
+    // ======================== SSRF：导航前/请求路由解析后地址复核（2026-12-29 审计） ========================
+
+    /** 已安装 SSRF 路由拦截的 Page（Identity 集合，避免重复 route） */
+    private final Set<Page> ssrfRoutedPages =
+            Collections.newSetFromMap(new IdentityHashMap<>());
+    /** 路由拦截到的主框架导航被禁止地址（navigate 返回错误用；volatile 跨回调可见） */
+    private volatile String lastBlockedUrl;
+    /** host → [blockedReason, expireAt]（DNS 解析结果短缓存，避免每个子请求都查 DNS） */
+    private final Map<String, String[]> ssrfHostCache = new ConcurrentHashMap<>();
+
+    /** navigate 运行时 SSRF 复核（字面 IP + DNS 解析后地址）：包级可见供自测 */
+    static String checkNavigateSsrf(String url) {
+        return TLSsrfPolicy.checkUrlResolved(url);
+    }
+
+    /** 给 Page 安装请求级 SSRF 拦截：每个 http(s) 请求（含重定向、子资源）先校验解析后地址 */
+    private void installSsrfRoute(Page p) {
+        if (p == null) return;
+        synchronized (ssrfRoutedPages) {
+            if (!ssrfRoutedPages.add(p)) return;
+        }
+        try {
+            p.route("**/*", route -> {
+                boolean nav = false;
+                String u = null;
+                try {
+                    u = route.request().url();
+                    nav = route.request().isNavigationRequest();
+                } catch (Exception ignored) { }
+                String reason = checkRouteUrl(u);
+                if (reason != null) {
+                    if (nav) lastBlockedUrl = u;
+                    try { route.abort(); } catch (Exception ignored) { }
+                } else {
+                    try { route.resume(); } catch (Exception ignored) { }
+                }
+            });
+        } catch (Exception e) {
+            System.out.println("[java-browser] ssrf route install failed: " + e);
+        }
+    }
+
+    /** 请求 URL 校验（非 http(s) 如 data:/blob:/about: 放行；http(s) 解析后查禁止段，host 级缓存 60s） */
+    private String checkRouteUrl(String url) {
+        if (url == null) return null;
+        String lower = url.toLowerCase(Locale.ROOT);
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return null;
+        if (TLSsrfPolicy.checkUrlLiteral(url) != null) return TLSsrfPolicy.checkUrlResolved(url);
+        String host = null;
+        try { host = new URI(url).getHost(); }
+        catch (Exception e) {
+            try { host = new java.net.URL(url).getHost(); } catch (Exception ignored) { }
+        }
+        if (host == null || host.isEmpty()) return TLSsrfPolicy.checkUrlResolved(url);
+        String key = host.toLowerCase(Locale.ROOT);
+        long now = System.currentTimeMillis();
+        String[] cached = ssrfHostCache.get(key);
+        if (cached != null && cached[1] != null && Long.parseLong(cached[1]) > now) {
+            return cached[0] == null || cached[0].isEmpty() ? null : cached[0];
+        }
+        String reason = TLSsrfPolicy.checkUrlResolved("http://" + host + "/");
+        ssrfHostCache.put(key, new String[]{reason == null ? "" : reason, String.valueOf(now + 60_000L)});
+        return reason;
     }
 
     /** cdp：探端点（不通且 cdpAutoLaunch → 拉起系统浏览器并轮询 20s）→ connectOverCDP → 认领/新建标签页。 */
@@ -571,10 +641,31 @@ public class JavaBrowserEngine {
     private Map<String, Object> navigate(String url) {
         String urlErr = validateNavigateUrl(url);
         if (urlErr != null) return err(urlErr);
+        // 运行时 SSRF 复核：字面元数据/保留段 + 域名解析后地址（旧实现只查 scheme/host 字面量，
+        // 域名解析到内网元数据或 302 跳转都能绕过）
+        String ssrfErr = checkNavigateSsrf(url.trim());
+        if (ssrfErr != null) return err("navigate 被拒绝：" + ssrfErr);
+        installSsrfRoute(page);
+        lastBlockedUrl = null;
         String beforeUrl = page.url();
         String beforeText = getText();
-        page.navigate(url, new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+        try {
+            page.navigate(url, new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+        } catch (RuntimeException navEx) {
+            if (lastBlockedUrl != null) {
+                String blocked = lastBlockedUrl;
+                lastBlockedUrl = null;
+                return err("navigate 被拒绝：跳转/请求到禁止访问的地址 " + blocked);
+            }
+            throw navEx;
+        }
+        String blockedNav = lastBlockedUrl;
+        lastBlockedUrl = null;
+        if (blockedNav != null)
+            return err("navigate 被拒绝：跳转/请求到禁止访问的地址 " + blockedNav);
         String afterUrl = page.url();
+        String finalSsrfErr = checkNavigateSsrf(afterUrl);
+        if (finalSsrfErr != null) return err("navigate 被拒绝：最终地址 " + finalSsrfErr);
         String afterText = getText();
         Map<String, Object> m = ok();
         if (!beforeUrl.equals(afterUrl)) m.put("previousUrl", beforeUrl);
@@ -660,6 +751,7 @@ public class JavaBrowserEngine {
             // 新标签打开慢不是错误：已切过去，后续 extract/navigate 会继续推进
         }
         page = target;
+        installSsrfRoute(target);
         return true;
     }
 

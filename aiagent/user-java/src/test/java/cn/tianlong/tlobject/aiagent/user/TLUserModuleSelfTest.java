@@ -516,6 +516,15 @@ public class TLUserModuleSelfTest {
         TLMsg reservedReg = call(m, "register", "userId", "traces", "password", "pw123456");
         check("87c 保留目录名不可注册",
                 "invalid_user_id".equals(reservedReg.getStringParam("errorCode", "")));
+        // 2026-12-29：修复前已注册的保留目录名账号（存量）仍能登录会访问共享 data 目录——登录也拒绝
+        UserRecord legacyReserved = copy(m.rows.get("admin"));
+        legacyReserved.userId = "traces";
+        legacyReserved.nickname = "traces";
+        m.rows.put("traces", legacyReserved);
+        TLMsg reservedLogin = call(m, "login", "userId", "traces", "password", "pw123456");
+        check("87d 存量保留目录名账号登录被拒绝",
+                !reservedLogin.parseBoolean("success", true)
+                        && "reserved_username".equals(reservedLogin.getStringParam("errorCode", "")));
 
         TLMsg approve = call(m, "updateUser", "operatorId", "admin", "userId", "pendinguser", "status", 1);
         check("88 审核通过后可登录", approve.parseBoolean("success", false)

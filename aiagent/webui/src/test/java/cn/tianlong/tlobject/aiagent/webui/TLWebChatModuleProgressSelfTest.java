@@ -86,6 +86,7 @@ public class TLWebChatModuleProgressSelfTest implements TLAiAgentParamString {
         Method m = TLWebChatModule.class.getDeclaredMethod("onStreamChunk", TLMsg.class);
         m.setAccessible(true);
         m.invoke(module, msg);
+        hub.awaitIdle(2000);   // hub 异步写通道（2026-12-29 起）
 
         check("SSE toolEvent 透传 toolName/toolDisplayName",
                 ch.json != null && ch.json.contains("\"toolEvent\":true")

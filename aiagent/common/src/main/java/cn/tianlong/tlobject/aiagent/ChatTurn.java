@@ -867,8 +867,12 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 .setSystemParam(AI_P_AGENTNAME, seed.agentName);
         // 副作用幂等作用域（workflow 节点/Agent 组派发时注入在入口消息上）：透传到工具执行消息
         Object idemScope = seed.msg != null ? seed.msg.getSystemParam(AI_P_IDEMPOTENCY_SCOPE, null) : null;
-        if (idemScope != null && !String.valueOf(idemScope).trim().isEmpty())
+        if (idemScope != null && !String.valueOf(idemScope).trim().isEmpty()) {
             execMsg.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, String.valueOf(idemScope));
+            // 调用序号维度：迭代轮次（每轮一个工具批次）+ 批内下标 → 区分同 scope 内参数
+            // 完全相同的多次合法调用；重跑时轮次从 1 重新递增，已成功调用仍能命中重放
+            execMsg.setSystemParam(AI_P_IDEMPOTENCY_SEQ, String.valueOf(iteration));
+        }
         execMsg.setSource(seed.agentName);
         return putMsg(deps.toolExecutor, execMsg);
     }

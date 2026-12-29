@@ -124,6 +124,30 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
             return false;
         }
         long now = System.currentTimeMillis();
+        // 1) 先 CAS 推进游标（条件：仍 RUNNING）：失败/无响应/DB 错误一律不插快照——
+        //    旧实现先插快照再推游标，游标没推进时留下孤儿行，下次重拉 last_seq 后
+        //    主键冲突导致该 run 后续所有快照永久失败；且 null 响应（affectedRows=-1）被当成功。
+        LinkedHashMap<String, Object> up = new LinkedHashMap<>();
+        up.put("last_seq", seq);
+        up.put("updated_at", now);
+        up.put("thread_id", threadId);
+        TLMsg upR = caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
+                .setParam(DB_P_SQL, "update [table] set last_seq=?,updated_at=? where thread_id=? and status='RUNNING'")
+                .setParam(DB_P_PARAMS, up));
+        if (!ok(upR)) {
+            markDegraded(threadId);
+            return false;
+        }
+        int upAffected = affectedRows(upR);
+        if (upAffected == 0) {
+            caller.putLog("checkpoint: run " + threadId + " 已非 RUNNING，快照 seq=" + seq
+                    + " 不再推进游标（run 已被收口/清扫）", cn.tianlong.tlobject.modules.LogLevel.WARN);
+            return false;
+        }
+        // 游标已推进：内存 seq 立即跟上（即便下面插行失败，下次也从 seq+1 继续，不撞孤儿主键）
+        lastSeq.put(threadId, seq);
+
+        // 2) 插入全量快照
         LinkedHashMap<String, Object> p = new LinkedHashMap<>();
         p.put("thread_id", threadId);
         p.put("seq", seq);
@@ -136,24 +160,10 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
                         + " values (?,?,?,?,?,?)")
                 .setParam(DB_P_PARAMS, p));
         if (!ok(r)) {
+            // 撞主键（历史孤儿行等）：回查 max(seq) 回退，避免之后每次分配同 seq 永久失败
+            int maxSeq = maxSnapshotSeq(threadId);
+            if (maxSeq > seq) lastSeq.put(threadId, maxSeq);
             markDegraded(threadId);
-            return false;
-        }
-        lastSeq.put(threadId, seq);
-
-        LinkedHashMap<String, Object> up = new LinkedHashMap<>();
-        up.put("last_seq", seq);
-        up.put("updated_at", now);
-        up.put("thread_id", threadId);
-        // CAS 附加条件：只有仍在 RUNNING 的 run 才推进 last_seq（本实例被清扫/他处收口后
-        // 不再写游标，避免覆盖终态行）；表实现不返回影响行数（-1）时保持旧判据。
-        TLMsg upR = caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
-                .setParam(DB_P_SQL, "update [table] set last_seq=?,updated_at=? where thread_id=? and status='RUNNING'")
-                .setParam(DB_P_PARAMS, up));
-        int upAffected = affectedRows(upR);
-        if (upAffected == 0) {
-            caller.putLog("checkpoint: run " + threadId + " 已非 RUNNING，快照 seq=" + seq
-                    + " 不再推进游标（run 已被收口/清扫）", cn.tianlong.tlobject.modules.LogLevel.WARN);
             return false;
         }
 
@@ -162,6 +172,24 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
             markDegraded(threadId);
         }
         return true;
+    }
+
+    /** 快照表当前最大 seq（只在插入失败时回查；查询失败返回 -1） */
+    private int maxSnapshotSeq(String threadId) {
+        try {
+            LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+            p.put("thread_id", threadId);
+            TLMsg q = caller.putMsg(checkpointsTable, caller.createMsg().setAction(DB_QUERY)
+                    .setParam(DB_P_SQL, "select max(seq) as max_seq from [table] where thread_id=?")
+                    .setParam(DB_P_PARAMS, p));
+            List<Map<String, Object>> rows = rowsOf(q);
+            if (rows != null && !rows.isEmpty()) {
+                Object v = rows.get(0).get("max_seq");
+                if (v instanceof Number) return ((Number) v).intValue();
+                if (v != null) return Integer.parseInt(String.valueOf(v));
+            }
+        } catch (Exception ignored) { }
+        return -1;
     }
 
     public synchronized void finishRun(String threadId, String status, String message) {
@@ -421,15 +449,26 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
 
     // ======================== 清理 ========================
 
-    /** 彻底删除用户数据：先删快照（子查询按 runs 归属），再删 run 行。 */
+    /** 彻底删除用户数据：先按归属查到 threadId 再逐条删快照（不再硬编码表名子查询），最后删 run 行。 */
     public synchronized void purgeUser(String ownerUserId) {
         if (ownerUserId == null) return;
         LinkedHashMap<String, Object> p = new LinkedHashMap<>();
         p.put("owner", ownerUserId);
-        caller.putMsg(checkpointsTable, caller.createMsg().setAction(DB_DELETE)
-                .setParam(DB_P_SQL, "delete from [table] where thread_id in"
-                        + " (select thread_id from ai_workflow_runs where owner_user_id=?)")
+        TLMsg q = caller.putMsg(runsTable, caller.createMsg().setAction(DB_QUERY)
+                .setParam(DB_P_SQL, "select thread_id from [table] where owner_user_id=?")
                 .setParam(DB_P_PARAMS, p));
+        List<Map<String, Object>> rows = rowsOf(q);
+        if (rows != null) {
+            for (Map<String, Object> row : rows) {
+                String tid = str(row, "thread_id");
+                if (tid == null || tid.isEmpty()) continue;
+                LinkedHashMap<String, Object> d = new LinkedHashMap<>();
+                d.put("thread_id", tid);
+                caller.putMsg(checkpointsTable, caller.createMsg().setAction(DB_DELETE)
+                        .setParam(DB_P_SQL, "delete from [table] where thread_id=?")
+                        .setParam(DB_P_PARAMS, d));
+            }
+        }
         caller.putMsg(runsTable, caller.createMsg().setAction(DB_DELETE)
                 .setParam(DB_P_SQL, "delete from [table] where owner_user_id=?")
                 .setParam(DB_P_PARAMS, p));

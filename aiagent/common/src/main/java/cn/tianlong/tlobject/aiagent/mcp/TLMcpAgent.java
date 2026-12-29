@@ -433,8 +433,20 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
             String request = jsonRpc.buildRequest("tools/call", callParams);
             String response = transport.send(request);
 
-            com.google.gson.JsonObject result = jsonRpc.parseResponse(response);
+            // 校验响应 id 属于本次请求（传输层对 SSE 已按 id 匹配；普通 JSON 分支此前直接返回 body，
+            // 错 id/通知会被当成本次工具结果）
+            com.google.gson.JsonObject result = jsonRpc.parseResponse(response, jsonRpc.idOf(request));
             String output = jsonRpc.parseToolCallResult(result);
+            if (jsonRpc.isToolCallError(result)) {
+                // MCP result.isError=true：工具执行失败（业务/输入/API 错误），不是连接故障——
+                // 不 disconnect（保持传输可用），按 RESULT=false 返回（LLM 文本不变，幂等不缓存）
+                putLog("MCP tool [" + toolName + "] returned isError=true: " + output, LogLevel.WARN);
+                return createMsg().setParam(RESULT, false)
+                        .setParam("errorCode", "mcp_tool_error")
+                        .setParam(AI_P_SKILLOUTPUT, output.isEmpty()
+                                ? "Error executing MCP tool " + toolName + ": isError=true" : output)
+                        .setParam(AI_P_TOOLNAME, toolName);
+            }
 
             putLog("MCP tool [" + toolName + "] executed successfully", LogLevel.DEBUG);
 
@@ -498,7 +510,7 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
             String request = jsonRpc.buildRequest("tools/list");
             String response = transport.send(request);
 
-            com.google.gson.JsonObject result = jsonRpc.parseResponse(response);
+            com.google.gson.JsonObject result = jsonRpc.parseResponse(response, jsonRpc.idOf(request));
             List<McpTool> toolList = jsonRpc.parseToolsList(result);
 
             // 解析白名单

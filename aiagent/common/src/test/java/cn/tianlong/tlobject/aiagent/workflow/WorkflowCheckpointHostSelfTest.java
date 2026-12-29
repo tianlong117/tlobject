@@ -32,6 +32,7 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
         resumeSuccessRerunsRemaining();
         traceListAbortAndAuth();
         purgeHandlesRuntimePhaseOnly();
+        sweepSwitchSkipsWhenDisabled();
 
         System.out.println("\n结果: 通过=" + passed + ", 失败=" + failed);
         if (failed > 0) System.exit(1);
@@ -48,6 +49,11 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
         check("run 行状态 COMPLETED", "COMPLETED".equals(h.store.statusOf(tid)));
         check("写入多份快照（含 WORKFLOW_TERMINAL）", h.store.snapshotCount(tid) >= 3
                 && "WORKFLOW_TERMINAL".equals(h.store.lastSnapshot(tid).reason));
+        // 2026-12-29：幂等 scope 必须在 input_json 编码前注入（否则 resume/fork 丢失 → 重跑节点无幂等）
+        WorkflowCheckpointStore.RunRecord rec = h.store.runs.get(tid);
+        check("input_json 持久化 idempotencyScope（=threadId）",
+                rec != null && rec.inputJson != null
+                        && rec.inputJson.contains("idempotencyScope") && rec.inputJson.contains(tid));
     }
 
     private static void duplicateThreadIdRejected() {
@@ -222,6 +228,27 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
                 && h.store.purged.contains("u9"));
     }
 
+    /** 2026-12-29：多实例共享检查点库时 sweepStaleRunsOnStart=false 跳过启动清扫 */
+    private static void sweepSwitchSkipsWhenDisabled() {
+        try {
+            InMemoryStore s1 = new InMemoryStore();
+            TestWorkflow wf1 = new TestWorkflow("wf-sweep-off", s1);
+            wf1.putModuleParam("sweepStaleRunsOnStart", "false");
+            wf1.applyModuleParams();
+            java.lang.reflect.Method gcs = TLAgentWorkflow.class.getDeclaredMethod("getCheckpointStore");
+            gcs.setAccessible(true);
+            gcs.invoke(wf1);
+            check("sweepStaleRunsOnStart=false 跳过启动清扫", s1.sweepCalls == 0);
+
+            InMemoryStore s2 = new InMemoryStore();
+            TestWorkflow wf2 = new TestWorkflow("wf-sweep-on", s2);
+            gcs.invoke(wf2);
+            check("默认（true）仍执行启动清扫", s2.sweepCalls == 1);
+        } catch (Exception e) {
+            check("sweepStaleRunsOnStart 开关用例异常: " + e, false);
+        }
+    }
+
     // ======================== 测试宿主与内存存储 ========================
 
     static final class Harness {
@@ -379,6 +406,22 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
             if (r != null) { r.status = status; r.updatedAt = System.currentTimeMillis(); }
         }
 
+        @Override public boolean casStatus(String threadId, String toStatus, String message,
+                                           String... fromStatuses) {
+            RunRecord r = runs.get(threadId);
+            if (r == null || toStatus == null) return false;
+            if (fromStatuses != null && fromStatuses.length > 0) {
+                boolean match = false;
+                for (String f : fromStatuses) {
+                    if (f != null && f.equals(r.status)) { match = true; break; }
+                }
+                if (!match) return false;
+            }
+            r.status = toStatus;
+            r.updatedAt = System.currentTimeMillis();
+            return true;
+        }
+
         boolean abortFail = false;
 
         @Override public boolean abort(String threadId) {
@@ -387,7 +430,8 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
             return runs.containsKey(threadId);
         }
 
-        @Override public void sweepStaleRuns() { }
+        @Override public void sweepStaleRuns() { sweepCalls++; }
+        int sweepCalls = 0;
 
         @Override public List<java.util.Map<String, Object>> listRunsForRound(
                 String ownerUserId, String roundId, int limit) {

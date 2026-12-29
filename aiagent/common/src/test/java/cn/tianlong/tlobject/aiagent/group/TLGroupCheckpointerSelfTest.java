@@ -107,7 +107,12 @@ public class TLGroupCheckpointerSelfTest implements TLParamString, TLAiAgentPara
                 : okResult();
         boolean ok = f.cp.appendSnapshot("th-6", snapshot("MEMBER_DONE", "a"));
         check("写入失败返回 false", !ok);
-        Map<String, Object> p = paramsOf(f.runs.firstOf(DB_UPDATE));
+        Map<String, Object> p = null;
+        for (TLMsg m : f.runs.received) {
+            if (!DB_UPDATE.equals(m.getAction())) continue;
+            Map<String, Object> x = paramsOf(m);
+            if (x != null && x.get("degraded") != null) p = x;
+        }
         check("失败后标记 degraded", p != null
                 && ((Number) p.getOrDefault("degraded", 0)).intValue() == 1);
     }

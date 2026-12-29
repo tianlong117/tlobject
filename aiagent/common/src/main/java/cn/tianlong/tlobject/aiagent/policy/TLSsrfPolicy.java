@@ -61,6 +61,22 @@ public final class TLSsrfPolicy {
                     return true;                                        // 解析不了按拒绝（fail-closed）
                 }
             }
+            // IPv4-compatible（::a.b.c.d，前 12 字节 0）：映射到 IPv4 再判（::1 是回环，不按 0.0.0.1 的
+            // "0.0.0.0/8 保留"处理，交给调用方的回环判定）
+            boolean v4compat = true;
+            for (int i = 0; i < 12; i++) if (b[i] != 0) { v4compat = false; break; }
+            if (v4compat) {
+                boolean loopback6 = (b[12] & 0xff) == 0 && (b[13] & 0xff) == 0
+                        && (b[14] & 0xff) == 0 && (b[15] & 0xff) == 1;
+                if (!loopback6) {
+                    try {
+                        return isAlwaysBlocked(InetAddress.getByAddress(
+                                new byte[]{b[12], b[13], b[14], b[15]}));
+                    } catch (UnknownHostException e) {
+                        return true;
+                    }
+                }
+            }
         }
         return false;
     }
@@ -83,6 +99,19 @@ public final class TLSsrfPolicy {
             boolean mapped = true;
             for (int i = 0; i < 10; i++) if (b[i] != 0) { mapped = false; break; }
             if (mapped && (b[10] & 0xff) == 0xff && (b[11] & 0xff) == 0xff) {
+                try {
+                    return isPrivateOrLoopback(InetAddress.getByAddress(
+                            new byte[]{b[12], b[13], b[14], b[15]}));
+                } catch (UnknownHostException e) {
+                    return true;
+                }
+            }
+            boolean v4compat = true;
+            for (int i = 0; i < 12; i++) if (b[i] != 0) { v4compat = false; break; }
+            if (v4compat) {
+                boolean loopback6 = (b[12] & 0xff) == 0 && (b[13] & 0xff) == 0
+                        && (b[14] & 0xff) == 0 && (b[15] & 0xff) == 1;
+                if (loopback6) return true;
                 try {
                     return isPrivateOrLoopback(InetAddress.getByAddress(
                             new byte[]{b[12], b[13], b[14], b[15]}));
@@ -124,23 +153,68 @@ public final class TLSsrfPolicy {
     public static String checkUrlLiteral(String url) {
         if (url == null || url.trim().isEmpty()) return null;
         String raw = url.trim();
+        String[] sh = schemeAndHost(raw);
+        if (sh == null) return "URL 不合法: " + raw;
+        String scheme = sh[0];
+        String host = sh[1];
+        if (scheme == null || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)))
+            return "只允许 http/https URL: " + raw;
+        if (host == null || host.trim().isEmpty())
+            return "URL 缺少主机名: " + raw;
+        String h = host.toLowerCase(Locale.ROOT);
+        if (h.equals("metadata.google.internal") || h.equals("169.254.169.254")
+                || h.equals("169.254.170.2") || h.equals("100.100.100.200"))
+            return "不允许访问该地址: " + host;
+        InetAddress lit = parseIpLiteral(host);
+        if (lit != null && isAlwaysBlocked(lit))
+            return "不允许访问该地址（云元数据/链路本地/保留段）: " + host;
+        return null;
+    }
+
+    /**
+     * 解析 URL 的 scheme/host：严格 URI 失败（非 ASCII 路径、空格等合法但非 RFC 字面的 URL）时
+     * 回退宽容的 {@link java.net.URL}，避免把合规 URL 误判成非法。解析失败返回 null。
+     * @return [scheme, host]（任一可为 null/空）
+     */
+    static String[] schemeAndHost(String raw) {
         try {
             URI u = new URI(raw);
-            String scheme = u.getScheme();
-            if (scheme == null || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)))
-                return "只允许 http/https URL: " + raw;
-            String host = u.getHost();
-            if (host == null || host.trim().isEmpty())
-                return "URL 缺少主机名: " + raw;
-            String h = host.toLowerCase(Locale.ROOT);
-            if (h.equals("metadata.google.internal") || h.equals("169.254.169.254")
-                    || h.equals("169.254.170.2") || h.equals("100.100.100.200"))
-                return "不允许访问该地址: " + host;
-            InetAddress lit = parseIpLiteral(host);
-            if (lit != null && isAlwaysBlocked(lit))
-                return "不允许访问该地址（云元数据/链路本地/保留段）: " + host;
+            return new String[]{u.getScheme(), u.getHost()};
+        } catch (Exception ignored) {
+            // fall through：含空格/非 ASCII 等字符的 URL 交宽容解析
+        }
+        try {
+            java.net.URL u = new java.net.URL(raw);
+            return new String[]{u.getProtocol(), u.getHost()};
         } catch (Exception e) {
-            return "URL 不合法: " + raw;
+            return null;
+        }
+    }
+
+    /**
+     * 解析主机名并检查解析结果是否落在始终拒绝段（云元数据/链路本地/保留段，任何配置都不放行）。
+     * 不做私网策略判定（宽松/严格由各工具自己决定）；解析失败返回 null（交给工具自身报错）。
+     * 供 browser 等不能只查字面 IP 的入口使用（防域名解析到内网/元数据）。
+     */
+    public static String checkUrlResolved(String url) {
+        String litErr = checkUrlLiteral(url);
+        if (litErr != null) return litErr;
+        if (url == null || url.trim().isEmpty()) return null;
+        String[] sh = schemeAndHost(url.trim());
+        if (sh == null || sh[1] == null || sh[1].trim().isEmpty()) return null;
+        String host = sh[1];
+        if (parseIpLiteral(host) != null) return null;   // 字面 IP 已由 checkUrlLiteral 判定
+        try {
+            InetAddress[] addrs = InetAddress.getAllByName(host);
+            if (addrs != null) {
+                for (InetAddress a : addrs) {
+                    if (a != null && isAlwaysBlocked(a))
+                        return "不允许访问该地址（域名解析到云元数据/链路本地/保留段）: " + host
+                                + " -> " + a.getHostAddress();
+                }
+            }
+        } catch (UnknownHostException ignored) {
+            // 解析不到：交给工具本身报错（不把 DNS 故障当作 SSRF）
         }
         return null;
     }

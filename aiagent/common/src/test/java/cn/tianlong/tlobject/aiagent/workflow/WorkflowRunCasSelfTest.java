@@ -166,8 +166,8 @@ public class WorkflowRunCasSelfTest implements TLParamString {
         snap.reason = "TEST";
         boolean snapOk = ck.appendSnapshot("wf2", snap);
         rec = ck.loadRun("wf2");
-        check("11 非 RUNNING 的 run 不再接受快照游标推进（返回 false）",
-                !snapOk && rec.lastSeq == 0 && cp.inserts >= 1);
+        check("11 非 RUNNING 的 run 不再接受快照（返回 false 且不插孤儿快照行）",
+                !snapOk && rec.lastSeq == 0 && cp.inserts == 0);
 
         // 6) 老库缺 version 列：自动 alter 迁移后 CAS 照常工作
         FakeCheckpointsTable cp2 = new FakeCheckpointsTable();

@@ -139,16 +139,23 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
         String initResponse = send(initRequest);
 
         try {
-            jsonRpc.parseResponse(initResponse);
+            jsonRpc.parseResponse(initResponse, jsonRpc.idOf(initRequest));
             log("MCP initialize successful via SSE", LogLevel.DEBUG);
         } catch (McpJsonRpc.McpRpcException e) {
             log("MCP initialize failed: " + e.toString(), LogLevel.ERROR);
             throw e;
         }
 
-        // 发送 initialized 通知
+        // 发送 initialized 通知：失败必须让 connect 失败（旧实现吞掉 IOException/非 2xx 响应并
+        // 无条件 connected=true → 服务器已拒绝初始化却仍认为连接可用）
         String notif = jsonRpc.buildNotification("initialized", null);
-        sendNotification(notif);
+        try {
+            sendNotification(notif);
+        } catch (IOException e) {
+            log("MCP initialized notification failed: " + e.getMessage(), LogLevel.ERROR);
+            disconnect();
+            throw e;
+        }
 
         connected = true;
         log("MCP SSE transport connected to " + url, LogLevel.DEBUG);
@@ -183,19 +190,23 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
     // ======================== 内部方法 ========================
 
     /**
-     * 发送通知（无 id 字段，服务器不返回响应）。
+     * 发送通知（无 id 字段，服务器不返回响应）。网络异常/非 2xx 抛 IOException，由调用方判定失败。
      */
-    private void sendNotification(String jsonRpcNotification) {
-        try {
-            Request request = buildPostRequest(jsonRpcNotification);
-            // 通知不需要解析响应，但需要关闭 response body
-            try (Response response = httpClient.newCall(request).execute()) {
-                if (response.body() != null) {
-                    response.body().close();
-                }
+    private void sendNotification(String jsonRpcNotification) throws IOException {
+        Request request = buildPostRequest(jsonRpcNotification);
+        Call call = httpClient.newCall(request);
+        activeCall = call;
+        try (Response response = call.execute()) {
+            if (!response.isSuccessful()) {
+                String errorBody = response.body() != null ? response.body().string() : "";
+                throw new IOException("MCP notification HTTP error: " + response.code()
+                        + " body=" + errorBody);
             }
-        } catch (IOException e) {
-            log("MCP notification send failed: " + e.getMessage(), LogLevel.WARN);
+            if (response.body() != null) {
+                response.body().close();
+            }
+        } finally {
+            if (activeCall == call) activeCall = null;
         }
     }
 

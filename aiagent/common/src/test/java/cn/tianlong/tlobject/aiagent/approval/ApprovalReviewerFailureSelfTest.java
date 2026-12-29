@@ -86,6 +86,10 @@ public class ApprovalReviewerFailureSelfTest implements TLAiAgentParamString {
         check("1c 提示不是用户拒绝（可重试）",
                 r1 != null && r1.getStringParam(AI_P_SKILLOUTPUT, "").contains("请稍后重试"));
         check("1d 请求已移出 pendingApprovals（不占容量）", pendingSize(gate) == 0);
+        TLMsg q1 = gate.getMsg(null, new TLMsg().setAction(APPROVAL_QUERY)
+                .setParam(AI_P_APPROVAL_ID, r1.getStringParam(AI_P_APPROVAL_ID, "")));
+        check("1e UNAVAILABLE 查询 decision=lost（旧实现落 default=pending 被当未决重等）",
+                q1 != null && "lost".equals(q1.getStringParam("decision", "")));
 
         // 2) 审查人返回 null → 同样收口（旧实现 NPE）
         TestGate gate2 = new TestGate().boot();

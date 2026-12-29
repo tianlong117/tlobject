@@ -64,12 +64,12 @@ public interface WorkflowCheckpointStore {
      * fromStatuses（为空=不限）时原子置 toStatus；返回 false = 状态已被并发修改
      * （另一实例已抢占/已终态/行不存在）。
      *
-     * <p>默认实现退化为 {@link #finishRun}（内存 fake store 保持旧行为）；DB 实现
-     * {@code TLWorkflowCheckpointer} 走条件 UPDATE（状态谓词 + version+1）并按影响行数判定。</p>
+     * <p>默认实现 fail-closed 返回 false：未实现 CAS 的 store 不得静默"永远成功"
+     * （否则冲突分支零覆盖）；内存 fake 必须自己按状态实现条件迁移；
+     * DB 实现 {@code TLWorkflowCheckpointer} 走条件 UPDATE（状态谓词 + version+1）并按影响行数判定。</p>
      */
     default boolean casStatus(String threadId, String toStatus, String message, String... fromStatuses) {
-        finishRun(threadId, toStatus, message);
-        return true;
+        return false;
     }
 
     /** 放弃：status=ABORTED。 */

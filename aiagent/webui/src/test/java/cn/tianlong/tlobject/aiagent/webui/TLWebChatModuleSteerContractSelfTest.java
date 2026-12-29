@@ -39,6 +39,7 @@ public class TLWebChatModuleSteerContractSelfTest {
         steer.put("steerId", "steer_1");
         steer.put("message", "第8项改成Word");
         hub.publish(steer);
+        hub.awaitIdle(2000);   // hub 异步写通道（2026-12-29 起）
         check("primary 收到插话帧", primary.frames.size() == 1
                 && primary.frames.get(0).contains("\"userSteer\":true")
                 && primary.frames.get(0).contains("steer_1"));

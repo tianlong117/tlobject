@@ -38,6 +38,7 @@ public class ToolIdempotencySelfTest implements TLAiAgentParamString {
         volatile boolean failFirst = false;
         volatile CountDownLatch entered = null;
         volatile CountDownLatch release = null;
+        volatile java.util.List<String> turnFiles = null;
 
         CountingSkill() { super("idemStubSkill"); }
         @Override protected TLBaseModule init() { return this; }
@@ -53,8 +54,10 @@ public class ToolIdempotencySelfTest implements TLAiAgentParamString {
             if (failFirst && n == 1) {
                 return createMsg().setParam(RESULT, false).setParam(AI_P_SKILLOUTPUT, "first failed");
             }
-            return createMsg().setParam(RESULT, true)
+            TLMsg r = createMsg().setParam(RESULT, true)
                     .setParam(AI_P_SKILLOUTPUT, "ok#" + n);
+            if (turnFiles != null) r.setParam(AI_P_TURN_FILES, turnFiles);
+            return r;
         }
     }
 
@@ -63,6 +66,9 @@ public class ToolIdempotencySelfTest implements TLAiAgentParamString {
         testReplayAndScope();
         testReadOnlyAndFailure();
         testInProgressConflict();
+        testCanonicalCollisionsAndSeq();
+        testStoreGenerationAndTombstone();
+        testExecuteToolsScopeForwarding();
         System.out.println("[ToolIdempotencySelfTest] pass=" + passed + " fail=" + failed);
         if (failed > 0) System.exit(1);
     }
@@ -70,22 +76,24 @@ public class ToolIdempotencySelfTest implements TLAiAgentParamString {
     static void testStoreUnit() {
         TLMemoryIdempotencyStore st = new TLMemoryIdempotencyStore(64);
         TLToolIdempotencyStore.BeginResult b1 = st.begin("k1", "tool", 60000);
-        check("1 首次 begin=NEW", b1.status == TLToolIdempotencyStore.BeginStatus.NEW);
+        check("1 首次 begin=NEW（带代次 token）", b1.status == TLToolIdempotencyStore.BeginStatus.NEW
+                && b1.token != null && !b1.token.isEmpty());
         TLToolIdempotencyStore.BeginResult b2 = st.begin("k1", "tool", 60000);
         check("2 RUNNING 时再 begin=IN_PROGRESS",
                 b2.status == TLToolIdempotencyStore.BeginStatus.IN_PROGRESS);
-        st.complete("k1", "cached-output");
+        st.complete("k1", b1.token, null, "cached-output");
         TLToolIdempotencyStore.BeginResult b3 = st.begin("k1", "tool", 60000);
         check("3 complete 后 begin=REPLAY 且带结果",
                 b3.status == TLToolIdempotencyStore.BeginStatus.REPLAY
                         && "cached-output".equals(b3.output));
-        st.fail("k1");
+        TLToolIdempotencyStore.BeginResult bf = st.begin("k1f", "tool", 60000);
+        st.fail("k1f", bf.token);
         check("4 fail 删除占位允许重试",
-                st.begin("k1", "tool", 60000).status == TLToolIdempotencyStore.BeginStatus.NEW);
+                st.begin("k1f", "tool", 60000).status == TLToolIdempotencyStore.BeginStatus.NEW);
         // TTL 过期
         TLMemoryIdempotencyStore st2 = new TLMemoryIdempotencyStore(64);
-        st2.begin("k2", "tool", 1000);
-        st2.complete("k2", "v");
+        TLToolIdempotencyStore.BeginResult b2t = st2.begin("k2", "tool", 1000);
+        st2.complete("k2", b2t.token, null, "v");
         // 手动改 expireAt 过去（包内私有 Entry 通过反射太重，改用 maxEntries=16 + sleep 不现实）→ 用反射
         try {
             Field ef = TLMemoryIdempotencyStore.class.getDeclaredField("entries");
@@ -196,17 +204,162 @@ public class ToolIdempotencySelfTest implements TLAiAgentParamString {
         check("19 完成后重放缓存结果", replay.output.equals("ok#1") && skill.calls.get() == 1);
     }
 
+    /** 2026-12-29 审计：canonical 碰撞 / 调用序号区分合法重复调用 / 结构化结果重放 */
+    static void testCanonicalCollisionsAndSeq() throws Exception {
+        TLToolExecutor ex = newExecutor(true);
+        CountingSkill skill = new CountingSkill();
+        ToolPolicySpec writePolicy = ToolPolicySpec.of(ToolPolicySpec.RISK_WRITE, List.of("path"), null);
+        String scope = "wf:canon:n1";
+        int before = skill.calls.get();
+        run(ex, skill, writePolicy, "my_writer", args("a", "x,b=y"), scope);
+        run(ex, skill, writePolicy, "my_writer", args("a", "x", "b", "y"), scope);
+        check("20 {\"a\":\"x,b=y\"} 与 {\"a\":\"x\",\"b\":\"y\"} 不碰撞", skill.calls.get() == before + 2);
+        before = skill.calls.get();
+        run(ex, skill, writePolicy, "my_writer", args("k", java.util.List.of("a,b")), scope);
+        run(ex, skill, writePolicy, "my_writer", args("k", java.util.List.of("a", "b")), scope);
+        check("21 [\"a,b\"] 与 [\"a\",\"b\"] 不碰撞", skill.calls.get() == before + 2);
+        before = skill.calls.get();
+        run(ex, skill, writePolicy, "my_writer", args("k", null), scope);
+        run(ex, skill, writePolicy, "my_writer", args("k", "null"), scope);
+        check("22 null 与 \"null\" 不碰撞", skill.calls.get() == before + 2);
+        before = skill.calls.get();
+        run(ex, skill, writePolicy, "my_writer", args("k", 1), scope);
+        run(ex, skill, writePolicy, "my_writer", args("k", "1"), scope);
+        check("23 数字 1 与字符串 \"1\" 不碰撞", skill.calls.get() == before + 2);
+
+        // 调用序号：同 scope 同参不同序号各执行一次；同序号重放
+        TLToolExecutor ex2 = newExecutor(true);
+        CountingSkill sk2 = new CountingSkill();
+        Res s1a = run(ex2, sk2, writePolicy, "my_writer", args("path", "same.txt"), "wf:s1:n1", "1:0");
+        Res s1b = run(ex2, sk2, writePolicy, "my_writer", args("path", "same.txt"), "wf:s1:n1", "1:0");
+        Res s1c = run(ex2, sk2, writePolicy, "my_writer", args("path", "same.txt"), "wf:s1:n1", "2:0");
+        check("24 调用序号区分同参合法重复调用（同序号重放、不同序号执行）",
+                sk2.calls.get() == 2 && s1a.output.equals(s1b.output) && !s1c.output.equals(s1a.output));
+
+        // 结构化结果重放：files 不丢（旧实现只缓存 output 文本）
+        TLToolExecutor ex3 = newExecutor(true);
+        CountingSkill sk3 = new CountingSkill();
+        sk3.turnFiles = java.util.List.of("out/a.txt");
+        Res f1 = run(ex3, sk3, writePolicy, "my_writer", args("path", "f1.txt"), "wf:files:n1", "1:0");
+        Res f2 = run(ex3, sk3, writePolicy, "my_writer", args("path", "f1.txt"), "wf:files:n1", "1:0");
+        check("25 幂等重放保留结构化结果（files）",
+                sk3.calls.get() == 1 && f1.files != null && f2.files != null
+                        && f2.files.equals(f1.files) && f2.output.equals(f1.output));
+    }
+
+    /** 2026-12-29 审计：代次 token / 墓碑迟到成功 / LRU 不淘汰 RUNNING */
+    static void testStoreGenerationAndTombstone() throws Exception {
+        TLMemoryIdempotencyStore st = new TLMemoryIdempotencyStore(64);
+        TLToolIdempotencyStore.BeginResult t1 = st.begin("g", "tool", 60000);
+        expireEntry(st, "g");
+        TLToolIdempotencyStore.BeginResult t2 = st.begin("g", "tool", 60000);
+        check("26 过期后新执行 NEW 且代次 token 不同",
+                t2.status == TLToolIdempotencyStore.BeginStatus.NEW
+                        && t1.token != null && t2.token != null && !t1.token.equals(t2.token));
+        check("27 旧代次 complete 不生效", !st.complete("g", t1.token, null, "old"));
+        check("28 新执行仍 RUNNING（旧 complete 未覆盖）",
+                st.begin("g", "tool", 60000).status == TLToolIdempotencyStore.BeginStatus.IN_PROGRESS);
+        check("29 新代次 complete 生效", st.complete("g", t2.token, null, "new"));
+        TLToolIdempotencyStore.BeginResult rp = st.begin("g", "tool", 60000);
+        check("30 重放返回新结果", rp.status == TLToolIdempotencyStore.BeginStatus.REPLAY
+                && "new".equals(rp.output));
+
+        TLToolIdempotencyStore.BeginResult x1 = st.begin("h", "tool", 60000);
+        expireEntry(st, "h");
+        TLToolIdempotencyStore.BeginResult x2 = st.begin("h", "tool", 60000);
+        check("31 旧代次 fail 不删除新执行占位",
+                !st.fail("h", x1.token)
+                        && st.begin("h", "tool", 60000).status == TLToolIdempotencyStore.BeginStatus.IN_PROGRESS);
+        // 失败墓碑：超时兜底先 fail，真实 worker 迟到成功仍可恢复 DONE；新执行开始后旧 token 失效
+        TLToolIdempotencyStore.BeginResult lt = st.begin("late", "tool", 60000);
+        st.fail("late", lt.token);
+        check("32 迟到成功可经墓碑恢复 DONE",
+                st.complete("late", lt.token, null, "late-ok"));
+        TLToolIdempotencyStore.BeginResult lateRp = st.begin("late", "tool", 60000);
+        check("33 墓碑恢复后重放返回迟到结果",
+                lateRp.status == TLToolIdempotencyStore.BeginStatus.REPLAY && "late-ok".equals(lateRp.output));
+        TLToolIdempotencyStore.BeginResult nt = st.begin("tomb2", "tool", 60000);
+        st.fail("tomb2", nt.token);
+        TLToolIdempotencyStore.BeginResult nt2 = st.begin("tomb2", "tool", 60000);
+        check("34 新执行开始后旧代次迟到 complete 被拒绝",
+                !st.complete("tomb2", nt.token, null, "stale")
+                        && st.begin("tomb2", "tool", 60000).status == TLToolIdempotencyStore.BeginStatus.IN_PROGRESS
+                        && nt2.status == TLToolIdempotencyStore.BeginStatus.NEW);
+
+        // LRU 淘汰跳过 RUNNING
+        TLMemoryIdempotencyStore small = new TLMemoryIdempotencyStore(16);
+        TLToolIdempotencyStore.BeginResult running = small.begin("running", "tool", 3600000);
+        for (int i = 0; i < 40; i++) {
+            TLToolIdempotencyStore.BeginResult b = small.begin("done" + i, "tool", 3600000);
+            small.complete("done" + i, b.token, null, "v" + i);
+        }
+        check("35 LRU 不淘汰 RUNNING 占位",
+                small.begin("running", "tool", 3600000).status == TLToolIdempotencyStore.BeginStatus.IN_PROGRESS);
+    }
+
+    /** 2026-12-29 高优审计 H1：经 executeTools 完整入口验证 scope 透传（旧测试反射直达 doToolExec 掩盖了断线） */
+    static void testExecuteToolsScopeForwarding() throws Exception {
+        TLToolExecutor ex = newExecutor(true);
+        CountingSkill skill = new CountingSkill();
+        ToolPolicySpec writePolicy = ToolPolicySpec.of(ToolPolicySpec.RISK_WRITE, List.of("path"), null);
+        Map<String, Object> a = args("path", "e2e.txt", "content", "v");
+        Res r1 = runViaExecuteTools(ex, skill, writePolicy, "my_writer", a, "wf:e2e:n1", "1");
+        Res r2 = runViaExecuteTools(ex, skill, writePolicy, "my_writer", a, "wf:e2e:n1", "1");
+        check("36 executeTools 入口透传 idempotencyScope：第二次重放不重复执行",
+                skill.calls.get() == 1 && r1.output.equals(r2.output) && !r1.failed && !r2.failed);
+
+        // 同批两个相同参数调用（idx 不同）各自执行
+        CountingSkill sk2 = new CountingSkill();
+        Res[] batch = runBatchViaExecuteTools(ex, sk2, writePolicy, "my_writer",
+                args("path", "batch.txt"), "wf:e2e:n2", "1", 2);
+        check("37 同批两个相同参数调用（不同 idx）各自执行",
+                sk2.calls.get() == 2 && !batch[0].output.equals(batch[1].output));
+
+        // 无 scope 的普通轮走 executeTools 不启用幂等
+        CountingSkill sk3 = new CountingSkill();
+        runViaExecuteTools(ex, sk3, writePolicy, "my_writer", args("path", "plain.txt"), null, null);
+        runViaExecuteTools(ex, sk3, writePolicy, "my_writer", args("path", "plain.txt"), null, null);
+        check("38 executeTools 无 scope 不启用幂等（两次都执行）", sk3.calls.get() == 2);
+    }
+
+    static void expireEntry(TLMemoryIdempotencyStore st, String key) throws Exception {
+        Field ef = TLMemoryIdempotencyStore.class.getDeclaredField("entries");
+        ef.setAccessible(true);
+        Map<String, Object> entries = (Map<String, Object>) ef.get(st);
+        Object ent = entries.get(key);
+        Field xf = ent.getClass().getDeclaredField("expireAt");
+        xf.setAccessible(true);
+        xf.setLong(ent, System.currentTimeMillis() - 10);
+    }
+
     // ======================== helpers ========================
 
     static class Res {
         boolean failed;
         String output = "";
+        java.util.List<String> files;
     }
 
     static TLToolExecutor newExecutor(boolean enabled) {
         TLToolExecutor ex = new TLToolExecutor("idemSelfTest") {
             @Override public void putLog(String content, LogLevel logLevel) { }
+            @Override public void putLog(String content, LogLevel logLevel, String tag) { }
             @Override public void putLog(Exception e, LogLevel logLevel, String tag) { }
+            // 无工厂的单测环境：ThreadTask 经 getMsg 回调 _toolExecInternal，直接路由到 doToolExec
+            // （与生产消息分发等价，仍经过 executeTools 的完整 _toolExecInternal 消息构造）
+            @Override public TLMsg getMsg(Object fromWho, TLMsg msg) {
+                if (msg != null && "_toolExecInternal".equals(msg.getAction())) {
+                    try {
+                        Method m = TLToolExecutor.class.getDeclaredMethod(
+                                "doToolExec", Object.class, TLMsg.class);
+                        m.setAccessible(true);
+                        return (TLMsg) m.invoke(this, fromWho, msg);
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+                return super.getMsg(fromWho, msg);
+            }
         };
         try {
             Field f = TLToolExecutor.class.getDeclaredField("idempotencyEnabled");
@@ -219,6 +372,13 @@ public class ToolIdempotencySelfTest implements TLAiAgentParamString {
     @SuppressWarnings("unchecked")
     static Res run(TLToolExecutor ex, CountingSkill skill, ToolPolicySpec policy,
                    String functionName, Map<String, Object> args, String idemScope) throws Exception {
+        return run(ex, skill, policy, functionName, args, idemScope, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    static Res run(TLToolExecutor ex, CountingSkill skill, ToolPolicySpec policy,
+                   String functionName, Map<String, Object> args, String idemScope,
+                   String idemSeq) throws Exception {
         CountDownLatch latch = new CountDownLatch(1);
         Class<?> esCls = Class.forName("cn.tianlong.tlobject.aiagent.TLToolExecutor$ExecutionState");
         Constructor<?> ctor = esCls.getDeclaredConstructor(String.class, String.class, CountDownLatch.class);
@@ -246,6 +406,7 @@ public class ToolIdempotencySelfTest implements TLAiAgentParamString {
                 .setSystemParam("rootSessionId", "sess1")
                 .setSystemParam(AI_P_ROUNDID, "round1");
         if (idemScope != null) execMsg.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, idemScope);
+        if (idemSeq != null) execMsg.setSystemParam(AI_P_IDEMPOTENCY_SEQ, idemSeq);
         Method doExec = TLToolExecutor.class.getDeclaredMethod("doToolExec", Object.class, TLMsg.class);
         doExec.setAccessible(true);
         doExec.invoke(ex, null, execMsg);
@@ -254,8 +415,55 @@ public class ToolIdempotencySelfTest implements TLAiAgentParamString {
         Map<?, ?> results = (Map<?, ?>) getField(state, "results");
         TLToolExecutor.ToolResult tr = (TLToolExecutor.ToolResult) results.get(0);
         r.output = tr == null ? "" : (tr.output == null ? "" : tr.output);
+        r.files = tr != null ? tr.files : null;
         r.failed = tr != null && ("error".equals(tr.state) || "error".equals(tr.finalStatus));
         return r;
+    }
+
+    /** 走 executeTools 完整入口（含 _toolExecInternal 消息构造/scope 透传），不绕过接线 */
+    @SuppressWarnings("unchecked")
+    static Res[] runBatchViaExecuteTools(TLToolExecutor ex, CountingSkill skill, ToolPolicySpec policy,
+                                         String functionName, Map<String, Object> args,
+                                         String idemScope, String idemSeq, int count) throws Exception {
+        java.util.List<TLToolExecutor.ToolTask> tasks = new java.util.ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            TLToolExecutor.ToolTask t = new TLToolExecutor.ToolTask(
+                    "call" + i, skill, SKILL_EXECUTE, new LinkedHashMap<>(args));
+            t.functionName = functionName;
+            t.policy = policy;
+            tasks.add(t);
+        }
+        TLMsg msg = new TLMsg().setAction(TODOOLEXECUTE)
+                .setParam("tasks", tasks)
+                .setSystemParam("executionId", "exec-" + System.nanoTime())
+                .setSystemParam(AI_P_SESSIONID, "sess1")
+                .setSystemParam("userId", "alice")
+                .setSystemParam("rootSessionId", "sess1")
+                .setSystemParam(AI_P_ROUNDID, "round1");
+        if (idemScope != null) msg.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, idemScope);
+        if (idemSeq != null) msg.setSystemParam(AI_P_IDEMPOTENCY_SEQ, idemSeq);
+        Method exec = TLToolExecutor.class.getDeclaredMethod("executeTools", Object.class, TLMsg.class);
+        exec.setAccessible(true);
+        TLMsg resp = (TLMsg) exec.invoke(ex, null, msg);
+        Object raw = resp != null ? resp.getParam("results") : null;
+        java.util.List<TLToolExecutor.ToolResult> results =
+                raw instanceof java.util.List ? (java.util.List<TLToolExecutor.ToolResult>) raw : new java.util.ArrayList<>();
+        Res[] out = new Res[count];
+        for (int i = 0; i < count; i++) {
+            Res r = new Res();
+            TLToolExecutor.ToolResult tr = i < results.size() ? results.get(i) : null;
+            r.output = tr == null ? "" : (tr.output == null ? "" : tr.output);
+            r.files = tr != null ? tr.files : null;
+            r.failed = tr != null && ("error".equals(tr.state) || "error".equals(tr.finalStatus));
+            out[i] = r;
+        }
+        return out;
+    }
+
+    static Res runViaExecuteTools(TLToolExecutor ex, CountingSkill skill, ToolPolicySpec policy,
+                                  String functionName, Map<String, Object> args,
+                                  String idemScope, String idemSeq) throws Exception {
+        return runBatchViaExecuteTools(ex, skill, policy, functionName, args, idemScope, idemSeq, 1)[0];
     }
 
     static Map<String, Object> args(Object... kv) {

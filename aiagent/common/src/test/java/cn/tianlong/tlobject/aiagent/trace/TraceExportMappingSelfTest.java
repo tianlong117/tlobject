@@ -48,9 +48,9 @@ public class TraceExportMappingSelfTest {
     }
 
     @SuppressWarnings("unchecked")
-    static Map<String, String> attrs(TLTraceEvent e) {
+    static Map<String, Object> attrs(TLTraceEvent e) {
         Map<String, Object> span = GenAiSpanMapper.map(e);
-        return (Map<String, String>) span.get("attributes");
+        return (Map<String, Object>) span.get("attributes");
     }
 
     static void testMapper() {
@@ -64,27 +64,27 @@ public class TraceExportMappingSelfTest {
                 traceId.matches("[0-9a-f]{32}") && spanId.matches("[0-9a-f]{16}"));
         check("3 同一 rootSession 的 traceId 稳定", traceId.equals(GenAiSpanMapper.traceIdFor("root-s1")));
 
-        Map<String, String> lr = attrs(ev("llmResponse", "tokens=123/45 cache=10/20", 900));
-        check("4 llmResponse → usage input/output tokens + cache",
-                "123".equals(lr.get("gen_ai.usage.input_tokens"))
-                        && "45".equals(lr.get("gen_ai.usage.output_tokens"))
-                        && "10".equals(lr.get("tlobject.cache_hit_tokens"))
-                        && "20".equals(lr.get("tlobject.cache_miss_tokens")));
+        Map<String, Object> lr = attrs(ev("llmResponse", "tokens=123/45 cache=10/20", 900));
+        check("4 llmResponse → usage input/output tokens + cache（数值属性为 Long）",
+                Long.valueOf(123L).equals(lr.get("gen_ai.usage.input_tokens"))
+                        && Long.valueOf(45L).equals(lr.get("gen_ai.usage.output_tokens"))
+                        && Long.valueOf(10L).equals(lr.get("tlobject.cache_hit_tokens"))
+                        && Long.valueOf(20L).equals(lr.get("tlobject.cache_miss_tokens")));
         Map<String, Object> span = GenAiSpanMapper.map(ev("llmResponse", "tokens=1/2", 900));
         long start = Long.parseLong(String.valueOf(span.get("startTimeUnixNano")));
         long end = Long.parseLong(String.valueOf(span.get("endTimeUnixNano")));
         check("5 span 起止时间按 durationMs 递进",
                 end - start == 900L * 1_000_000L && "chat".equals(attrs(ev("llmResponse", "tokens=1/2", 900)).get("gen_ai.operation.name")));
 
-        Map<String, String> ts = attrs(ev("toolStart", "file_operation execId=exec1", 0));
-        Map<String, String> te = attrs(ev("toolEnd", "tool=file_operation state=done code=ok", 120));
+        Map<String, Object> ts = attrs(ev("toolStart", "file_operation execId=exec1", 0));
+        Map<String, Object> te = attrs(ev("toolEnd", "tool=file_operation state=done code=ok", 120));
         check("6 toolStart/toolEnd → execute_tool + gen_ai.tool.name/state",
                 "execute_tool".equals(ts.get("gen_ai.operation.name"))
                         && "file_operation".equals(ts.get("gen_ai.tool.name"))
                         && "file_operation".equals(te.get("gen_ai.tool.name"))
                         && "done".equals(te.get("tlobject.tool.state")));
 
-        Map<String, String> ar = attrs(ev("approvalRequested", "id=ap1 tool=file_operation risk=HIGH", 0));
+        Map<String, Object> ar = attrs(ev("approvalRequested", "id=ap1 tool=file_operation risk=HIGH", 0));
         check("7 approvalRequested → approval + tool/risk",
                 "approval".equals(ar.get("gen_ai.operation.name"))
                         && "file_operation".equals(ar.get("gen_ai.tool.name"))
@@ -96,10 +96,24 @@ public class TraceExportMappingSelfTest {
                         && ((Number) GenAiSpanMapper.map(ev("roundEnd", "completed", 0)).get("statusCode")).intValue() == 1);
 
         String otlp = GenAiSpanMapper.otlpJson(ev("llmResponse", "tokens=1/2", 10), "svc-test");
-        check("9 otlpJson 含 resourceSpans/scopeSpans/spans/gen_ai/service.name",
+        check("9 otlpJson 含 resourceSpans/scopeSpans/spans/gen_ai/service.name + intValue 数值属性",
                 otlp.contains("\"resourceSpans\"") && otlp.contains("\"scopeSpans\"")
                         && otlp.contains("\"gen_ai.usage.input_tokens\"")
+                        && otlp.contains("\"intValue\"")
                         && otlp.contains("\"service.name\"") && otlp.contains("svc-test"));
+
+        // 2026-12-29：parentSpanId 层级（roundStart 为锚点，其它阶段挂到锚点）+ 同毫秒同阶段 detail 不同不碰撞
+        TLTraceEvent rs = ev("roundStart", "start", 0);
+        TLTraceEvent child = ev("llmRequest", "iter=1 model=m", 0);
+        Map<String, Object> rsSpan = GenAiSpanMapper.map(rs);
+        Map<String, Object> childSpan = GenAiSpanMapper.map(child);
+        check("9b parentSpanId 指向 roundStart 锚点",
+                rsSpan.get("parentSpanId") == null && rsSpan.get("spanId") != null
+                        && rsSpan.get("spanId").equals(childSpan.get("parentSpanId")));
+        Map<String, Object> c1 = GenAiSpanMapper.map(ev("toolEnd", "tool=x state=done", 0));
+        Map<String, Object> c2 = GenAiSpanMapper.map(ev("toolEnd", "tool=y state=done", 0));
+        check("9c 同毫秒同阶段不同 detail 的 spanId 不同",
+                !String.valueOf(c1.get("spanId")).equals(String.valueOf(c2.get("spanId"))));
     }
 
     static void testFileExporter() throws Exception {

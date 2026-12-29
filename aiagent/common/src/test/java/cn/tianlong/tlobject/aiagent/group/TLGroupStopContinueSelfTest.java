@@ -31,6 +31,7 @@ public class TLGroupStopContinueSelfTest implements TLAiAgentParamString {
         parallelResumeReusesDone();
         ownerMismatchRejected();
         disabledCheckpointRejectsResume();
+        resumeRejectsRunningAndTtlScope();
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
@@ -189,6 +190,40 @@ public class TLGroupStopContinueSelfTest implements TLAiAgentParamString {
                 && "group_checkpoint_unavailable".equals(r.getStringParam("errorCode", "")));
     }
 
+    /** 2026-12-29 高优审计 H3：组恢复对 RUNNING 无条件拒绝（不得自迁移 CAS 二次抢占）；TTL 仅对 INTERRUPTED 生效 */
+    private static void resumeRejectsRunningAndTtlScope() {
+        TestGroup g = group("g", "sequential");
+        GroupCheckpointStore.RunRecord run = seedRun(g.store, "th-run", "r1", "RUNNING", "sequential");
+        seedSnapshot(g.store, "th-run", "task", "sequential",
+                spec("a", TLGroupSnapshot.RUNNING, "", 1),
+                spec("b", TLGroupSnapshot.RUNNING, "", 1));
+        TLMsg r = g.resume("th-run", "u1", "sid");
+        check("H3 RUNNING 恢复无条件拒绝（跨实例不二次抢占）",
+                !r.parseBoolean(RESULT, true)
+                        && "group_run_running".equals(r.getStringParam("errorCode", ""))
+                        && "RUNNING".equals(run.status));
+        // updatedAt 很旧（长节点低频快照）：RUNNING 也不得被 TTL 置 EXPIRED
+        run.updatedAt = System.currentTimeMillis() - 10L * 86_400_000L;
+        TLMsg r2 = g.resume("th-run", "u1", "sid");
+        check("H3 RUNNING 超 TTL 仍不被置 EXPIRED（TTL 仅对 INTERRUPTED 生效）",
+                !r2.parseBoolean(RESULT, true)
+                        && "group_run_running".equals(r2.getStringParam("errorCode", ""))
+                        && "RUNNING".equals(run.status));
+
+        TestGroup g2 = group("g", "sequential");
+        g2.setTtl(1000);
+        GroupCheckpointStore.RunRecord run2 = seedRun(g2.store, "th-ttl", "r1", "INTERRUPTED", "sequential");
+        run2.updatedAt = System.currentTimeMillis() - 5000;
+        seedSnapshot(g2.store, "th-ttl", "task", "sequential",
+                spec("a", TLGroupSnapshot.DONE, "A1", 1),
+                spec("b", TLGroupSnapshot.RUNNING, "", 1));
+        TLMsg r3 = g2.resume("th-ttl", "u1", "sid");
+        check("H3 INTERRUPTED 超 TTL 标记 EXPIRED",
+                !r3.parseBoolean(RESULT, true)
+                        && "group_run_expired".equals(r3.getStringParam("errorCode", ""))
+                        && "EXPIRED".equals(run2.status));
+    }
+
     // ======================== 测试替身 ========================
 
     static final class TestGroup extends TLAgentGroup {
@@ -315,6 +350,7 @@ public class TLGroupStopContinueSelfTest implements TLAiAgentParamString {
 
         @Override public BeginResult beginRun(RunRecord rec) {
             if (runs.containsKey(rec.threadId)) return BeginResult.fail("exists");
+            rec.status = "RUNNING";   // 与真实 TLGroupCheckpointer 同口径（旧 fake 依赖默认 casStatus 恒真）
             runs.put(rec.threadId, rec);
             return BeginResult.ok();
         }
@@ -338,6 +374,23 @@ public class TLGroupStopContinueSelfTest implements TLAiAgentParamString {
                 r.finalOutput = finalOutput;
                 r.updatedAt = System.currentTimeMillis();
             }
+        }
+
+        @Override public boolean casStatus(String threadId, String toStatus, String finalOutput,
+                                           String... fromStatuses) {
+            RunRecord r = runs.get(threadId);
+            if (r == null || toStatus == null) return false;
+            if (fromStatuses != null && fromStatuses.length > 0) {
+                boolean match = false;
+                for (String f : fromStatuses) {
+                    if (f != null && f.equals(r.status)) { match = true; break; }
+                }
+                if (!match) return false;
+            }
+            r.status = toStatus;
+            r.finalOutput = finalOutput == null ? "" : finalOutput;
+            r.updatedAt = System.currentTimeMillis();
+            return true;
         }
 
         @Override public RunRecord loadRun(String threadId) { return runs.get(threadId); }

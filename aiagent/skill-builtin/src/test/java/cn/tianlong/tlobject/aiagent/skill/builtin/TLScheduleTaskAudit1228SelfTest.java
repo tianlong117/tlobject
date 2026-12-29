@@ -24,6 +24,13 @@ public class TLScheduleTaskAudit1228SelfTest extends TLScheduleTaskSkill {
 
     private static int passed = 0, failed = 0;
     static final List<String> engineActions = new ArrayList<>();
+    volatile boolean failSave = false;
+
+    @Override
+    protected synchronized String saveRecords(String userId, Map<String, TaskRecord> map) {
+        if (failSave) return "simulated disk full";
+        return super.saveRecords(userId, map);
+    }
 
     @Override public void putLog(String content, LogLevel logLevel) { }
     @Override public void putLog(Exception e, LogLevel logLevel, String tag) { }
@@ -110,6 +117,22 @@ public class TLScheduleTaskAudit1228SelfTest extends TLScheduleTaskSkill {
         check("3c 回滚后记录不存在", create(s3, "carol", "jobFail").getStringParam("error", "")
                 .contains("持久化失败") || !exec(s3, "carol", listInWith()).getStringParam(AI_P_SKILLOUTPUT, "")
                 .contains("jobFail"));
+
+        // ---- 4 op=stop 持久化失败也必须回滚（旧实现只附警告当成功，重启后任务复活） ----
+        TLScheduleTaskAudit1228SelfTest s4 = newInstance(root.resolve("t4"));
+        check("4a 创建待停止任务", create(s4, "dave", "jobStop").parseBoolean(RESULT, false));
+        s4.failSave = true;
+        engineActions.clear();
+        TLMsg stopFail = exec(s4, "dave", stopInWith("jobStop"));
+        check("4b 停止任务持久化失败返回失败并回滚",
+                !stopFail.parseBoolean(RESULT, true) && out(stopFail).contains("回滚"), out(stopFail));
+        check("4c 回滚重新启动引擎任务（stopTask+startTask）",
+                engineActions.contains("stopTask") && engineActions.contains("startTask"),
+                "engineActions=" + engineActions);
+        s4.failSave = false;
+        TLMsg list4 = exec(s4, "dave", listInWith());
+        check("4d 回滚后任务保持未停止（列表不显示 paused）",
+                out(list4).contains("jobStop") && !out(list4).contains("[paused]"), out(list4));
 
         deleteRecursively(root);
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");

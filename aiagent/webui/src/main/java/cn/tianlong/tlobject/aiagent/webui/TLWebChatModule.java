@@ -171,6 +171,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
     private final Map<String, TaskSessionInfo> taskSessions = new ConcurrentHashMap<>();
     /** 会话登录占用：sessionId → loginId（登录级互斥——同一会话同时只允许一个登录继续；null 兼容旧前端不校验） */
     private final Map<String, String> sessionLogin = new ConcurrentHashMap<>();
+    /** sessionId → userId：sessionLogin 占用条目的属主（流结束清 sessionOwner 后仍能按用户 purge/登出定位） */
+    private final Map<String, String> sessionLoginOwner = new ConcurrentHashMap<>();
     /** userId → 前端当前打开的会话（setCurrentSession 上报；定时任务执行期解析目标会话用） */
     private final Map<String, String> currentSessionByUser = new java.util.concurrent.ConcurrentHashMap<>();
     /**
@@ -524,7 +526,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
                 return out;
             }
             if (occupied) pushKicked(userId, sessionId, owner);   // 接管：旧登录下线（定向踢）
-            sessionLogin.put(sessionId, loginId);
+            putSessionLogin(sessionId, loginId, userId);
             out.put("success", true);
             Map<String, Object> d = new LinkedHashMap<>();
             d.put("occupied", false);
@@ -1107,11 +1109,15 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         // 释放本登录占用的会话（loginId 为空则释放该用户全部占用，兼容旧前端）；
         // 只动属于当前用户的会话（sessionOwner 归属校验），其他登录/用户的占用保留
         String loginId = msg.getStringParam("loginId", "");
-        sessionLogin.entrySet().removeIf(e -> {
-            String ownerUser = sessionOwner.get(e.getKey());
-            if (ownerUser != null && !ownerUser.equals(userId)) return false;  // 其他用户的会话
-            return loginId.isEmpty() || loginId.equals(e.getValue());
-        });
+        java.util.List<String> release = new java.util.ArrayList<>();
+        for (Map.Entry<String, String> e : sessionLogin.entrySet()) {
+            String sid = e.getKey();
+            String ownerUser = sessionLoginOwner.get(sid);
+            if (ownerUser == null || ownerUser.isEmpty()) ownerUser = sessionOwner.get(sid);
+            if (ownerUser != null && !ownerUser.isEmpty() && !ownerUser.equals(userId)) continue;
+            if (loginId.isEmpty() || loginId.equals(e.getValue())) release.add(sid);
+        }
+        for (String sid : release) removeSessionLogin(sid);
         HttpSession s = getRequest().getSession(false);
         if (s != null) s.invalidate();
         Map<String, Object> out = new LinkedHashMap<>();
@@ -1381,12 +1387,15 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
                 if (userId.equals(e.getValue())) owned.add(e.getKey());
             for (String sid : owned) {
                 sessionOwner.remove(sid);
-                sessionLogin.remove(sid);
+                removeSessionLogin(sid);
             }
+            // 幽灵占用：流已结束（sessionOwner 已摘）但 sessionLogin 仍残留的会话按属主一并清
+            int logins = clearSessionLoginsOfUser(userId);
             currentSessionByUser.remove(userId);
             clearTodoCacheOf(userId);
             return createMsg().setParam(RESULT, true)
-                    .setParam("streamWritersClosed", streamKeys.size());
+                    .setParam("streamWritersClosed", streamKeys.size())
+                    .setParam("sessionLoginsRemoved", logins);
         }
         if ("data".equals(phase)) {
             int inbox = inboxStore.countAll(userId);
@@ -1399,13 +1408,18 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             for (String exec : execs) {
                 taskSessions.remove(exec);
                 sessionOwner.remove(exec);
+                removeSessionLogin(exec);
                 TLWebStreamHub h = streamHubs.remove(userId + ":" + exec);
                 if (h != null) h.closeAll("purge");
             }
             java.util.List<String> owned = new java.util.ArrayList<>();
             for (Map.Entry<String, String> e : sessionOwner.entrySet())
                 if (userId.equals(e.getValue())) owned.add(e.getKey());
-            for (String sid : owned) sessionOwner.remove(sid);
+            for (String sid : owned) {
+                sessionOwner.remove(sid);
+                removeSessionLogin(sid);
+            }
+            clearSessionLoginsOfUser(userId);   // 幽灵 sessionLogin（流已结束无 sessionOwner）也清
             currentSessionByUser.remove(userId);
             clearTodoCacheOf(userId);
             return createMsg().setParam(RESULT, inboxOk)
@@ -1533,7 +1547,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             if (owner != null && !owner.equals(loginId)) {
                 return outJson(failMap("会话正被另一登录使用。请在左侧『会话』栏该会话行点击『接管』夺回，或开启新会话"), null);
             }
-            sessionLogin.put(sessionId, loginId);
+            putSessionLogin(sessionId, loginId, userId);
         }
         // 待批操作守卫：会话有未决审批时拦新消息（批准/拒绝/放弃三选，见审批弹框与断点弹框）
         if (hasPendingApproval(userId, sessionId)) {
@@ -1624,7 +1638,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             out.put("errorCode", r.getStringParam("errorCode", "not_running"));
             return outJson(out, null);
         }
-        if (!loginId.isEmpty()) sessionLogin.put(sessionId, loginId);
+        if (!loginId.isEmpty()) putSessionLogin(sessionId, loginId, userId);
         String steerId = r.getStringParam("steerId", "");
         TLWebStreamHub hub = streamHubs.get(streamKey(userId, sessionId));
         if (hub != null && !hub.isClosed()) {
@@ -1900,7 +1914,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             if (owner != null && !owner.equals(loginId)) {
                 return outJson(failMap("会话正被另一登录使用。请在左侧『会话』栏该会话行点击『接管』夺回，或开启新会话"), null);
             }
-            sessionLogin.put(sessionId, loginId);
+            putSessionLogin(sessionId, loginId, userId);
         }
         // 待批操作守卫：会话有未决审批时拦新消息（批准/拒绝/放弃三选，见审批弹框与断点弹框）
         // 必须在 openSseChannel 之前：fail fast，别开了 SSE 通道再拒
@@ -2436,6 +2450,33 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         return userId + ":" + sessionId;
     }
 
+    /** 登记会话登录占用（同时记属主，供登出/purge 按用户清理） */
+    private void putSessionLogin(String sessionId, String loginId, String userId) {
+        if (sessionId == null || sessionId.isEmpty() || loginId == null || loginId.isEmpty()) return;
+        sessionLogin.put(sessionId, loginId);
+        if (userId != null && !userId.isEmpty()) sessionLoginOwner.put(sessionId, userId);
+    }
+
+    private void removeSessionLogin(String sessionId) {
+        if (sessionId == null) return;
+        sessionLogin.remove(sessionId);
+        sessionLoginOwner.remove(sessionId);
+    }
+
+    /** 清掉某用户全部会话登录占用（purge 用：含流结束已清 sessionOwner 的幽灵占用） */
+    private int clearSessionLoginsOfUser(String userId) {
+        if (userId == null || userId.isEmpty()) return 0;
+        java.util.List<String> keys = new java.util.ArrayList<>();
+        for (Map.Entry<String, String> e : sessionLogin.entrySet()) {
+            String sid = e.getKey();
+            if (userId.equals(sessionLoginOwner.get(sid)) || userId.equals(sessionOwner.get(sid)))
+                keys.add(sid);
+        }
+        for (String sid : keys) removeSessionLogin(sid);
+        sessionLoginOwner.entrySet().removeIf(e -> userId.equals(e.getValue()));
+        return keys.size();
+    }
+
     /** 流式 chunk 回调（agent 线程）：统一交给本轮 hub 分发（缓冲/快照/primary+attaches） */
     private void onStreamChunk(TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, "default");
@@ -2879,7 +2920,9 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
          *  fail-closed：无响应或未明确 RESULT=true 均视为失败（否则删除用户后残留个人信息）。 */
         boolean deleteAll(String userId) {
             TLBaseModule t = tbl();
-            if (t == null) return true;
+            // fail-closed：表不可用（未初始化/取表失败）不再当"无消息"返回 true——否则彻底删除
+            // 用户时消息箱可能静默残留个人信息，与注释契约矛盾（2026-12-29 审计）
+            if (t == null) return false;
             if (userId == null || userId.isEmpty()) return false;
             LinkedHashMap<String, Object> p = new LinkedHashMap<>();
             p.put("__uid", userId);

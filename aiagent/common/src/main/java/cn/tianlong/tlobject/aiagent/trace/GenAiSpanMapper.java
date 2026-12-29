@@ -42,18 +42,28 @@ public final class GenAiSpanMapper {
         return h.substring(0, 32);
     }
 
-    /** 事件 → 16 位十六进制 spanId（同事件重复导出保持稳定） */
+    /** 事件 → 16 位十六进制 spanId（同事件重复导出保持稳定；含 detail/duration 避免同毫秒碰撞） */
     public static String spanIdFor(TLTraceEvent e) {
         String seed = "span|" + e.rootSessionId + "|" + e.roundId + "|" + e.stage + "|"
-                + e.ts + "|" + e.agentName + "|" + e.sessionId;
+                + e.ts + "|" + e.agentName + "|" + e.sessionId + "|" + e.durationMs
+                + "|" + (e.detail == null ? "" : e.detail);
         return sha256Hex(seed).substring(0, 16);
+    }
+
+    /** 一轮的锚点 spanId（roundStart 的 spanId；其余阶段事件的 parentSpanId 指向它，形成层级） */
+    public static String roundAnchorId(TLTraceEvent e) {
+        return sha256Hex("round|" + e.rootSessionId + "|" + e.roundId + "|"
+                + e.sessionId + "|" + e.agentName).substring(0, 16);
     }
 
     /** 映射为一个内部 span 结构（file exporter 直接写；OTLP exporter 包 resourceSpans） */
     public static Map<String, Object> map(TLTraceEvent e) {
         Map<String, Object> span = new LinkedHashMap<>();
         span.put("traceId", traceIdFor(e.rootSessionId));
-        span.put("spanId", spanIdFor(e));
+        String anchor = roundAnchorId(e);
+        boolean root = "roundStart".equals(e.stage);
+        span.put("spanId", root ? anchor : spanIdFor(e));
+        if (!root) span.put("parentSpanId", anchor);
         String op = operationOf(e.stage);
         span.put("name", spanName(e, op));
         span.put("kind", 1);   // INTERNAL
@@ -61,13 +71,13 @@ public final class GenAiSpanMapper {
         long durMs = Math.max(0L, e.durationMs);
         span.put("startTimeUnixNano", String.valueOf(startNs));
         span.put("endTimeUnixNano", String.valueOf(startNs + durMs * 1_000_000L));
-        Map<String, String> attrs = attributes(e, op);
+        Map<String, Object> attrs = attributes(e, op);
         span.put("attributes", attrs);
         span.put("statusCode", isError(e) ? 2 : 1);   // 1=OK 2=ERROR
         return span;
     }
 
-    /** OTLP/HTTP JSON 载荷（resourceSpans 包装；attributes 转 OTLP KeyValue 数组） */
+    /** OTLP/HTTP JSON 载荷（resourceSpans 包装；attributes 转 OTLP KeyValue 数组，数值用 intValue） */
     public static String otlpJson(TLTraceEvent e, String serviceName) {
         Map<String, Object> span = map(e);
         Map<String, Object> attrsMap = castMap(span.get("attributes"));
@@ -76,13 +86,22 @@ public final class GenAiSpanMapper {
             Map<String, Object> kv = new LinkedHashMap<>();
             kv.put("key", a.getKey());
             Map<String, Object> val = new LinkedHashMap<>();
-            val.put("stringValue", a.getValue() == null ? "" : String.valueOf(a.getValue()));
+            Object av = a.getValue();
+            if (av instanceof Long || av instanceof Integer) {
+                // OTLP/JSON：int64 按 proto3 JSON 映射编码为字符串，但类型必须是 intValue（可聚合）
+                val.put("intValue", String.valueOf(((Number) av).longValue()));
+            } else if (av instanceof Double || av instanceof Float) {
+                val.put("doubleValue", ((Number) av).doubleValue());
+            } else {
+                val.put("stringValue", av == null ? "" : String.valueOf(av));
+            }
             kv.put("value", val);
             otlpAttrs.add(kv);
         }
         Map<String, Object> otlpSpan = new LinkedHashMap<>();
         otlpSpan.put("traceId", span.get("traceId"));
         otlpSpan.put("spanId", span.get("spanId"));
+        if (span.get("parentSpanId") != null) otlpSpan.put("parentSpanId", span.get("parentSpanId"));
         otlpSpan.put("name", span.get("name"));
         otlpSpan.put("kind", span.get("kind"));
         otlpSpan.put("startTimeUnixNano", span.get("startTimeUnixNano"));
@@ -158,8 +177,8 @@ public final class GenAiSpanMapper {
         }
     }
 
-    static Map<String, String> attributes(TLTraceEvent e, String op) {
-        Map<String, String> a = new LinkedHashMap<>();
+    static Map<String, Object> attributes(TLTraceEvent e, String op) {
+        Map<String, Object> a = new LinkedHashMap<>();
         if (!"unknown".equals(op)) a.put("gen_ai.operation.name", op);
         if (!isBlank(e.agentName)) {
             if ("invoke_agent".equals(op) || "chat".equals(op)) a.put("gen_ai.agent.name", e.agentName);
@@ -171,7 +190,7 @@ public final class GenAiSpanMapper {
         if (!isBlank(e.roundId)) a.put("tlobject.round_id", e.roundId);
         if (!isBlank(e.userId)) a.put("enduser.id", e.userId);
         if (!isBlank(e.detail)) a.put("tlobject.detail", truncate(e.detail, 512));
-        if (e.durationMs > 0) a.put("tlobject.duration_ms", String.valueOf(e.durationMs));
+        if (e.durationMs > 0) a.put("tlobject.duration_ms", e.durationMs);
         String d = e.detail == null ? "" : e.detail;
         switch (e.stage == null ? "" : e.stage) {
             case "llmRequest": {
@@ -182,13 +201,17 @@ public final class GenAiSpanMapper {
             case "llmResponse": {
                 Matcher m = P_TOKENS.matcher(d);
                 if (m.find()) {
-                    a.put("gen_ai.usage.input_tokens", m.group(1));
-                    a.put("gen_ai.usage.output_tokens", m.group(2));
+                    Long in = parseLongOrNull(m.group(1));
+                    Long out = parseLongOrNull(m.group(2));
+                    if (in != null) a.put("gen_ai.usage.input_tokens", in);
+                    if (out != null) a.put("gen_ai.usage.output_tokens", out);
                 }
                 Matcher c = P_CACHE.matcher(d);
                 if (c.find()) {
-                    a.put("tlobject.cache_hit_tokens", c.group(1));
-                    a.put("tlobject.cache_miss_tokens", c.group(2));
+                    Long hit = parseLongOrNull(c.group(1));
+                    Long miss = parseLongOrNull(c.group(2));
+                    if (hit != null) a.put("tlobject.cache_hit_tokens", hit);
+                    if (miss != null) a.put("tlobject.cache_miss_tokens", miss);
                 }
                 break;
             }
@@ -235,6 +258,12 @@ public final class GenAiSpanMapper {
 
     private static String truncate(String s, int max) {
         return s.length() > max ? s.substring(0, max) + "…" : s;
+    }
+
+    private static Long parseLongOrNull(String s) {
+        if (s == null) return null;
+        try { return Long.parseLong(s.trim()); }
+        catch (NumberFormatException e) { return null; }
     }
 
     private static boolean isBlank(String s) { return s == null || s.trim().isEmpty(); }

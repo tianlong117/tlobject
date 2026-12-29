@@ -210,6 +210,8 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
             }
         }
 
+        // 同名 key 重新写入：撤销之前的删除标记（否则 retrieve/compact 会把它当已删）
+        if (deletedKeys != null) deletedKeys.remove(entry.getKey());
         cache.put(entry.getKey(), entry);
         // 强制maxCacheEntries限制
         ensureCapacity();
@@ -266,6 +268,7 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         String scopedKey = buildScopedKey(userId + ":" + (tag != null ? tag + ":" : "") + key);
 
         TLMemoryEntry entry = cache.get(scopedKey);
+        if (entry != null && deletedKeys.contains(scopedKey)) entry = null;   // 已删条目不得返回
         if (entry == null) {
             // 缓存淘汰只从内存移除（数据仍在磁盘）：未命中时回落磁盘文件查找，避免"缓存没挤出去=
             // 记忆永久查不到"。命中后放回缓存（并维持容量上限）。
@@ -445,16 +448,22 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         String scopedKey = buildScopedKey(userId + ":" + (tag != null ? tag + ":" : "") + key);
         TLMemoryEntry removed = cache.remove(scopedKey);
         // 已入队但未写盘的条目也要撤销，否则 persistPending 会把刚删的条目追加回磁盘
-        if (pendingWrites != null) pendingWrites.removeIf(e -> scopedKey.equals(e.getKey()));
-        if (removed != null) {
+        boolean pendingRemoved = pendingWrites != null
+                && pendingWrites.removeIf(e -> scopedKey.equals(e.getKey()));
+        // 缓存淘汰（ensureCapacity）只从内存移除、数据仍在磁盘：removed==null 不代表不存在。
+        // 旧实现以 removed!=null 为门 → 淘汰后的条目 delete 返回 false、不记已删、不重写磁盘，
+        // 且 retrieve 磁盘回落又能把它放回缓存（已删记忆复活）。
+        boolean onDisk = removed == null && !pendingRemoved
+                && !deletedKeys.contains(scopedKey) && findEntryOnDisk(scopedKey) != null;
+        boolean existed = removed != null || pendingRemoved || onDisk;
+        // 删除必须落盘：persistPending 只追加新条目，不能表达"删除"。
+        // 这里同步 compact（删除是低频操作）：异步排队的话，"删除后立刻重启"仍可能
+        // 在任务执行前退出，旧 JSONL 记录会被 loadFromDisk 读回来。
+        if (existed) {
             deletedKeys.add(scopedKey);
-            // 删除必须落盘：persistPending 只追加新条目，不能表达"删除"。
-            // 这里同步 compact（删除是低频操作）：异步排队的话，"删除后立刻重启"仍可能
-            // 在任务执行前退出，旧 JSONL 记录会被 loadFromDisk 读回来。
             compact();
         }
-
-        return createMsg().setParam(RESULT, removed != null).setParam("removed", removed != null);
+        return createMsg().setParam(RESULT, existed).setParam("removed", existed);
     }
 
     @Override
@@ -746,8 +755,22 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
                     for (TLMemoryEntry e : sorted) lines.add(gson.toJson(e));
 
                     Files.createDirectories(filePath.getParent());
-                    Files.write(filePath, lines, StandardCharsets.UTF_8,
-                            StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+                    // 原子写：临时文件 + 替换（旧实现 TRUNCATE 原地重写，中途崩溃会截断该用户全部记忆）
+                    Path tmp = filePath.resolveSibling(filePath.getFileName()
+                            + ".tmp." + System.nanoTime());
+                    try {
+                        Files.write(tmp, lines, StandardCharsets.UTF_8,
+                                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+                        try {
+                            Files.move(tmp, filePath, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                        } catch (java.nio.file.AtomicMoveNotSupportedException am) {
+                            Files.move(tmp, filePath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                        }
+                    } catch (IOException wio) {
+                        try { Files.deleteIfExists(tmp); } catch (IOException ignored) { }
+                        throw wio;
+                    }
                 } catch (IOException e) {
                     // 单个用户失败不影响其他用户；deletedKeys 不 clear，留待下次 compact 重试
                     allOk = false;
@@ -789,9 +812,11 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         }
     }
 
-    /** 磁盘回落查找（retrieve 缓存未命中时）：按 key 的 userId 段找到对应用户文件，取最后一次出现。 */
+    /** 磁盘回落查找（retrieve 缓存未命中时）：按 key 的 userId 段找到对应用户文件，取最后一次出现。
+     *  已显式删除（deletedKeys）的条目不得从磁盘复活。 */
     private TLMemoryEntry findEntryOnDisk(String scopedKey) {
         if (scopedKey == null) return null;
+        if (deletedKeys.contains(scopedKey)) return null;
         List<TLMemoryEntry> list = readEntries(getUserStorePath(extractUserId(scopedKey)));
         if (list == null) return null;
         TLMemoryEntry found = null;
