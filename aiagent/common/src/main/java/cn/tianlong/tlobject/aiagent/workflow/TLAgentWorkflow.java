@@ -2230,6 +2230,11 @@ public class TLAgentWorkflow extends TLBaseModule
             // 先合并上游 args（注意 nodeInput args 里带原始 userMessage，
             // 若后合并会把构造好的提示词覆盖掉——必须先合并后覆盖）
             msg.addArgs(nodeInput.getArgs());
+            // 调用方（工具执行器为 agent 工具构造）的 agentInput 信封属于整条工作流，不是节点自身输入：
+            // 留着它会让节点 Agent 的 prepareChat 见到 agentInput 就渲染它当 userMessage（原始任务），
+            // 覆盖下面算好的上游正文 userMessage → 下游节点看不到上游产出一律请求澄清
+            //（2026-12-29 poemWorkflow judge/poetc 回归根因）。
+            msg.removeParam(AI_P_AGENTINPUT);
             String userMessage = nodeInput.getStringParam("userMessage", "");
             // -> 顺序链数据流：上游产出正文合并进本节点的提示词。
             // 原始任务不前置——它是上游节点的职责，前置会误导下游
