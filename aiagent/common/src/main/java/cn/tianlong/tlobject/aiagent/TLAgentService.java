@@ -117,6 +117,10 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     /** 工厂 commonParams 中的控制中心名；未配置为 null（启动时解析一次） */
     private String controlCenterName;
 
+    /** manual /wf resume|approve 正在执行的目标会话（2026-12-30：删会话运行中守卫，防删除后写回复活） */
+    private final java.util.Set<String> workflowCommandSessions =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     @Override
     protected void setModuleParams() {
         super.setModuleParams();
@@ -1205,13 +1209,27 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         // 身份只走 systemArgs（工作流侧按 owner_user_id fail-closed 校验）
         req.setSystemParam(AI_P_USERID, msg.getSystemParam(AI_P_USERID, ""));
 
-        TLMsg r;
+        // 2026-12-30 审计 M3：resume/approve 同步执行工作流，不经过 agent 轮次计数；执行期间
+        // 登记目标会话，删会话守卫据此拒绝（避免删完后结果写回"复活"已删会话）
+        String guardedSession = null;
+        if ("resume".equals(sub) || "approve".equals(sub))
+            guardedSession = resolveWorkflowRunSession(instance, threadId, req);
+        if (guardedSession != null) workflowCommandSessions.add(guardedSession);
         try {
-            r = putMsg((IObject) instance, req);
-        } catch (Exception e) {
-            return fail("工作流命令执行异常: " + e);
+            TLMsg r;
+            try {
+                r = putMsg((IObject) instance, req);
+            } catch (Exception e) {
+                return fail("工作流命令执行异常: " + e);
+            }
+            if (r == null) return fail("工作流模块无响应");
+            return handleWorkflowCommandResult(sub, threadId, msg, r);
+        } finally {
+            if (guardedSession != null) workflowCommandSessions.remove(guardedSession);
         }
-        if (r == null) return fail("工作流模块无响应");
+    }
+
+    private TLMsg handleWorkflowCommandResult(String sub, String threadId, TLMsg msg, TLMsg r) {
         String error = r.getStringParam("error", null);
         if (error != null) return fail(error);
 
@@ -1255,7 +1273,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         data.put("elapsed", r.getParam("elapsed"));
         data.put("nodeStatus", r.getParam("nodeStatus"));
         data.put("uncertainNodes", r.getParam("uncertainNodes"));
-        data.put("pausedNode", r.getParam("pausedNode"));
+        data.put("pausedNode", r.getStringParam("pausedNode", ""));
         data.put("pauseReason", r.getStringParam("pauseReason", ""));
         data.put("waiting", r.parseBoolean("waiting", false));
         data.put("sessionId", r.getStringParam(AI_P_SESSIONID, ""));
@@ -1268,6 +1286,33 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         }
         String label = "approve".equals(sub) ? "审批已通过" : "工作流已恢复";
         return ok(label + ": " + r.getStringParam("message", ""), data);
+    }
+
+    /** 取工作流 run 的目标会话（root_session_id 优先），供删会话运行中守卫登记；查不到返回 null */
+    private String resolveWorkflowRunSession(Object instance, String threadId, TLMsg cmdMsg) {
+        if (!(instance instanceof IObject) || threadId == null || threadId.isEmpty()) return null;
+        try {
+            TLMsg lr = createMsg().setAction("workflowListRuns").setParam("limit", 200);
+            lr.setSystemParam(AI_P_USERID, cmdMsg.getSystemParam(AI_P_USERID, ""));
+            lr.setSystemParam(IGNOREMODULEISNULL, true);
+            TLMsg lrResp = putMsg((IObject) instance, lr);
+            Object runs = lrResp == null ? null : lrResp.getParam("runs");
+            if (!(runs instanceof List)) return null;
+            for (Object o : (List<?>) runs) {
+                if (!(o instanceof Map)) continue;
+                Map<?, ?> row = (Map<?, ?>) o;
+                Object tid = row.get("thread_id");
+                if (tid == null || !threadId.equals(String.valueOf(tid))) continue;
+                Object root = row.get("root_session_id");
+                Object sid = row.get("session_id");
+                String s = root != null && !String.valueOf(root).isEmpty()
+                        ? String.valueOf(root) : (sid == null ? "" : String.valueOf(sid));
+                return s.isEmpty() ? null : s;
+            }
+        } catch (Exception e) {
+            putLog("resolveWorkflowRunSession failed: threadId=" + threadId + " " + e, LogLevel.DEBUG);
+        }
+        return null;
     }
 
     /**
@@ -1289,6 +1334,17 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         if (roundId.length() > 64) {
             roundId = "wfresult_" + Integer.toHexString(tid.hashCode());
         }
+        String owner = wfRet.getStringParam(AI_P_USERID, "");
+        if (owner.isEmpty()) owner = resolveUid(cmdMsg);
+        // 2026-12-30 审计：写回前确认会话仍存在（DB 版支持属主查询时）；已被删则不写回，避免复活
+        TLMsg own = putSafe(targetSessionManager(cmdMsg), createMsg().setAction("sessionOwner")
+                .setParam(AI_P_SESSIONID, target).setParam("userId", owner));
+        if (own != null && own.parseBoolean(RESULT, false)
+                && own.parseBoolean("supported", false) && !own.parseBoolean("found", false)) {
+            data.put("sessionPersisted", false);
+            data.put("sessionPersistError", "会话已删除，结果未写回");
+            return;
+        }
         String content = "【工作流「" + wfRet.getStringParam("workflowName", "workflow")
                 + "」已完成】\n\n" + response;
         Object uncertain = wfRet.getParam("uncertainNodes");
@@ -1297,8 +1353,6 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         }
         List<TLConversationHistory> messages = new ArrayList<>();
         messages.add(new TLConversationHistory(TLConversationHistory.Role.assistant, content));
-        String owner = wfRet.getStringParam(AI_P_USERID, "");
-        if (owner.isEmpty()) owner = resolveUid(cmdMsg);
 
         TLMsg base = createMsg()
                 .setParam(AI_P_SESSIONID, target)
@@ -1723,10 +1777,17 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         TLMsg denyOwner = denyForeignSession(msg, sessionId, userId);
         if (denyOwner != null) return denyOwner;
         // 运行中会话不能删：在跑轮次会继续写会话行/文件把已删会话复活，且运行态因 busy 清不掉
+        if (workflowCommandSessions.contains(sessionId)) {
+            return fail("会话正在恢复/执行工作流，请稍后再删除: " + sessionId);
+        }
         TLMsg runState = putSafe(targetAgent(msg), createMsg().setAction("getSessionRunState")
                 .setParam(AI_P_SESSIONID, sessionId));
-        if (runState != null && runState.parseBoolean(RESULT, false)
-                && runState.getIntParam("running", 0) > 0) {
+        // 2026-12-30 审计：运行态查询失败/无响应不能当"没在跑"放行（fail-open）→ 拒绝删除
+        if (runState == null || !runState.parseBoolean(RESULT, false)) {
+            putLog("deleteSession: 无法确认会话运行状态，拒绝删除: " + sessionId, LogLevel.WARN);
+            return fail("无法确认会话运行状态，拒绝删除: " + sessionId);
+        }
+        if (runState.getIntParam("running", 0) > 0) {
             return fail("会话正在运行中，请先停止后再删除: " + sessionId);
         }
         // 1. 删除会话记录（DB 版：ai_sessions + ai_session_rounds；文件版：对应文件）

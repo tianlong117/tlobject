@@ -189,11 +189,17 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
 
         TLMsg r = svc.checkMsgAction(null, cmd("approve").setParam("threadId", "th-1")
                 .setSystemParam(AI_P_USERID, "u1"));
+        // 2026-12-30：写回前多一次 sessionOwner 存在性查询（防写回已删会话）；只看写回动作
+        List<TLMsg> writeMsgs = new ArrayList<>();
+        for (TLMsg m : svc.sessionMsgs) {
+            if ("sessionUpdated".equals(m.getAction()) || "chatFinished".equals(m.getAction()))
+                writeMsgs.add(m);
+        }
         check("manual approve 写回会话（成功）", r.parseBoolean("success", false)
-                && svc.sessionMsgs.size() == 2);
-        if (svc.sessionMsgs.size() < 2) return;
-        TLMsg up = svc.sessionMsgs.get(0);
-        TLMsg fin = svc.sessionMsgs.get(1);
+                && writeMsgs.size() == 2);
+        if (writeMsgs.size() < 2) return;
+        TLMsg up = writeMsgs.get(0);
+        TLMsg fin = writeMsgs.get(1);
         check("写回用 sessionUpdated + chatFinished 同 roundId", "sessionUpdated".equals(up.getAction())
                 && "chatFinished".equals(fin.getAction())
                 && up.getStringParam("roundId", "").startsWith("wfresult_")
@@ -217,6 +223,32 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
         check("data 标 sessionPersisted/sessionContent", data != null
                 && Boolean.TRUE.equals(data.get("sessionPersisted"))
                 && String.valueOf(data.get("sessionContent")).contains("总结正文"));
+
+        // 2026-12-30 审计 M3：会话已被删除（sessionOwner supported=true found=false）时不得写回复活
+        TestService svcDeleted = new TestService() {
+            @Override
+            public TLMsg putMsg(String moduleName, TLMsg msg) {
+                if ("sessionManager".equals(moduleName) && "sessionOwner".equals(msg.getAction())) {
+                    sessionMsgs.add(msg);
+                    return new TLMsg().setParam(RESULT, true)
+                            .setParam("supported", true).setParam("found", false);
+                }
+                return super.putMsg(moduleName, msg);
+            }
+        };
+        FakeWorkflow wfDeleted = new FakeWorkflow("poemWorkflow");
+        wfDeleted.response = new TLMsg().setParam(RESULT, true)
+                .setParam("waiting", false).setParam("threadId", "th-2")
+                .setParam("aiResponse", "【poetc】总结正文").setParam("message", "completed")
+                .setParam("sessionId", "s1").setParam("rootSessionId", "s1")
+                .setParam("agentName", "aiagent_master").setParam("userId", "u1")
+                .setParam("workflowName", "poemWorkflow");
+        svcDeleted.registryEntries.add(entry("aiagent_master:poemWorkflow", wfDeleted));
+        TLMsg rDel = svcDeleted.checkMsgAction(null, cmd("approve").setParam("threadId", "th-2")
+                .setSystemParam(AI_P_USERID, "u1"));
+        check("已删会话不写回（只查一次存在性，不发 sessionUpdated/chatFinished）",
+                rDel.parseBoolean("success", false) && svcDeleted.sessionMsgs.size() == 1
+                        && "sessionOwner".equals(svcDeleted.sessionMsgs.get(0).getAction()));
     }
 
     private static void rejectMapsRequestAndWaiting() {

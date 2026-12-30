@@ -461,7 +461,17 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         // 在任务执行前退出，旧 JSONL 记录会被 loadFromDisk 读回来。
         if (existed) {
             deletedKeys.add(scopedKey);
-            compact();
+            boolean compactOk = compact();
+            if (!compactOk) {
+                // 2026-12-30 审计：compact 失败（磁盘读/写失败）时旧实现仍回 RESULT=true，
+                // 但旧 JSONL 记录还在磁盘 → 重启 loadFromDisk 会把已删记忆读回。如实失败，
+                // deletedKeys 保留待下次 compact 重试（内存侧 retrieve 已不可见）。
+                putLog("Memory delete: compact failed, deletion not durable (key=" + scopedKey + ")",
+                        LogLevel.WARN);
+                return createMsg().setParam(RESULT, false).setParam("removed", true)
+                        .setParam("error", "compact_failed")
+                        .setParam("message", "记忆已从内存移除，但落盘失败（重启后可能恢复）；请稍后重试");
+            }
         }
         return createMsg().setParam(RESULT, existed).setParam("removed", existed);
     }
@@ -699,8 +709,8 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
      * 不能只从 cache.values() 重建——缓存淘汰（ensureCapacity）只把条目移出内存，
      * 若以 cache 为唯一来源，一次 compact 就会把被淘汰的磁盘记忆整文件抹掉。</p>
      */
-    protected synchronized void compact() {
-        if (!loaded) return;
+    protected synchronized boolean compact() {
+        if (!loaded) return true;
         boolean allOk = true;
         try {
             // 清理缓存里的过期条目（磁盘侧在下面按文件过滤）
@@ -782,8 +792,10 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
             if (allOk) deletedKeys.clear();
             putLog("Memory store compacted: " + cache.size() + " entries cached, " + perUser.size() + " user(s)", LogLevel.DEBUG);
         } catch (Exception e) {
+            allOk = false;
             putLog("Failed to compact memory: " + e.getMessage(), LogLevel.ERROR);
         }
+        return allOk;
     }
 
     /**

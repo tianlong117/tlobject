@@ -243,7 +243,14 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
                 .setParam(DB_P_PARAMS, p));
         int affected = affectedRows(r);
         if (affected >= 0) return ok(r) && affected > 0;
-        return ok(r);   // 表实现不回影响行数：退化为状态条件 UPDATE 的 RESULT
+        // 表实现未返回影响行数（DB_R_RESULT）：不能凭 RESULT=true 当命中——条件 UPDATE 0 行匹配
+        // 时 SQL 仍执行成功，会让两个实例同时 resume 都拿到 true（2026-12-30 审计 P2）。
+        // 与接口默认实现一致 fail-closed，并告警便于发现不兼容的表实现。
+        if (ok(r)) {
+            caller.putLog("casStatus: 表实现未返回影响行数（DB_R_RESULT），fail-closed 视为未命中: thread="
+                    + threadId, cn.tianlong.tlobject.modules.LogLevel.WARN);
+        }
+        return false;
     }
 
     /** UPDATE 影响行数（DB_R_RESULT）；未返回时 -1（调用方退化为 RESULT 判据） */
@@ -333,7 +340,9 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
         rec.workflowTimeout = num(row, "workflow_timeout", 0L);
         rec.createdAt = num(row, "created_at", 0L);
         rec.updatedAt = num(row, "updated_at", 0L);
-        lastSeq.put(threadId, rec.lastSeq);
+        // 2026-12-30 审计：loadRun 未加锁而 appendSnapshot 会推进内存游标，直接 put 可能把
+        // 并发线程已推进的 lastSeq 写回旧值 → 下次分配重复 seq、主键冲突丢快照。取 max。
+        lastSeq.merge(threadId, rec.lastSeq, Math::max);
         return rec;
     }
 
@@ -458,16 +467,20 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
                 .setParam(DB_P_SQL, "select thread_id from [table] where owner_user_id=?")
                 .setParam(DB_P_PARAMS, p));
         List<Map<String, Object>> rows = rowsOf(q);
-        if (rows != null) {
-            for (Map<String, Object> row : rows) {
-                String tid = str(row, "thread_id");
-                if (tid == null || tid.isEmpty()) continue;
-                LinkedHashMap<String, Object> d = new LinkedHashMap<>();
-                d.put("thread_id", tid);
-                caller.putMsg(checkpointsTable, caller.createMsg().setAction(DB_DELETE)
-                        .setParam(DB_P_SQL, "delete from [table] where thread_id=?")
-                        .setParam(DB_P_PARAMS, d));
-            }
+        if (rows == null) {
+            // 查询失败时不能删 run 行（会留下无主快照且再也无法按 threadId 清理）
+            caller.putLog("purgeUser: 查询 runs 失败，跳过删除避免孤儿快照: user=" + ownerUserId,
+                    cn.tianlong.tlobject.modules.LogLevel.WARN);
+            return;
+        }
+        for (Map<String, Object> row : rows) {
+            String tid = str(row, "thread_id");
+            if (tid == null || tid.isEmpty()) continue;
+            LinkedHashMap<String, Object> d = new LinkedHashMap<>();
+            d.put("thread_id", tid);
+            caller.putMsg(checkpointsTable, caller.createMsg().setAction(DB_DELETE)
+                    .setParam(DB_P_SQL, "delete from [table] where thread_id=?")
+                    .setParam(DB_P_PARAMS, d));
         }
         caller.putMsg(runsTable, caller.createMsg().setAction(DB_DELETE)
                 .setParam(DB_P_SQL, "delete from [table] where owner_user_id=?")

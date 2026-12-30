@@ -34,8 +34,26 @@ public class TLProcessRegistrySelfTest {
         p2.destroyForcibly();
 
         check("null 参数安全", TLProcessRegistry.killByThread(null) == 0);
-        TLProcessRegistry.register(null, null);
-        TLProcessRegistry.unregister(null, null);
+        TLProcessRegistry.register((Thread) null, null);
+        TLProcessRegistry.unregister((Thread) null, null);
+        TLProcessRegistry.register((String) null, null);
+        TLProcessRegistry.unregister((String) null, null);
+
+        // 2026-12-30 审计 P3-3：按会话 scope 登记/强杀（并行工具线程不在 chat worker 线程上）
+        Process p3 = new ProcessBuilder("cmd", "/c", "ping", "-n", "10", "127.0.0.1")
+                .redirectErrorStream(true).start();
+        TLProcessRegistry.register("scope-sess-1", p3);
+        check("killByScope 强杀该会话登记的进程",
+                TLProcessRegistry.killByScope("scope-sess-1") == 1 && waitDead(p3, 5000));
+        Process p4 = new ProcessBuilder("cmd", "/c", "ping", "-n", "10", "127.0.0.1")
+                .redirectErrorStream(true).start();
+        TLProcessRegistry.register("scope-sess-2", p4);
+        TLProcessRegistry.unregister("scope-sess-2", p4);
+        check("unregister(scope) 后 killByScope 不再命中",
+                TLProcessRegistry.killByScope("scope-sess-2") == 0 && p4.isAlive());
+        p4.destroyForcibly();
+        check("killByScope null/空安全",
+                TLProcessRegistry.killByScope(null) == 0 && TLProcessRegistry.killByScope("") == 0);
 
         // destroyTree：超时/停止时只杀直接子进程会留下脚本 fork 出去的孤儿。
         // 父进程打印子进程 PID 后长睡，destroyTree 必须把父子一起杀掉。

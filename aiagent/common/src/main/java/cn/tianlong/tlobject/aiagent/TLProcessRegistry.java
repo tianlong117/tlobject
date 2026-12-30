@@ -20,6 +20,9 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class TLProcessRegistry {
 
     private static final Map<Thread, Set<Process>> BY_THREAD = new ConcurrentHashMap<>();
+    /** 按会话维度登记（2026-12-30）：并行工具跑在工具线程而非 chat worker 线程，
+     *  stopChat 按 worker 线程 killByThread 命中不了；按 sessionId 维度可即时强杀。 */
+    private static final Map<String, Set<Process>> BY_SCOPE = new ConcurrentHashMap<>();
 
     private TLProcessRegistry() {}
 
@@ -42,6 +45,41 @@ public final class TLProcessRegistry {
             set.remove(process);
             return set.isEmpty() ? null : set;
         });
+    }
+
+    /** 登记：某会话（scope，通常 sessionId）启动了一个外部进程。 */
+    public static void register(String scope, Process process) {
+        if (scope == null || scope.isEmpty() || process == null) return;
+        BY_SCOPE.compute(scope, (k, set) -> {
+            Set<Process> s = set != null ? set : ConcurrentHashMap.newKeySet();
+            s.add(process);
+            return s;
+        });
+    }
+
+    /** 注销：按会话登记的进程正常结束。 */
+    public static void unregister(String scope, Process process) {
+        if (scope == null || scope.isEmpty() || process == null) return;
+        BY_SCOPE.computeIfPresent(scope, (k, set) -> {
+            set.remove(process);
+            return set.isEmpty() ? null : set;
+        });
+    }
+
+    /** 强杀指定会话登记的所有仍存活进程（连同派生进程树）。@return 实际强杀的进程数 */
+    public static int killByScope(String scope) {
+        if (scope == null || scope.isEmpty()) return 0;
+        Set<Process> set = BY_SCOPE.remove(scope);
+        if (set == null) return 0;
+        int killed = 0;
+        for (Process p : set) {
+            if (p != null) {
+                boolean alive = p.isAlive();
+                destroyTree(p);
+                if (alive) killed++;
+            }
+        }
+        return killed;
     }
 
     /**

@@ -30,6 +30,7 @@ public class TLLongTermMemoryDeletePersistSelfTest {
             testClearAllUser(base.resolve("t3"));
             testClearAllAll(base.resolve("t4"));
             testClearAllUserWithNamespace(base.resolve("t5"));
+            testDeleteCompactFailureReportsFailure(base.resolve("t6"));
         } finally {
             deleteRecursively(base);
         }
@@ -119,6 +120,24 @@ public class TLLongTermMemoryDeletePersistSelfTest {
 
         TLLongTermMemoryModule m2 = newModule(base, "ns1");
         check("14 namespace 下按用户清空后不复活", !has(m2, "alice", "a1"));
+    }
+
+    /** 2026-12-30 审计：compact 落盘失败时 delete 不得谎报成功（旧实现忽略 compact 结果回 RESULT=true） */
+    static void testDeleteCompactFailureReportsFailure(Path base) throws Exception {
+        Files.createDirectories(base);
+        TLLongTermMemoryModule m = new TLLongTermMemoryModule("testMemory") {
+            @Override protected synchronized boolean compact() { return false; }
+        };
+        setField(m, TLLongTermMemoryModule.class, "storagePath", base.toString());
+        m.init();
+        store(m, "dave", "k", "v");
+        m.persistPending();
+        TLMsg r = m.delete(null, msg("dave", "k"));
+        boolean compactFailRejected = !r.parseBoolean("result", false)
+                && "compact_failed".equals(r.getStringParam("error", ""));
+        check("15 compact 失败时 delete 返回 RESULT=false + error=compact_failed",
+                compactFailRejected);
+        if (!compactFailRejected) System.out.println("    detail: " + r.getParam("error"));
     }
 
     // ======================== helpers ========================

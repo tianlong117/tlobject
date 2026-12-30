@@ -79,6 +79,7 @@ public class AiAgentAudit1217SelfTest implements TLAiAgentParamString {
         int chatCalls = 0;
         int clearContextCalls = 0;
         int running = 0;
+        boolean failRunState = false;
 
         FakeAgent() {
             super("fakeAgent");
@@ -91,6 +92,7 @@ public class AiAgentAudit1217SelfTest implements TLAiAgentParamString {
         protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
             String action = msg.getAction() == null ? "" : msg.getAction();
             if ("getSessionRunState".equals(action)) {
+                if (failRunState) return createMsg().setParam(RESULT, false);
                 return createMsg().setParam(RESULT, true).setParam("running", running);
             }
             if (AGENT_CLEARCONTEXT.equals(action)) {
@@ -248,6 +250,16 @@ public class AiAgentAudit1217SelfTest implements TLAiAgentParamString {
         check("11d 运行中会话删除被拒（不删记录不清上下文）",
                 delRunning != null && !delRunning.parseBoolean("success", true)
                         && String.valueOf(delRunning.getParam("error")).contains("运行中")
+                        && sm.deleteCalls == 1 && fa.clearContextCalls == 1);
+
+        // 2026-12-30 审计：运行态查询失败不能 fail-open（旧实现跳过检查直接删除）
+        fa.failRunState = true;
+        TLMsg delUnknown = svc.checkMsgAction(null, new TLMsg().setAction("deleteSession")
+                .setParam(AI_P_SESSIONID, "bob-s").setParam("userId", "bob"));
+        fa.failRunState = false;
+        check("11e 运行态无法确认时拒绝删除（fail-closed）",
+                delUnknown != null && !delUnknown.parseBoolean("success", true)
+                        && String.valueOf(delUnknown.getParam("error")).contains("无法确认")
                         && sm.deleteCalls == 1 && fa.clearContextCalls == 1);
     }
 

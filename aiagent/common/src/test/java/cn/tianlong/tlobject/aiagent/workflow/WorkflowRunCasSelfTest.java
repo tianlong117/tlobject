@@ -179,6 +179,24 @@ public class WorkflowRunCasSelfTest implements TLParamString {
                 oldCk.casStatus("wf3", "INTERRUPTED", "p", "RUNNING")
                         && oldRuns.alterCount == 1 && oldRuns.versionColumn);
 
+        // 7) 2026-12-30 审计 P2：表实现不回影响行数（DB_R_RESULT 缺失）时 casStatus 必须 fail-closed，
+        //    不能凭 RESULT=true 把 0 行匹配当命中（双实例 resume 都会拿到 true）
+        FakeCheckpointsTable cp3 = new FakeCheckpointsTable();
+        FakeRunsTable silentRuns = new FakeRunsTable(cp3) {
+            @Override public TLMsg getMsg(Object fromWho, TLMsg msg) {
+                TLMsg r = super.getMsg(fromWho, msg);
+                if (DB_UPDATE.equals(msg.getAction()) && r != null) r.removeParam(DB_R_RESULT);
+                return r;
+            }
+        };
+        TLWorkflowCheckpointer silentCk = new TLWorkflowCheckpointer(caller, silentRuns, cp3);
+        boolean beginOk = silentCk.beginRun("wf4", "poemWorkflow", "u1", "s1", "s1", "r4", "{}", "h", "{}", 4, 0).ok;
+        boolean casRes = silentCk.casStatus("wf4", "INTERRUPTED", "p", "RUNNING");
+        check("13 表不回影响行数时 casStatus fail-closed（返回 false，不能凭 RESULT=true 当命中）",
+                beginOk && !casRes);
+        if (!beginOk || casRes)
+            System.out.println("    debug: beginOk=" + beginOk + " cas=" + casRes);
+
         System.out.println("[WorkflowRunCasSelfTest] pass=" + passed + " fail=" + failed);
         if (failed > 0) System.exit(1);
     }

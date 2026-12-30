@@ -34,6 +34,8 @@ public class TLGroupCheckpointerSelfTest implements TLParamString, TLAiAgentPara
         listRunsForRoundSql();
         sweepMarksStaleRunning();
         purgeUserDeletesSnapshotsAndRuns();
+        casStatusFailClosedWithoutAffectedRows();
+        loadRunStaleSeqDoesNotRollbackCursor();
 
         System.out.println("\n结果: 通过=" + passed + ", 失败=" + failed);
         if (failed > 0) System.exit(1);
@@ -194,6 +196,34 @@ public class TLGroupCheckpointerSelfTest implements TLParamString, TLAiAgentPara
         TLMsg runsDelete = f.runs.firstOf(DB_DELETE);
         check("purge 删 runs（按 owner）", runsDelete != null
                 && "u9".equals(paramsOf(runsDelete).get("owner")));
+    }
+
+    /** 2026-12-30 审计 P2：表实现不回影响行数时 casStatus 必须 fail-closed（旧实现凭 RESULT=true 放行） */
+    private static void casStatusFailClosedWithoutAffectedRows() {
+        Fixture f = new Fixture();
+        f.runs.responder = m -> DB_UPDATE.equals(m.getAction())
+                ? okResult()   // 无 DB_R_RESULT
+                : okResult().setParam(DB_R_RESULT, 1);
+        check("casStatus 表不回影响行数时 fail-closed（返回 false）",
+                !f.cp.casStatus("th-cas", "RUNNING", "", "INTERRUPTED"));
+    }
+
+    /** 2026-12-30 审计 M4：loadRun 读到旧 last_seq 不得把并发 appendSnapshot 推进过的内存游标写回 */
+    private static void loadRunStaleSeqDoesNotRollbackCursor() {
+        Fixture f = new Fixture();
+        f.runs.responder = m -> {
+            if (DB_QUERY.equals(m.getAction()))
+                return okResult().setParam(DB_R_RESULT,
+                        listOf(row("thread_id", "th-seq", "status", "RUNNING", "last_seq", 0)));
+            return okResult().setParam(DB_R_RESULT, 1);
+        };
+        TLGroupSnapshot s1 = snapshot("MEMBER_DONE", "a");
+        check("首份快照 seq=1", f.cp.appendSnapshot("th-seq", s1) && s1.seq == 1);
+        f.cp.loadRun("th-seq");   // 返回 DB 旧值 last_seq=0
+        TLGroupSnapshot s2 = snapshot("MEMBER_DONE", "b");
+        check("loadRun 旧值不覆盖内存游标（下一 seq=2）",
+                f.cp.appendSnapshot("th-seq", s2) && s2.seq == 2);
+        if (s2.seq != 2) System.out.println("    seq=" + s2.seq);
     }
 
     // ======================== 测试替身 ========================

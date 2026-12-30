@@ -33,13 +33,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class TLPersonalSkillAdapter extends TLBaseModule implements TLAiAgentParamString {
 
-    /** 与 TLCodeExecutionSkill 一致的最小环境变量保留集 */
-    private static final String[] BASE_KEEP_ENV = {
-            "PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE",
-            "HOMEDRIVE", "HOMEPATH", "HOME", "COMSPEC", "PATHEXT", "OS",
-            "LANG", "LC_ALL", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "TZ"
-    };
-
     private final String userId;
     private final String assetId;
     private final long assetVersion;
@@ -203,7 +196,7 @@ public class TLPersonalSkillAdapter extends TLBaseModule implements TLAiAgentPar
             if (!Files.isRegularFile(resolved)) {
                 return failOutput("Error: not a file: " + scriptPath);
             }
-            return executeScript(resolved, arguments);
+            return executeScript(resolved, arguments, msg);
         } catch (InvalidPathException e) {
             return failOutput("Error: invalid script_path '" + scriptPath + "'. " + availableScriptsHint());
         } catch (Exception | java.io.IOError e) {
@@ -265,24 +258,11 @@ public class TLPersonalSkillAdapter extends TLBaseModule implements TLAiAgentPar
         return byExt;
     }
 
-    private void applyEnvWhitelist(ProcessBuilder pb) {
-        Set<String> keep = new java.util.HashSet<>();
-        for (String k : BASE_KEEP_ENV) keep.add(k.toLowerCase(Locale.ROOT));
-        Map<String, String> env = pb.environment();
-        Map<String, String> kept = new LinkedHashMap<>();
-        for (Map.Entry<String, String> e : env.entrySet()) {
-            if (e.getKey() != null && keep.contains(e.getKey().toLowerCase(Locale.ROOT)))
-                kept.put(e.getKey(), e.getValue());
-        }
-        env.clear();
-        env.putAll(kept);
-    }
-
-    private TLMsg executeScript(Path scriptPath, String arguments) {
+    private TLMsg executeScript(Path scriptPath, String arguments, TLMsg msg) {
         String interp = effectiveInterpreter(scriptPath);
         List<String> cmdList = new ArrayList<>();
         cmdList.add(interp);
-        boolean isPython = "python".equalsIgnoreCase(interp) || interp.toLowerCase(Locale.ROOT).startsWith("python");
+        boolean isPython = TLSubprocessEnv.isPythonCommand(interp);
         if (isPython) {
             // 与 code_execution 同口径：-I 隔离 + -X utf8（-I 会忽略 PYTHONIOENCODING，所以 -X utf8 必须）
             cmdList.add("-I");
@@ -292,13 +272,18 @@ public class TLPersonalSkillAdapter extends TLBaseModule implements TLAiAgentPar
         cmdList.add(scriptPath.toString());
         for (String a : splitArguments(arguments == null ? "" : arguments.trim())) cmdList.add(a);
         Process process = null;
+        Thread owner = null;
+        String scope = sessionScopeOf(msg);
         try {
             ProcessBuilder pb = new ProcessBuilder(cmdList);
             pb.redirectErrorStream(true);
             pb.directory(skillRoot.toFile());
-            applyEnvWhitelist(pb);
+            TLSubprocessEnv.applyWhitelist(pb, null);
             if (isPython) pb.environment().put("PYTHONIOENCODING", "utf-8");
             process = pb.start();
+            owner = Thread.currentThread();
+            TLProcessRegistry.register(owner, process);
+            TLProcessRegistry.register(scope, process);
             final Process p = process;
             StringBuffer output = new StringBuffer();
             Thread drainer = new Thread(() -> {
@@ -347,6 +332,19 @@ public class TLPersonalSkillAdapter extends TLBaseModule implements TLAiAgentPar
             return failOutput("Execution interrupted");
         } finally {
             if (process != null && process.isAlive()) TLProcessRegistry.destroyTree(process);
+            if (process != null && owner != null) {
+                TLProcessRegistry.unregister(owner, process);
+                TLProcessRegistry.unregister(scope, process);
+            }
         }
+    }
+
+    /** 子进程登记用的会话 scope（优先 systemArgs；缺省空 = 不按会话登记） */
+    private static String sessionScopeOf(TLMsg msg) {
+        if (msg == null) return "";
+        Object v = msg.getSystemParam("sessionId", null);
+        if (v == null) v = msg.getParam("sessionId");
+        String s = v == null ? "" : String.valueOf(v).trim();
+        return "null".equals(s) ? "" : s;
     }
 }

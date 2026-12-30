@@ -790,6 +790,15 @@ public class TLAgentGroup extends TLBaseModule
 
     /** 本次 chat 的进度发布器；关闭开关/无 msgBus 时返回 null（进度是旁路，异常一律降级为不发） */
     protected TLAgentGroupProgressPublisher createProgressPublisher(TLMsg input) {
+        return createProgressPublisher(input, null);
+    }
+
+    /**
+     * @param runIdOverride 进度面板分组用 runId（2026-12-30 审计 M2）：checkpoint 可用的 run
+     *                      传 threadId（首次运行与 resume 共用同一面板）；null/空 回落 name_nanoTime。
+     *                      与 workflow 2026-12-29 修复（56b39cdc）同口径。
+     */
+    protected TLAgentGroupProgressPublisher createProgressPublisher(TLMsg input, String runIdOverride) {
         if (!progressToBus) return null;
         try {
             Object bus = getModuleInFactory("msgBus");
@@ -811,8 +820,10 @@ public class TLAgentGroup extends TLBaseModule
                 String sn = supervisorName.trim();
                 displayNames.put(sn, memberDisplayLabel(sn));
             }
+            String runId = runIdOverride != null && !runIdOverride.trim().isEmpty()
+                    ? runIdOverride : getName() + "_" + System.nanoTime();
             return new TLAgentGroupProgressPublisher((IObject) bus, input, getName(), getFamilyName(),
-                    getName() + "_" + System.nanoTime(), total, getDisplayName(), displayNames);
+                    runId, total, getDisplayName(), displayNames);
         } catch (Throwable t) {
             putLog("create group progress publisher failed: " + t, LogLevel.DEBUG);
             return null;
@@ -877,10 +888,10 @@ public class TLAgentGroup extends TLBaseModule
     }
 
     protected TLMsg chat(Object fromWho, TLMsg msg) {
-        TLAgentGroupProgressPublisher progress = createProgressPublisher(msg);
         if (memberNames == null || memberNames.length == 0) {
-            if (progress != null)
-                progress.overall("FAILED", "no members", 0);
+            TLAgentGroupProgressPublisher progress0 = createProgressPublisher(msg);
+            if (progress0 != null)
+                progress0.overall("FAILED", "no members", 0);
             return createMsg().setParam(RESULT, false)
                     .setParam(AI_P_RESPONSE, "Error: group " + name + " has no members");
         }
@@ -933,6 +944,10 @@ public class TLAgentGroup extends TLBaseModule
             }
         }
 
+        // progress runId：checkpoint run 用 runId（=threadId）作稳定分组键，恢复后事件落回同一面板
+        // （旧实现每次 chat/resume 各自 name_nanoTime，续跑事件新建面板、原面板停在旧状态）
+        TLAgentGroupProgressPublisher progress = createProgressPublisher(msg,
+                checkpoint && runId != null ? runId : null);
         RunContext ctx = new RunContext(baseSession, rootSessionId, roundId, gUserId, progress,
                 checkpoint, runId, toolId, toolName, callerAgent, state, store);
         if (progress != null)
@@ -1372,7 +1387,7 @@ public class TLAgentGroup extends TLBaseModule
                     .setSystemParam(AI_P_SESSIONID, baseSession)
                     .setSystemParam("rootSessionId", rootSid)
                     .setSystemParam(AI_P_USERID, owner);
-            progress = createProgressPublisher(progressInput);
+            progress = createProgressPublisher(progressInput, threadId);
             if (progress != null) {
                 progress.overall("RUNNING", "resumed threadId=" + threadId, 0);
                 for (String m : state.memberNames) {

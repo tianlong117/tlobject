@@ -1875,9 +1875,14 @@ public class TLAiAgent extends TLBaseModule
             if (cancelUid != null && !cancelUid.isEmpty()) cancelMsg.setParam("userId", cancelUid);
             putMsg(llmProvider, cancelMsg);
         }
-        // 2) C：杀掉该会话 worker 线程派生的外部进程
+        // 2) C：杀掉该会话 worker 线程派生的外部进程。
+        //    并行工具跑在工具线程（ThreadTask）而非 chat worker 线程，按线程 kill 命中不了 →
+        //    同时按会话 scope kill（工具执行时以 sessionId 登记）。对话 Agent 级联派生会话。
         Thread worker = chatThreads.get(sid);
         int killed = TLProcessRegistry.killByThread(worker);
+        killed += TLProcessRegistry.killByScope(sid);
+        if (!TLAiAgentParamString.isInternalSessionId(sid))
+            killed += TLProcessRegistry.killByScope(INTERNAL_SESSION_PREFIX + sid);
         if (killed > 0) {
             putLog("stopChat killed " + killed + " process(es): sessionId=" + sid, LogLevel.INFO);
         }

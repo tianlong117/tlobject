@@ -37,8 +37,10 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
      */
     private volatile String sessionId;
     private volatile boolean connected = false;
-    /** 当前在途同步请求的 Call：disconnect 时主动 cancel，打断阻塞中的读（readTimeoutMs=0 时必需） */
-    private volatile Call activeCall;
+    /** 全部在途同步请求的 Call（send 与 sendNotification 都可能并发进行）：
+     *  disconnect 时逐个 cancel，打断阻塞中的读（readTimeoutMs=0 时必需）。
+     *  2026-12-30 审计：旧实现单槽 activeCall 被后发请求覆盖，取消可能打错/漏掉在途 Call。 */
+    private final java.util.Set<Call> activeCalls = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     /** 单次响应读超时（毫秒，0=不限） */
     private static final long DEFAULT_READ_TIMEOUT_MS = 120_000L;
@@ -175,10 +177,13 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
 
     @Override
     public void disconnect() {
+        // 不能加 synchronized：send() 持锁阻塞读时 disconnect 会等不到锁、取消不了（死锁）。
+        // activeCalls 并发集合保证取消所有在途 Call（含 initialize/通知/send）。
         connected = false;
         sessionId = null;
-        Call call = activeCall;
-        if (call != null) call.cancel();   // 同步 OkHttp 读不响应线程 interrupt，必须 cancel Call
+        for (Call call : activeCalls) {
+            try { call.cancel(); } catch (Exception ignored) { }
+        }
         log("MCP SSE transport disconnected", LogLevel.DEBUG);
     }
 
@@ -195,7 +200,7 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
     private void sendNotification(String jsonRpcNotification) throws IOException {
         Request request = buildPostRequest(jsonRpcNotification);
         Call call = httpClient.newCall(request);
-        activeCall = call;
+        activeCalls.add(call);
         try (Response response = call.execute()) {
             if (!response.isSuccessful()) {
                 String errorBody = response.body() != null ? response.body().string() : "";
@@ -206,7 +211,7 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
                 response.body().close();
             }
         } finally {
-            if (activeCall == call) activeCall = null;
+            activeCalls.remove(call);
         }
     }
 
@@ -231,7 +236,7 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
     private String executeRequest(Request request, String expectedId)
             throws IOException, McpJsonRpc.McpRpcException {
         Call call = httpClient.newCall(request);
-        activeCall = call;
+        activeCalls.add(call);
         try (Response response = call.execute()) {
             // 保存 session ID
             String respSessionId = response.header("Mcp-Session-Id");
@@ -256,7 +261,7 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
                 return response.body() != null ? response.body().string() : "";
             }
         } finally {
-            if (activeCall == call) activeCall = null;
+            activeCalls.remove(call);
         }
     }
 

@@ -122,6 +122,12 @@ public class TLWebStreamHubSelfTest {
         h6.awaitIdle(3000);   // 终态帧写入并关闭通道由写线程完成
         check("7a done 广播到 primary", p6.frames.get(p6.frames.size() - 1).contains("\"done\":true"));
         check("7b done 广播到 attach", a6.frames.get(a6.frames.size() - 1).contains("\"done\":true"));
+        // 2026-12-30 审计 H2：终态帧只能投递一次（旧实现普通 deliver + finishChannelLocked 双写）
+        check("7ab 终态 done 帧每通道恰好一次",
+                countFrames(p6.frames, "\"done\":true") == 1
+                        && countFrames(a6.frames, "\"done\":true") == 1,
+                "primary=" + countFrames(p6.frames, "\"done\":true")
+                        + " attach=" + countFrames(a6.frames, "\"done\":true"));
         check("7c 通道全部关闭", !p6.isOpen() && !a6.isOpen());
         check("7d onClosed 一次", closed6.get() == 1);
         h6.publish(chunk("迟到帧"));
@@ -292,6 +298,9 @@ public class TLWebStreamHubSelfTest {
                 !t.isAlive() && attachRet.get() == null && !slow.open);
         check("回放溢出+done：正文因溢出降级为 replace 快照", hasFrame(slow, "\"replace\""));
         check("回放溢出+done：终态 done 帧仍送达", hasFrame(slow, "\"done\":true"));
+        check("回放溢出+done：终态 done 帧恰好一次",
+                countFrames(slow.frames, "\"done\":true") == 1,
+                "count=" + countFrames(slow.frames, "\"done\":true"));
     }
 
     /** 2026-12-29 审计 P1：发送队列正文本地溢出用 replace 快照替代，控制帧/终态帧不得丢 */
@@ -386,6 +395,9 @@ public class TLWebStreamHubSelfTest {
         check("回放中 done：attach 正常返回（不报错）", attachRet.get() == null);
         check("回放中 done：回放通道收到终态帧且被关闭",
                 !slow.open && hasFrame(slow, "\"done\":true"));
+        check("回放中 done：终态帧恰好一次（不因普通投递+finish 双写）",
+                countFrames(slow.frames, "\"done\":true") == 1,
+                "count=" + countFrames(slow.frames, "\"done\":true"));
         int ia = indexOfFrame(slow, "\"chunk\":\"a\"");
         int ib = indexOfFrame(slow, "\"chunk\":\"b\"");
         int ic = indexOfFrame(slow, "\"chunk\":\"c\"");
@@ -415,6 +427,18 @@ public class TLWebStreamHubSelfTest {
 
     static boolean hasFrame(BlockingChannel ch, String needle) {
         return indexOfFrame(ch, needle) >= 0;
+    }
+
+    static int countFrames(List<String> frames, String needle) {
+        int n = 0;
+        if (frames == null) return 0;
+        for (String f : frames) if (f != null && f.contains(needle)) n++;
+        return n;
+    }
+
+    static void check(String name, boolean ok, String detail) {
+        if (ok) { pass++; System.out.println("[PASS] " + name); }
+        else { fail++; System.out.println("[FAIL] " + name + " — " + detail); }
     }
 
     static int indexOfFrame(BlockingChannel ch, String needle) {

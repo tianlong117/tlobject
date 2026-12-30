@@ -126,9 +126,9 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         /** 工具策略声明（由工具管理器按技能/工具类型汇总；null=未分类）。仅供安全守卫，不进 LLM schema */
         public ToolPolicySpec policy;
         /** 副作用幂等键（执行前由执行器按 scope+function+args 计算；null=不参与幂等） */
-        public String idempotencyKey;
+        public volatile String idempotencyKey;
         /** 幂等执行代次 token（begin NEW 返回；complete/fail 必须带回，防旧执行覆盖新执行） */
-        public String idempotencyToken;
+        public volatile String idempotencyToken;
         /** 人读显示名（供进度/结果卡片展示）；未设置时按 module.displayName → functionName 回退 */
         public String displayName;
         /** 人读显示名解析：显式 displayName > 模块配置 displayName > 函数名 */
@@ -330,8 +330,9 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
     protected TLBaseModule init() { return this; }
 
     /** 未声明策略的工具：参数键里命中的敏感键（用于 warn 告警与 enforce 默认审批）。
-     *  支持 camelCase/snake_case（统一归一化匹配），并向下扫描一层嵌套 Map
-     *  （如 {"params":{"path":...}} → params.path）。 */
+     *  支持 camelCase/snake_case（统一归一化匹配），并递归扫描嵌套 Map 与 List
+     *  （如 {"params":{"path":...}} → params.path；{"files":[{"path":...}]} → files[0].path）。
+     *  2026-12-30 审计：旧实现只扫一层 Map，List 内 Map 与更深嵌套可绕开 policy_unclassified。 */
     private static List<String> sensitiveArgKeys(Map<String, Object> args) {
         if (args == null || args.isEmpty()) return Collections.emptyList();
         List<String> hits = new ArrayList<>();
@@ -339,23 +340,36 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         return hits;
     }
 
-    private static void collectSensitiveArgKeys(Map<?, ?> map, String prefix, int depth, List<String> hits) {
-        if (map == null || map.isEmpty() || depth > 1) return;
-        for (Map.Entry<?, ?> e : map.entrySet()) {
-            if (e.getKey() == null) continue;
-            String k = String.valueOf(e.getKey());
-            Object v = e.getValue();
-            if (v == null) continue;
-            String norm = k.toLowerCase(Locale.ROOT).replace("_", "").replace("-", "");
-            if (POLICY_SENSITIVE_ARGS.contains(norm)) {
-                if (!(v instanceof String) || !((String) v).trim().isEmpty()) {
-                    String display = prefix.isEmpty() ? k : prefix + "." + k;
-                    if (!hits.contains(display)) hits.add(display);
+    private static final int SENSITIVE_ARGS_MAX_DEPTH = 4;
+
+    private static void collectSensitiveArgKeys(Object node, String prefix, int depth, List<String> hits) {
+        if (node == null || depth > SENSITIVE_ARGS_MAX_DEPTH) return;
+        if (node instanceof Map) {
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) node).entrySet()) {
+                if (e.getKey() == null) continue;
+                String k = String.valueOf(e.getKey());
+                Object v = e.getValue();
+                if (v == null) continue;
+                String norm = k.toLowerCase(Locale.ROOT).replace("_", "").replace("-", "");
+                if (POLICY_SENSITIVE_ARGS.contains(norm)) {
+                    if (!(v instanceof String) || !((String) v).trim().isEmpty()) {
+                        String display = prefix.isEmpty() ? k : prefix + "." + k;
+                        if (!hits.contains(display)) hits.add(display);
+                    }
+                }
+                if (v instanceof Map || v instanceof List || v instanceof Object[]) {
+                    String p = prefix.isEmpty() ? k : prefix + "." + k;
+                    collectSensitiveArgKeys(v, p, depth + 1, hits);
                 }
             }
-            if (v instanceof Map && depth < 1) {
-                String p = prefix.isEmpty() ? k : prefix + "." + k;
-                collectSensitiveArgKeys((Map<?, ?>) v, p, depth + 1, hits);
+        } else if (node instanceof List || node instanceof Object[]) {
+            Iterable<?> items = node instanceof List
+                    ? (List<?>) node : java.util.Arrays.asList((Object[]) node);
+            int i = 0;
+            for (Object item : items) {
+                if (item instanceof Map || item instanceof List || item instanceof Object[])
+                    collectSensitiveArgKeys(item, prefix + "[" + i + "]", depth + 1, hits);
+                i++;
             }
         }
     }

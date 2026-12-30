@@ -183,6 +183,30 @@ public class ToolPolicyGuardSelfTest implements TLAiAgentParamString {
         } catch (Exception e) {
             check("11c IPv4-compatible ::169.254.169.254 始终拒绝、::127.0.0.1 严格拒绝", false);
         }
+        // 2026-12-30 审计 H1：WHATWG 数字 IP 写法（hex/八进制/单整数/省略段）按 WHATWG IPv4 解析，
+        // Chromium 会把它归一化成 169.254.169.254，必须在字面量层拦截
+        check("11d WHATWG 数字主机写法统一拦截（hex/八进制/单整数/省略段/尾点/映射/百分号编码）",
+                TLSsrfPolicy.checkUrlLiteral("http://0xa9fea9fe/latest") != null
+                        && TLSsrfPolicy.checkUrlLiteral("http://0xA9FEA9FE/") != null
+                        && TLSsrfPolicy.checkUrlLiteral("http://0251.0376.0251.0376/") != null
+                        && TLSsrfPolicy.checkUrlLiteral("http://2852039166/") != null
+                        && TLSsrfPolicy.checkUrlLiteral("http://169.254.43518/") != null
+                        && TLSsrfPolicy.checkUrlLiteral("http://169.254.169.254./") != null
+                        && TLSsrfPolicy.checkUrlLiteral("http://[::ffff:169.254.169.254]/") != null
+                        && TLSsrfPolicy.checkUrlLiteral("http://169.254.169.%32%35%34/") != null
+                        && TLSsrfPolicy.checkUrlResolved("http://0xa9fea9fe/") != null);
+        // 形似数字/IP 但按 WHATWG 解析不出 → fail-closed（Chromium 判 URL 非法；不能按域名 DNS 放行）
+        check("11e 数字形式无法解析 fail-closed",
+                TLSsrfPolicy.checkUrlLiteral("http://1.2.3.4.5/") != null
+                        && TLSsrfPolicy.checkUrlLiteral("http://abc.0x1/") != null
+                        && TLSsrfPolicy.checkUrlLiteral("http://256.1.1.1/") != null);
+        InetAddress singleInt = TLSsrfPolicy.parseIpLiteral("2130706433");
+        InetAddress hexShort = TLSsrfPolicy.parseIpLiteral("0x7f.1");
+        check("11f 合法数字主机解析为对应 IPv4（非禁止段字面量放行）",
+                singleInt != null && "127.0.0.1".equals(singleInt.getHostAddress())
+                        && hexShort != null && "127.0.0.1".equals(hexShort.getHostAddress())
+                        && TLSsrfPolicy.checkUrlLiteral("http://2130706433/") == null
+                        && TLSsrfPolicy.checkUrlLiteral("http://example.com:8080/a") == null);
     }
 
     static void testEnforcePathGuardWithoutLegacySwitch(Path tmp) throws Exception {
@@ -280,6 +304,31 @@ public class ToolPolicyGuardSelfTest implements TLAiAgentParamString {
         check("21b enforce 嵌套+camelCase 敏感参数触发 policy 审批",
                 nestedAppr.forcedCalls == 1 && !nestedSkill.called
                         && nestedAppr.lastDescription.contains("params.outputPath"));
+
+        // 2026-12-30 审计：List 内 Map 与更深层嵌套不能绕过 policy_unclassified
+        ApprovalStub listAppr = new ApprovalStub();
+        listAppr.state = TLApprovalRequest.PENDING;
+        StubSkill listSkill = new StubSkill();
+        List<Object> fileItems = new ArrayList<>();
+        fileItems.add(argsMap("path", "/tmp/a.txt"));
+        Result listR = run(listAppr, listSkill, null, 2, false, "", "batch_tool",
+                argsMap("files", fileItems));
+        check("21d enforce List 内 Map 的敏感参数触发 policy 审批",
+                listAppr.forcedCalls == 1 && !listSkill.called
+                        && listAppr.lastDescription.contains("files[0].path"));
+        if (!listAppr.lastDescription.contains("files[0].path"))
+            System.out.println("    desc=" + listAppr.lastDescription);
+
+        ApprovalStub deepAppr = new ApprovalStub();
+        deepAppr.state = TLApprovalRequest.PENDING;
+        StubSkill deepSkill = new StubSkill();
+        Result deepR = run(deepAppr, deepSkill, null, 2, false, "", "deep_tool",
+                argsMap("a", argsMap("b", argsMap("c", argsMap("scriptPath", "/tmp/x.sh")))));
+        check("21e enforce 深层嵌套（depth=3）敏感参数触发 policy 审批",
+                deepAppr.forcedCalls == 1 && !deepSkill.called
+                        && deepAppr.lastDescription.contains("a.b.c.scriptPath"));
+        if (!deepAppr.lastDescription.contains("a.b.c.scriptPath"))
+            System.out.println("    desc=" + deepAppr.lastDescription);
 
         // 审批恢复来源按 ruleId 三分支（旧实现只认 path_access，policy_unclassified 被当 static）
         check("21c approvalResumeOrigin 按 ruleId 三分支",

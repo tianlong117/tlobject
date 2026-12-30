@@ -51,6 +51,14 @@ public class TLScheduleTaskAudit1228SelfTest extends TLScheduleTaskSkill {
         return s;
     }
 
+    static Map<String, Object> updateIn2(String taskId, Object... kv) {
+        Map<String, Object> input = new LinkedHashMap<>();
+        input.put("op", "update");
+        input.put("task_id", taskId);
+        for (int i = 0; i + 1 < kv.length; i += 2) input.put((String) kv[i], kv[i + 1]);
+        return input;
+    }
+
     static TLMsg create(TLScheduleTaskAudit1228SelfTest s, String userId, String taskId) {
         Map<String, Object> input = new LinkedHashMap<>();
         input.put("op", "create");
@@ -133,6 +141,55 @@ public class TLScheduleTaskAudit1228SelfTest extends TLScheduleTaskSkill {
         TLMsg list4 = exec(s4, "dave", listInWith());
         check("4d 回滚后任务保持未停止（列表不显示 paused）",
                 out(list4).contains("jobStop") && !out(list4).contains("[paused]"), out(list4));
+
+        // ---- 5 op=update 2026-12-30 审计 M1：暂停任务改调度不隐式启用；持久化失败回滚；无变化 no-op ----
+        TLScheduleTaskAudit1228SelfTest s5 = newInstance(root.resolve("t5"));
+        check("5a 创建 job5", create(s5, "erin", "job5").parseBoolean(RESULT, false));
+        TLMsg pause5 = exec(s5, "erin", updateIn2("job5", "enabled", "false"));
+        check("5b 暂停 job5", pause5.parseBoolean(RESULT, false) && out(pause5).contains("已暂停"), out(pause5));
+
+        engineActions.clear();
+        Map<String, Object> updCron = new LinkedHashMap<>();
+        updCron.put("op", "update");
+        updCron.put("task_id", "job5");
+        updCron.put("cron", "0 0 12 * * ?");
+        TLMsg updPaused = exec(s5, "erin", updCron);
+        check("5c 暂停任务改 cron 不隐式启用（仍 paused、不注册引擎）",
+                updPaused.parseBoolean(RESULT, false) && out(updPaused).contains("暂停状态")
+                        && !engineActions.contains("registTask"),
+                out(updPaused) + " actions=" + engineActions);
+
+        engineActions.clear();
+        TLMsg enable5 = exec(s5, "erin", updateIn2("job5", "enabled", "true"));
+        check("5d enabled=true 恢复启用并注册新调度",
+                enable5.parseBoolean(RESULT, false) && engineActions.contains("registTask"), out(enable5));
+
+        exec(s5, "erin", updateIn2("job5", "enabled", "false"));   // 先暂停
+        engineActions.clear();
+        TLMsg pauseAgain = exec(s5, "erin", updateIn2("job5", "enabled", "false"));
+        check("5e 已暂停任务再次暂停为无实际变化 no-op（不动引擎）",
+                pauseAgain.parseBoolean(RESULT, false) && out(pauseAgain).contains("已处于暂停状态")
+                        && engineActions.isEmpty(),
+                out(pauseAgain) + " actions=" + engineActions);
+
+        s5.failSave = true;
+        engineActions.clear();
+        TLMsg failUpd = exec(s5, "erin", updCron);
+        check("5f 改调度持久化失败返回失败且不动引擎（旧实现仍重注册并返回 ok）",
+                !failUpd.parseBoolean(RESULT, true) && out(failUpd).contains("回滚")
+                        && engineActions.isEmpty(),
+                out(failUpd) + " actions=" + engineActions);
+        s5.failSave = false;
+
+        exec(s5, "erin", updateIn2("job5", "enabled", "true"));   // 恢复启用
+        s5.failSave = true;
+        engineActions.clear();
+        TLMsg failPause = exec(s5, "erin", updateIn2("job5", "enabled", "false"));
+        check("5g 暂停持久化失败回滚：原为启用 → stopTask 后 startTask 恢复",
+                !failPause.parseBoolean(RESULT, true) && out(failPause).contains("回滚")
+                        && engineActions.contains("stopTask") && engineActions.contains("startTask"),
+                out(failPause) + " actions=" + engineActions);
+        s5.failSave = false;
 
         deleteRecursively(root);
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");

@@ -172,6 +172,9 @@ public class WorkflowCheckpointerSelfTest implements TLParamString, TLAiAgentPar
 
     private static void finishAndAbortUpdateStatus() {
         Fixture f = new Fixture();
+        // 2026-12-30：casStatus 现在在表不回影响行数时 fail-closed；真实 TLTable 回 DB_R_RESULT
+        f.runs.responder = m -> DB_UPDATE.equals(m.getAction())
+                ? okResult().setParam(DB_R_RESULT, 1) : okResult();
         f.cp.finishRun("th-7", "COMPLETED", "done");
         Map<String, Object> fin = paramsOf(f.runs.lastOf(DB_UPDATE));
         check("finishRun 更新 status", fin != null && "COMPLETED".equals(fin.get("status")));

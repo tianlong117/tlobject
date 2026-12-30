@@ -2,6 +2,7 @@ package cn.tianlong.tlobject.aiagent.skill.builtin;
 
 import cn.tianlong.tlobject.aiagent.TLBaseSkill;
 import cn.tianlong.tlobject.aiagent.TLProcessRegistry;
+import cn.tianlong.tlobject.aiagent.TLSubprocessEnv;
 import cn.tianlong.tlobject.aiagent.TLUserWorkspace;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
@@ -57,19 +58,12 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
 
     /**
      * 子进程额外保留的环境变量名（分号分隔，大小写不敏感）。
-     * <p>默认只保留 OS 运行必需项与 locale（见 {@link #BASE_KEEP_ENV}），其余全部清空——
+     * <p>默认只保留 OS 运行必需项与 locale（见 {@link TLSubprocessEnv}），其余全部清空——
      * 父进程环境里的 API Key / token 不应该被模型生成的代码用 {@code os.environ} 读走。
      * 某些脚本依赖自定义变量时用 {@code envWhitelist="MY_VAR;OTHER_VAR"} 显式放行；
      * 注意 {@code -I} 模式下 PYTHONPATH 等 PYTHON* 变量即使放行也不生效（隔离特性）。</p>
      */
     private String envWhitelist = "";
-
-    /** 子进程保留的最小环境变量集合；不在其中的一律清空。 */
-    private static final String[] BASE_KEEP_ENV = {
-            "PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE",
-            "HOMEDRIVE", "HOMEPATH", "HOME", "COMSPEC", "PATHEXT", "OS",
-            "LANG", "LC_ALL", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "TZ"
-    };
 
     public TLCodeExecutionSkill() {
         super();
@@ -142,30 +136,6 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
             codeProp.put("required", true);
             parameterSchema.put("code", codeProp);
         }
-    }
-
-    /**
-     * 清空继承的父进程环境，只保留白名单变量。
-     * <p>Windows 上变量名大小写不敏感，统一按小写比较；POSIX 上多匹配几个大小写变体
-     * 也无害（不存在的 key 不会被保留）。</p>
-     */
-    private void applyEnvWhitelist(ProcessBuilder pb) {
-        Map<String, String> env = pb.environment();
-        java.util.Set<String> keep = new java.util.HashSet<>();
-        for (String k : BASE_KEEP_ENV) keep.add(k.toLowerCase(java.util.Locale.ROOT));
-        if (envWhitelist != null && !envWhitelist.isEmpty()) {
-            for (String k : envWhitelist.split(";")) {
-                k = k.trim();
-                if (!k.isEmpty()) keep.add(k.toLowerCase(java.util.Locale.ROOT));
-            }
-        }
-        Map<String, String> kept = new LinkedHashMap<>();
-        for (Map.Entry<String, String> e : env.entrySet()) {
-            if (e.getKey() != null && keep.contains(e.getKey().toLowerCase(java.util.Locale.ROOT)))
-                kept.put(e.getKey(), e.getValue());
-        }
-        env.clear();
-        env.putAll(kept);
     }
 
     @Override
@@ -265,7 +235,7 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
             pb.redirectErrorStream(true);
             // 环境变量白名单：清空父进程环境（可能含 API Key/token），只留 OS 必需项与 locale。
             // 需要额外变量时用 envWhitelist 参数显式放行。
-            applyEnvWhitelist(pb);
+            TLSubprocessEnv.applyWhitelist(pb, envWhitelist);
             // -I 下 PYTHONIOENCODING 对主进程无效；保留是给脚本派生出的普通 python 子进程继承。
             // 它只影响 stdio，不改变 open() 的文件编码；GBK 文章仍由脚本用 encoding='gbk' 读取。
             pb.environment().put("PYTHONIOENCODING", "utf-8");
@@ -290,7 +260,9 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
 
             Process process = pb.start();
             Thread owner = Thread.currentThread();
+            String scope = sessionScopeOf(msg);
             TLProcessRegistry.register(owner, process);   // C：登记进程，供 stopChat 强杀
+            TLProcessRegistry.register(scope, process);   // 会话维度：并行工具线程也能被 stopChat 即时强杀
             final StringBuilder output = new StringBuilder();
             final boolean[] truncated = {false};
 
@@ -343,6 +315,7 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
                 // 超时 / 被 /stop interrupt / 任何异常：进程仍存活则强杀整棵树，避免泄漏；再注销
                 if (process.isAlive()) TLProcessRegistry.destroyTree(process);
                 TLProcessRegistry.unregister(owner, process);
+                TLProcessRegistry.unregister(scope, process);
             }
         } catch (IOException e) {
             return createMsg().setParam(RESULT, false)
@@ -359,6 +332,15 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
                 try { tempFile.delete(); } catch (Exception ignored) {}
             }
         }
+    }
+
+    /** 子进程登记用的会话 scope（优先 systemArgs；缺省空 = 不按会话登记） */
+    private static String sessionScopeOf(TLMsg msg) {
+        if (msg == null) return "";
+        Object v = msg.getSystemParam("sessionId", null);
+        if (v == null) v = msg.getParam("sessionId");
+        String s = v == null ? "" : String.valueOf(v).trim();
+        return "null".equals(s) ? "" : s;
     }
 
     /**

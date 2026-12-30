@@ -2,6 +2,7 @@ package cn.tianlong.tlobject.aiagent.skill.builtin;
 
 import cn.tianlong.tlobject.aiagent.TLBaseSkill;
 import cn.tianlong.tlobject.aiagent.TLProcessRegistry;
+import cn.tianlong.tlobject.aiagent.TLSubprocessEnv;
 import cn.tianlong.tlobject.aiagent.TLUserWorkspace;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
@@ -70,6 +71,9 @@ public class TLScriptExecutionSkill extends TLBaseSkill {
         return resolved;
     }
 
+    /** 子进程额外保留的环境变量（分号分隔；默认只保留 OS 必需项与 locale，见 TLSubprocessEnv） */
+    private String envWhitelist = "";
+
     /** 最大执行时间（秒） */
     private int maxExecutionTime = 60;
 
@@ -106,6 +110,8 @@ public class TLScriptExecutionSkill extends TLBaseSkill {
             }
             if (params.get("workspaceMode") != null)
                 workspaceMode = Boolean.parseBoolean(params.get("workspaceMode"));
+            if (params.get("envWhitelist") != null)
+                envWhitelist = params.get("envWhitelist");
         }
 
         super.setModuleParams();
@@ -305,6 +311,15 @@ public class TLScriptExecutionSkill extends TLBaseSkill {
         return out;
     }
 
+    /** 子进程登记用的会话 scope（优先 systemArgs；缺省空 = 不按会话登记） */
+    private static String sessionScopeOf(TLMsg msg) {
+        if (msg == null) return "";
+        Object v = msg.getSystemParam("sessionId", null);
+        if (v == null) v = msg.getParam("sessionId");
+        String s = v == null ? "" : String.valueOf(v).trim();
+        return "null".equals(s) ? "" : s;
+    }
+
     private TLMsg executeScript(Path scriptPath, String arguments, TLMsg msg) {
         try {
             Path ws = null;
@@ -313,8 +328,18 @@ public class TLScriptExecutionSkill extends TLBaseSkill {
                 catch (IOException ignored) { /* 解析失败不切 CWD，脚本路径本身已校验 */ }
             }
             // 构建命令：interpreter + script + args
+            // 2026-12-30 审计：与 code_execution / 个人 Skill 对齐隔离口径——
+            // 环境变量白名单（父进程 API Key/token 不再被脚本读走）+ Python -I -X utf8
+            boolean python = TLSubprocessEnv.isPythonCommand(interpreter);
             List<String> cmdList = new ArrayList<>();
             cmdList.add(interpreter);
+            if (python) {
+                // -I：隔离模式（忽略 PYTHON* 环境变量与用户 site；也忽略 PYTHONIOENCODING）
+                // -X utf8：强制 UTF-8 stdio（Windows 下 python 默认 GBK 会中文乱码）
+                cmdList.add("-I");
+                cmdList.add("-X");
+                cmdList.add("utf8");
+            }
             cmdList.add(scriptPath.toString());
             if (arguments != null && !arguments.trim().isEmpty()) {
                 cmdList.addAll(splitArguments(arguments.trim()));
@@ -322,17 +347,19 @@ public class TLScriptExecutionSkill extends TLBaseSkill {
 
             ProcessBuilder pb = new ProcessBuilder(cmdList);
             pb.redirectErrorStream(true); // stderr 合并到 stdout
-            // 强制子进程 UTF-8 输出：Windows 下 Python 默认 stdout 是 GBK(cp936)，
-            // 而本类用 UTF-8 读管道，中文会变乱码（webui 工具卡乱码根因）。
-            // PYTHONIOENCODING 对所有 python 解释器生效，不影响其他脚本。
-            if ("python".equalsIgnoreCase(interpreter) || interpreter.startsWith("python"))
-                pb.environment().put("PYTHONIOENCODING", "utf-8");
+            TLSubprocessEnv.applyWhitelist(pb, envWhitelist);
+            // 保留 PYTHONIOENCODING：-I 下对主进程无效，给脚本派生出的普通 python 子进程继承
+            if (python) pb.environment().put("PYTHONIOENCODING", "utf-8");
             if (ws != null && TLUserWorkspace.isInside(scriptPath, ws))
                 pb.directory(ws.toFile());   // 脚本在用户工作区：相对路径读写落 workspace
 
             putLog("Executing script: " + String.join(" ", cmdList), LogLevel.DEBUG);
 
             Process process = pb.start();
+            Thread owner = Thread.currentThread();
+            String scope = sessionScopeOf(msg);
+            TLProcessRegistry.register(owner, process);
+            TLProcessRegistry.register(scope, process);
             try {
                 StringBuffer output = new StringBuffer();   // drainer/主线程共享，StringBuilder 非线程安全
 
@@ -394,6 +421,8 @@ public class TLScriptExecutionSkill extends TLBaseSkill {
                 // 进程仍存活则强杀整棵树，避免脚本及其子进程变孤儿继续跑
                 // （与 TLCodeExecutionSkill 同款兜底）。
                 if (process.isAlive()) TLProcessRegistry.destroyTree(process);
+                TLProcessRegistry.unregister(owner, process);
+                TLProcessRegistry.unregister(scope, process);
             }
 
         } catch (IOException e) {

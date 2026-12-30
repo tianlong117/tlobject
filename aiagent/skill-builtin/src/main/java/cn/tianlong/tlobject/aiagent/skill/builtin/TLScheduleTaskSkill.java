@@ -1434,6 +1434,7 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
                 || input.containsKey("unit") || input.containsKey("times") || input.containsKey("begin");
         String enabledStr = str(input, "enabled", null);
         if (enabledStr != null && enabledStr.isEmpty()) enabledStr = null;   // 空串＝未给（不是暂停）
+        Boolean wantEnabled = enabledStr == null ? null : Boolean.valueOf("true".equalsIgnoreCase(enabledStr));
 
         if (scheduleChanged) {
             String cron = str(input, "cron", null);
@@ -1460,10 +1461,24 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
             }
             if (input.containsKey("times")) rec.schedule.put("times", longOf(input, "times"));
             if (input.containsKey("begin")) rec.schedule.put("begin", longOf(input, "begin"));
-            rec.enabled = true;
+            // 2026-12-30 审计：改调度不得隐式启用已暂停的任务（旧实现无条件 enabled=true 并注册，
+            // 暂停任务改个 cron 就被悄悄启动）；未显式给 enabled 时保持原启用状态
+            boolean wasEnabled = rec.enabled;
+            boolean desiredEnabled = wantEnabled != null ? wantEnabled.booleanValue() : wasEnabled;
+            rec.enabled = desiredEnabled;
 
-            // 先落盘新调度（重启恢复按新值），再重注册
+            // 先落盘新调度（重启恢复按新值），失败则回滚返回失败、不动引擎（旧实现只附警告仍
+            // unRegist+regist → 磁盘旧值/引擎新值；recordsOf 每次从磁盘重读，mine 只是本次副本）
             String warn = saveRecords(userId, mine);
+            if (warn != null)
+                return fail("更新任务持久化失败，已回滚（任务未变更）: " + warn);
+
+            if (!desiredEnabled) {
+                if (wasEnabled)
+                    sendToEngine(createMsg().setAction("unRegistTask").setParam("taskid", fullId));
+                return ok("已更新任务 " + taskId + " 的调度：" + scheduleText(rec)
+                        + "\n- 任务处于暂停状态（op=update enabled=true 可恢复）");
+            }
 
             sendToEngine(createMsg().setAction("unRegistTask").setParam("taskid", fullId));
             TLMsg reg = buildRegistMsg(rec);
@@ -1477,15 +1492,21 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
             StringBuilder out = new StringBuilder("已更新任务 ").append(taskId).append(" 的调度：")
                     .append(scheduleText(rec))
                     .append("\n- 下次执行: ").append(next == null ? "（已注册，等待引擎排期）" : next);
-            if (warn != null) out.append("\n- ⚠ ").append(warn);
             return ok(out.toString());
         }
 
         if (enabledStr != null) {
-            boolean enabled = "true".equalsIgnoreCase(enabledStr);
+            boolean enabled = wantEnabled.booleanValue();
+            if (enabled == rec.enabled) {
+                // 无实际变化：不落盘、不操作引擎
+                return ok((enabled ? "任务已处于启用状态: " : "任务已处于暂停状态: ") + taskId);
+            }
             if (enabled) {
+                // 先落盘再启用：持久化失败不能把任务留在"引擎在跑/磁盘暂停"的半态
                 rec.enabled = true;
                 String warn = saveRecords(userId, mine);
+                if (warn != null)
+                    return fail("启用任务持久化失败，已回滚（任务未启用）: " + warn);
                 // 重启后暂停/一次性跑完的任务不在引擎里（runStartMsg 只注册 enabled 的），
                 // 此时直接 startTask 会静默失败：doStartTask 无条件回 RESULT=true，内部
                 // startTask 却因 taskConfigs 找不到配置只打 ERROR 日志、不调度。所以先查引擎。
@@ -1516,14 +1537,13 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
                     out.append("已恢复任务 ").append(taskId)
                             .append("，下次执行: ").append(next == null ? "（已注册，等待引擎排期）" : next);
                 }
-                if (warn != null) out.append("\n- ⚠ ").append(warn);
                 return ok(out.toString());
             } else {
+                // 此处 rec.enabled 必为 true（无变化已在上面返回）：暂停失败才需要 startTask 回滚
                 sendToEngine(createMsg().setAction("stopTask").setParam("taskid", fullId));
                 rec.enabled = false;
                 String warn = saveRecords(userId, mine);
                 if (warn != null) {
-                    rec.enabled = true;
                     sendToEngine(createMsg().setAction("startTask").setParam("taskid", fullId));
                     return fail("暂停任务持久化失败，已回滚（任务未暂停）: " + warn);
                 }

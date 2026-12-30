@@ -57,6 +57,19 @@ public class BrowserLaunchCmdSafetySelfTest {
         check("navigate SSRF 允许本机测试地址（宽松模式）",
                 JavaBrowserEngine.checkNavigateSsrf("http://127.0.0.1:8080/x") == null);
 
+        // 2026-12-30 审计 H1：Chromium 按 WHATWG 把非标准 IPv4 写法归一化成 169.254.169.254
+        check("navigate SSRF 拒绝 WHATWG 非标准 IP 字面量（hex/八进制/单整数/省略段）",
+                JavaBrowserEngine.checkNavigateSsrf("http://0xa9fea9fe/latest") != null
+                        && JavaBrowserEngine.checkNavigateSsrf("http://0xa9.0xfe.0xa9.0xfe/") != null
+                        && JavaBrowserEngine.checkNavigateSsrf("http://0251.0376.0251.0376/") != null
+                        && JavaBrowserEngine.checkNavigateSsrf("http://2852039166/") != null
+                        && JavaBrowserEngine.checkNavigateSsrf("http://169.254.43518/") != null
+                        && JavaBrowserEngine.checkNavigateSsrf("http://169.254.169.%32%35%34/") != null
+                        && JavaBrowserEngine.checkNavigateSsrf("http://[::ffff:169.254.169.254]/") != null);
+        check("navigate SSRF 数字形式无法解析 fail-closed",
+                JavaBrowserEngine.checkNavigateSsrf("http://1.2.3.4.5/") != null
+                        && JavaBrowserEngine.checkNavigateSsrf("http://abc.0x1/") != null);
+
         System.out.println("[BrowserLaunchCmdSafetySelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

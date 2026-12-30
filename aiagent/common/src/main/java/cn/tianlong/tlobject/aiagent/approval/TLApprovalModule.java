@@ -1204,7 +1204,10 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         // 死路守卫：matchRule 返回的 ruleId 只可能取自 approvalRules.keySet() 或 prefixRuleNames.values()，
         // 拼错（如写成工具名/配置里没有的规则）的授权永不命中、却在清单里报成功——直接拒绝
         if (!ApprovalGrant.WILDCARD.equals(ruleId)) {
-            boolean known = approvalRules.containsKey(ruleId) || prefixRuleNames.containsValue(ruleId);
+            boolean known = approvalRules.containsKey(ruleId) || prefixRuleNames.containsValue(ruleId)
+                    // 执行器动态合成规则 policy_unclassified:<tool>（未声明策略+敏感参数门禁）：
+                    // 不在 approvalRules 表里但确实可命中，允许预授权（2026-12-30 审计）
+                    || (ruleId.startsWith("policy_unclassified:") && ruleId.length() > "policy_unclassified:".length());
             if (!known) {
                 return createMsg().setParam(RESULT, false)
                         .setParam("error", "规则不在册: " + ruleId + "（永不命中的授权，已拒绝）");

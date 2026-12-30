@@ -89,7 +89,9 @@ public class TLTraceExporterHub {
                     }
                 }
             } catch (InterruptedException ie) {
-                if (closed) break;
+                // 关闭时 interrupt 只是为尽快唤醒 poll：队列仍有事件时继续排空（与 close 注释
+                // "把队列剩余事件导出完毕"一致），仅在已关闭且队列为空时退出。
+                if (closed && queue.isEmpty()) break;
             } catch (Throwable ignored) {
                 // fail-open：单条导出异常不终止导出线程
             }
@@ -117,7 +119,14 @@ public class TLTraceExporterHub {
         if (worker.isAlive()) {
             // join 超时（慢 exporter）：中断后台线程并短暂等待，避免线程泄漏继续写已关闭的 exporter
             worker.interrupt();
-            try { worker.join(500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            try { worker.join(1500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
+        // 等在途导出归零再关 exporter（2026-12-30 审计：旧实现二次 join 后不做检查直接 close，
+        // worker 可能仍在 export(e) 中写已关闭的 exporter）。超时仍继续 close 但不再静默等待。
+        long deadline = System.currentTimeMillis() + 1000;
+        while (inFlight.get() > 0 && System.currentTimeMillis() < deadline) {
+            try { Thread.sleep(5); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
         }
         try { exporter.close(); } catch (Throwable ignored) { }
     }

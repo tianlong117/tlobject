@@ -296,8 +296,11 @@ public class JavaBrowserEngine {
             Collections.newSetFromMap(new IdentityHashMap<>());
     /** 路由拦截到的主框架导航被禁止地址（navigate 返回错误用；volatile 跨回调可见） */
     private volatile String lastBlockedUrl;
-    /** host → [blockedReason, expireAt]（DNS 解析结果短缓存，避免每个子请求都查 DNS） */
+    /** host → [blockedReason, expireAt]（DNS 解析结果短缓存，避免每个子请求都查 DNS）
+     *  2026-12-30：缓存限容 + 10s TTL（原 60s 把 DNS rebinding 窗口放大到分钟级）；导航请求不复用缓存 */
     private final Map<String, String[]> ssrfHostCache = new ConcurrentHashMap<>();
+    private static final int SSRF_HOST_CACHE_MAX = 1024;
+    private static final long SSRF_HOST_CACHE_TTL_MS = 10_000L;
 
     /** navigate 运行时 SSRF 复核（字面 IP + DNS 解析后地址）：包级可见供自测 */
     static String checkNavigateSsrf(String url) {
@@ -318,7 +321,7 @@ public class JavaBrowserEngine {
                     u = route.request().url();
                     nav = route.request().isNavigationRequest();
                 } catch (Exception ignored) { }
-                String reason = checkRouteUrl(u);
+                String reason = checkRouteUrl(u, nav);
                 if (reason != null) {
                     if (nav) lastBlockedUrl = u;
                     try { route.abort(); } catch (Exception ignored) { }
@@ -331,12 +334,20 @@ public class JavaBrowserEngine {
         }
     }
 
-    /** 请求 URL 校验（非 http(s) 如 data:/blob:/about: 放行；http(s) 解析后查禁止段，host 级缓存 60s） */
+    /** 请求 URL 校验（非 http(s) 如 data:/blob:/about: 放行；http(s) 解析后查禁止段） */
     private String checkRouteUrl(String url) {
+        return checkRouteUrl(url, false);
+    }
+
+    /**
+     * @param nav 导航请求不复用 host 缓存（DNS rebinding 防护；导航前/后另有 checkNavigateSsrf 全量复核）
+     */
+    private String checkRouteUrl(String url, boolean nav) {
         if (url == null) return null;
         String lower = url.toLowerCase(Locale.ROOT);
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) return null;
-        if (TLSsrfPolicy.checkUrlLiteral(url) != null) return TLSsrfPolicy.checkUrlResolved(url);
+        String litErr = TLSsrfPolicy.checkUrlLiteral(url);
+        if (litErr != null) return litErr;
         String host = null;
         try { host = new URI(url).getHost(); }
         catch (Exception e) {
@@ -345,13 +356,31 @@ public class JavaBrowserEngine {
         if (host == null || host.isEmpty()) return TLSsrfPolicy.checkUrlResolved(url);
         String key = host.toLowerCase(Locale.ROOT);
         long now = System.currentTimeMillis();
-        String[] cached = ssrfHostCache.get(key);
-        if (cached != null && cached[1] != null && Long.parseLong(cached[1]) > now) {
-            return cached[0] == null || cached[0].isEmpty() ? null : cached[0];
+        if (!nav) {
+            String[] cached = ssrfHostCache.get(key);
+            if (cached != null && cached[1] != null && Long.parseLong(cached[1]) > now) {
+                return cached[0] == null || cached[0].isEmpty() ? null : cached[0];
+            }
         }
-        String reason = TLSsrfPolicy.checkUrlResolved("http://" + host + "/");
-        ssrfHostCache.put(key, new String[]{reason == null ? "" : reason, String.valueOf(now + 60_000L)});
+        // IPv6 字面量重建 URL 需要方括号（URI.getHost 可能返回不带括号的 ::1）
+        String hostForUrl = host.indexOf(':') >= 0 && !host.startsWith("[")
+                ? "[" + host + "]" : host;
+        String reason = TLSsrfPolicy.checkUrlResolved("http://" + hostForUrl + "/");
+        if (ssrfHostCache.size() > SSRF_HOST_CACHE_MAX) ssrfHostCache.clear();
+        ssrfHostCache.put(key, new String[]{reason == null ? "" : reason,
+                String.valueOf(now + SSRF_HOST_CACHE_TTL_MS)});
         return reason;
+    }
+
+    /** 清理 SSRF 路由表与 host 缓存（closeBrowser/recycle 时调用，防强引用已关闭 Page 与缓存无界增长） */
+    private void clearSsrfState() {
+        synchronized (ssrfRoutedPages) {
+            for (Page p : ssrfRoutedPages) {
+                try { if (p != null) p.unroute("**/*"); } catch (Exception ignored) { }
+            }
+            ssrfRoutedPages.clear();
+        }
+        ssrfHostCache.clear();
     }
 
     /** cdp：探端点（不通且 cdpAutoLaunch → 拉起系统浏览器并轮询 20s）→ connectOverCDP → 认领/新建标签页。 */
@@ -525,6 +554,7 @@ public class JavaBrowserEngine {
         ctx = null;
         browser = null;
         if ("cdp".equals(mode)) playwright = null;
+        clearSsrfState();
     }
 
     /**

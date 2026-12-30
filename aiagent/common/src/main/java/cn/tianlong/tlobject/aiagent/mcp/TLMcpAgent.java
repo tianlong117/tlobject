@@ -84,6 +84,9 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
 
     /** 是否已初始化（连接成功 + tools 发现） */
     private volatile boolean initialized = false;
+    /** 连接代次（每次 connectInternal 成功 +1；2026-12-30：callTool 失败后只在代次未变时断开，
+     *  避免杀掉并发 ensureInitialized 刚重建的连接） */
+    private volatile long connectGeneration = 0L;
 
     /** 当前 Agent 名称 */
     private String agentName;
@@ -271,6 +274,7 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
             throw e;
         }
         initialized = true;
+        connectGeneration++;
         putLog("MCP Agent [" + agentName + "]: connected, " + tools.size() + " tools discovered", LogLevel.INFO);
 
         for (McpTool tool : tools.values()) {
@@ -428,10 +432,12 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
                     .setParam(AI_P_SKILLOUTPUT, "Error: MCP tool not found: " + toolName);
         }
 
+        McpTransport usedTransport = transport;
+        long usedGeneration = connectGeneration;
         try {
             Map<String, Object> callParams = jsonRpc.buildToolCallParams(toolName, arguments);
             String request = jsonRpc.buildRequest("tools/call", callParams);
-            String response = transport.send(request);
+            String response = usedTransport.send(request);
 
             // 校验响应 id 属于本次请求（传输层对 SSE 已按 id 匹配；普通 JSON 分支此前直接返回 body，
             // 错 id/通知会被当成本次工具结果）
@@ -464,10 +470,23 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
             // 传输级错误（断连/超时/HTTP 错误）：标记断开，下次访问走 ensureInitialized 重连。
             // SSE 的 isConnected 只是连接旗标，服务器挂了它不会自己变 false——不在这里断开
             // 就永远走不到惰性重连分支。
-            try { transport.disconnect(); } catch (Exception ignored) {}
+            // 2026-12-30 审计：不持锁直接 disconnect 可能杀掉并发 ensureInitialized 刚建好的新连接
+            // → 仅在连接代次未变（仍是本次失败的那条连接）且不阻塞 connect 的情况下断开。
+            disconnectIfSameGeneration(usedTransport, usedGeneration);
             return createMsg().setParam(RESULT, false)
                     .setParam(AI_P_SKILLOUTPUT, "Error executing MCP tool " + toolName + ": " + e.getMessage())
                     .setParam(AI_P_TOOLNAME, toolName);
+        }
+    }
+
+    private void disconnectIfSameGeneration(McpTransport usedTransport, long generation) {
+        synchronized (this) {
+            if (transport == usedTransport && connectGeneration == generation) {
+                initialized = false;
+                try {
+                    if (usedTransport != null) usedTransport.disconnect();
+                } catch (Exception ignored) {}
+            }
         }
     }
 
@@ -489,6 +508,7 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
     public void close() {
         synchronized (this) {
             initialized = false;
+            connectGeneration++;
             try {
                 if (transport != null) transport.disconnect();
             } catch (Exception e) {

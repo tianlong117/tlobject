@@ -1,5 +1,6 @@
 package cn.tianlong.tlobject.aiagent.skill.builtin;
 
+import cn.tianlong.tlobject.aiagent.TLSubprocessEnv;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.modules.LogLevel;
 
@@ -73,6 +74,15 @@ public class ScriptSkillSelfTest extends TLScriptExecutionSkill {
 
     /** RESULT 参数为 true 才判成功 */
     static boolean isOk(TLMsg r) { return r.parseBoolean(RESULT, false); }
+
+    /** 找父进程第一个存在且不在白名单的环境变量名（用于隔离断言） */
+    static String firstPresent(String... names) {
+        for (String n : names) {
+            String v = System.getenv(n);
+            if (v != null && !v.isEmpty()) return n;
+        }
+        return null;
+    }
 
     /** 尽力而为递归删除，异常一律吞掉 */
     private static void deleteRecursively(Path p) {
@@ -252,6 +262,44 @@ public class ScriptSkillSelfTest extends TLScriptExecutionSkill {
             check("10 interrupt 后子进程被强杀", dead, "process " + pid + " still alive");
         } catch (Throwable e) {
             check("10 interrupt 后子进程被强杀", false, e.toString());
+        }
+
+        // ---- 13 2026-12-30 审计 P2-1/P3-4：run_script 与 code_execution 同口径隔离 ----
+        try {
+            String marker = firstPresent("USERNAME", "USER", "LOGNAME", "COMPUTERNAME", "HOSTNAME");
+            String py = "import os,sys\n"
+                    + "print('ISOLATED=' + str(sys.flags.isolated))\n"
+                    + "print('STDOUT=' + (sys.stdout.encoding or '').lower())\n";
+            if (marker != null)
+                py += "print('MARKER=' + os.environ.get('" + marker + "','MISSING'))\n";
+            Files.write(tempDir.resolve("env.py"), py.getBytes(StandardCharsets.UTF_8));
+            TLMsg r13 = call(s, "script_path", "env.py");
+            check("13a run_script Python -I 隔离 + UTF-8 输出",
+                    isOk(r13) && out(r13).contains("ISOLATED=1")
+                            && out(r13).toLowerCase().contains("stdout=utf-8"), out(r13));
+            if (marker != null) {
+                check("13b 父进程非白名单环境变量已清空（" + marker + "）",
+                        out(r13).contains("MARKER=MISSING"), out(r13));
+                // envWhitelist 显式放行例外
+                ScriptSkillSelfTest s2 = new ScriptSkillSelfTest();
+                s2.skillName = "script_execution";
+                s2.params = new HashMap<>();
+                s2.params.put("allowedScriptDir", tempDir.toString());
+                s2.params.put("envWhitelist", marker);
+                s2.setModuleParams();
+                s2.init();
+                TLMsg r13d = call(s2, "script_path", "env.py");
+                check("13d envWhitelist 显式放行的变量保留",
+                        isOk(r13d) && out(r13d).contains("MARKER=")
+                                && !out(r13d).contains("MARKER=MISSING"), out(r13d));
+            }
+            check("13c Python 解释器识别大小写不敏感（含完整路径）",
+                    TLSubprocessEnv.isPythonCommand("Python3")
+                            && TLSubprocessEnv.isPythonCommand("C:\\Python313\\python.exe")
+                            && TLSubprocessEnv.isPythonCommand("python3.13")
+                            && !TLSubprocessEnv.isPythonCommand("node"), "");
+        } catch (Throwable e) {
+            check("13 run_script 环境隔离", false, e.toString());
         }
 
         System.out.println("\n== " + passed + " passed, " + failed + " failed ==");

@@ -128,19 +128,21 @@ class TLWebStreamHub {
             if (!done) {
                 updateSnapshot(evt);
                 buffer(json);
-            }
-            deliverLocked(primary, json, body);
-            for (TLWebChannel ch : attaches) {
-                if (replaying.contains(ch)) {
-                    appendReplayBacklogLocked(ch, json, body);
-                    continue;
+                deliverLocked(primary, json, body);
+                for (TLWebChannel ch : attaches) {
+                    if (replaying.contains(ch)) {
+                        appendReplayBacklogLocked(ch, json, body);
+                        continue;
+                    }
+                    deliverLocked(ch, json, body);
                 }
-                deliverLocked(ch, json, body);
-            }
-            if (done) {
+            } else {
+                // 终态帧只经 finishChannelLocked（或回放入 backlog）投递一次。
+                // 2026-12-30 审计：旧实现先走普通 deliver 再走 finishChannelLocked，
+                // 每个通道会收到两次 done（回放中的 attach 在 backlog 里也是两份）。
                 fallbackClose = new ArrayList<>();
                 finishChannelLocked(primary, json, fallbackClose);
-                // 正在回放的 attach：终态帧已进 replayBacklog，由回放线程按序写完后再自行
+                // 正在回放的 attach：终态帧进 replayBacklog，由回放线程按序写完后再自行
                 // 摘除/关闭——这里直接 close 会让回放中途被截断、队列里的终态帧丢失
                 for (TLWebChannel ch : attaches) {
                     if (replaying.contains(ch)) {

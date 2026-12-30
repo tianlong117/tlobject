@@ -2,7 +2,10 @@ package cn.tianlong.tlobject.aiagent.policy;
 
 import java.net.InetAddress;
 import java.net.URI;
+import java.net.URLDecoder;
 import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Locale;
 
 /**
@@ -129,18 +132,128 @@ public final class TLSsrfPolicy {
     }
 
     /**
-     * 解析 IP 字面量（IPv4 点分/IPv6/整数/十六进制写法）；普通域名返回 null 交给 DNS 守卫。
+     * 解析 IP 字面量（IPv4 点分/IPv6/WHATWG 数字主机写法）；普通域名返回 null 交给 DNS 守卫。
+     *
+     * <p>2026-12-30 审计：旧实现把数字写法交给 {@link InetAddress#getByName} —— Java 只认点分十进制
+     * 与 IPv6，对 {@code 0xa9fea9fe} / {@code 0251.0376.0251.0376} / {@code 2852039166}
+     * 一律按域名做 DNS（失败）返回 null 当普通域名放行；而 Chromium/Playwright 按 WHATWG URL
+     * 规范把它们归一化成 169.254.169.254 → 浏览器 SSRF 三道检查可被整体绕过。
+     * 现自行按 WHATWG IPv4 parser 解析（十六进制/八进制/省略段/单整数）。</p>
      */
     public static InetAddress parseIpLiteral(String host) {
         if (host == null || host.isEmpty()) return null;
-        String h = host;
-        if (h.startsWith("[") && h.endsWith("]")) h = h.substring(1, h.length() - 1);
-        boolean numeric = h.indexOf(':') >= 0
-                || h.matches("[0-9.]+")
-                || h.matches("(?i)0x[0-9a-f.]+");
-        if (!numeric) return null;
-        try { return InetAddress.getByName(h); }
-        catch (Exception e) { return null; }
+        String h = stripBrackets(host.trim());
+        if (h.isEmpty()) return null;
+        if (h.indexOf(':') >= 0) {
+            try { return InetAddress.getByName(h); }
+            catch (Exception e) { return null; }
+        }
+        byte[] v4 = parseWhatwgIpv4(h);
+        if (v4 == null) return null;
+        try { return InetAddress.getByAddress(v4); }
+        catch (UnknownHostException e) { return null; }
+    }
+
+    /**
+     * WHATWG URL 规范的 IPv4 parser（host 必须以"数字"结尾，由 {@link #endsInNumber} 判定）。
+     * 返回 4 字节地址；不是合法 IPv4 数字写法返回 null。
+     */
+    static byte[] parseWhatwgIpv4(String host) {
+        if (host == null || host.isEmpty()) return null;
+        String[] rawParts = host.split("\\.", -1);
+        // 规范：最后一项为空则去掉（仅去掉一次）
+        if (rawParts.length > 1 && rawParts[rawParts.length - 1].isEmpty())
+            rawParts = Arrays.copyOf(rawParts, rawParts.length - 1);
+        if (rawParts.length == 0 || rawParts.length > 4) return null;
+        long[] nums = new long[rawParts.length];
+        for (int i = 0; i < rawParts.length; i++) {
+            String p = rawParts[i];
+            if (p.isEmpty()) return null;
+            int radix = 10;
+            String digits = p;
+            if (p.length() >= 2 && p.charAt(0) == '0'
+                    && (p.charAt(1) == 'x' || p.charAt(1) == 'X')) {
+                radix = 16;
+                digits = p.substring(2);
+            } else if (p.length() >= 2 && p.charAt(0) == '0') {
+                radix = 8;
+                digits = p.substring(1);
+            }
+            long val = 0;
+            for (int j = 0; j < digits.length(); j++) {
+                char c = digits.charAt(j);
+                if (c > 0x7f) return null;
+                int d = Character.digit(c, radix);
+                if (d < 0) return null;
+                val = val * radix + d;
+                if (val > 0xFFFFFFFFL) return null;
+            }
+            nums[i] = val;   // "0x"/"00" 等去掉前缀后为空 → 0
+        }
+        // 规范：除最后一项外每项 <= 255；最后一项 < 256^(5-项数)
+        for (int i = 0; i < nums.length - 1; i++)
+            if (nums[i] > 255) return null;
+        long limit = 1L << (8 * (5 - nums.length));   // 项数 1..4 → 2^32..2^8
+        if (nums[nums.length - 1] >= limit) return null;
+        long ipv4 = nums[nums.length - 1];
+        for (int i = 0; i < nums.length - 1; i++)
+            ipv4 += nums[i] << (8 * (3 - i));
+        return new byte[]{
+                (byte) ((ipv4 >>> 24) & 0xff), (byte) ((ipv4 >>> 16) & 0xff),
+                (byte) ((ipv4 >>> 8) & 0xff), (byte) (ipv4 & 0xff)};
+    }
+
+    /** WHATWG "ends in a number"：决定一个 host 应按 IPv4 解析（而不是作为域名）。 */
+    static boolean endsInNumber(String host) {
+        if (host == null || host.isEmpty()) return false;
+        String[] parts = host.split("\\.", -1);
+        if (parts.length == 0) return false;
+        if (parts[parts.length - 1].isEmpty()) {
+            if (parts.length == 1) return false;
+            parts = Arrays.copyOf(parts, parts.length - 1);
+        }
+        if (parts.length == 0) return false;
+        String last = parts[parts.length - 1];
+        if (last.isEmpty()) return false;
+        if (isAllDigits(last)) return true;
+        if (last.length() >= 2 && last.charAt(0) == '0'
+                && (last.charAt(1) == 'x' || last.charAt(1) == 'X'))
+            return isAllHex(last.substring(2));
+        return false;
+    }
+
+    private static boolean isAllDigits(String s) {
+        if (s.isEmpty()) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
+    }
+
+    private static boolean isAllHex(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    private static String stripBrackets(String host) {
+        if (host != null && host.length() >= 2 && host.startsWith("[") && host.endsWith("]"))
+            return host.substring(1, host.length() - 1);
+        return host;
+    }
+
+    /** URL host 的 %XX 百分号解码（WHATWG host 解析先解码再判数字/IP；解码失败按原文） */
+    static String decodeHost(String host) {
+        if (host == null || host.indexOf('%') < 0) return host;
+        try {
+            return URLDecoder.decode(host.replace("+", "%2B"), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return host;
+        }
     }
 
     /**
@@ -161,13 +274,19 @@ public final class TLSsrfPolicy {
             return "只允许 http/https URL: " + raw;
         if (host == null || host.trim().isEmpty())
             return "URL 缺少主机名: " + raw;
-        String h = host.toLowerCase(Locale.ROOT);
+        String h = decodeHost(host).trim().toLowerCase(Locale.ROOT);
         if (h.equals("metadata.google.internal") || h.equals("169.254.169.254")
                 || h.equals("169.254.170.2") || h.equals("100.100.100.200"))
             return "不允许访问该地址: " + host;
-        InetAddress lit = parseIpLiteral(host);
+        InetAddress lit = parseIpLiteral(h);
         if (lit != null && isAlwaysBlocked(lit))
             return "不允许访问该地址（云元数据/链路本地/保留段）: " + host;
+        // fail-closed：形似数字/IP 的主机但按 WHATWG 解析不出（如 1.2.3.4.5、abc.0x1）→ 拒绝；
+        // Chromium 对这类 host 会判 URL 非法，而 Java DNS 可能按普通域名去查/被搜索域改写
+        if (lit == null && h.indexOf(':') < 0 && endsInNumber(h))
+            return "URL 主机名不合法（数字/IP 形式无法解析）: " + host;
+        if (lit == null && h.indexOf(':') >= 0)
+            return "URL 主机名不合法（IPv6 字面量无法解析）: " + host;
         return null;
     }
 
@@ -202,10 +321,12 @@ public final class TLSsrfPolicy {
         if (url == null || url.trim().isEmpty()) return null;
         String[] sh = schemeAndHost(url.trim());
         if (sh == null || sh[1] == null || sh[1].trim().isEmpty()) return null;
-        String host = sh[1];
-        if (parseIpLiteral(host) != null) return null;   // 字面 IP 已由 checkUrlLiteral 判定
+        String host = decodeHost(sh[1]).trim();
+        String bare = stripBrackets(host);
+        if (parseIpLiteral(bare) != null) return null;   // 字面 IP 已由 checkUrlLiteral 判定
+        if (bare.indexOf(':') >= 0) return null;         // 非法 IPv6 已由 checkUrlLiteral 拒绝
         try {
-            InetAddress[] addrs = InetAddress.getAllByName(host);
+            InetAddress[] addrs = InetAddress.getAllByName(bare);
             if (addrs != null) {
                 for (InetAddress a : addrs) {
                     if (a != null && isAlwaysBlocked(a))

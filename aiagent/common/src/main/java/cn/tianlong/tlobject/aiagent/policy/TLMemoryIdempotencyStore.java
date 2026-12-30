@@ -125,6 +125,14 @@ public class TLMemoryIdempotencyStore implements TLToolIdempotencyStore {
             t.ttlMs = e.ttlMs;
             t.expireAt = now + e.ttlMs;
             tombstones.put(key, t);
+            // 墓碑同样有界（2026-12-30 审计：此前只靠 TTL，短窗口大量失败会无界增长）
+            while (tombstones.size() > maxEntries) {
+                Iterator<Map.Entry<String, Tombstone>> tit = tombstones.entrySet().iterator();
+                if (!tit.hasNext()) break;
+                Map.Entry<String, Tombstone> oldest = tit.next();
+                if (oldest.getKey().equals(key)) break;
+                tit.remove();
+            }
             return true;
         }
         Tombstone t = tombstones.get(key);
