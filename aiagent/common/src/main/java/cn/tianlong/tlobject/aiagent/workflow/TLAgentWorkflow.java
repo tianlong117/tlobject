@@ -1580,8 +1580,20 @@ public class TLAgentWorkflow extends TLBaseModule
         }
         if ("INTERRUPTED".equals(st) && checkpointTtlMs > 0
                 && System.currentTimeMillis() - run.updatedAt > checkpointTtlMs) {
-            store.casStatus(threadId, "EXPIRED", "ttl expired", st);
-            return createMsg().setParam(RESULT, false).setParam("error", "暂停已过期（EXPIRED）");
+            // 2026-12-31 审计1231-2：检查 CAS 结果——未命中说明状态已被并发改动（如另一实例已恢复成
+            // RUNNING），不能一律回"已过期"与实际状态不符；CAS 本身已保证不会误写 EXPIRED
+            boolean expired = store.casStatus(threadId, "EXPIRED", "ttl expired", st);
+            String nowSt = expired ? "EXPIRED" : st;
+            if (!expired) {
+                WorkflowCheckpointStore.RunRecord cur = store.loadRun(threadId);
+                if (cur != null && cur.status != null) nowSt = cur.status;
+            }
+            if ("EXPIRED".equals(nowSt)) {
+                return createMsg().setParam(RESULT, false).setParam("error", "暂停已过期（EXPIRED）");
+            }
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "run status changed concurrently (resume conflict): " + threadId
+                            + " (was " + st + ", now " + nowSt + ")");
         }
 
         // 图以快照为权威；哈希只做完整性校验（防 DB 篡改/截断）
@@ -1767,20 +1779,32 @@ public class TLAgentWorkflow extends TLBaseModule
                     .setParam("error", "run belongs to workflow '" + run.workflowName
                             + "'; use module " + run.workflowName);
         }
-        ApprovalWaiter waiter = approvalWaiters.get(threadId);
+        // 2026-12-31 审计1231-2：reject 只对"审批暂停"态有效。旧实现有 waiter 时跳过一切校验：
+        // approve 已交付/已续跑（RUNNING 或终态）而工具线程尚未摘掉 waiter 的窗口里，迟到的 reject
+        // 仍被接受并把 waiter.rejected 置真——awaitApprovalsForTool 先看 rejected 再看 result，
+        // 已批准的结果会被翻成拒绝；run 已终态也会回"已拒绝"。现统一先校验 run 状态与最新快照。
+        String st = run.status == null ? "" : run.status;
+        if ("RUNNING".equals(st) || "COMPLETED".equals(st)
+                || "ABORTED".equals(st) || "EXPIRED".equals(st)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "run is not waiting for approval: " + threadId + " (status=" + st + ")");
+        }
         TLWorkflowSnapshot snapshot = store.loadLatestSnapshot(threadId);
-        String nodeId = snapshot != null ? snapshot.nodeId : "";
-        if (waiter != null) {
+        if (snapshot == null || !PAUSE_APPROVAL_REQUIRED.equals(snapshot.reason)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "run is not waiting for approval: " + threadId);
+        }
+        String nodeId = snapshot.nodeId == null ? "" : snapshot.nodeId;
+        ApprovalWaiter waiter = approvalWaiters.get(threadId);
+        // waiter 必须对应当前暂停节点（旧 waiter 可能属于已批准的上一个审批点，不能被误标拒绝）
+        if (waiter != null && (waiter.nodeId == null || waiter.nodeId.isEmpty()
+                || waiter.nodeId.equals(nodeId))) {
             waiter.rejected = true;
             waiter.latch.countDown();
             return createMsg().setParam(RESULT, true)
                     .setParam("rejected", true).setParam("waiting", true)
                     .setParam("threadId", threadId).setParam("pausedNode", nodeId)
                     .setParam("pauseReason", "APPROVAL_REJECTED");
-        }
-        if (snapshot == null || !PAUSE_APPROVAL_REQUIRED.equals(snapshot.reason)) {
-            return createMsg().setParam(RESULT, false)
-                    .setParam("error", "run is not waiting for approval: " + threadId);
         }
         return createMsg().setParam(RESULT, true)
                 .setParam("rejected", true).setParam("waiting", false)
@@ -2143,14 +2167,24 @@ public class TLAgentWorkflow extends TLBaseModule
         return v == null ? "" : String.valueOf(v);
     }
 
-    /** 引擎终态 → 运行状态（runs.status）。 */
-    private static String runStatusOf(TLMsg engineResult) {
+    /** 引擎终态 → 运行状态（runs.status）。
+     *  2026-12-31 审计1231-2：补 CYCLE_DETECTED→FAILED（旧实现走 RESULT=false 兜底成 PARTIAL，配置环
+     *  错误被标成"可续的部分完成"）；DONE/PARTIAL 显式映射；只有未知/缺失 _workflow（非标准结果）
+     *  才回退 RESULT 并记 WARN。引擎真实结果的 _workflow 恒有值（RUNNING→DONE/PARTIAL、
+     *  INTERRUPTED、ERROR、WORKFLOW_TIMEOUT、CYCLE_DETECTED）。 */
+    private String runStatusOf(TLMsg engineResult) {
         if (engineResult == null) return "FAILED";
         Object ns = engineResult.getParam("nodeStatus");
         String wf = ns instanceof Map ? String.valueOf(((Map<?, ?>) ns).get("_workflow")) : "";
-        if ("ERROR".equals(wf)) return "FAILED";
+        if ("ERROR".equals(wf) || "CYCLE_DETECTED".equals(wf)) return "FAILED";
         if ("INTERRUPTED".equals(wf)) return "INTERRUPTED";
         if ("WORKFLOW_TIMEOUT".equals(wf)) return "TIMEOUT";
+        if ("DONE".equals(wf)) return "COMPLETED";
+        if ("PARTIAL".equals(wf)) return "PARTIAL";
+        if (!wf.isEmpty() && !"null".equals(wf)) {
+            putLog("Workflow [" + name + "] runStatusOf: 未知 _workflow 状态 '" + wf
+                    + "'，按 RESULT 兜底", LogLevel.WARN);
+        }
         return engineResult.parseBoolean(RESULT, false) ? "COMPLETED" : "PARTIAL";
     }
 

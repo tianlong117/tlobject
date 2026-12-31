@@ -34,6 +34,8 @@ public class WorkflowHitlSelfTest implements TLParamString, TLAiAgentParamString
         hostXmlApprovalsOverridesExpressionNode();
         hostToolWaitsThenApprovesInSameRun();
         hostToolRejectThenReapprove();
+        rejectRequiresApprovalPauseState();
+        rejectIgnoresStaleWaiterOnNonApprovalRun();
         hostNoAckDoesNotBlockTool();
         hostRejectsDuplicateRunWhilePendingApproval();
         forkFromSnapshotCreatesResumableRun();
@@ -268,6 +270,71 @@ public class WorkflowHitlSelfTest implements TLParamString, TLAiAgentParamString
         check("之后再次 approve 可完成（manual）", approve != null
                 && approve.parseBoolean(RESULT, false)
                 && "COMPLETED".equals(wf.statusOf(tid)));
+    }
+
+    // ======================== 5b. reject 状态校验（审计1231-2） ========================
+
+    /** reject 只对审批暂停态有效：RUNNING（并发恢复中）与终态必须拒绝 */
+    private static void rejectRequiresApprovalPauseState() {
+        WorkflowCheckpointHostSelfTest.InMemoryStore store = new WorkflowCheckpointHostSelfTest.InMemoryStore();
+        WorkflowCheckpointHostSelfTest.TestWorkflow wf =
+                new WorkflowCheckpointHostSelfTest.TestWorkflow("wf-reject-state", store);
+        TLMsg msg = toolMsg(wf);
+        TLMsg first = wf.doWorkflow(msg);
+        String tid = first.getStringParam("threadId", "");
+        check("审批暂停 run 初始 INTERRUPTED", "INTERRUPTED".equals(store.statusOf(tid)));
+
+        store.runs.get(tid).status = "RUNNING";   // 模拟并发恢复中（快照仍是 APPROVAL_REQUIRED）
+        TLMsg rejectRunning = wf.doWorkflowReject(wf.createMsg()
+                .setSystemParam("userId", "u1").setSystemParam("workflowThreadId", tid));
+        check("RUNNING 状态 reject 被拒（旧实现按快照放行）",
+                !rejectRunning.parseBoolean(RESULT, true)
+                        && rejectRunning.getStringParam("error", "").contains("status=RUNNING"));
+
+        store.runs.get(tid).status = "INTERRUPTED";
+        TLMsg approve = wf.doWorkflowApprove(wf.createMsg()
+                .setSystemParam("userId", "u1").setSystemParam("workflowThreadId", tid));
+        check("批准后完成", approve != null && approve.parseBoolean(RESULT, false)
+                && "COMPLETED".equals(store.statusOf(tid)));
+        TLMsg rejectDone = wf.doWorkflowReject(wf.createMsg()
+                .setSystemParam("userId", "u1").setSystemParam("workflowThreadId", tid));
+        check("终态 COMPLETED reject 被拒", !rejectDone.parseBoolean(RESULT, true));
+    }
+
+    /** 非审批态 run 即使残留 waiter（approve 已交付、工具线程尚未摘除的窗口），reject 也必须拒绝且不置 rejected */
+    @SuppressWarnings("unchecked")
+    private static void rejectIgnoresStaleWaiterOnNonApprovalRun() throws Exception {
+        WorkflowCheckpointHostSelfTest.InMemoryStore store = new WorkflowCheckpointHostSelfTest.InMemoryStore();
+        WorkflowCheckpointHostSelfTest.TestWorkflow wf =
+                new WorkflowCheckpointHostSelfTest.TestWorkflow("wf-reject-stale-waiter", store);
+        TLMsg msg = wf.createMsg().setParam("userMessage", "hi");
+        Map<String, Map<String, String>> nodes = new LinkedHashMap<>();
+        Map<String, String> n1 = new LinkedHashMap<>();
+        n1.put("type", "JOIN");
+        nodes.put("n1", n1);
+        msg.setParam("nodes", nodes);
+        msg.setParam("edges", new ArrayList<>());
+        msg.setSystemParam("userId", "u1");
+        String tid = wf.doWorkflow(msg).getStringParam("threadId", "");
+        check("单 JOIN 图 COMPLETED", "COMPLETED".equals(store.statusOf(tid)));
+
+        java.lang.reflect.Field wfField = TLAgentWorkflow.class.getDeclaredField("approvalWaiters");
+        wfField.setAccessible(true);
+        Map<String, Object> waiters = (Map<String, Object>) wfField.get(wf);
+        Class<?> waiterCls = Class.forName(
+                "cn.tianlong.tlobject.aiagent.workflow.TLAgentWorkflow$ApprovalWaiter");
+        java.lang.reflect.Constructor<?> ctor = waiterCls.getDeclaredConstructor(String.class);
+        ctor.setAccessible(true);
+        Object waiter = ctor.newInstance("");
+        waiters.put(tid, waiter);
+        TLMsg reject = wf.doWorkflowReject(wf.createMsg()
+                .setSystemParam("userId", "u1").setSystemParam("workflowThreadId", tid));
+        java.lang.reflect.Field rejField = waiterCls.getDeclaredField("rejected");
+        rejField.setAccessible(true);
+        check("非审批态 run 残留 waiter 时 reject 被拒且不置 rejected（旧实现直接接受）",
+                !reject.parseBoolean(RESULT, true)
+                        && !rejField.getBoolean(waiter));
+        waiters.remove(tid);
     }
 
     // ======================== 6. 无接收者不阻塞 ========================

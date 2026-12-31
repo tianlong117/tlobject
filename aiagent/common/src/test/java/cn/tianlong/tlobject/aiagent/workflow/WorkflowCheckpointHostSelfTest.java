@@ -30,6 +30,8 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
         resumeRejectsRunningAndWrongWorkflow();
         abortGuards();
         resumeSuccessRerunsRemaining();
+        ttlExpireCasMissReportsConflict();
+        cycleDetectedRunStatusIsFailed();
         traceListAbortAndAuth();
         purgeHandlesRuntimePhaseOnly();
         sweepSwitchSkipsWhenDisabled();
@@ -179,6 +181,49 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
                 && ((List<?>) resumed.getParam("uncertainNodes")).contains("join"));
         check("resume 后 run 收尾 COMPLETED", "COMPLETED".equals(h.store.statusOf(tid)));
         check("join 在恢复后完成", "DONE".equals(nodeStatusOf(resumed).get("join")));
+    }
+
+    /** 2026-12-31 审计1231-2：TTL 过期分支 CAS 未命中（并发恢复已改状态）时不得谎报"已过期" */
+    private static void ttlExpireCasMissReportsConflict() {
+        Harness h = new Harness();
+        String tid = h.wf.doWorkflow(h.runMsg(null, "u1")).getStringParam("threadId", "");
+        WorkflowCheckpointStore.RunRecord rec = h.store.runs.get(tid);
+        rec.status = "INTERRUPTED";
+        rec.updatedAt = System.currentTimeMillis() - h.wf.checkpointTtlMs - 1000;
+        h.store.expireCasConflict = true;
+        TLMsg r = h.wf.doWorkflowResume(h.resumeMsg(tid, "u1"));
+        check("TTL CAS 未命中回并发冲突（不谎报已过期，状态按并发方 RUNNING）",
+                !r.parseBoolean(RESULT, true)
+                        && r.getStringParam("error", "").contains("resume conflict")
+                        && "RUNNING".equals(h.store.statusOf(tid)));
+    }
+
+    /** 2026-12-31 审计1231-2：CYCLE_DETECTED 应映射 FAILED（旧实现按 RESULT=false 兜底成 PARTIAL） */
+    private static void cycleDetectedRunStatusIsFailed() {
+        Harness h = new Harness();
+        Map<String, Map<String, String>> nodes = new LinkedHashMap<>();
+        Map<String, String> a = new LinkedHashMap<>();
+        a.put("type", "JOIN");
+        nodes.put("a", a);
+        Map<String, String> b = new LinkedHashMap<>();
+        b.put("type", "JOIN");
+        nodes.put("b", b);
+        List<Map<String, String>> edges = new ArrayList<>();
+        Map<String, String> e1 = new LinkedHashMap<>();
+        e1.put("from", "a");
+        e1.put("to", "b");
+        edges.add(e1);
+        Map<String, String> e2 = new LinkedHashMap<>();
+        e2.put("from", "b");
+        e2.put("to", "a");
+        edges.add(e2);
+        TLMsg msg = h.wf.createMsg().setParam("userMessage", "hi")
+                .setParam("nodes", nodes).setParam("edges", edges);
+        msg.setSystemParam("userId", "u1");
+        TLMsg ret = h.wf.doWorkflow(msg);
+        String tid = ret != null ? ret.getStringParam("threadId", "") : "";
+        check("环图 CYCLE_DETECTED → run 状态 FAILED（非 PARTIAL）",
+                !tid.isEmpty() && "FAILED".equals(h.store.statusOf(tid)));
     }
 
     // ======================== 4. trace/list/abort ========================
@@ -425,6 +470,10 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
                                            String... fromStatuses) {
             RunRecord r = runs.get(threadId);
             if (r == null || toStatus == null) return false;
+            if (expireCasConflict && "EXPIRED".equals(toStatus)) {
+                r.status = "RUNNING";   // 并发方已抢占恢复
+                return false;
+            }
             if (fromStatuses != null && fromStatuses.length > 0) {
                 boolean match = false;
                 for (String f : fromStatuses) {
@@ -438,6 +487,8 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
         }
 
         boolean abortFail = false;
+        /** 2026-12-31 审计1231-2 测试用：模拟 EXPIRED CAS 与并发恢复冲突（0 行命中，状态已被他方改成 RUNNING） */
+        boolean expireCasConflict = false;
 
         @Override public boolean abort(String threadId) {
             if (abortFail) return false;
