@@ -49,7 +49,8 @@ public class TLOutputGuard extends TLBaseModule implements TLAiAgentParamString 
     private boolean llmJudge = false;
     private String llmJudgeProvider;
     private String llmJudgeModel = "gpt-4o";
-    private TLLlmProvider llmJudgeProviderInstance;
+    /** 2026-12-31 审计1231-4：双检锁单例字段必须 volatile（否则 DCL 不安全） */
+    private volatile TLLlmProvider llmJudgeProviderInstance;
 
     public TLOutputGuard() { super(); }
     public TLOutputGuard(String name) { super(name); }

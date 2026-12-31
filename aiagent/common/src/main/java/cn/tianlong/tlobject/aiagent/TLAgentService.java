@@ -152,6 +152,18 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         return putMsg(moduleName, msg.setSystemParam(IGNOREMODULEISNULL, true));
     }
 
+    /**
+     * 可选模块转发（2026-12-31 审计1231-4 SV1）：模块未注册时不触发框架默认 shutdown(-1)
+     * （evals / agentTestModule 等并非每个应用都配）；未注册返回 null（调用方按"未注册/无响应"处理）。
+     */
+    private TLMsg putOptional(String moduleName, TLMsg msg) {
+        if (moduleName == null || moduleName.isEmpty()) return null;
+        TLMsg r = putSafe(moduleName, msg);
+        if (r != null && r.containsParam(IGNOREMODULEISNULL)
+                && !r.parseBoolean(IGNOREMODULEISNULL, true)) return null;   // 缺失标记消息
+        return r;
+    }
+
     /** 审批模块转发：模块名可配（默认 approvalGate），同样不做"缺模块即退出" */
     private TLMsg putToApproval(TLMsg msg) {
         return putSafe(approvalModule, msg);
@@ -464,9 +476,14 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 if (loaded.containsParam(AI_P_APPROVAL_ID)) {
                     chatMsg.setParam(AI_P_APPROVAL_ID, loaded.getStringParam(AI_P_APPROVAL_ID, ""));
                 }
-            } else if (isOwnershipDenied(loaded)) {
-                // 属主拒绝/查询故障：不能静默降级成普通 chat 继续执行
-                return fail(loaded.getStringParam("error", "无权访问该会话"));
+            } else if (!isNoCheckpointFound(loaded)) {
+                // 2026-12-31 审计1231-4 SV2：只有明确的"无断点"才降级普通 chat；属主拒绝/会话管理器
+                // 缺失/存储故障一律 fail-closed 透出错误（旧实现靠错误文案匹配 isOwnershipDenied，
+                // 非属主类失败被静默降级、丢断点上下文，文案一改守卫即失效）
+                return fail(loaded != null
+                        ? (isMissingModuleMarker(loaded) ? "sessionManager 未注册"
+                            : loaded.getStringParam("error", "加载会话失败"))
+                        : "sessionManager 未注册");
             }
         }
 
@@ -565,8 +582,12 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 if (loaded.containsParam(AI_P_APPROVAL_ID)) {
                     streamMsg.setParam(AI_P_APPROVAL_ID, loaded.getStringParam(AI_P_APPROVAL_ID, ""));
                 }
-            } else if (isOwnershipDenied(loaded)) {
-                return fail(loaded.getStringParam("error", "无权访问该会话"));
+            } else if (!isNoCheckpointFound(loaded)) {
+                // 2026-12-31 审计1231-4 SV2（流式路径同 doChat）：只有明确的"无断点"才降级普通 chat
+                return fail(loaded != null
+                        ? (isMissingModuleMarker(loaded) ? "sessionManager 未注册"
+                            : loaded.getStringParam("error", "加载会话失败"))
+                        : "sessionManager 未注册");
             }
         }
         // 与非流式 doChat 对齐：model/temperature 是请求级参数，流式路径漏传会让
@@ -1812,11 +1833,21 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         return null;
     }
 
-    /** loadSession 等返回的失败是否属于属主拒绝/归属查询故障（不能降级为普通 chat 继续）。 */
-    private static boolean isOwnershipDenied(TLMsg r) {
+    /**
+     * loadSession 失败是否属于"无断点可恢复"（2026-12-31 审计1231-4 SV2：唯一允许降级为普通
+     * chat 的情形）。按结构化 errorCode 判别，兼容旧文案 No checkpoint found。
+     */
+    private static boolean isNoCheckpointFound(TLMsg r) {
         if (r == null) return false;
+        if ("not_found".equals(r.getStringParam("errorCode", ""))) return true;
         String err = r.getStringParam("error", "");
-        return err.contains("无权访问") || err.contains("拒绝访问");
+        return err != null && err.contains("No checkpoint found");
+    }
+
+    /** putSafe 返回的"模块缺失"标记消息（IGNOREMODULEISNULL=false 且无 RESULT） */
+    private static boolean isMissingModuleMarker(TLMsg r) {
+        return r != null && r.containsParam(IGNOREMODULEISNULL)
+                && !r.parseBoolean(IGNOREMODULEISNULL, true);
     }
 
     /** 删除会话：清 agent 内存上下文 + 删除 sessionManager 记录（DB/文件） */
@@ -2407,12 +2438,12 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         TLMsg result;
         switch (subAction) {
             case "suite":
-                result = putMsg("evals", createMsg().setAction("runEvalSuite"));
+                result = putOptional("evals", createMsg().setAction("runEvalSuite"));
                 break;
             case "list": {
                 // 单独走一条分支：list 的返回是"用例清单"（数组），不能和 suite 一样塞进
                 // ok(..., Map) —— 前端拿到的 data 是对象时 (data||[]).map 会直接抛错
-                TLMsg listResult = putMsg("evals", createMsg().setAction("listEvalCases"));
+                TLMsg listResult = putOptional("evals", createMsg().setAction("listEvalCases"));
                 if (listResult == null) return fail("evals 模块未注册（需在配置中声明 evals）");
                 if (!listResult.parseBoolean(RESULT, false)) {
                     return fail("列出用例失败: " + listResult.getStringParam("error", "未知错误"));
@@ -2421,12 +2452,12 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 return ok("可用评测用例 (" + caseList.size() + " 条)", caseList);
             }
             case "quick":
-                result = putMsg("evals", createMsg().setAction("runQuickEval"));
+                result = putOptional("evals", createMsg().setAction("runQuickEval"));
                 break;
             case "run": {
                 String caseId = msg.getStringParam("caseId", msg.getStringParam("id", null));
                 if (caseId == null) return fail("run 需要 caseId 参数");
-                result = putMsg("evals", createMsg().setAction("runEvalByName")
+                result = putOptional("evals", createMsg().setAction("runEvalByName")
                         .setParam("caseId", caseId));
                 break;
             }
@@ -2434,7 +2465,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 String rootAgent = msg.getStringParam("rootAgent", msg.getStringParam("agent", null));
                 TLMsg cascadeMsg = createMsg().setAction("runEvalCascade");
                 if (rootAgent != null && !rootAgent.isEmpty()) cascadeMsg.setParam("rootAgent", rootAgent);
-                result = putMsg("evals", cascadeMsg);
+                result = putOptional("evals", cascadeMsg);
                 break;
             }
             case "gen": {
@@ -2468,7 +2499,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 return fail("未知评测子操作: " + subAction + "，可用: suite, list, quick, run, cascade, gen");
         }
 
-        if (result == null) return fail("评测失败: 无响应");
+        if (result == null) return fail("evals 模块未注册或无响应（需在配置中声明 evals）");
 
         Map<String, Object> data = reportData(result);
         data.put("passed", result.getIntParam("passed", 0));
@@ -2491,7 +2522,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
 
         // /test list → 列出可用用例
         if ("list".equalsIgnoreCase(caseName)) {
-            TLMsg result = putMsg("agentTestModule", createMsg().setAction("listTestCases"));
+            TLMsg result = putOptional("agentTestModule", createMsg().setAction("listTestCases"));
             if (result == null) return fail("agentTestModule 模块未注册（需在配置中声明 agentTestModule）");
             if (!result.parseBoolean(RESULT, false)) {
                 return fail("列出用例失败: " + result.getStringParam("error", "未知错误"));
@@ -2508,7 +2539,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         } else {
             testMsg.setAction("runSingleTest").setParam("caseName", caseName);
         }
-        TLMsg result = putMsg("agentTestModule", testMsg);
+        TLMsg result = putOptional("agentTestModule", testMsg);
         if (result == null) return fail("agentTestModule 模块未注册（需在配置中声明 agentTestModule）");
 
         int passed = result.getIntParam("passed", 0);
@@ -2639,8 +2670,8 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 .setParam("replayOriginRoundId", roundId)
                 .setParam("replayStageIndex", index);
 
-        TLMsg result = putMsg(owner, chatMsg);
-        if (result == null) return fail("Agent 无响应");
+        TLMsg result = putOptional(owner, chatMsg);
+        if (result == null) return fail("Agent 无响应（模块未注册: " + owner + "）");
         boolean success = result.parseBoolean(RESULT, false);
         Map<String, Object> data = new HashMap<>();
         data.put("newRoundId", newRoundId);

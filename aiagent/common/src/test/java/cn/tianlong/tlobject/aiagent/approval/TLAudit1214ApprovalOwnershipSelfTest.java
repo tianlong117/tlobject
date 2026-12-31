@@ -1,10 +1,12 @@
 package cn.tianlong.tlobject.aiagent.approval;
 
 import cn.tianlong.tlobject.aiagent.TLAiAgentParamString;
+import cn.tianlong.tlobject.aiagent.approval.TLApprovalModule;
 import cn.tianlong.tlobject.aiagent.test.TLTestApprovalReviewer;
 import cn.tianlong.tlobject.base.TLMsg;
 
 import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * 审批决策归属校验自测（1214-3 安全修复，runnable main，无 JUnit）。
@@ -135,6 +137,70 @@ public class TLAudit1214ApprovalOwnershipSelfTest implements TLAiAgentParamStrin
                 .setParam("sessionId", "sess-grant")
                 .setParam("ruleId", "policy_unclassified:my_tool"));
         check("policy_unclassified 合法后缀预授权通过", goodPregrant.parseBoolean(RESULT, false));
+
+        // 2026-12-31 审计1231-4 A1：带改参的非 once 批准被拒后，残留 modifiedArguments 不得在被
+        // sweepPendingByGrant 自动批准时生效（旧实现先写 modifiedArguments 再校验 → 残留）
+        TLMsg r1Req = new TLMsg().setAction(APPROVAL_REQUEST)
+                .setParam("toolName", "path_access")
+                .setParam("toolArgs", new LinkedHashMap<>())
+                .setParam("toolCallId", "tc-a1-1")
+                .setParam(AI_P_APPROVAL_FORCE, true)
+                .setParam(AI_P_APPROVAL_RULEID, "policy_unclassified:test_tool")
+                .setParam("operation", "*")
+                .setSystemParam(AI_P_SESSIONID, "sess-a1")
+                .setSystemParam("rootSessionId", "sess-a1")
+                .setSystemParam("userId", "alice")
+                .setSystemParam(AI_P_ROUNDID, "r-a1");
+        String id1 = gate.getMsg(null, r1Req).getStringParam(AI_P_APPROVAL_ID, "");
+        Map<String, Object> mod = new LinkedHashMap<>();
+        mod.put("path", "/tmp/hijacked");
+        TLMsg badApprove = gate.getMsg(null, new TLMsg().setAction(APPROVAL_APPROVE)
+                .setParam(AI_P_APPROVAL_ID, id1)
+                .setParam(AI_P_APPROVAL_SCOPE, "session")
+                .setParam(AI_P_APPROVAL_MODIFIEDARGS, mod)
+                .setSystemParam("userId", "alice"));
+        TLMsg qPending = gate.getMsg(null, new TLMsg().setAction(APPROVAL_QUERY)
+                .setParam(AI_P_APPROVAL_ID, id1));
+        check("A1 带改参的 session 授权批准被拒且请求保持 PENDING、无残留改参",
+                !badApprove.parseBoolean(RESULT, true)
+                        && TLApprovalRequest.PENDING.equals(qPending.getStringParam(AI_P_APPROVAL_STATE, ""))
+                        && qPending.getMapParam(AI_P_APPROVAL_MODIFIEDARGS, null) == null);
+        // 模拟"在线排队中"的第一单（reviewer 仍阻塞 → 非 deferred）：
+        // 真实在线流程 deferred=false；本测试的 reviewer 同步返 PENDING 会标 deferred=true，手动复位。
+        // 并人为注入残留 modifiedArguments，验证 sweep 自动批准时一定清掉（防御纵深）。
+        try {
+            java.lang.reflect.Field pf = TLApprovalModule.class.getDeclaredField("pendingApprovals");
+            pf.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<String, TLApprovalRequest> pend = (Map<String, TLApprovalRequest>) pf.get(gate);
+            TLApprovalRequest req1 = pend.get(id1);
+            req1.setDeferred(false);
+            req1.setModifiedArguments(mod);
+        } catch (Exception e) {
+            check("A1 准备模拟排队请求失败: " + e, false);
+        }
+        TLMsg r2Req = new TLMsg().setAction(APPROVAL_REQUEST)
+                .setParam("toolName", "path_access")
+                .setParam("toolArgs", new LinkedHashMap<>())
+                .setParam("toolCallId", "tc-a1-2")
+                .setParam(AI_P_APPROVAL_FORCE, true)
+                .setParam(AI_P_APPROVAL_RULEID, "policy_unclassified:test_tool")
+                .setParam("operation", "*")
+                .setSystemParam(AI_P_SESSIONID, "sess-a1")
+                .setSystemParam("rootSessionId", "sess-a1")
+                .setSystemParam("userId", "alice")
+                .setSystemParam(AI_P_ROUNDID, "r-a1");
+        String id2 = gate.getMsg(null, r2Req).getStringParam(AI_P_APPROVAL_ID, "");
+        TLMsg okApprove = gate.getMsg(null, new TLMsg().setAction(APPROVAL_APPROVE)
+                .setParam(AI_P_APPROVAL_ID, id2)
+                .setParam(AI_P_APPROVAL_SCOPE, "session")
+                .setSystemParam("userId", "alice"));
+        check("A1 第二个请求 session 授权批准成功（触发 sweep）", okApprove.parseBoolean(RESULT, false));
+        TLMsg q1 = gate.getMsg(null, new TLMsg().setAction(APPROVAL_QUERY)
+                .setParam(AI_P_APPROVAL_ID, id1));
+        check("A1 被 sweep 自动批准的请求 APPROVED 且不带残留改参",
+                TLApprovalRequest.APPROVED.equals(q1.getStringParam(AI_P_APPROVAL_STATE, ""))
+                        && q1.getMapParam(AI_P_APPROVAL_MODIFIEDARGS, null) == null);
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);

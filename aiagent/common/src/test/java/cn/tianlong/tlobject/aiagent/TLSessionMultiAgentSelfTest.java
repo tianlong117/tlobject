@@ -58,6 +58,24 @@ public class TLSessionMultiAgentSelfTest {
             check("4 storeRound 换 Agent 复用同一会话文件（不产生第二个文件）",
                     s2Files != null && s2Files.length == 1
                             && s2Rounds != null && s2Rounds.size() == 2);
+
+            // 2026-12-31 审计1231-4 S1：同一 roundId 重写沿用原 roundSeq（resume/断点收尾不能把旧轮挪到末尾）
+            Map<String, Object> a1 = roundMapNoSeq("s3", "r1", "agentA");
+            mgr.storeRound(a1);
+            int seqR1 = ((Number) a1.get("roundSeq")).intValue();
+            Map<String, Object> b1 = roundMapNoSeq("s3", "r2", "agentB");
+            mgr.storeRound(b1);
+            int seqR2 = ((Number) b1.get("roundSeq")).intValue();
+            Map<String, Object> a2 = roundMapNoSeq("s3", "r1", "agentA");
+            mgr.storeRound(a2);
+            int seqR1b = ((Number) a2.get("roundSeq")).intValue();
+            check("5 同一 roundId 重写沿用原 roundSeq（旧轮不被挪到末尾）",
+                    seqR1b == seqR1 && seqR1 < seqR2);
+            // 显式 roundSeq 仍原样保留（discardPendingRound 重存已有轮契约）
+            Map<String, Object> explicit = roundMap("s3", "r1", "agentA", 7);
+            mgr.storeRound(explicit);
+            check("6 显式 roundSeq 原样保留",
+                    ((Number) explicit.get("roundSeq")).intValue() == 7);
         } finally {
             deleteRecursively(tmp);
         }
@@ -77,6 +95,17 @@ public class TLSessionMultiAgentSelfTest {
         m.put("agentName", agent);
         m.put("state", "completed");
         m.put("roundSeq", seq);
+        m.put("messages", new ArrayList<>());
+        m.put("userId", "alice");
+        return m;
+    }
+
+    static Map<String, Object> roundMapNoSeq(String sid, String rid, String agent) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("sessionId", sid);
+        m.put("roundId", rid);
+        m.put("agentName", agent);
+        m.put("state", "completed");
         m.put("messages", new ArrayList<>());
         m.put("userId", "alice");
         return m;

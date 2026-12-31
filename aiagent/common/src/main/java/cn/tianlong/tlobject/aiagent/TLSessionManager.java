@@ -52,6 +52,14 @@ public class TLSessionManager extends TLBaseSessionManager {
     private final java.util.concurrent.ConcurrentHashMap<String, Integer> roundSeqCounters =
             new java.util.concurrent.ConcurrentHashMap<>();
 
+    /**
+     * 文件 → (roundId → 该轮已有的 roundSeq)（2026-12-31 审计1231-4 S1）：同一 roundId 的
+     * last-wins 重写必须沿用原序号（resume/断点收尾不能把旧轮挪到末尾），与 DB 版
+     * resolveRoundSeq 同契约。首次见到文件时随行数扫描一起构建，之后随写入维护。
+     */
+    private final java.util.concurrent.ConcurrentHashMap<String, java.util.Map<String, Integer>> roundSeqByRoundId =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     /** 会话文件级锁：roundSeq 读-改-写 + 追加落盘必须串行，否则并发会写出重复 roundSeq */
     private final java.util.concurrent.ConcurrentHashMap<String, Object> fileLocks =
             new java.util.concurrent.ConcurrentHashMap<>();
@@ -82,25 +90,50 @@ public class TLSessionManager extends TLBaseSessionManager {
             // lineCount，都写 lineCount+1，产生重复 roundSeq（恢复时消息顺序错乱）。
             synchronized (lockOf(counterKey)) {
                 Integer lineCount = roundSeqCounters.get(counterKey);
+                java.util.Map<String, Integer> seqByRound = roundSeqByRoundId.get(counterKey);
                 if (lineCount == null) {
                     // 文件扫描放 computeIfAbsent 外：CHM 的 mapping 函数在 bin 锁内执行，
                     // 首次全文件读会阻塞同桶其他 key（历史文件大时写会话抖动）
                     int n = 0;
+                    java.util.Map<String, Integer> scanned = new java.util.HashMap<>();
                     if (file.exists()) {
                         try (java.util.stream.Stream<String> lines = java.nio.file.Files.lines(file.toPath())) {
-                            n = (int) lines.count();      // try-with-resources：原来这里不关会泄漏句柄
+                            java.util.Iterator<String> it = lines.iterator();
+                            while (it.hasNext()) {
+                                String ln = it.next();
+                                if (ln.trim().isEmpty()) continue;
+                                n++;
+                                // 顺带建 roundId→roundSeq 表（失败行忽略）：重写旧轮时要沿用原序号
+                                try {
+                                    com.google.gson.JsonObject obj =
+                                            gson.fromJson(ln, com.google.gson.JsonObject.class);
+                                    if (obj == null) continue;
+                                    String rid = getStr(obj, "roundId");
+                                    if (rid != null && !rid.isEmpty() && obj.has("roundSeq")
+                                            && !obj.get("roundSeq").isJsonNull()) {
+                                        scanned.put(rid, getInt(obj, "roundSeq"));
+                                    }
+                                } catch (Exception ignored) { }
+                            }
                         } catch (Exception ignored) {
                         }
                     }
                     Integer prev = roundSeqCounters.putIfAbsent(counterKey, n);
                     lineCount = prev != null ? prev : n;
+                    roundSeqByRoundId.putIfAbsent(counterKey, scanned);
+                    seqByRound = roundSeqByRoundId.get(counterKey);
                 }
-                // 显式带 roundSeq 的调用（discardPendingRound 重存已有轮）必须保留原值：
-                // 无条件重算会把非末尾的待批轮追加成最大序号，assembleSession 排序后
-                // 该轮跑到后面轮次之后，历史顺序错乱。普通 sessionUpdated（同一轮的多次
-                // 快照）不带 roundSeq，仍按行号生成——同 roundId last-wins 取最后一行。
+                String rid = roundData.get("roundId") != null ? String.valueOf(roundData.get("roundId")) : "";
+                // 显式带 roundSeq 的调用（discardPendingRound 重存已有轮）必须保留原值；不带时
+                // 2026-12-31 审计1231-4 S1：同一 roundId 的 last-wins 重写沿用该轮原序号（旧实现
+                // 用 lineCount+1 分配新最大序号 → resume/断点收尾把旧轮挪到末尾，历史顺序错乱），
+                // 只有新 roundId 才分配 lineCount+1。
                 if (!roundData.containsKey("roundSeq")) {
-                    roundData.put("roundSeq", lineCount + 1);
+                    Integer existing = !rid.isEmpty() && seqByRound != null ? seqByRound.get(rid) : null;
+                    roundData.put("roundSeq", existing != null ? existing : lineCount + 1);
+                }
+                if (!rid.isEmpty() && seqByRound != null && roundData.get("roundSeq") instanceof Number) {
+                    seqByRound.put(rid, ((Number) roundData.get("roundSeq")).intValue());
                 }
                 roundSeqCounters.put(counterKey, lineCount + 1);
                 roundData.put("timestamp", System.currentTimeMillis());
@@ -322,6 +355,7 @@ public class TLSessionManager extends TLBaseSessionManager {
                         // 且 map 永久持有已删文件路径（慢性泄漏）。fileLocks 不删——删除锁对象
                         // 会让正在持锁的线程失去互斥。
                         roundSeqCounters.remove(file.getAbsolutePath());
+                        roundSeqByRoundId.remove(file.getAbsolutePath());
                     }
                 }
             }
@@ -382,6 +416,7 @@ public class TLSessionManager extends TLBaseSessionManager {
         }
         String abs = dir.getAbsolutePath();
         roundSeqCounters.keySet().removeIf(k -> k.startsWith(abs));
+        roundSeqByRoundId.keySet().removeIf(k -> k.startsWith(abs));
         fileLocks.keySet().removeIf(k -> k.startsWith(abs));
         return createMsg().setParam(RESULT, ok)
                 .setParam("sessionsDeleted", sessions)

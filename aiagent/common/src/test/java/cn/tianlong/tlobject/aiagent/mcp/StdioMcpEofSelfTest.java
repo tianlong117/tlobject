@@ -30,6 +30,30 @@ public class StdioMcpEofSelfTest {
         String d3 = StdioMcpTransport.eofDiagnosis(null, null);
         check("无进程句柄：优雅诊断", d3.contains("no process handle"));
 
+        // 2026-12-31 审计1231-4 M1：send 持 this 锁阻塞在 readLine 时，disconnect 不得与阻塞读
+        // 互等卡死（旧实现 synchronized disconnect + 先 reader.close 再杀进程 → 永久挂起）
+        String[] hang = isWindows()
+                ? new String[]{"cmd", "/c", "ping", "-n", "30", "127.0.0.1"}
+                : new String[]{"sh", "-c", "sleep 30"};
+        final StdioMcpTransport t = new StdioMcpTransport(hang[0],
+                java.util.Arrays.copyOfRange(hang, 1, hang.length), 0L, (m, l) -> { });
+        final java.util.concurrent.atomic.AtomicBoolean connectDone =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        Thread ct = new Thread(() -> {
+            try { t.connect("probe", "1.0"); }
+            catch (Throwable ignored) { }
+            finally { connectDone.set(true); }
+        }, "stdio-connect-hang");
+        ct.setDaemon(true);
+        ct.start();
+        Thread.sleep(500);   // 等 initialize 请求已发出、send 持锁阻塞在 readLine
+        long t0 = System.currentTimeMillis();
+        t.disconnect();
+        long disMs = System.currentTimeMillis() - t0;
+        ct.join(9000);
+        check("M1 send 阻塞读时 disconnect 不卡死（" + disMs + "ms）", disMs < 9000);
+        check("M1 阻塞中的 send/connect 被 EOF 唤醒退出", connectDone.get() && !ct.isAlive());
+
         System.out.println("[StdioMcpEofSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

@@ -241,12 +241,13 @@ public class TLAttachmentStore extends TLBaseModule implements TLAiAgentParamStr
      *  宽高只读图片头，不做整图像素解码（避免大图/解压炸弹在嗅探阶段分配巨量内存） */
     public static Map<String, Object> sniff(File f) {
         try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
-            byte[] head = new byte[16];
+            byte[] head = new byte[32];
             int n = raf.read(head);
             if (n < 12) return null;
             String mime = magicMime(head);
             if (mime == null) return null;
-            int[] wh = readDimensions(f);
+            int[] wh = "image/webp".equals(mime) ? webpDimensions(head) : null;
+            if (wh == null) wh = readDimensions(f);
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("mime", mime); m.put("width", wh[0]); m.put("height", wh[1]);
             return m;
@@ -257,13 +258,49 @@ public class TLAttachmentStore extends TLBaseModule implements TLAiAgentParamStr
 
     private static Map<String, Object> sniffBytes(byte[] b) {
         if (b.length < 12) return null;
-        byte[] head = Arrays.copyOf(b, 16);
+        byte[] head = Arrays.copyOf(b, Math.min(b.length, 32));
         String mime = magicMime(head);
         if (mime == null) return null;
-        int[] wh = readDimensions(b);
+        int[] wh = "image/webp".equals(mime) ? webpDimensions(head) : null;
+        if (wh == null) wh = readDimensions(b);
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("mime", mime); m.put("width", wh[0]); m.put("height", wh[1]);
         return m;
+    }
+
+    /**
+     * WebP 头宽高解析（VP8 有损 / VP8L 无损 / VP8X 扩展）（2026-12-31 审计1231-4 S7）：
+     * JDK ImageIO 没有 WebP reader，旧实现宽高恒为 0 → exceedsPixels 0*0 永远不超 → 像素守卫
+     * 对 WebP 解压炸弹形同虚设（只剩文件大小兜底）。读不到返回 null 交给调用方回退。
+     */
+    static int[] webpDimensions(byte[] b) {
+        if (b == null || b.length < 30) return null;
+        if (!(b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F'
+                && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P')) return null;
+        String tag = new String(b, 12, 4, java.nio.charset.StandardCharsets.US_ASCII);
+        if ("VP8 ".equals(tag)) {
+            // 帧头偏移 23 起 9d 01 2a，随后 2 字节宽 + 2 字节高（各 14 位，小端）
+            if ((b[23] & 0xFF) != 0x9d || (b[24] & 0xFF) != 0x01 || (b[25] & 0xFF) != 0x2a)
+                return null;
+            int w = ((b[26] & 0xFF) | ((b[27] & 0xFF) << 8)) & 0x3FFF;
+            int h = ((b[28] & 0xFF) | ((b[29] & 0xFF) << 8)) & 0x3FFF;
+            return w > 0 && h > 0 ? new int[]{w, h} : null;
+        }
+        if ("VP8L".equals(tag)) {
+            if (b.length < 25 || (b[20] & 0xFF) != 0x2f) return null;
+            int bits = (b[21] & 0xFF) | ((b[22] & 0xFF) << 8)
+                    | ((b[23] & 0xFF) << 16) | ((b[24] & 0xFF) << 24);
+            int w = (bits & 0x3FFF) + 1;
+            int h = ((bits >> 14) & 0x3FFF) + 1;
+            return new int[]{w, h};
+        }
+        if ("VP8X".equals(tag)) {
+            // 画布宽/高各 24 位小端（存的是值-1），偏移 24/27
+            int w = ((b[24] & 0xFF) | ((b[25] & 0xFF) << 8) | ((b[26] & 0xFF) << 16)) + 1;
+            int h = ((b[27] & 0xFF) | ((b[28] & 0xFF) << 8) | ((b[29] & 0xFF) << 16)) + 1;
+            return new int[]{w, h};
+        }
+        return null;
     }
 
     private static String magicMime(byte[] h) {
@@ -308,11 +345,12 @@ public class TLAttachmentStore extends TLBaseModule implements TLAiAgentParamStr
                 if (f.length() > META_READ_MAX_BYTES) return null;
                 byte[] all = Files.readAllBytes(f.toPath());
                 String s = new String(all, "ISO-8859-1");
-                int pages = 0, idx = 0;
-                while ((idx = s.indexOf("/Type", idx)) >= 0) {
-                    if (s.startsWith("/Page", idx + 5) && !s.startsWith("/Pages", idx + 5)) pages++;
-                    idx += 5;
-                }
+                int pages = 0;
+                // 2026-12-31 审计1231-4 S7：PDF 实际常写 "/Type /Page"（带空白）——旧实现只认
+                // 紧凑 "/Type/Page" 漏计成 0；用正则容忍任意空白，排除 /Pages
+                java.util.regex.Matcher pm = java.util.regex.Pattern
+                        .compile("/Type\\s*/Page(?![A-Za-z])").matcher(s);
+                while (pm.find()) pages++;
                 Map<String, Object> m = new LinkedHashMap<>();
                 m.put("pages", pages);   // 粗估：无 xref 解析
                 return m;

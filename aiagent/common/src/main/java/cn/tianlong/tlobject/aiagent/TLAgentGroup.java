@@ -81,6 +81,10 @@ public class TLAgentGroup extends TLBaseModule
     /** 本进程活跃 run：baseSession → 运行上下文（stopChat / resume 判活） */
     private final Map<String, RunContext> activeRuns = new ConcurrentHashMap<>();
 
+    /** 2026-12-31 审计1231-4 G2：同会话并发调用守卫（baseSession 占位）——成员派生会话按
+     *  group_member_sid 命名，同会话并发两个组运行会撞成员的"会话使用中"并互相覆盖运行态 */
+    private final Set<String> activeGroupSessions = ConcurrentHashMap.newKeySet();
+
     /**
      * 停止早于组 chat 建立 RunContext 的窗口：sessionId → 停止时间戳（5s 内有效）。
      * 用户"发出后立刻停止"时，stopChat 可能先于 activeRuns.put 到达；没有这个标记，
@@ -900,6 +904,13 @@ public class TLAgentGroup extends TLBaseModule
         // 多个空会话共享同一派生会话、成员上下文互相污染
         String baseSession = TLMsgUtils.getSystemParamNonEmpty(msg, AI_P_SESSIONID,
                 String.valueOf(System.currentTimeMillis()));
+        // 2026-12-31 审计1231-4 G2：同一会话并发调用本组 → 成员派生会话碰撞 / activeRuns 互相覆盖，
+        // 进程内按 baseSession 原子占位，并发请求明确拒绝
+        if (!activeGroupSessions.add(baseSession)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam(AI_P_RESPONSE, "Group [" + name + "] 会话正在运行中，拒绝并发调用: " + baseSession);
+        }
+        try {
         String rootSessionId = TLMsgUtils.getSystemParamNonEmpty(msg, "rootSessionId", baseSession);
         String gUserId = TLMsgUtils.getSystemParamNonEmpty(msg, AI_P_USERID, "");
         String roundId = String.valueOf(msg.getSystemParam(AI_P_ROUNDID, ""));
@@ -993,6 +1004,9 @@ public class TLAgentGroup extends TLBaseModule
             putMsg(M_AGENTMONITOR, createMsg().setAction("unregister")
                     .setParam(AI_P_SESSIONID, baseSession)
                     .setSystemParam(IGNOREMODULEISNULL, true));
+        }
+        } finally {
+            activeGroupSessions.remove(baseSession);
         }
     }
 
@@ -1363,6 +1377,13 @@ public class TLAgentGroup extends TLBaseModule
                     .setParam("errorCode", "session_busy")
                     .setParam(AI_P_RESPONSE, "该会话已有另一个组运行在进行中");
         }
+        // 2026-12-31 审计1231-4 G2：与 chat 共用会话占位（同会话并发 chat/resume 互相碰撞）
+        if (!activeGroupSessions.add(baseSession)) {
+            resumingThreadIds.remove(threadId);
+            return createMsg().setParam(RESULT, false)
+                    .setParam("errorCode", "session_busy")
+                    .setParam(AI_P_RESPONSE, "该会话有组运行正在执行中，请稍后重试");
+        }
 
         RunContext ctx = null;
         TLAgentGroupProgressPublisher progress = null;
@@ -1464,6 +1485,7 @@ public class TLAgentGroup extends TLBaseModule
             }
             if (progress != null)
                 progress.ensureTerminal("INTERRUPTED", "aborted", 0);
+            activeGroupSessions.remove(baseSession);
             resumingThreadIds.remove(threadId);
         }
     }
@@ -1792,13 +1814,20 @@ public class TLAgentGroup extends TLBaseModule
                 for (MemberHandle h : handles) {
                     if (h.terminal) continue;
                     allTerminal = false;
+                    boolean ready = false;
                     TLMsg r = null;
                     if (h.task == null) {
                         r = h.syncResult;
+                        ready = true;
                     } else if (h.task.isThreadOver()) {
                         r = h.task.getResult();
+                        // 2026-12-31 审计1231-4 G1：线程任务已结束但结果为 null 是成员"无响应"，
+                        // 必须按失败收口（旧实现只在 r!=null 时处理，null 结果一路等到截止时间被误判超时）
+                        ready = true;
+                    } else if (h.dispatchError != null) {
+                        ready = true;
                     }
-                    if (r != null || h.task == null || h.dispatchError != null) {
+                    if (ready) {
                         processParallelResult(h, r, ctx, results);
                         h.terminal = true;
                     }

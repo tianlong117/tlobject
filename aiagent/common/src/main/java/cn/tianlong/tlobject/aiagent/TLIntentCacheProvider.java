@@ -53,6 +53,13 @@ public class TLIntentCacheProvider extends TLLlmProvider {
     /** 数字槽位占位符 */
     private static final String NUM_SLOT = "{num}";
     private static final Pattern NUM_PATTERN = Pattern.compile("\\d+(?:\\.\\d+)?");
+    /**
+     * 2026-12-31 审计1231-4 IC1：带负号的数字提取/参数匹配（归一化键仍用 NUM_PATTERN 只替数字、
+     * 保留 '-' 以免 "调到-90" 与 "调到90" 撞同一个键）。负号仅在前一位不是 ASCII 字母数字时
+     * 才算符号（"3-5" 区间 / "2026-12-31" 日期仍拆成正数，不改变既有行为）。
+     */
+    private static final Pattern NUM_PATTERN_SIGNED =
+            Pattern.compile("(?<![0-9A-Za-z])-?\\d+(?:\\.\\d+)?");
 
     /** 回放 tool_call id 序列：每次命中生成新 id，避免跨轮重复触发网关的唯一性校验 */
     private static final AtomicLong REPLAY_ID_SEQ = new AtomicLong();
@@ -291,6 +298,19 @@ public class TLIntentCacheProvider extends TLLlmProvider {
             putLog("[INTENT-CACHE] swept " + removed + " stale pendingLearn entries", LogLevel.DEBUG);
     }
 
+    /**
+     * 在途登记键（2026-12-31 审计1231-4 IC2）：inFlight 只按归一化消息键登记时，跨会话/跨轮
+     * 同键（或 10 分钟 TTL 内的中断残留）会把别的轮次的正常 phaseTwo 误消费 → 跳过 LLM 终答
+     * 直接拼工具原文。键加入 sessionId + roundId 定位到具体一轮（都缺时退回纯消息键保持兼容）。
+     */
+    private static String flightKey(TLMsg msg, String key) {
+        if (key == null || msg == null) return key;
+        String sid = msg.getStringParam(AI_P_SESSIONID, "");
+        String rid = msg.getStringParam(AI_P_ROUNDID, "");
+        if ((sid == null || sid.isEmpty()) && (rid == null || rid.isEmpty())) return key;
+        return (sid == null ? "" : sid) + "|" + (rid == null ? "" : rid) + "|" + key;
+    }
+
     /** Phase 1：无工具结果——查缓存，命中返回缓存的 tool_calls，未命中转发并观察学习 */
     @SuppressWarnings("unchecked")
     private TLMsg phaseOne(TLMsg msg, List<TLConversationHistory> messages) {
@@ -311,7 +331,7 @@ public class TLIntentCacheProvider extends TLLlmProvider {
                 // 先清扫中断残留；超过上限不再记录（phaseTwo 的 remove 会返回 null，走正常 forward）
                 sweepStaleInFlight();
                 if (inFlight.size() < MAX_IN_FLIGHT)
-                    inFlight.put(key, System.currentTimeMillis());
+                    inFlight.put(flightKey(msg, key), System.currentTimeMillis());
                 else
                     putLog("[INTENT-CACHE] inFlight 达到上限 " + MAX_IN_FLIGHT
                             + "，本次命中不再登记（phaseTwo 将走正常转发）", LogLevel.WARN);
@@ -354,7 +374,7 @@ public class TLIntentCacheProvider extends TLLlmProvider {
         String lastUser = extractLastUserMessage(messages);
         String key = lastUser.isEmpty() ? null : normalizeIntents(lastUser);
 
-        if (key != null && inFlight.remove(key) != null) {
+        if (key != null && inFlight.remove(flightKey(msg, key)) != null) {
             StringBuilder sb = new StringBuilder();
             // 只拼接本轮（最后一条 user 消息之后）的工具结果——
             // 多轮会话的历史含前几轮结果，全拼会越拼越多且混入无关旧内容
@@ -434,11 +454,11 @@ public class TLIntentCacheProvider extends TLLlmProvider {
         return NUM_PATTERN.matcher(s).replaceAll(NUM_SLOT);
     }
 
-    /** 提取消息中的数字（按出现顺序） */
+    /** 提取消息中的数字（按出现顺序；负数保留符号，见 NUM_PATTERN_SIGNED） */
     private static List<String> extractNumbers(String s) {
         List<String> nums = new ArrayList<>();
         if (s == null) return nums;
-        Matcher m = NUM_PATTERN.matcher(s);
+        Matcher m = NUM_PATTERN_SIGNED.matcher(s);
         while (m.find()) nums.add(m.group());
         return nums;
     }
@@ -458,7 +478,10 @@ public class TLIntentCacheProvider extends TLLlmProvider {
             for (Map.Entry<String, Object> e : tcArgs.entrySet()) {
                 Object v = e.getValue();
                 if (v instanceof String) {
-                    Matcher m = NUM_PATTERN.matcher((String) v);
+                    // 2026-12-31 审计1231-4 IC3：参数值本身含字面 "{num}" 时，回填会把它当槽位
+                    // 占位符 → 槽位下标错位（其它参数拿到 "{num}" 原样/数值被填进文本）→ 整条不缓存
+                    if (((String) v).contains(NUM_SLOT)) cacheable = false;
+                    Matcher m = NUM_PATTERN_SIGNED.matcher((String) v);
                     StringBuffer sb = new StringBuffer();
                     while (m.find()) {
                         String num = m.group();

@@ -377,6 +377,19 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
     @Override
     protected boolean deleteSessionData(String sessionId, String userId) {
         boolean scopedUser = userId != null && !userId.isEmpty();
+        // 2026-12-31 审计1231-4 S5：roundsTable 不可用时旧实现静默跳过轮次删除仍返回 true →
+        // 孤儿轮次让已删会话经 assembleSession "复活"。先惰性重试获取，仍不可用则 fail-closed
+        if (roundsTable == null) roundsTable = TLDatabase.getTable("aiSessionRounds", this);
+        if (roundsTable == null) {
+            putLog("deleteSessionData: rounds table unavailable，拒绝删除（避免孤儿轮次复活会话）: "
+                    + sessionId, cn.tianlong.tlobject.modules.LogLevel.WARN);
+            return false;
+        }
+        if (ensureSessTable() == null) {
+            putLog("deleteSessionData: sessions table unavailable，拒绝删除: " + sessionId,
+                    cn.tianlong.tlobject.modules.LogLevel.WARN);
+            return false;
+        }
         boolean ok = true;
         // 人类会话删除时级联删除其内部派生业务会话（biz:<sid>）
         java.util.List<String> targets = new java.util.ArrayList<>();
@@ -456,6 +469,12 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
         if (st == null)
             return createMsg().setParam(RESULT, false).setParam("error", "session_table_unavailable");
         if (roundsTable == null) roundsTable = TLDatabase.getTable("aiSessionRounds", this);
+        // 2026-12-31 审计1231-4 S5：轮次表不可用时不能只删 sessions 就报成功（清理残留个人数据）
+        if (roundsTable == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "rounds_table_unavailable")
+                    .setParam("sessionsDeleted", 0).setParam("roundsDeleted", 0);
+        }
         int sessions = countRows(st, "select count(*) as cnt from [table] where user_id=?", userId);
         int rounds = roundsTable == null ? 0
                 : countRows(roundsTable, "select count(*) as cnt from [table] where user_id=?", userId);

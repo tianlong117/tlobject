@@ -822,7 +822,6 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
             // 用户可修改参数
             Map<String, Object> modifiedArgs =
                     (Map<String, Object>) msg.getMapParam(AI_P_APPROVAL_MODIFIEDARGS, null);
-            request.setModifiedArguments(modifiedArgs);
             String scope = msg.getStringParam(AI_P_APPROVAL_SCOPE, "once");
             if (!"once".equals(scope)) {
                 // 授权只记 rule+operation，改后的参数不会用于后续调用：非 once 授权下必须禁止改参数，
@@ -843,6 +842,10 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
                 }
                 granted = addGrant(scope, request);
             }
+            // 2026-12-31 审计1231-4 A1：modify 参数必须在全部校验通过后再写入——旧实现在校验前就
+            // request.setModifiedArguments，上面任一提前返回会把"被拒的改参"残留在仍 PENDING 的
+            // 请求上，之后被 sweepPendingByGrant 自动批准时未经本次确认的改参会被执行
+            request.setModifiedArguments("once".equals(scope) ? modifiedArgs : null);
             request.setState(TLApprovalRequest.APPROVED);
         }
         timeoutTasks.remove(approvalId);   // 已决策：创建时限任务作废（任务体里还有 PENDING 守卫兜底）
@@ -1399,6 +1402,9 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         for (TLApprovalRequest r : hits) {
             synchronized (r) {
                 if (!TLApprovalRequest.PENDING.equals(r.getState())) continue;
+                // 2026-12-31 审计1231-4 A1：按授权免审的排队请求一律用原始参数——残留的
+                // modifiedArguments（来自被拒的带改参批准等）未经本次授权确认，不能生效
+                r.setModifiedArguments(null);
                 r.setState(TLApprovalRequest.APPROVED);
             }
             timeoutTasks.remove(r.getApprovalId());

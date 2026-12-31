@@ -361,17 +361,20 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         if (sessionOwnerLookupError()) {
             // 查询故障 ≠ 无属主：fail-closed，拒绝访问
             return createMsg().setParam(RESULT, false)
-                    .setParam("error", "会话属主查询失败，拒绝访问: " + sessionId);
+                    .setParam("error", "会话属主查询失败，拒绝访问: " + sessionId)
+                    .setParam("errorCode", "forbidden");
         }
         if (owner != null && owner.isEmpty()) {
             // DB 实现区分"行存在但 user_id 为空"（返回 ""）与"行不存在"（返回 null）：
             // 无主会话不允许多人共享读取，fail-closed
             return createMsg().setParam(RESULT, false)
-                    .setParam("error", "会话无有效属主，拒绝访问: " + sessionId);
+                    .setParam("error", "会话无有效属主，拒绝访问: " + sessionId)
+                    .setParam("errorCode", "forbidden");
         }
         if (owner != null && !owner.equals(userId)) {
             return createMsg().setParam(RESULT, false)
-                    .setParam("error", "无权访问该会话: " + sessionId);
+                    .setParam("error", "无权访问该会话: " + sessionId)
+                    .setParam("errorCode", "forbidden");
         }
         return null;
     }
@@ -575,7 +578,8 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         if (deny != null) return deny;
         TLMsg assembled = assembleSession(sessionId, userId);
         if (assembled == null)
-            return createMsg().setParam(RESULT, false).setParam("error", "No checkpoint found");
+            return createMsg().setParam(RESULT, false).setParam("error", "No checkpoint found")
+                    .setParam("errorCode", "not_found");
         return assembled;
     }
 

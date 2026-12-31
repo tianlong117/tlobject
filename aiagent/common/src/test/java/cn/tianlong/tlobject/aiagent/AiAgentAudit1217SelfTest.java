@@ -34,6 +34,8 @@ public class AiAgentAudit1217SelfTest implements TLAiAgentParamString {
         boolean fail = false;
         boolean hideOwner = false;
         int deleteCalls = 0;
+        /** 非空时 loadSession 返回该错误（模拟存储故障；2026-12-31 审计1231-4 SV2） */
+        String loadError = null;
 
         FakeSM() {
             super("fakeSM");
@@ -63,6 +65,8 @@ public class AiAgentAudit1217SelfTest implements TLAiAgentParamString {
                         .setParam("error", false);
             }
             if ("loadSession".equals(action)) {
+                if (loadError != null)
+                    return createMsg().setParam(RESULT, false).setParam("error", loadError);
                 String sid = msg.getStringParam("sessionId", "");
                 String uid = msg.getStringParam("userId", null);
                 String owner = owners.get(sid);
@@ -149,6 +153,9 @@ public class AiAgentAudit1217SelfTest implements TLAiAgentParamString {
         testApprovalCapacityEviction();
         testSseDisconnectCancelsCall();
         testAttachmentSniffAndLimits();
+        testAttachmentMetaS7();
+        testResumeLoadFailureFailClosed();
+        testOptionalModulesDoNotShutdown();
         System.out.println("[AiAgentAudit1217SelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }
@@ -440,6 +447,96 @@ public class AiAgentAudit1217SelfTest implements TLAiAgentParamString {
         } finally {
             try { java.nio.file.Files.deleteIfExists(tmp); } catch (Exception ignored) {}
         }
+    }
+
+    /** 2026-12-31 审计1231-4 SV2：resume 时 loadSession 非"无断点"失败必须 fail-closed（不再静默降级） */
+    static void testResumeLoadFailureFailClosed() {
+        TestService svc = new TestService();
+        FakeSM sm = new FakeSM();
+        FakeAgent fa = new FakeAgent();
+        sm.owners.put("s1", "alice");
+        sm.loadError = "storage io error";
+        svc.register("fakeSM", sm);
+        svc.register("fakeAgent", fa);
+        svc.configureDefaults("fakeAgent", "fakeSM");
+        TLMsg r = svc.checkMsgAction(null, new TLMsg().setAction("chat")
+                .setParam(AI_P_SESSIONID, "s1").setParam("userId", "alice")
+                .setParam("resume", true).setParam(AI_P_USERMESSAGE, "hi"));
+        check("SV2 resume 时 loadSession 存储故障 fail-closed（不静默降级普通 chat）",
+                r != null && !r.parseBoolean("success", true)
+                        && String.valueOf(r.getParam("error")).contains("storage io error")
+                        && fa.chatCalls == 0);
+        sm.loadError = null;   // 恢复成 No checkpoint found → 允许降级普通 chat
+        TLMsg r2 = svc.checkMsgAction(null, new TLMsg().setAction("chat")
+                .setParam(AI_P_SESSIONID, "s1").setParam("userId", "alice")
+                .setParam("resume", true).setParam(AI_P_USERMESSAGE, "hi"));
+        check("SV2 明确无断点（No checkpoint found）仍允许普通 chat",
+                r2 != null && fa.chatCalls == 1);
+    }
+
+    /** 2026-12-31 审计1231-4 SV1：evals/agentTestModule 未注册时不走裸 putMsg（否则框架 shutdown(-1)） */
+    static void testOptionalModulesDoNotShutdown() {
+        TestService svc = new TestService();
+        TLMsg r1 = svc.checkMsgAction(null, new TLMsg().setAction("eval").setParam("subAction", "suite"));
+        check("SV1 evals 未注册 → 明确失败（不关停应用）",
+                r1 != null && !r1.parseBoolean("success", true)
+                        && r1.getStringParam("error", "").contains("evals 模块未注册"));
+        TLMsg r2 = svc.checkMsgAction(null, new TLMsg().setAction("test").setParam("caseName", "list"));
+        check("SV1 agentTestModule 未注册 → 明确失败",
+                r2 != null && !r2.parseBoolean("success", true)
+                        && r2.getStringParam("error", "").contains("agentTestModule 模块未注册"));
+    }
+
+    /** 2026-12-31 审计1231-4 S7：PDF 页数识别带空白的 "/Type /Page"；WebP 头尺寸可解析（像素守卫不再恒过） */
+    static void testAttachmentMetaS7() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("att-meta-s7");
+        try {
+            String pdf = "%PDF-1.4\n1 0 obj<< /Type /Catalog >>endobj\n"
+                    + "2 0 obj<< /Type /Pages /Count 3 >>endobj\n"
+                    + "3 0 obj<< /Type /Page >>endobj\n"
+                    + "4 0 obj<< /Type/Page >>endobj\n"
+                    + "5 0 obj<< /Type /Page >>endobj\n%%EOF";
+            java.nio.file.Path pf = dir.resolve("doc.pdf");
+            java.nio.file.Files.write(pf, pdf.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+            Map<String, Object> meta = TLAttachmentStore.extractMeta(pf.toFile(), "application/pdf");
+            check("S7 PDF 页数兼容 \"/Type /Page\" 带空白写法（pages=3，排除 /Pages）",
+                    meta != null && Integer.valueOf(3).equals(meta.get("pages")));
+
+            // WebP(VP8X)：宽 30000 / 高 20000（超像素守卫）——旧实现 ImageIO 无 WebP reader 恒 0/0
+            byte[] webp = buildVp8xWebp(30000, 20000);
+            java.nio.file.Path wf = dir.resolve("bomb.webp");
+            java.nio.file.Files.write(wf, webp);
+            Map<String, Object> sn = TLAttachmentStore.sniff(wf.toFile());
+            check("S7 WebP(VP8X) 嗅探得到宽高 30000x20000（旧实现恒 0/0 绕过像素守卫）",
+                    sn != null && "image/webp".equals(sn.get("mime"))
+                            && Integer.valueOf(30000).equals(sn.get("width"))
+                            && Integer.valueOf(20000).equals(sn.get("height")));
+            TestAttachmentStore storeW = new TestAttachmentStore();
+            storeW.configure(dir.toString(), "10", "1000000");
+            String b64 = java.util.Base64.getEncoder().encodeToString(webp);
+            TLMsg rw = storeW.storeBase64(null, new TLMsg().setParam("userId", "alice")
+                    .setParam("base64", b64).setParam("name", "bomb.webp"));
+            check("S7 WebP 超像素在落盘前被拒绝",
+                    rw != null && !rw.parseBoolean(RESULT, true)
+                            && String.valueOf(rw.getParam("error")).contains("像素超限"));
+        } finally {
+            try (java.util.stream.Stream<java.nio.file.Path> walk = java.nio.file.Files.walk(dir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { java.nio.file.Files.deleteIfExists(p); } catch (Exception ignored) { }
+                });
+            } catch (Exception ignored) { }
+        }
+    }
+
+    static byte[] buildVp8xWebp(int width, int height) {
+        byte[] b = new byte[32];
+        b[0] = 'R'; b[1] = 'I'; b[2] = 'F'; b[3] = 'F';
+        b[8] = 'W'; b[9] = 'E'; b[10] = 'B'; b[11] = 'P';
+        b[12] = 'V'; b[13] = 'P'; b[14] = '8'; b[15] = 'X';
+        int w = width - 1, h = height - 1;
+        b[24] = (byte) (w & 0xFF); b[25] = (byte) ((w >> 8) & 0xFF); b[26] = (byte) ((w >> 16) & 0xFF);
+        b[27] = (byte) (h & 0xFF); b[28] = (byte) ((h >> 8) & 0xFF); b[29] = (byte) ((h >> 16) & 0xFF);
+        return b;
     }
 
     static void check(String name, boolean ok) {
