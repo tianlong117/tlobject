@@ -35,6 +35,7 @@ public class TLGroupCheckpointerSelfTest implements TLParamString, TLAiAgentPara
         sweepMarksStaleRunning();
         purgeUserDeletesSnapshotsAndRuns();
         casStatusFailClosedWithoutAffectedRows();
+        appendSnapshotFailClosedWithoutAffectedRows();
         loadRunStaleSeqDoesNotRollbackCursor();
 
         System.out.println("\n结果: 通过=" + passed + ", 失败=" + failed);
@@ -208,6 +209,18 @@ public class TLGroupCheckpointerSelfTest implements TLParamString, TLAiAgentPara
                 !f.cp.casStatus("th-cas", "RUNNING", "", "INTERRUPTED"));
     }
 
+    /** 2026-12-31 审计 M6：更新 group 游标无 DB_R_RESULT（-1）必须 fail-closed，不插孤儿快照 */
+    private static void appendSnapshotFailClosedWithoutAffectedRows() {
+        Fixture f = new Fixture();
+        f.cp.beginRun(runRecord("th-g-1"));
+        f.runs.responder = m -> DB_UPDATE.equals(m.getAction())
+                ? okResult()   // 无 DB_R_RESULT
+                : okResult().setParam(DB_R_RESULT, 1);
+        boolean ok = f.cp.appendSnapshot("th-g-1", snapshot("MEMBER_DONE", "a"));
+        check("游标更新无影响行数（-1）返回 false（不推进）", !ok);
+        check("未插孤儿快照", f.checkpoints.firstOf(DB_INSERT) == null);
+    }
+
     /** 2026-12-30 审计 M4：loadRun 读到旧 last_seq 不得把并发 appendSnapshot 推进过的内存游标写回 */
     private static void loadRunStaleSeqDoesNotRollbackCursor() {
         Fixture f = new Fixture();
@@ -230,7 +243,9 @@ public class TLGroupCheckpointerSelfTest implements TLParamString, TLAiAgentPara
 
     static final class FakeTable implements IObject {
         final List<TLMsg> received = new ArrayList<>();
-        Function<TLMsg, TLMsg> responder = m -> okResult();
+        // 2026-12-31：UPDATE 默认回影响行数 1（appendSnapshot 推进游标 fail-closed）
+        Function<TLMsg, TLMsg> responder = m -> DB_UPDATE.equals(m.getAction())
+                ? okResult().setParam(DB_R_RESULT, 1) : okResult();
 
         @Override public String getName() { return "fakeGroupTable"; }
         @Override public TLMsg putMsg(IObject toWho, TLMsg msg) {

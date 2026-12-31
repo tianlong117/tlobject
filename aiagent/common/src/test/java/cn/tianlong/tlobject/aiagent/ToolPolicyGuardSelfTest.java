@@ -207,6 +207,23 @@ public class ToolPolicyGuardSelfTest implements TLAiAgentParamString {
                         && hexShort != null && "127.0.0.1".equals(hexShort.getHostAddress())
                         && TLSsrfPolicy.checkUrlLiteral("http://2130706433/") == null
                         && TLSsrfPolicy.checkUrlLiteral("http://example.com:8080/a") == null);
+        // 2026-12-31 审计 M1：全角数字/全角句点/表意句号 host（Chromium 按 UTS46 归一化成 169.254.169.254）
+        String fwHost = "１６９.２５４.１６９.２５４";
+        check("11g 全角数字/全角句点/表意句号 host 归一化后拦截",
+                TLSsrfPolicy.checkUrlLiteral("http://" + fwHost + "/") != null
+                        && TLSsrfPolicy.checkUrlLiteral("http://169。254。169。254/") != null
+                        && TLSsrfPolicy.checkUrlLiteral("http://169．254．169．254/") != null);
+        // 带空格路径让 URI 解析失败走 java.net.URL 回退：全角 host 经归一化后仍须拦截
+        check("11h URI 失败回退 URL 解析的全角 host 仍拦截",
+                TLSsrfPolicy.checkUrlLiteral("http://" + fwHost + "/a b") != null);
+        check("11i 含 TAB/LF/CR 控制字符的 URL 拒绝（WHATWG 会剥离这些字符）",
+                TLSsrfPolicy.checkUrlLiteral("http://169.254.169.254\t/") != null
+                        && TLSsrfPolicy.checkUrlLiteral("http://169.254.\t169.254/") != null
+                        && TLSsrfPolicy.checkUrlLiteral("http://169.254.169.254\r\n/") != null);
+        check("11j 普通 ASCII 主机仍放行（无误杀）",
+                TLSsrfPolicy.checkUrlLiteral("http://example.com/a") == null
+                        && TLSsrfPolicy.hostResolvable("169.254.169.254")
+                        && !TLSsrfPolicy.hostResolvable("no-such-host.invalid"));
     }
 
     static void testEnforcePathGuardWithoutLegacySwitch(Path tmp) throws Exception {
@@ -329,6 +346,28 @@ public class ToolPolicyGuardSelfTest implements TLAiAgentParamString {
                         && deepAppr.lastDescription.contains("a.b.c.scriptPath"));
         if (!deepAppr.lastDescription.contains("a.b.c.scriptPath"))
             System.out.println("    desc=" + deepAppr.lastDescription);
+
+        // 2026-12-31 审计 H2：深度 >4 与自引用 Map 不得绕过 policy_unclassified
+        ApprovalStub deep5Appr = new ApprovalStub();
+        deep5Appr.state = TLApprovalRequest.PENDING;
+        StubSkill deep5Skill = new StubSkill();
+        Map<String, Object> d5 = argsMap("path", "/etc/passwd");
+        for (int i = 0; i < 5; i++) d5 = argsMap("n", d5);
+        Result deep5R = run(deep5Appr, deep5Skill, null, 2, false, "", "deep5_tool", d5);
+        check("21f enforce 第 5 层嵌套敏感参数仍触发 policy 审批（旧实现 depth>4 静默放过）",
+                deep5Appr.forcedCalls == 1 && !deep5Skill.called);
+        if (deep5Appr.forcedCalls != 1)
+            System.out.println("    desc=" + deep5Appr.lastDescription);
+
+        ApprovalStub cycleAppr = new ApprovalStub();
+        cycleAppr.state = TLApprovalRequest.PENDING;
+        StubSkill cycleSkill = new StubSkill();
+        Map<String, Object> cycle = new HashMap<>();
+        cycle.put("self", cycle);
+        cycle.put("path", "/etc/passwd");
+        run(cycleAppr, cycleSkill, null, 2, false, "", "cycle_tool", cycle);
+        check("21g 自引用 Map 不栈溢出且仍触发 policy 审批",
+                cycleAppr.forcedCalls == 1 && !cycleSkill.called);
 
         // 审批恢复来源按 ruleId 三分支（旧实现只认 path_access，policy_unclassified 被当 static）
         check("21c approvalResumeOrigin 按 ruleId 三分支",

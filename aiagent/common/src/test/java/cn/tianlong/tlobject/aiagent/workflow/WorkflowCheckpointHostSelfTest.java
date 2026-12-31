@@ -202,6 +202,21 @@ public class WorkflowCheckpointHostSelfTest implements TLParamString {
         check("listRuns 他人不可见", listEmpty.parseBoolean(RESULT, false)
                 && ((List<?>) listEmpty.getParam("runs")).isEmpty());
 
+        // 2026-12-31 审计 N3：workflowRunInfo 按 threadId 精确返回目标会话（owner fail-closed）
+        WorkflowCheckpointStore.RunRecord rr = h.store.runs.get(tid);
+        rr.rootSessionId = "root-n3";
+        rr.sessionId = "sid-n3";
+        TLMsg info = h.wf.doWorkflowRunInfo(h.msgWith("workflowRunInfo", tid, "u1"));
+        check("workflowRunInfo 返回 rootSessionId/sessionId/status",
+                info.parseBoolean(RESULT, false)
+                        && "root-n3".equals(info.getStringParam("rootSessionId", ""))
+                        && "sid-n3".equals(info.getStringParam("sessionId", ""))
+                        && "COMPLETED".equals(info.getStringParam("status", "")));
+        TLMsg infoDenied = h.wf.doWorkflowRunInfo(h.msgWith("workflowRunInfo", tid, "u2"));
+        check("workflowRunInfo 属主不符拒绝", !infoDenied.parseBoolean(RESULT, true));
+        TLMsg infoMissing = h.wf.doWorkflowRunInfo(h.msgWith("workflowRunInfo", "no-such-thread", "u1"));
+        check("workflowRunInfo 不存在明确失败", !infoMissing.parseBoolean(RESULT, true));
+
         // 终态不可放弃（新的守卫）：把状态改成中断态再放弃
         h.store.runs.get(tid).status = "INTERRUPTED";
         TLMsg abort = h.wf.doWorkflowAbort(h.msgWith("workflowAbort", tid, "u1"));

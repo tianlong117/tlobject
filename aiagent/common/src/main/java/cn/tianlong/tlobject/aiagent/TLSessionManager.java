@@ -36,6 +36,13 @@ public class TLSessionManager extends TLBaseSessionManager {
 
     // ======================== 实现抽象方法 ========================
 
+    /** 2026-12-31 审计 M5：文件版会话是否存在按会话文件判定（写回已删会话防复活用） */
+    @Override
+    protected Boolean sessionExistsOf(String sessionId, String userId) {
+        if (sessionId == null || sessionId.isEmpty()) return false;
+        return !findSessionFiles(getSessionStorePath(userId), sessionId).isEmpty();
+    }
+
     /**
      * 每个会话文件当前已写入的行数。文件版是只追加不覆盖的，
      * 原来每次都 {@code Files.lines(file).count()} 全文件扫描来算 roundSeq，

@@ -113,6 +113,9 @@ public class TLMemoryIdempotencyStore implements TLToolIdempotencyStore {
     @Override
     public synchronized boolean fail(String key, String token) {
         if (key == null || key.isEmpty() || token == null) return false;
+        // 2026-12-31 审计 M10②：墓碑上限淘汰前先清过期墓碑（旧实现直接 FIFO 淘汰，
+        // 可能先挤掉仍有效的墓碑，而早过期的还占着位置）；不动 entries（保持 RUNNING 代次语义）
+        purgeExpiredTombstones();
         long now = System.currentTimeMillis();
         Entry e = entries.get(key);
         if (e != null) {
@@ -153,6 +156,11 @@ public class TLMemoryIdempotencyStore implements TLToolIdempotencyStore {
             Map.Entry<String, Entry> e = it.next();
             if (e.getValue().expireAt > 0 && e.getValue().expireAt < now) it.remove();
         }
+        purgeExpiredTombstones();
+    }
+
+    private void purgeExpiredTombstones() {
+        long now = System.currentTimeMillis();
         Iterator<Map.Entry<String, Tombstone>> tit = tombstones.entrySet().iterator();
         while (tit.hasNext()) {
             Map.Entry<String, Tombstone> e = tit.next();

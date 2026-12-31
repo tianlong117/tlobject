@@ -1,10 +1,12 @@
 package cn.tianlong.tlobject.aiagent.policy;
 
+import java.net.IDN;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
 import java.util.Arrays;
 import java.util.Locale;
 
@@ -257,6 +259,42 @@ public final class TLSsrfPolicy {
     }
 
     /**
+     * host 的 WHATWG/IDNA 归一化（2026-12-31 审计 M1）：
+     * - %XX 解码（decodeHost）；去掉 TAB/LF/CR（WHATWG URL parser 会忽略）；
+     * - 其他控制字符 → 返回 null（非法，fail-closed）；
+     * - 含非 ASCII 时：NFKC 全角折叠（全角数字→ASCII）+ U+3002/U+FF0E/U+FF61 → '.'，
+     *   再 IDN.toASCII 转 punycode（Chromium 按 UTS46 同样把全角数字/句点归一化到 ASCII 数字 IP，
+     *   Java URI/URL 却把全角 host 原样返回，endsInNumber 不认 → 数字 IP 判定可被绕过）；转换失败返回 null。
+     * 返回 null 表示 host 非法（调用方按拒绝处理）。
+     */
+    static String normalizeHost(String host) {
+        if (host == null) return null;
+        String h = decodeHost(host.trim());
+        if (h == null) return null;
+        StringBuilder sb = new StringBuilder(h.length());
+        for (int i = 0; i < h.length(); i++) {
+            char c = h.charAt(i);
+            if (c == '\t' || c == '\n' || c == '\r') continue;
+            if (c < 0x20 || c == 0x7f) return null;
+            sb.append(c);
+        }
+        h = sb.toString().trim();
+        if (h.isEmpty()) return h;
+        boolean nonAscii = false;
+        for (int i = 0; i < h.length(); i++) {
+            if (h.charAt(i) > 0x7f) { nonAscii = true; break; }
+        }
+        if (!nonAscii) return h;
+        try {
+            String n = Normalizer.normalize(h, Normalizer.Form.NFKC);
+            n = n.replace('。', '.').replace('．', '.').replace('｡', '.');
+            return IDN.toASCII(n);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
      * 执行器级网络兜底（不做 DNS 解析——各工具自身的 DNS 守卫负责解析后检查）：
      * 校验 URL 语法（仅 http/https、必须有主机名）与字面 IP 是否命中始终拒绝段。
      * 宽松/严格私网策略由调用方工具自己按配置决定，这里只管"任何配置都不该访问"的地址。
@@ -266,6 +304,10 @@ public final class TLSsrfPolicy {
     public static String checkUrlLiteral(String url) {
         if (url == null || url.trim().isEmpty()) return null;
         String raw = url.trim();
+        // WHATWG URL parser 会剥掉 TAB/LF/CR：带这些字符的 URL 在这里直接拒绝（fail-closed），
+        // 避免 "http://169.254.\t169.254/" 这类形式在别处被归一化后绕过
+        if (raw.indexOf('\t') >= 0 || raw.indexOf('\n') >= 0 || raw.indexOf('\r') >= 0)
+            return "URL 不合法（含控制字符）: " + raw.replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r");
         String[] sh = schemeAndHost(raw);
         if (sh == null) return "URL 不合法: " + raw;
         String scheme = sh[0];
@@ -274,7 +316,12 @@ public final class TLSsrfPolicy {
             return "只允许 http/https URL: " + raw;
         if (host == null || host.trim().isEmpty())
             return "URL 缺少主机名: " + raw;
-        String h = decodeHost(host).trim().toLowerCase(Locale.ROOT);
+        String normalized = normalizeHost(host);
+        if (normalized == null)
+            return "URL 主机名不合法（含控制字符或无法归一化）: " + host;
+        if (normalized.isEmpty())
+            return "URL 缺少主机名: " + raw;
+        String h = normalized.toLowerCase(Locale.ROOT);
         if (h.equals("metadata.google.internal") || h.equals("169.254.169.254")
                 || h.equals("169.254.170.2") || h.equals("100.100.100.200"))
             return "不允许访问该地址: " + host;
@@ -322,7 +369,10 @@ public final class TLSsrfPolicy {
         String[] sh = schemeAndHost(url.trim());
         if (sh == null || sh[1] == null || sh[1].trim().isEmpty()) return null;
         String host = decodeHost(sh[1]).trim();
-        String bare = stripBrackets(host);
+        // 2026-12-31 审计 M1：先做与 checkUrlLiteral 同口径的归一化（全角/IDNA），再按 ASCII host 做 DNS
+        String normHost = normalizeHost(sh[1]);
+        if (normHost == null || normHost.isEmpty()) return null;   // 非法 host 已由 checkUrlLiteral 拒绝
+        String bare = stripBrackets(normHost);
         if (parseIpLiteral(bare) != null) return null;   // 字面 IP 已由 checkUrlLiteral 判定
         if (bare.indexOf(':') >= 0) return null;         // 非法 IPv6 已由 checkUrlLiteral 拒绝
         try {
@@ -338,5 +388,25 @@ public final class TLSsrfPolicy {
             // 解析不到：交给工具本身报错（不把 DNS 故障当作 SSRF）
         }
         return null;
+    }
+
+    /**
+     * host 是否可解析（字面 IP 或系统 DNS 能解析出地址）。
+     * 供调用方判断"放行结果"是否可缓存（DNS 故障返回 false，不能当"已确认允许"缓存）。
+     */
+    public static boolean hostResolvable(String host) {
+        if (host == null) return false;
+        String norm = normalizeHost(host);
+        if (norm == null) return false;
+        String bare = stripBrackets(norm.trim());
+        if (bare.isEmpty()) return false;
+        if (parseIpLiteral(bare) != null) return true;
+        if (bare.indexOf(':') >= 0) return false;
+        try {
+            InetAddress.getAllByName(bare);
+            return true;
+        } catch (UnknownHostException e) {
+            return false;
+        }
     }
 }

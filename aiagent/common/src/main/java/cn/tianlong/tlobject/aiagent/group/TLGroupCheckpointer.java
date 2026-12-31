@@ -33,8 +33,12 @@ public class TLGroupCheckpointer implements GroupCheckpointStore, TLParamString 
     private final IObject runsTable;
     private final IObject checkpointsTable;
 
-    /** threadId → 已写入的最大 seq */
+    /** threadId → 已写入的最大 seq（终态收口时移除防长期增长） */
     private final Map<String, Integer> lastSeq = new ConcurrentHashMap<>();
+
+    /** 终态状态（命中后清 lastSeq 内存游标） */
+    private static final java.util.Set<String> TERMINAL_STATUSES =
+            java.util.Set.of("COMPLETED", "FAILED", "ABORTED", "EXPIRED");
 
     /** ai_group_runs.version 列是否已就绪（老库幂等迁移；2026-12-28） */
     private volatile boolean versionColumnReady = false;
@@ -130,9 +134,16 @@ public class TLGroupCheckpointer implements GroupCheckpointStore, TLParamString 
             return false;
         }
         int upAffected = affectedRows(upR);
-        if (upAffected == 0) {
-            caller.putLog("checkpoint: group run " + threadId + " 已非 RUNNING，快照 seq=" + seq
-                    + " 不再推进游标", cn.tianlong.tlobject.modules.LogLevel.WARN);
+        // 2026-12-31 审计 M6：-1（表未回 DB_R_RESULT）不能当成功，与 casStatus 同口径 fail-closed
+        if (upAffected <= 0) {
+            if (upAffected < 0) {
+                caller.putLog("checkpoint: 更新 group 游标未返回影响行数（DB_R_RESULT），fail-closed 视为失败: run "
+                        + threadId, cn.tianlong.tlobject.modules.LogLevel.WARN);
+                markDegraded(threadId);
+            } else {
+                caller.putLog("checkpoint: group run " + threadId + " 已非 RUNNING，快照 seq=" + seq
+                        + " 不再推进游标", cn.tianlong.tlobject.modules.LogLevel.WARN);
+            }
             return false;
         }
         lastSeq.put(threadId, seq);
@@ -179,6 +190,7 @@ public class TLGroupCheckpointer implements GroupCheckpointStore, TLParamString 
     @Override
     public synchronized void finishRun(String threadId, String status, String finalOutput) {
         if (threadId == null || status == null) return;
+        lastSeq.remove(threadId);   // 终态收口：清内存游标
         LinkedHashMap<String, Object> p = new LinkedHashMap<>();
         p.put("status", status);
         p.put("final_output", finalOutput == null ? "" : finalOutput);
@@ -192,6 +204,7 @@ public class TLGroupCheckpointer implements GroupCheckpointStore, TLParamString 
 
     /**
      * 状态迁移 CAS（条件 UPDATE + version+1 + 影响行数判定）：跨进程防双恢复/防状态互相覆盖。
+     * 并发正确性靠 WHERE 里的 status 条件；version=version+1 只做版本号递增（不在 WHERE 参与判定）。
      */
     @Override
     public synchronized boolean casStatus(String threadId, String toStatus, String finalOutput,
@@ -222,7 +235,11 @@ public class TLGroupCheckpointer implements GroupCheckpointStore, TLParamString 
                 .setParam(DB_P_SQL, sql.toString())
                 .setParam(DB_P_PARAMS, p));
         int affected = affectedRows(r);
-        if (affected >= 0) return ok(r) && affected > 0;
+        if (affected >= 0) {
+            boolean hit = ok(r) && affected > 0;
+            if (hit && TERMINAL_STATUSES.contains(toStatus)) lastSeq.remove(threadId);
+            return hit;
+        }
         // 表实现未返回影响行数（DB_R_RESULT）：fail-closed + 告警（见 TLWorkflowCheckpointer 同口径）
         if (ok(r)) {
             caller.putLog("casStatus: 表实现未返回影响行数（DB_R_RESULT），fail-closed 视为未命中: thread="
@@ -317,8 +334,10 @@ public class TLGroupCheckpointer implements GroupCheckpointStore, TLParamString 
         rec.degraded = num(row, "degraded", 0) != 0;
         rec.createdAt = num(row, "created_at", 0L);
         rec.updatedAt = num(row, "updated_at", 0L);
-        // 同 TLWorkflowCheckpointer：并发 appendSnapshot 推进过的内存游标不得被 DB 旧值覆盖
-        lastSeq.merge(threadId, rec.lastSeq, Math::max);
+        // 同 TLWorkflowCheckpointer：并发 appendSnapshot 推进过的内存游标不得被 DB 旧值覆盖；
+        // 终态 run 不回填（避免清掉的游标每次 loadRun 又被加回来）
+        if (rec.status == null || !TERMINAL_STATUSES.contains(rec.status))
+            lastSeq.merge(threadId, rec.lastSeq, Math::max);
         return rec;
     }
 
@@ -383,6 +402,7 @@ public class TLGroupCheckpointer implements GroupCheckpointStore, TLParamString 
         for (Map<String, Object> row : rows) {
             String tid = str(row, "thread_id");
             if (tid == null || tid.isEmpty()) continue;
+            lastSeq.remove(tid);
             LinkedHashMap<String, Object> d = new LinkedHashMap<>();
             d.put("thread_id", tid);
             caller.putMsg(checkpointsTable, caller.createMsg().setAction(DB_DELETE)

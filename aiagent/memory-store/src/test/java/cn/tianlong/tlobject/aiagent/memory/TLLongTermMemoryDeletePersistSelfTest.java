@@ -31,6 +31,7 @@ public class TLLongTermMemoryDeletePersistSelfTest {
             testClearAllAll(base.resolve("t4"));
             testClearAllUserWithNamespace(base.resolve("t5"));
             testDeleteCompactFailureReportsFailure(base.resolve("t6"));
+            testDeleteRetryAfterCompactFailure(base.resolve("t7"));
         } finally {
             deleteRecursively(base);
         }
@@ -138,6 +139,31 @@ public class TLLongTermMemoryDeletePersistSelfTest {
         check("15 compact 失败时 delete 返回 RESULT=false + error=compact_failed",
                 compactFailRejected);
         if (!compactFailRejected) System.out.println("    detail: " + r.getParam("error"));
+    }
+
+    /** 2026-12-31 审计 H3：compact 失败后重试 delete 必须真正再次 compact 落盘（旧实现重试被
+     *  deletedKeys 短路成"不存在"直接返回，磁盘旧记录永不清理、重启复活） */
+    static void testDeleteRetryAfterCompactFailure(Path base) throws Exception {
+        Files.createDirectories(base);
+        final int[] failRemaining = {1};
+        TLLongTermMemoryModule m = new TLLongTermMemoryModule("testMemory") {
+            @Override protected synchronized boolean compact() {
+                if (failRemaining[0] > 0) { failRemaining[0]--; return false; }
+                return super.compact();
+            }
+        };
+        setField(m, TLLongTermMemoryModule.class, "storagePath", base.toString());
+        m.init();
+        store(m, "erin", "k", "v");
+        m.persistPending();
+        TLMsg first = m.delete(null, msg("erin", "k"));
+        check("16 首次 delete compact 失败返回 compact_failed",
+                !first.parseBoolean("result", true)
+                        && "compact_failed".equals(first.getStringParam("error", "")));
+        TLMsg retry = m.delete(null, msg("erin", "k"));
+        check("17 重试 delete 再次触发 compact 并成功", retry.parseBoolean("result", false));
+        TLLongTermMemoryModule m2 = newModule(base, "");
+        check("18 重试成功后重启不复活", !has(m2, "erin", "k"));
     }
 
     // ======================== helpers ========================

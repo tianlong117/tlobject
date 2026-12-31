@@ -1133,10 +1133,14 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         }
         String rawFilter = msg.getStringParam("sessionId", "");
         String filter = rawFilter.isEmpty() ? "" : resolveSession(rawFilter);
+        // 2026-12-31 审计 M11：带调用方身份（userId systemArgs）时只列出属于该用户的授权；
+        // 任一方为空保持兼容（无属主历史授权/内部调用）
+        String actor = approvalActorOf(msg);
         List<Map<String, Object>> list = new ArrayList<>();
         synchronized (approvedGrants) {
             for (ApprovalGrant g : approvedGrants.values()) {
                 if (!filter.isEmpty() && !filter.equals(g.sessionId)) continue;
+                if (!grantMatchesUser(g, actor)) continue;
                 list.add(g.toMap());
             }
         }
@@ -1168,12 +1172,15 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         String ruleId = msg.getStringParam("ruleId", "");
         boolean hasOp = msg.containsParam("operation");
         String operation = msg.getStringParam("operation", "");
+        // 2026-12-31 审计 M11：带调用方身份时不得撤销属于其他用户的授权（空身份保持兼容）
+        String actor = approvalActorOf(msg);
         int removed = 0;
         synchronized (approvedGrants) {
             java.util.Iterator<Map.Entry<String, ApprovalGrant>> it = approvedGrants.entrySet().iterator();
             while (it.hasNext()) {
                 ApprovalGrant g = it.next().getValue();
                 if (!sessionId.equals(g.sessionId)) continue;
+                if (!grantMatchesUser(g, actor)) continue;
                 if (!all) {
                     if (!ruleId.equals(g.ruleId)) continue;
                     if (hasOp && !operation.equals(g.operation)) continue;
@@ -1207,7 +1214,7 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
             boolean known = approvalRules.containsKey(ruleId) || prefixRuleNames.containsValue(ruleId)
                     // 执行器动态合成规则 policy_unclassified:<tool>（未声明策略+敏感参数门禁）：
                     // 不在 approvalRules 表里但确实可命中，允许预授权（2026-12-30 审计）
-                    || (ruleId.startsWith("policy_unclassified:") && ruleId.length() > "policy_unclassified:".length());
+                    || isValidPolicyUnclassifiedRule(ruleId);
             if (!known) {
                 return createMsg().setParam(RESULT, false)
                         .setParam("error", "规则不在册: " + ruleId + "（永不命中的授权，已拒绝）");
@@ -1342,6 +1349,15 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         if (g.userId == null || g.userId.isEmpty()) return true;
         if (userId == null || userId.isEmpty()) return true;
         return g.userId.equals(userId);
+    }
+
+    /** 执行器动态合成的规则 policy_unclassified:<tool>：后缀必须是合法工具名
+     *  （2026-12-31 审计 M11：旧实现只校验非空，可写入永不命中的伪授权） */
+    private static boolean isValidPolicyUnclassifiedRule(String ruleId) {
+        if (ruleId == null || !ruleId.startsWith("policy_unclassified:")) return false;
+        String suffix = ruleId.substring("policy_unclassified:".length());
+        return suffix.length() > 0 && suffix.length() <= 100
+                && suffix.matches("[A-Za-z0-9_.\\-]+");
     }
 
     /** 写入一条授权（幂等覆盖；超上限驱逐最旧）。返回写入的授权，供回收已排队 pending 用。 */

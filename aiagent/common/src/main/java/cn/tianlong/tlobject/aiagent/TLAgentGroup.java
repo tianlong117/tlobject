@@ -946,8 +946,12 @@ public class TLAgentGroup extends TLBaseModule
 
         // progress runId：checkpoint run 用 runId（=threadId）作稳定分组键，恢复后事件落回同一面板
         // （旧实现每次 chat/resume 各自 name_nanoTime，续跑事件新建面板、原面板停在旧状态）
-        TLAgentGroupProgressPublisher progress = createProgressPublisher(msg,
-                checkpoint && runId != null ? runId : null);
+        // 2026-12-31 审计（低）：无 runId 时走一参重载——子类覆写 createProgressPublisher(input)
+        // 仍能拦截（旧实现内部直接调二参，覆写一参不再生效）
+        String progressRunId = checkpoint && runId != null ? runId : null;
+        TLAgentGroupProgressPublisher progress = progressRunId != null
+                ? createProgressPublisher(msg, progressRunId)
+                : createProgressPublisher(msg);
         RunContext ctx = new RunContext(baseSession, rootSessionId, roundId, gUserId, progress,
                 checkpoint, runId, toolId, toolName, callerAgent, state, store);
         if (progress != null)

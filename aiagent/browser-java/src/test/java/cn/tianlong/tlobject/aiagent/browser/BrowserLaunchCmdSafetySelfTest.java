@@ -69,6 +69,13 @@ public class BrowserLaunchCmdSafetySelfTest {
         check("navigate SSRF 数字形式无法解析 fail-closed",
                 JavaBrowserEngine.checkNavigateSsrf("http://1.2.3.4.5/") != null
                         && JavaBrowserEngine.checkNavigateSsrf("http://abc.0x1/") != null);
+        // 2026-12-31 审计 M1：全角数字/表意句号 host（Chromium 按 UTS46 归一化成 169.254.169.254）
+        check("navigate SSRF 拒绝全角数字/全角句点/表意句号 host",
+                JavaBrowserEngine.checkNavigateSsrf("http://１６９.２５４.１６９.２５４/") != null
+                        && JavaBrowserEngine.checkNavigateSsrf("http://169。254。169。254/") != null
+                        && JavaBrowserEngine.checkNavigateSsrf("http://１６９.２５４.１６９.２５４/a b") != null);
+        check("navigate SSRF 拒绝含 TAB/换行的 URL",
+                JavaBrowserEngine.checkNavigateSsrf("http://169.254.169.254\t/") != null);
 
         System.out.println("[BrowserLaunchCmdSafetySelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);

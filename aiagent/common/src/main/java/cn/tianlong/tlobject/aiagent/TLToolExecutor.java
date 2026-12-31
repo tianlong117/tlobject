@@ -330,20 +330,33 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
     protected TLBaseModule init() { return this; }
 
     /** 未声明策略的工具：参数键里命中的敏感键（用于 warn 告警与 enforce 默认审批）。
-     *  支持 camelCase/snake_case（统一归一化匹配），并递归扫描嵌套 Map 与 List
+     *  支持 camelCase/snake_case（统一归一化匹配），并递归扫描嵌套 Map/List/Object[]
      *  （如 {"params":{"path":...}} → params.path；{"files":[{"path":...}]} → files[0].path）。
-     *  2026-12-30 审计：旧实现只扫一层 Map，List 内 Map 与更深嵌套可绕开 policy_unclassified。 */
+     *  2026-12-30 审计：旧实现只扫一层 Map；2026-12-31 审计：深度上限 4 直接 return 且无环保护——
+     *  第 5 层嵌套即可绕过 policy_unclassified，自引用 Map 会栈溢出。现改为：
+     *  全量遍历（IdentityHashMap 防环，共享引用只扫一次）+ 总节点预算，预算耗尽按
+     *  "存在未完全扫描的敏感参数" 处理（fail-closed，照样触发审批）。 */
     private static List<String> sensitiveArgKeys(Map<String, Object> args) {
         if (args == null || args.isEmpty()) return Collections.emptyList();
         List<String> hits = new ArrayList<>();
-        collectSensitiveArgKeys(args, "", 0, hits);
+        java.util.IdentityHashMap<Object, Boolean> seen = new java.util.IdentityHashMap<>();
+        int[] budget = {SENSITIVE_ARGS_NODE_BUDGET};
+        collectSensitiveArgKeys(args, "", seen, budget, hits);
         return hits;
     }
 
-    private static final int SENSITIVE_ARGS_MAX_DEPTH = 4;
+    /** 嵌套容器扫描预算：超过即 fail-closed 加截断标记（真实工具参数远小于此） */
+    private static final int SENSITIVE_ARGS_NODE_BUDGET = 5000;
+    private static final String SENSITIVE_ARGS_TRUNCATED = "<嵌套过深/过大，未完全扫描>";
 
-    private static void collectSensitiveArgKeys(Object node, String prefix, int depth, List<String> hits) {
-        if (node == null || depth > SENSITIVE_ARGS_MAX_DEPTH) return;
+    private static void collectSensitiveArgKeys(Object node, String prefix,
+            java.util.IdentityHashMap<Object, Boolean> seen, int[] budget, List<String> hits) {
+        if (node == null) return;
+        if (seen.put(node, Boolean.TRUE) != null) return;   // 自引用/共享引用：不重复递归
+        if (--budget[0] < 0) {
+            if (!hits.contains(SENSITIVE_ARGS_TRUNCATED)) hits.add(SENSITIVE_ARGS_TRUNCATED);
+            return;
+        }
         if (node instanceof Map) {
             for (Map.Entry<?, ?> e : ((Map<?, ?>) node).entrySet()) {
                 if (e.getKey() == null) continue;
@@ -359,7 +372,7 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                 }
                 if (v instanceof Map || v instanceof List || v instanceof Object[]) {
                     String p = prefix.isEmpty() ? k : prefix + "." + k;
-                    collectSensitiveArgKeys(v, p, depth + 1, hits);
+                    collectSensitiveArgKeys(v, p, seen, budget, hits);
                 }
             }
         } else if (node instanceof List || node instanceof Object[]) {
@@ -367,8 +380,10 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                     ? (List<?>) node : java.util.Arrays.asList((Object[]) node);
             int i = 0;
             for (Object item : items) {
-                if (item instanceof Map || item instanceof List || item instanceof Object[])
-                    collectSensitiveArgKeys(item, prefix + "[" + i + "]", depth + 1, hits);
+                if (item instanceof Map || item instanceof List || item instanceof Object[]) {
+                    collectSensitiveArgKeys(item, prefix + "[" + i + "]", seen, budget, hits);
+                    if (budget[0] < 0) break;
+                }
                 i++;
             }
         }

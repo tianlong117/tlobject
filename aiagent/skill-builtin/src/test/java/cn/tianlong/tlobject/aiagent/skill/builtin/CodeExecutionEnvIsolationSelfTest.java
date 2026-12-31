@@ -28,7 +28,8 @@ public class CodeExecutionEnvIsolationSelfTest implements TLAiAgentParamString {
 
     public static void main(String[] args) {
         // 找一个父进程里存在、但不在白名单里的变量，验证它被子进程清掉
-        String marker = firstPresent("USERNAME", "USER", "LOGNAME", "COMPUTERNAME", "HOSTNAME");
+        // （2026-12-31：USER 已加入白名单（POSIX 常用非机密变量），候选去掉 USER/LOGNAME）
+        String marker = firstPresent("USERNAME", "COMPUTERNAME", "HOSTNAME");
 
         String py = "import os,sys\n"
                 + "print('ISOLATED=' + str(sys.flags.isolated))\n"

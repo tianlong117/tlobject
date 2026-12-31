@@ -78,6 +78,12 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
     /** 已删除条目的key集合（用于compact时过滤） */
     private Set<String> deletedKeys;
 
+    /** 2026-12-31 审计：存在"已标删但尚未成功落盘"的删除（compact 失败遗留）——
+     *  persistPending 见到它也会补做 compact，delete 重试时据此重新落盘 */
+    private boolean pendingDeleteCompact = false;
+    /** 失败自动重试计数（5s/10s/15s 最多 3 次；成功清零） */
+    private int compactRetryAttempts = 0;
+
     /** 是否已加载 */
     private boolean loaded = false;
 
@@ -453,9 +459,14 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         // 缓存淘汰（ensureCapacity）只从内存移除、数据仍在磁盘：removed==null 不代表不存在。
         // 旧实现以 removed!=null 为门 → 淘汰后的条目 delete 返回 false、不记已删、不重写磁盘，
         // 且 retrieve 磁盘回落又能把它放回缓存（已删记忆复活）。
-        boolean onDisk = removed == null && !pendingRemoved
-                && !deletedKeys.contains(scopedKey) && findEntryOnDisk(scopedKey) != null;
-        boolean existed = removed != null || pendingRemoved || onDisk;
+        // 2026-12-31 审计：上次 delete 的 compact 失败时 deletedKeys 已含该 key，重试会被
+        // "已标删 ⇒ 磁盘不存在" 的短路判成不存在 → 永远不再 compact（旧记录留在磁盘，重启复活）。
+        // 故"已标删但磁盘仍在"（lingeringOnDisk）同样视为需要重新落盘的删除。
+        boolean alreadyDeleted = deletedKeys.contains(scopedKey);
+        boolean lingeringOnDisk = alreadyDeleted && findEntryOnDiskRaw(scopedKey) != null;
+        boolean onDisk = removed == null && !pendingRemoved && !alreadyDeleted
+                && findEntryOnDiskRaw(scopedKey) != null;
+        boolean existed = removed != null || pendingRemoved || onDisk || lingeringOnDisk;
         // 删除必须落盘：persistPending 只追加新条目，不能表达"删除"。
         // 这里同步 compact（删除是低频操作）：异步排队的话，"删除后立刻重启"仍可能
         // 在任务执行前退出，旧 JSONL 记录会被 loadFromDisk 读回来。
@@ -466,6 +477,8 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
                 // 2026-12-30 审计：compact 失败（磁盘读/写失败）时旧实现仍回 RESULT=true，
                 // 但旧 JSONL 记录还在磁盘 → 重启 loadFromDisk 会把已删记忆读回。如实失败，
                 // deletedKeys 保留待下次 compact 重试（内存侧 retrieve 已不可见）。
+                pendingDeleteCompact = true;
+                scheduleCompactRetry();
                 putLog("Memory delete: compact failed, deletion not durable (key=" + scopedKey + ")",
                         LogLevel.WARN);
                 return createMsg().setParam(RESULT, false).setParam("removed", true)
@@ -696,9 +709,29 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         }
 
         // 有失败时不做 compact：deletedKeys 与磁盘尚未对齐，留给下次成功的 persist 收口
-        if (!anyFailed && deletedKeys.size() >= COMPACT_THRESHOLD) {
+        // 2026-12-31：此前 delete compact 失败（pendingDeleteCompact）也在这里补做
+        if (!anyFailed && (deletedKeys.size() >= COMPACT_THRESHOLD || pendingDeleteCompact)) {
             compact();
         }
+    }
+
+    /** 删除落盘失败后的延迟重试（独立守护线程，不阻塞单线程写队列）：5s/10s/15s 最多 3 次 */
+    private void scheduleCompactRetry() {
+        if (compactRetryAttempts >= 3) return;
+        int attempt = ++compactRetryAttempts;
+        long delayMs = 5000L * attempt;
+        Thread t = new Thread(() -> {
+            try {
+                Thread.sleep(delayMs);
+                if (pendingDeleteCompact) compact();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Exception e) {
+                putLog("Memory compact retry failed: " + e, LogLevel.WARN);
+            }
+        }, "longterm-memory-compact-retry");
+        t.setDaemon(true);
+        t.start();
     }
 
     /**
@@ -795,6 +828,13 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
             allOk = false;
             putLog("Failed to compact memory: " + e.getMessage(), LogLevel.ERROR);
         }
+        if (allOk) {
+            pendingDeleteCompact = false;
+            compactRetryAttempts = 0;
+        } else if (deletedKeys != null && !deletedKeys.isEmpty()) {
+            pendingDeleteCompact = true;
+            scheduleCompactRetry();
+        }
         return allOk;
     }
 
@@ -829,6 +869,12 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
     private TLMemoryEntry findEntryOnDisk(String scopedKey) {
         if (scopedKey == null) return null;
         if (deletedKeys.contains(scopedKey)) return null;
+        return findEntryOnDiskRaw(scopedKey);
+    }
+
+    /** 磁盘原始查找（**不过滤 deletedKeys**）：delete 重试/防复活判定"已标删但磁盘仍在"用 */
+    private TLMemoryEntry findEntryOnDiskRaw(String scopedKey) {
+        if (scopedKey == null) return null;
         List<TLMemoryEntry> list = readEntries(getUserStorePath(extractUserId(scopedKey)));
         if (list == null) return null;
         TLMemoryEntry found = null;

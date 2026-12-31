@@ -117,9 +117,14 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     /** 工厂 commonParams 中的控制中心名；未配置为 null（启动时解析一次） */
     private String controlCenterName;
 
-    /** manual /wf resume|approve 正在执行的目标会话（2026-12-30：删会话运行中守卫，防删除后写回复活） */
-    private final java.util.Set<String> workflowCommandSessions =
-            java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** manual /wf resume|approve 正在执行的目标会话 → 并发命令计数（2026-12-30；2026-12-31 审计 M5：
+     *  改用引用计数——旧实现 Set，同会话并发两个 /wf 命令时先结束的 finally remove 会把另一个的守卫一起摘掉）。 */
+    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>
+            workflowCommandSessions = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** 删会话与 /wf resume|approve 守卫登记的互斥锁 + 正在删除中的会话（关闭 检查→删除 TOCTOU） */
+    private final Object sessionGuardLock = new Object();
+    private final java.util.Set<String> deletingSessions = new java.util.HashSet<>();
 
     @Override
     protected void setModuleParams() {
@@ -1212,9 +1217,19 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         // 2026-12-30 审计 M3：resume/approve 同步执行工作流，不经过 agent 轮次计数；执行期间
         // 登记目标会话，删会话守卫据此拒绝（避免删完后结果写回"复活"已删会话）
         String guardedSession = null;
-        if ("resume".equals(sub) || "approve".equals(sub))
+        if ("resume".equals(sub) || "approve".equals(sub)) {
             guardedSession = resolveWorkflowRunSession(instance, threadId, req);
-        if (guardedSession != null) workflowCommandSessions.add(guardedSession);
+            if (guardedSession != null) {
+                synchronized (sessionGuardLock) {
+                    if (deletingSessions.contains(guardedSession))
+                        return fail("会话正在删除中，请稍后再恢复工作流: " + guardedSession);
+                    workflowCommandSessions
+                            .computeIfAbsent(guardedSession,
+                                    k -> new java.util.concurrent.atomic.AtomicInteger())
+                            .incrementAndGet();
+                }
+            }
+        }
         try {
             TLMsg r;
             try {
@@ -1225,7 +1240,16 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             if (r == null) return fail("工作流模块无响应");
             return handleWorkflowCommandResult(sub, threadId, msg, r);
         } finally {
-            if (guardedSession != null) workflowCommandSessions.remove(guardedSession);
+            if (guardedSession != null) releaseWorkflowCommandGuard(guardedSession);
+        }
+    }
+
+    /** 释放 /wf 命令会话守卫（引用计数归零才摘除） */
+    private void releaseWorkflowCommandGuard(String sessionId) {
+        synchronized (sessionGuardLock) {
+            java.util.concurrent.atomic.AtomicInteger c = workflowCommandSessions.get(sessionId);
+            if (c == null) return;
+            if (c.decrementAndGet() <= 0) workflowCommandSessions.remove(sessionId);
         }
     }
 
@@ -1265,9 +1289,11 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             return ok("已拒绝本次审批（工作流停在前一节点完成态，可稍后再次批准）", data);
         }
         // resume / approve：把关键字段带回 UI（response=工作流汇总正文）
+        boolean resultOk = r.parseBoolean(RESULT, false);
+        boolean waiting = r.parseBoolean("waiting", false);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("threadId", r.getStringParam("threadId", threadId));
-        data.put("result", r.parseBoolean(RESULT, false));
+        data.put("result", resultOk);
         data.put("message", r.getStringParam("message", ""));
         data.put("response", r.getStringParam(AI_P_RESPONSE, ""));
         data.put("elapsed", r.getParam("elapsed"));
@@ -1275,36 +1301,37 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         data.put("uncertainNodes", r.getParam("uncertainNodes"));
         data.put("pausedNode", r.getStringParam("pausedNode", ""));
         data.put("pauseReason", r.getStringParam("pauseReason", ""));
-        data.put("waiting", r.parseBoolean("waiting", false));
+        data.put("waiting", waiting);
         data.put("sessionId", r.getStringParam(AI_P_SESSIONID, ""));
         data.put("rootSessionId", r.getStringParam("rootSessionId", ""));
         data.put("sessionPersisted", false);
         // manual approve（无工具等待者）完成时：把最终产出写回原会话（重登/刷新可见）
-        if ("approve".equals(sub) && !r.parseBoolean("waiting", false)
-                && r.parseBoolean(RESULT, false)) {
+        if ("approve".equals(sub) && !waiting && resultOk) {
             persistWorkflowResult(msg, r, data);
         }
         String label = "approve".equals(sub) ? "审批已通过" : "工作流已恢复";
+        // 2026-12-31 审计 N2：与 abort/reject/fork 对齐——运行期失败（RESULT=false 且非审批暂停等待）
+        // 不能顶层返回 success；审批暂停合法地回 RESULT=false + waiting=true，仍按成功返回
+        if (!resultOk && !waiting) {
+            return fail(label + "失败: " + r.getStringParam("message", ""), data);
+        }
         return ok(label + ": " + r.getStringParam("message", ""), data);
     }
 
-    /** 取工作流 run 的目标会话（root_session_id 优先），供删会话运行中守卫登记；查不到返回 null */
+    /** 取工作流 run 的目标会话（root_session_id 优先），供删会话运行中守卫登记；查不到返回 null。
+     *  2026-12-31 审计 N3：改为按 threadId 精确查 workflowRunInfo（旧实现用 workflowListRuns
+     *  limit=200 扫描，不在最近 200 条内的旧 run 返回 null → 不登记守卫 → 恢复期间删会话可能写回复活）。 */
     private String resolveWorkflowRunSession(Object instance, String threadId, TLMsg cmdMsg) {
         if (!(instance instanceof IObject) || threadId == null || threadId.isEmpty()) return null;
         try {
-            TLMsg lr = createMsg().setAction("workflowListRuns").setParam("limit", 200);
-            lr.setSystemParam(AI_P_USERID, cmdMsg.getSystemParam(AI_P_USERID, ""));
-            lr.setSystemParam(IGNOREMODULEISNULL, true);
-            TLMsg lrResp = putMsg((IObject) instance, lr);
-            Object runs = lrResp == null ? null : lrResp.getParam("runs");
-            if (!(runs instanceof List)) return null;
-            for (Object o : (List<?>) runs) {
-                if (!(o instanceof Map)) continue;
-                Map<?, ?> row = (Map<?, ?>) o;
-                Object tid = row.get("thread_id");
-                if (tid == null || !threadId.equals(String.valueOf(tid))) continue;
-                Object root = row.get("root_session_id");
-                Object sid = row.get("session_id");
+            TLMsg q = createMsg().setAction(TLAgentWorkflow.WORKFLOW_RUNINFO)
+                    .setParam(TLAgentWorkflow.P_WORKFLOW_THREADID, threadId);
+            q.setSystemParam(AI_P_USERID, cmdMsg.getSystemParam(AI_P_USERID, ""));
+            q.setSystemParam(IGNOREMODULEISNULL, true);
+            TLMsg resp = putMsg((IObject) instance, q);
+            if (resp != null && resp.parseBoolean(RESULT, false)) {
+                Object root = resp.getParam("rootSessionId");
+                Object sid = resp.getParam("sessionId");
                 String s = root != null && !String.valueOf(root).isEmpty()
                         ? String.valueOf(root) : (sid == null ? "" : String.valueOf(sid));
                 return s.isEmpty() ? null : s;
@@ -1336,11 +1363,30 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         }
         String owner = wfRet.getStringParam(AI_P_USERID, "");
         if (owner.isEmpty()) owner = resolveUid(cmdMsg);
-        // 2026-12-30 审计：写回前确认会话仍存在（DB 版支持属主查询时）；已被删则不写回，避免复活
+        // 2026-12-30 审计 + 2026-12-31 审计 M5：写回前确认会话仍存在，三态 fail-closed：
+        // - DB 版（supported=true）按属主查询；查询故障/无响应 → 不写回
+        // - 文件版等 supported=false → 用 sessionExists 按会话存在性检查（旧实现 fail-open 直接写回 → 已删会话复活）
         TLMsg own = putSafe(targetSessionManager(cmdMsg), createMsg().setAction("sessionOwner")
                 .setParam(AI_P_SESSIONID, target).setParam("userId", owner));
-        if (own != null && own.parseBoolean(RESULT, false)
-                && own.parseBoolean("supported", false) && !own.parseBoolean("found", false)) {
+        if (own == null || !own.parseBoolean(RESULT, false) || own.parseBoolean("error", false)) {
+            data.put("sessionPersisted", false);
+            data.put("sessionPersistError", "无法确认会话是否存在，结果未写回");
+            return;
+        }
+        boolean sessionExists;
+        if (own.parseBoolean("supported", false)) {
+            sessionExists = own.parseBoolean("found", false);
+        } else {
+            TLMsg ex = putSafe(targetSessionManager(cmdMsg), createMsg().setAction("sessionExists")
+                    .setParam(AI_P_SESSIONID, target).setParam("userId", owner));
+            if (ex == null || !ex.parseBoolean(RESULT, false)) {
+                data.put("sessionPersisted", false);
+                data.put("sessionPersistError", "无法确认会话是否存在，结果未写回");
+                return;
+            }
+            sessionExists = ex.parseBoolean("exists", false);
+        }
+        if (!sessionExists) {
             data.put("sessionPersisted", false);
             data.put("sessionPersistError", "会话已删除，结果未写回");
             return;
@@ -1776,36 +1822,51 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         // 做存在性/归属校验——跨用户传 sessionId 时删除虽被拒，内存上下文已被清掉
         TLMsg denyOwner = denyForeignSession(msg, sessionId, userId);
         if (denyOwner != null) return denyOwner;
-        // 运行中会话不能删：在跑轮次会继续写会话行/文件把已删会话复活，且运行态因 busy 清不掉
-        if (workflowCommandSessions.contains(sessionId)) {
-            return fail("会话正在恢复/执行工作流，请稍后再删除: " + sessionId);
+        // 运行中会话不能删：在跑轮次会继续写会话行/文件把已删会话复活，且运行态因 busy 清不掉。
+        // 2026-12-31 审计 M5：检查与删除中标记在 sessionGuardLock 内原子完成（与 /wf resume|approve
+        // 的守卫登记互斥），关闭"检查通过 → 删除之间新起 /wf 恢复"的 TOCTOU。
+        synchronized (sessionGuardLock) {
+            java.util.concurrent.atomic.AtomicInteger cnt = workflowCommandSessions.get(sessionId);
+            if (cnt != null && cnt.get() > 0) {
+                return fail("会话正在恢复/执行工作流，请稍后再删除: " + sessionId);
+            }
+            deletingSessions.add(sessionId);
         }
-        TLMsg runState = putSafe(targetAgent(msg), createMsg().setAction("getSessionRunState")
-                .setParam(AI_P_SESSIONID, sessionId));
-        // 2026-12-30 审计：运行态查询失败/无响应不能当"没在跑"放行（fail-open）→ 拒绝删除
-        if (runState == null || !runState.parseBoolean(RESULT, false)) {
-            putLog("deleteSession: 无法确认会话运行状态，拒绝删除: " + sessionId, LogLevel.WARN);
-            return fail("无法确认会话运行状态，拒绝删除: " + sessionId);
-        }
-        if (runState.getIntParam("running", 0) > 0) {
-            return fail("会话正在运行中，请先停止后再删除: " + sessionId);
-        }
-        // 1. 删除会话记录（DB 版：ai_sessions + ai_session_rounds；文件版：对应文件）
-        TLMsg result = putSafe(targetSessionManager(msg), createMsg()
-                .setAction("deleteSession")
-                .setParam("sessionId", sessionId)
-                .setParam("userId", userId));
-        if (result != null && result.parseBoolean(RESULT, false)) {
-            // 2. 确认删除成功后再清 agent 内存上下文（旧实现先清上下文、删除失败时白清）
-            putSafe(targetAgent(msg), createMsg().setAction(AGENT_CLEARCONTEXT)
+        try {
+            TLMsg runState = putSafe(targetAgent(msg), createMsg().setAction("getSessionRunState")
                     .setParam(AI_P_SESSIONID, sessionId));
-            // 3. 广播所有 Agent 清理该会话的运行态 map。子 agent 与父共享 sid，各实例都留了一份
-            //    cancelFlags/sessionTokenUsage/...；只在“彻底删用户”清会让普通删会话长期残留
-            //    （会话数 × agent 数）。Agent 侧只清空闲会话，在跑返回 busy 不动。
-            clearAgentsSessionRuntime(sessionId);
-            return ok("会话已删除: " + sessionId);
+            // 2026-12-30 审计：运行态查询失败/无响应不能当"没在跑"放行（fail-open）→ 拒绝删除。
+            // 2026-12-31（低）：agent 模块未配置（putMsg 返回 IGNOREMODULEISNULL=false 标记消息）时
+            // 没有可查询的运行态、也没有 agent 能跑会话 → 记 WARN 后放行；其余未知情况仍 fail-closed。
+            boolean agentMissing = runState != null && runState.containsParam(IGNOREMODULEISNULL)
+                    && !runState.parseBoolean(IGNOREMODULEISNULL, true);
+            if (agentMissing) {
+                putLog("deleteSession: agent 模块未配置，跳过运行态检查: " + sessionId, LogLevel.WARN);
+            } else if (runState == null || !runState.parseBoolean(RESULT, false)) {
+                putLog("deleteSession: 无法确认会话运行状态，拒绝删除: " + sessionId, LogLevel.WARN);
+                return fail("无法确认会话运行状态，拒绝删除: " + sessionId);
+            } else if (runState.getIntParam("running", 0) > 0) {
+                return fail("会话正在运行中，请先停止后再删除: " + sessionId);
+            }
+            // 1. 删除会话记录（DB 版：ai_sessions + ai_session_rounds；文件版：对应文件）
+            TLMsg result = putSafe(targetSessionManager(msg), createMsg()
+                    .setAction("deleteSession")
+                    .setParam("sessionId", sessionId)
+                    .setParam("userId", userId));
+            if (result != null && result.parseBoolean(RESULT, false)) {
+                // 2. 确认删除成功后再清 agent 内存上下文（旧实现先清上下文、删除失败时白清）
+                putSafe(targetAgent(msg), createMsg().setAction(AGENT_CLEARCONTEXT)
+                        .setParam(AI_P_SESSIONID, sessionId));
+                // 3. 广播所有 Agent 清理该会话的运行态 map。子 agent 与父共享 sid，各实例都留了一份
+                //    cancelFlags/sessionTokenUsage/...；只在“彻底删用户”清会让普通删会话长期残留
+                //    （会话数 × agent 数）。Agent 侧只清空闲会话，在跑返回 busy 不动。
+                clearAgentsSessionRuntime(sessionId);
+                return ok("会话已删除: " + sessionId);
+            }
+            return fail(result != null ? result.getStringParam("error", "删除失败") : "sessionManager 无响应");
+        } finally {
+            synchronized (sessionGuardLock) { deletingSessions.remove(sessionId); }
         }
-        return fail(result != null ? result.getStringParam("error", "删除失败") : "sessionManager 无响应");
     }
 
     /**
@@ -2137,6 +2198,16 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         return up == null ? "" : String.valueOf(up);
     }
 
+    /** 审批授权管理消息带调用方身份（systemArgs 优先；审批模块据此按 userId 归属过滤/撤销授权，2026-12-31 审计 M11） */
+    private static void setApprovalActor(TLMsg f, TLMsg src) {
+        if (f == null || src == null) return;
+        Object a = src.getSystemParam(AI_P_USERID, null);
+        if (a == null) a = src.getParam(AI_P_USERID);
+        if (a == null) return;
+        String s = String.valueOf(a);
+        if (!s.isEmpty() && !"null".equals(s)) f.setSystemParam(AI_P_USERID, s);
+    }
+
     /** 授权行是否属于调用方：先按持久属主判定（覆盖同名下划线碰撞），再按 webchat_ 前缀；其他前缀（控制台/测试）放行 */
     private boolean grantRowVisibleTo(TLMsg msg, String uid, String sessionId) {
         if (sessionId == null || sessionId.isEmpty()) return true;
@@ -2193,6 +2264,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                     if (deny != null) return fail(deny);
                     f.setParam("sessionId", sid);
                 }
+                setApprovalActor(f, msg);
                 f.setSystemParam(IGNOREMODULEISNULL, true);
                 TLMsg r = putToApproval(f);
                 if (r == null || !r.parseBoolean(RESULT, false)) {
@@ -2217,6 +2289,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 f = createMsg().setAction(APPROVAL_REVOKE).setParam("sessionId", sid).setParam("all", all);
                 if (!ruleId.isEmpty()) f.setParam("ruleId", ruleId);
                 if (!operation.isEmpty()) f.setParam("operation", operation);
+                setApprovalActor(f, msg);
                 f.setSystemParam(IGNOREMODULEISNULL, true);
                 TLMsg r = putToApproval(f);
                 if (r == null || !r.parseBoolean(RESULT, false)) {
@@ -2246,6 +2319,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 String deny = checkSessionOwnership(msg, sid);
                 if (deny != null) return fail(deny);
                 f = createMsg().setAction(APPROVAL_REVOKE).setParam("sessionId", sid).setParam("all", true);
+                setApprovalActor(f, msg);
                 f.setSystemParam(IGNOREMODULEISNULL, true);
                 TLMsg r = putToApproval(f);
                 if (r == null || !r.parseBoolean(RESULT, false)) {
@@ -2277,6 +2351,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 String grantUid = resolveUid(msg);
                 if (grantUid != null && !grantUid.isEmpty()) f.setSystemParam(AI_P_USERID, grantUid);
             }
+            setApprovalActor(f, msg);
             f.setSystemParam(IGNOREMODULEISNULL, true);
             TLMsg r = putToApproval(f);
             if (r == null || !r.parseBoolean(RESULT, false)) {
@@ -2291,6 +2366,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         }
         // status：查该会话通配授权是否存在
         TLMsg f = createMsg().setAction(APPROVAL_GRANTS).setParam("sessionId", sid);
+        setApprovalActor(f, msg);
         f.setSystemParam(IGNOREMODULEISNULL, true);
         TLMsg r = putToApproval(f);
         if (r == null || !r.parseBoolean(RESULT, false)) {

@@ -33,8 +33,12 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
     private final IObject runsTable;
     private final IObject checkpointsTable;
 
-    /** threadId → 已写入的最大 seq（beginRun/loadRun 时播种） */
+    /** threadId → 已写入的最大 seq（beginRun/loadRun 时播种；终态收口时移除防长期增长） */
     private final Map<String, Integer> lastSeq = new ConcurrentHashMap<>();
+
+    /** 终态状态（命中后清 lastSeq 内存游标） */
+    private static final java.util.Set<String> TERMINAL_STATUSES =
+            java.util.Set.of("COMPLETED", "FAILED", "ABORTED", "EXPIRED");
 
     /** ai_workflow_runs.version 列是否已就绪（老库幂等迁移；2026-12-28） */
     private volatile boolean versionColumnReady = false;
@@ -139,9 +143,17 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
             return false;
         }
         int upAffected = affectedRows(upR);
-        if (upAffected == 0) {
-            caller.putLog("checkpoint: run " + threadId + " 已非 RUNNING，快照 seq=" + seq
-                    + " 不再推进游标（run 已被收口/清扫）", cn.tianlong.tlobject.modules.LogLevel.WARN);
+        // 2026-12-31 审计 M6：-1（表未回 DB_R_RESULT）不能当成功——与 casStatus 同为 fail-closed，
+        // 否则无法确认"仍 RUNNING"时会插孤儿快照并推进游标
+        if (upAffected <= 0) {
+            if (upAffected < 0) {
+                caller.putLog("checkpoint: 更新游标未返回影响行数（DB_R_RESULT），fail-closed 视为失败: run "
+                        + threadId, cn.tianlong.tlobject.modules.LogLevel.WARN);
+                markDegraded(threadId);
+            } else {
+                caller.putLog("checkpoint: run " + threadId + " 已非 RUNNING，快照 seq=" + seq
+                        + " 不再推进游标（run 已被收口/清扫）", cn.tianlong.tlobject.modules.LogLevel.WARN);
+            }
             return false;
         }
         // 游标已推进：内存 seq 立即跟上（即便下面插行失败，下次也从 seq+1 继续，不撞孤儿主键）
@@ -194,6 +206,7 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
 
     public synchronized void finishRun(String threadId, String status, String message) {
         if (threadId == null || status == null) return;
+        lastSeq.remove(threadId);   // 终态收口：清内存游标（否则 map 长期运行缓慢增长）
         LinkedHashMap<String, Object> p = new LinkedHashMap<>();
         p.put("status", status);
         p.put("updated_at", System.currentTimeMillis());
@@ -213,6 +226,8 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
     /**
      * 状态迁移 CAS（条件 UPDATE + version+1 + 影响行数判定）。跨进程防双恢复：
      * resume 抢占使用 {@code fromStatuses=观察到的状态}，两实例只有一个 UPDATE 命中行。
+     * 注意：并发正确性靠的是 WHERE 里的 status 条件（行上取行锁后条件求值）；
+     * {@code version=version+1} 只做版本号递增（乐观锁/审计用），不在 WHERE 中参与判定。
      */
     @Override
     public synchronized boolean casStatus(String threadId, String toStatus, String message,
@@ -242,7 +257,11 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
                 .setParam(DB_P_SQL, sql.toString())
                 .setParam(DB_P_PARAMS, p));
         int affected = affectedRows(r);
-        if (affected >= 0) return ok(r) && affected > 0;
+        if (affected >= 0) {
+            boolean hit = ok(r) && affected > 0;
+            if (hit && TERMINAL_STATUSES.contains(toStatus)) lastSeq.remove(threadId);
+            return hit;
+        }
         // 表实现未返回影响行数（DB_R_RESULT）：不能凭 RESULT=true 当命中——条件 UPDATE 0 行匹配
         // 时 SQL 仍执行成功，会让两个实例同时 resume 都拿到 true（2026-12-30 审计 P2）。
         // 与接口默认实现一致 fail-closed，并告警便于发现不兼容的表实现。
@@ -342,7 +361,9 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
         rec.updatedAt = num(row, "updated_at", 0L);
         // 2026-12-30 审计：loadRun 未加锁而 appendSnapshot 会推进内存游标，直接 put 可能把
         // 并发线程已推进的 lastSeq 写回旧值 → 下次分配重复 seq、主键冲突丢快照。取 max。
-        lastSeq.merge(threadId, rec.lastSeq, Math::max);
+        // 终态 run 不再写快照：不回填游标（否则每次/查询 loadRun 都会把刚清的条目加回去）。
+        if (rec.status == null || !TERMINAL_STATUSES.contains(rec.status))
+            lastSeq.merge(threadId, rec.lastSeq, Math::max);
         return rec;
     }
 
@@ -476,6 +497,7 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
         for (Map<String, Object> row : rows) {
             String tid = str(row, "thread_id");
             if (tid == null || tid.isEmpty()) continue;
+            lastSeq.remove(tid);
             LinkedHashMap<String, Object> d = new LinkedHashMap<>();
             d.put("thread_id", tid);
             caller.putMsg(checkpointsTable, caller.createMsg().setAction(DB_DELETE)

@@ -3,7 +3,7 @@ package cn.tianlong.tlobject.aiagent.trace;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
@@ -15,6 +15,13 @@ import java.util.function.Consumer;
  * otlpEndpoint（默认 http://localhost:4318）、otlpHeaders（"k=v;k2=v2"）、
  * traceExportServiceName（默认 tlobject-aiagent）、traceExportTimeoutMs（默认 3000）、
  * traceExportQueueSize（默认 2048）。</p>
+ *
+ * <p>2026-12-31 审计 M4（并发/关闭收口）：
+ * ① 队列取出与在途计数在同一把锁内完成（旧实现 poll 后才 incrementAndGet，中间有
+ *    inFlight==0 窗口，flush/close 会误判排空）；
+ * ② close 等待在途导出有界归零，超时不关闭仍在写的 exporter（标记 abandoned，由 worker
+ *    退出时 finally 幂等关闭）；exporter 关闭本身用 CAS 保证只关一次；
+ * ③ 并发/重复 close 等第一次关闭完成后再返回（closeCompleted）。</p>
  */
 public class TLTraceExporterHub {
 
@@ -22,8 +29,12 @@ public class TLTraceExporterHub {
     private final BlockingQueue<TLTraceEvent> queue;
     private final Thread worker;
     private final AtomicLong dropped = new AtomicLong();
-    private final java.util.concurrent.atomic.AtomicInteger inFlight = new java.util.concurrent.atomic.AtomicInteger();
+    /** 队列取出 → 导出完成之间的在途计数；与 queue 的读写统一受 lifecycleLock 保护 */
+    private int inFlight = 0;
     private volatile boolean closed = false;
+    private volatile boolean closeCompleted = false;
+    private volatile boolean closeAbandoned = false;
+    private final AtomicBoolean exporterClosed = new AtomicBoolean(false);
     private final Object lifecycleLock = new Object();
 
     public TLTraceExporterHub(TLTraceExporter exporter, int queueSize) {
@@ -66,7 +77,10 @@ public class TLTraceExporterHub {
         if (event == null) return false;
         synchronized (lifecycleLock) {
             if (closed) return false;
-            if (queue.offer(event)) return true;
+            if (queue.offer(event)) {
+                lifecycleLock.notifyAll();
+                return true;
+            }
             dropped.incrementAndGet();
             return false;
         }
@@ -77,57 +91,117 @@ public class TLTraceExporterHub {
     public int pending() { return queue.size(); }
 
     private void drainLoop() {
-        while (!closed || !queue.isEmpty()) {
-            try {
-                TLTraceEvent e = queue.poll(200, TimeUnit.MILLISECONDS);
-                if (e != null) {
-                    inFlight.incrementAndGet();
-                    try {
-                        exporter.export(e);
-                    } finally {
-                        inFlight.decrementAndGet();
+        try {
+            while (true) {
+                TLTraceEvent e;
+                synchronized (lifecycleLock) {
+                    while (queue.isEmpty() && !closed) {
+                        try {
+                            lifecycleLock.wait(200);
+                        } catch (InterruptedException ie) {
+                            // 关闭时中断只为尽快唤醒等待：已关闭且队列空则退出，否则继续排空
+                            if (closed && queue.isEmpty()) return;
+                        }
+                    }
+                    if (queue.isEmpty() && closed) return;
+                    e = queue.poll();
+                    if (e == null) continue;
+                    inFlight++;   // 与 poll 同一临界区：flush/close 看不到"已取出但未计入"的空窗
+                }
+                try {
+                    exporter.export(e);
+                } catch (Throwable ignored) {
+                    // fail-open：单条导出异常不终止导出线程
+                } finally {
+                    synchronized (lifecycleLock) {
+                        inFlight--;
+                        lifecycleLock.notifyAll();
                     }
                 }
-            } catch (InterruptedException ie) {
-                // 关闭时 interrupt 只是为尽快唤醒 poll：队列仍有事件时继续排空（与 close 注释
-                // "把队列剩余事件导出完毕"一致），仅在已关闭且队列为空时退出。
-                if (closed && queue.isEmpty()) break;
-            } catch (Throwable ignored) {
-                // fail-open：单条导出异常不终止导出线程
             }
+        } finally {
+            // close 等待超时（慢 exporter 阻塞）时由 worker 退出兜底关闭，避免写已关闭的 exporter
+            if (closeAbandoned) closeExporterOnce();
         }
     }
 
     /** 等待队列排空 + 在途导出完成（测试/关闭用） */
     public boolean flush(long timeoutMs) {
         long deadline = System.currentTimeMillis() + Math.max(0L, timeoutMs);
-        while (System.currentTimeMillis() < deadline) {
-            if (queue.isEmpty() && inFlight.get() == 0) return true;
-            try { Thread.sleep(5); }
-            catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+        synchronized (lifecycleLock) {
+            while (!queue.isEmpty() || inFlight > 0) {
+                long remain = deadline - System.currentTimeMillis();
+                if (remain <= 0) return false;
+                try {
+                    lifecycleLock.wait(Math.min(remain, 50));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return true;
         }
-        return queue.isEmpty() && inFlight.get() == 0;
     }
 
-    /** 幂等关闭：停止接收新事件，把队列剩余事件导出完毕后关闭 exporter */
+    /** 幂等关闭：停止接收新事件，把队列剩余事件导出完毕后关闭 exporter。
+     *  并发/重复调用会等第一次关闭收口后再返回。 */
     public void close() {
         synchronized (lifecycleLock) {
-            if (closed) return;
+            if (closed) {
+                while (!closeCompleted) {
+                    try {
+                        lifecycleLock.wait(100);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+                return;
+            }
             closed = true;
+            lifecycleLock.notifyAll();
         }
-        try { worker.join(2000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-        if (worker.isAlive()) {
-            // join 超时（慢 exporter）：中断后台线程并短暂等待，避免线程泄漏继续写已关闭的 exporter
-            worker.interrupt();
-            try { worker.join(1500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        try {
+            try { worker.join(2000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            if (worker.isAlive()) {
+                // join 超时（慢 exporter）：中断后台线程并短暂等待，避免线程泄漏
+                worker.interrupt();
+                try { worker.join(1500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
+            // 等在途导出归零（有界）：队列空且在途 0 才认为排空
+            synchronized (lifecycleLock) {
+                long deadline = System.currentTimeMillis() + 1000;
+                while ((!queue.isEmpty() || inFlight > 0) && System.currentTimeMillis() < deadline) {
+                    long remain = deadline - System.currentTimeMillis();
+                    if (remain <= 0) break;
+                    try {
+                        lifecycleLock.wait(Math.min(remain, 50));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+            if (!worker.isAlive()) {
+                closeExporterOnce();
+            } else {
+                // 2026-12-31 审计：worker 仍卡在慢导出里 —— 不能关闭正在写的 exporter；
+                // 标 abandoned，由 worker 退出时的 finally 幂等关闭（join 短暂再确认一次）
+                closeAbandoned = true;
+                try { worker.join(200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                if (!worker.isAlive()) closeExporterOnce();
+            }
+        } finally {
+            synchronized (lifecycleLock) {
+                closeCompleted = true;
+                lifecycleLock.notifyAll();
+            }
         }
-        // 等在途导出归零再关 exporter（2026-12-30 审计：旧实现二次 join 后不做检查直接 close，
-        // worker 可能仍在 export(e) 中写已关闭的 exporter）。超时仍继续 close 但不再静默等待。
-        long deadline = System.currentTimeMillis() + 1000;
-        while (inFlight.get() > 0 && System.currentTimeMillis() < deadline) {
-            try { Thread.sleep(5); }
-            catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
+    }
+
+    private void closeExporterOnce() {
+        if (exporterClosed.compareAndSet(false, true)) {
+            try { exporter.close(); } catch (Throwable ignored) { }
         }
-        try { exporter.close(); } catch (Throwable ignored) { }
     }
 }

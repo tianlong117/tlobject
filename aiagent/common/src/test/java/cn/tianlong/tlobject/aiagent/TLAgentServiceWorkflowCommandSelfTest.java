@@ -35,6 +35,8 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
         approveManualPersistsResultToSession();
         rejectMapsRequestAndWaiting();
         resumeErrorPassthrough();
+        resumeFailureNotWaitingFails();
+        fileVersionDeletedSessionNotPersisted();
         traceMapsRequest();
         tracePassesRange();
         abortMapsRequest();
@@ -281,6 +283,60 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
                 && r.getStringParam("error", "").contains("terminal"));
     }
 
+    /** 2026-12-31 审计 N2：resume/approve 运行期失败（RESULT=false 且非审批暂停 waiting）顶层不报成功 */
+    private static void resumeFailureNotWaitingFails() {
+        TestService svc = new TestService();
+        FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
+        wf.response = new TLMsg().setParam(RESULT, false).setParam("message", "node failed");
+        svc.registryEntries.add(entry("aiagent_master:poemWorkflow", wf));
+        TLMsg r = svc.checkMsgAction(null, cmd("resume").setParam("threadId", "th-f")
+                .setSystemParam(AI_P_USERID, "u1"));
+        check("N2 resume 运行期失败（RESULT=false 非 waiting）顶层不报 success",
+                !r.parseBoolean("success", true)
+                        && r.getStringParam("error", "").contains("node failed"));
+
+        // waiting=true 的审批暂停合法地 RESULT=false，仍按成功返回
+        TestService svc2 = new TestService();
+        FakeWorkflow wf2 = new FakeWorkflow("poemWorkflow");
+        wf2.response = new TLMsg().setParam(RESULT, false).setParam("waiting", true)
+                .setParam("message", "approval required");
+        svc2.registryEntries.add(entry("aiagent_master:poemWorkflow", wf2));
+        TLMsg r2 = svc2.checkMsgAction(null, cmd("resume").setParam("threadId", "th-w")
+                .setSystemParam(AI_P_USERID, "u1"));
+        check("N2 waiting=true 的审批暂停仍返回 success", r2.parseBoolean("success", false));
+    }
+
+    /** 2026-12-31 审计 M5：文件版会话管理器（supported=false）走 sessionExists，已删会话不得写回复活 */
+    private static void fileVersionDeletedSessionNotPersisted() {
+        TestService svc = new TestService() {
+            @Override
+            public TLMsg putMsg(String moduleName, TLMsg msg) {
+                if ("sessionManager".equals(moduleName) && "sessionExists".equals(msg.getAction())) {
+                    sessionMsgs.add(msg);
+                    return new TLMsg().setParam(RESULT, true).setParam("exists", false);
+                }
+                return super.putMsg(moduleName, msg);
+            }
+        };
+        FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
+        wf.response = new TLMsg().setParam(RESULT, true)
+                .setParam("waiting", false).setParam("threadId", "th-file")
+                .setParam("aiResponse", "最终产出").setParam("message", "completed")
+                .setParam("sessionId", "s-file").setParam("rootSessionId", "s-file")
+                .setParam("agentName", "aiagent_master").setParam("userId", "u1")
+                .setParam("workflowName", "poemWorkflow");
+        svc.registryEntries.add(entry("aiagent_master:poemWorkflow", wf));
+        TLMsg r = svc.checkMsgAction(null, cmd("approve").setParam("threadId", "th-file")
+                .setSystemParam(AI_P_USERID, "u1"));
+        boolean wrote = false, askedExists = false;
+        for (TLMsg m : svc.sessionMsgs) {
+            if ("sessionExists".equals(m.getAction())) askedExists = true;
+            if ("sessionUpdated".equals(m.getAction()) || "chatFinished".equals(m.getAction())) wrote = true;
+        }
+        check("M5 文件版已删会话按 sessionExists 判定，不写回复活",
+                r.parseBoolean("success", false) && askedExists && !wrote);
+    }
+
     private static void traceMapsRequest() {
         TestService svc = new TestService();
         FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
@@ -383,6 +439,9 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
         public TLMsg putMsg(String moduleName, TLMsg msg) {
             if ("sessionManager".equals(moduleName)) {
                 sessionMsgs.add(msg);
+                // 2026-12-31：写回前存在性三态查询——文件版（supported=false）走 sessionExists
+                if (msg != null && "sessionExists".equals(msg.getAction()))
+                    return new TLMsg().setParam(RESULT, true).setParam("exists", true);
                 return new TLMsg().setParam(RESULT, true);
             }
             return super.putMsg(moduleName, msg);

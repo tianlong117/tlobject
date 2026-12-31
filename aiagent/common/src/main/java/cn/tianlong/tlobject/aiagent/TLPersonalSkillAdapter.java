@@ -43,6 +43,8 @@ public class TLPersonalSkillAdapter extends TLBaseModule implements TLAiAgentPar
     private String interpreter = "python";
     private int maxExecutionTime = 120;
     private int maxOutputSize = 1024 * 1024;
+    /** 额外保留的父进程环境变量（分号分隔，管理员在资产 definition 里显式放行；默认空=只留白名单） */
+    private String envWhitelist = "";
     private TLUserToolManager userToolManager;
 
     public void setUserToolManager(TLUserToolManager manager) {
@@ -67,6 +69,10 @@ public class TLPersonalSkillAdapter extends TLBaseModule implements TLAiAgentPar
             if (mt instanceof Number) maxExecutionTime = ((Number) mt).intValue();
             Object mo = asset.definition.get("maxOutputSize");
             if (mo instanceof Number) maxOutputSize = ((Number) mo).intValue();
+            // 2026-12-31 审计 M8：个人 Skill 也支持 envWhitelist 逃生口（如依赖 JAVA_HOME/代理/CA 的脚本）
+            Object ew = asset.definition.get("envWhitelist");
+            if (ew != null && !String.valueOf(ew).trim().isEmpty())
+                envWhitelist = String.valueOf(ew).trim();
         }
         if (maxExecutionTime <= 0) maxExecutionTime = 120;
         if (maxOutputSize <= 0) maxOutputSize = 1024 * 1024;
@@ -278,12 +284,13 @@ public class TLPersonalSkillAdapter extends TLBaseModule implements TLAiAgentPar
             ProcessBuilder pb = new ProcessBuilder(cmdList);
             pb.redirectErrorStream(true);
             pb.directory(skillRoot.toFile());
-            TLSubprocessEnv.applyWhitelist(pb, null);
+            TLSubprocessEnv.applyWhitelist(pb, envWhitelist);
             if (isPython) pb.environment().put("PYTHONIOENCODING", "utf-8");
+            long scopeEpoch = TLProcessRegistry.scopeEpoch(scope);   // 2026-12-31：start 前捕获代次
             process = pb.start();
             owner = Thread.currentThread();
             TLProcessRegistry.register(owner, process);
-            TLProcessRegistry.register(scope, process);
+            TLProcessRegistry.register(scope, process, scopeEpoch);
             final Process p = process;
             StringBuffer output = new StringBuffer();
             Thread drainer = new Thread(() -> {

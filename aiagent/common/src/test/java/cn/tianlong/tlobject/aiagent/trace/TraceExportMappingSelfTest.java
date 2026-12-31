@@ -205,6 +205,40 @@ public class TraceExportMappingSelfTest {
             }
             check("19 队列满时非阻塞丢弃并计数", anyDropped && tiny.droppedCount() > 0);
             tiny.close();
+
+            // 2026-12-31 审计 M4：慢 exporter 阻塞时 close 不得在导出中途关闭 exporter；
+            // 并发/重复 close 等首次关闭完成；flush 不留 inFlight 空窗
+            final java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.atomic.AtomicBoolean exportDone =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
+            final java.util.concurrent.atomic.AtomicBoolean closedBeforeExportDone =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
+            final java.util.concurrent.atomic.AtomicBoolean exporterClosed =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
+            TLTraceExporter slow = new TLTraceExporter() {
+                @Override public void export(TLTraceEvent e) {
+                    entered.countDown();
+                    try { Thread.sleep(400); } catch (InterruptedException ignored) { }
+                    exportDone.set(true);
+                }
+                @Override public void close() {
+                    if (!exportDone.get()) closedBeforeExportDone.set(true);
+                    exporterClosed.set(true);
+                }
+            };
+            TLTraceExporterHub slowHub = new TLTraceExporterHub(slow, 16);
+            slowHub.emit(ev("roundStart", "", 0));
+            check("20 慢导出进入 export", entered.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            Thread closer = new Thread(slowHub::close, "trace-hub-closer");
+            closer.start();
+            closer.join(5000);
+            check("21 close 等待在途导出完成后才关闭 exporter（不在导出中途 close）",
+                    !closer.isAlive() && exportDone.get() && exporterClosed.get()
+                            && !closedBeforeExportDone.get());
+            // 重复 close（首次已完成）：立即返回
+            long t0 = System.currentTimeMillis();
+            slowHub.close();
+            check("22 重复 close 幂等且快速返回", System.currentTimeMillis() - t0 < 1000);
         } finally {
             try {
                 Files.deleteIfExists(out);

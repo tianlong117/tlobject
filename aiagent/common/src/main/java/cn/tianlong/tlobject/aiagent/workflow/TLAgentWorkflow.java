@@ -112,6 +112,9 @@ public class TLAgentWorkflow extends TLBaseModule
     public static final String WORKFLOW_OUTCOME = "workflowOutcome";
     /** 从指定 seq 的快照分叉出新 run（P3 Fork） */
     public static final String WORKFLOW_FORK = "workflowFork";
+    /** 单 run 轻量信息（按 threadId 精确查，不做列表截断）：sessionId/rootSessionId/status/workflowName。
+     *  2026-12-31 审计 N3：删会话守卫此前用 workflowListRuns limit=200 扫描，老 run 漏登记。 */
+    public static final String WORKFLOW_RUNINFO = "workflowRunInfo";
     public static final String P_WORKFLOW_THREADID = "workflowThreadId";
 
     /**
@@ -648,6 +651,8 @@ public class TLAgentWorkflow extends TLBaseModule
                 return doWorkflowOutcome(msg);
             case WORKFLOW_FORK:
                 return doWorkflowFork(msg);
+            case WORKFLOW_RUNINFO:
+                return doWorkflowRunInfo(msg);
             case NODE_ERROR_ACTION:
                 return handleNodeException(msg);
             default:
@@ -1223,10 +1228,14 @@ public class TLAgentWorkflow extends TLBaseModule
         if (store != null) {
             ret.setParam("threadId", threadId);
             // 终态 CAS：仅 RUNNING → 终态（防与超时/暂停收口/并发收尾互相覆盖）
+            // 2026-12-31 审计 M6②：未命中不再只打 WARN——在返回里带 checkpointWarning 标记，
+            // 调用方可感知"结果已产出但 run 状态未被本次收口"（例如表实现不回 DB_R_RESULT）
             if (!store.casStatus(threadId, runStatusOf(result),
                     result.getStringParam("message", ""), "RUNNING")) {
                 putLog("Workflow [" + name + "] finish CAS 未命中（run 已被并发收口）: " + threadId,
                         LogLevel.WARN);
+                ret.setParam("checkpointWarning",
+                        "finish CAS 未命中：run 状态未能由本次收口（已被并发收口或 checkpoint 表未返回影响行数）");
             }
         }
 
@@ -1700,6 +1709,8 @@ public class TLAgentWorkflow extends TLBaseModule
                     result.getStringParam("message", ""), "RUNNING")) {
                 putLog("Workflow [" + name + "] resume finish CAS 未命中（run 已被并发收口）: " + threadId,
                         LogLevel.WARN);
+                ret.setParam("checkpointWarning",
+                        "resume finish CAS 未命中：run 状态未能由本次收口（已被并发收口或 checkpoint 表未返回影响行数）");
             }
             // 有工具等待者：把续跑结果交回（工具线程负责唤醒后继续/发布下一个审批点）；
             // 手动路径若又停在下一个审批点，由本方法发布事件。
@@ -1807,6 +1818,34 @@ public class TLAgentWorkflow extends TLBaseModule
         boolean full = msg.parseBoolean("full", false);
         return createMsg().setParam(RESULT, true)
                 .setParam("entries", store.trace(threadId, from, to, full));
+    }
+
+    /** 单 run 轻量信息（按 threadId 精确查，owner fail-closed；供删会话守卫登记目标会话）。 */
+    TLMsg doWorkflowRunInfo(TLMsg msg) {
+        WorkflowCheckpointStore store = getCheckpointStore();
+        if (store == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "checkpoint 不可用（检查 checkpointEnabled 与 ai_workflow_runs/ai_workflow_checkpoints 表）");
+        }
+        String threadId = resolveThreadId(msg);
+        if (threadId == null) {
+            return createMsg().setParam(RESULT, false).setParam("error", "workflowThreadId required");
+        }
+        WorkflowCheckpointStore.RunRecord run = store.loadRun(threadId);
+        if (run == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "no checkpoint for threadId=" + threadId);
+        }
+        if (!ownerMatches(run, msg)) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "forbidden: thread '" + threadId + "' belongs to another user");
+        }
+        return createMsg().setParam(RESULT, true)
+                .setParam("threadId", threadId)
+                .setParam("sessionId", run.sessionId == null ? "" : run.sessionId)
+                .setParam("rootSessionId", run.rootSessionId == null ? "" : run.rootSessionId)
+                .setParam("status", run.status == null ? "" : run.status)
+                .setParam("workflowName", run.workflowName == null ? "" : run.workflowName);
     }
 
     /** 本用户的运行列表（包级可见供自测驱动）。 */

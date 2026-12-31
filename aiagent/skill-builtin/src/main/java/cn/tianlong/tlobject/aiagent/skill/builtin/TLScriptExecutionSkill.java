@@ -355,11 +355,12 @@ public class TLScriptExecutionSkill extends TLBaseSkill {
 
             putLog("Executing script: " + String.join(" ", cmdList), LogLevel.DEBUG);
 
+            String scope = sessionScopeOf(msg);
+            long scopeEpoch = TLProcessRegistry.scopeEpoch(scope);   // 2026-12-31：start 前捕获代次
             Process process = pb.start();
             Thread owner = Thread.currentThread();
-            String scope = sessionScopeOf(msg);
             TLProcessRegistry.register(owner, process);
-            TLProcessRegistry.register(scope, process);
+            TLProcessRegistry.register(scope, process, scopeEpoch);
             try {
                 StringBuffer output = new StringBuffer();   // drainer/主线程共享，StringBuilder 非线程安全
 

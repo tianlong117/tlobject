@@ -25,6 +25,8 @@ public class TLScheduleTaskAudit1228SelfTest extends TLScheduleTaskSkill {
     private static int passed = 0, failed = 0;
     static final List<String> engineActions = new ArrayList<>();
     volatile boolean failSave = false;
+    /** 2026-12-31 审计 M7 测试用：下一次 registTask 返回失败（一次后自动复位） */
+    volatile boolean failNextRegist = false;
 
     @Override
     protected synchronized String saveRecords(String userId, Map<String, TaskRecord> map) {
@@ -37,6 +39,10 @@ public class TLScheduleTaskAudit1228SelfTest extends TLScheduleTaskSkill {
     @Override public TLMsg putMsg(String moduleName, TLMsg msg) {
         synchronized (engineActions) {
             engineActions.add(msg != null ? String.valueOf(msg.getAction()) : "null");
+        }
+        if (failNextRegist && msg != null && "registTask".equals(msg.getAction())) {
+            failNextRegist = false;
+            return createMsg().setParam(RESULT, false).setParam("error", "engine boom");
         }
         return createMsg().setParam(RESULT, true);
     }
@@ -190,6 +196,44 @@ public class TLScheduleTaskAudit1228SelfTest extends TLScheduleTaskSkill {
                         && engineActions.contains("stopTask") && engineActions.contains("startTask"),
                 out(failPause) + " actions=" + engineActions);
         s5.failSave = false;
+
+        // ---- 6 2026-12-31 审计 M7：引擎失败回滚 / 已启用但引擎缺失补注册 / 暂停结果检查 ----
+        TLScheduleTaskAudit1228SelfTest s6 = newInstance(root.resolve("t6"));
+        check("6a 创建 job6", create(s6, "frank", "job6").parseBoolean(RESULT, false));
+        engineActions.clear();
+        TLMsg enableNoop = exec(s6, "frank", updateIn2("job6", "enabled", "true"));
+        check("6b 已启用但引擎缺失时 enabled=true 补注册（不再 no-op 永远补不上）",
+                enableNoop.parseBoolean(RESULT, false) && engineActions.contains("getTasks")
+                        && engineActions.contains("registTask"), out(enableNoop));
+
+        exec(s6, "frank", updateIn2("job6", "enabled", "false"));   // 先暂停
+        engineActions.clear();
+        s6.failNextRegist = true;
+        TLMsg enableFail = exec(s6, "frank", updateIn2("job6", "enabled", "true"));
+        check("6c 启用注册失败返回失败并回滚（任务保持暂停）",
+                !enableFail.parseBoolean(RESULT, true) && out(enableFail).contains("回滚"),
+                out(enableFail));
+        engineActions.clear();
+        TLMsg enableRetry = exec(s6, "frank", updateIn2("job6", "enabled", "true"));
+        check("6d 失败后再次 enabled=true 重新注册并成功（不被 no-op 吞掉）",
+                enableRetry.parseBoolean(RESULT, false) && engineActions.contains("registTask"),
+                out(enableRetry));
+
+        engineActions.clear();
+        s6.failNextRegist = true;
+        Map<String, Object> upd6 = new LinkedHashMap<>();
+        upd6.put("op", "update");
+        upd6.put("task_id", "job6");
+        upd6.put("cron", "0 0 13 * * ?");
+        TLMsg updFail = exec(s6, "frank", upd6);
+        check("6e 改调度重注册失败返回失败、回滚记录并恢复旧调度注册",
+                !updFail.parseBoolean(RESULT, true) && out(updFail).contains("回滚")
+                        && out(updFail).contains("旧调度注册已恢复")
+                        && engineActions.contains("unRegistTask")
+                        && engineActions.contains("registTask"), out(updFail));
+        TLMsg list6 = exec(s6, "frank", listInWith());
+        check("6f 回滚后磁盘记录仍是旧调度（未被新 cron 污染）",
+                out(list6).contains("job6") && !out(list6).contains("13 * * ?"), out(list6));
 
         deleteRecursively(root);
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");

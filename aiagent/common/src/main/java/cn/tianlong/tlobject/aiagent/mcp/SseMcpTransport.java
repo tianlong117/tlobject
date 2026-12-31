@@ -37,6 +37,11 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
      */
     private volatile String sessionId;
     private volatile boolean connected = false;
+    /** 连接代次（2026-12-31 审计 M3）：connect/disconnect 递增。
+     *  send 在等锁前记下当时代次，拿到锁后发现代次已变（期间断连/重连）直接拒绝——
+     *  旧实现排队等锁的请求在 disconnect 后照样发出，且可能串到新连接的 sessionId 上。 */
+    private final java.util.concurrent.atomic.AtomicLong connectionEpoch =
+            new java.util.concurrent.atomic.AtomicLong();
     /** 全部在途同步请求的 Call（send 与 sendNotification 都可能并发进行）：
      *  disconnect 时逐个 cancel，打断阻塞中的读（readTimeoutMs=0 时必需）。
      *  2026-12-30 审计：旧实现单槽 activeCall 被后发请求覆盖，取消可能打错/漏掉在途 Call。 */
@@ -135,6 +140,8 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
 
     @Override
     public void connect(String clientName, String clientVersion) throws Exception {
+        // 新连接代次：此前排队的 send 一律失效（不能拿旧请求串新会话）
+        long myEpoch = connectionEpoch.incrementAndGet();
         // MCP 初始化握手
         Map<String, Object> initParams = jsonRpc.buildInitializeParams(clientName, clientVersion);
         String initRequest = jsonRpc.buildRequest("initialize", initParams);
@@ -158,6 +165,10 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
             disconnect();
             throw e;
         }
+        if (connectionEpoch.get() != myEpoch) {
+            // 初始化期间被 disconnect（或新 connect）打断：不发布已断开的连接
+            throw new IOException("MCP connect aborted by disconnect");
+        }
 
         connected = true;
         log("MCP SSE transport connected to " + url, LogLevel.DEBUG);
@@ -167,12 +178,21 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
      * 与 StdioMcpTransport 对齐：MCP 是一问一答模型，同一次连接上的请求串行发送。
      * 不加同步时并行 tool 调用会同时读写 sessionId / 多路复用同一条会话，
      * 服务器端要求"同一 session 串行"时会乱序或丢会话。
+     *
+     * <p>2026-12-31 审计 M3：旧实现 synchronized 进锁后不校验连接代次——排队等锁的请求在
+     * disconnect 之后照样发出（disconnect 只取消"当时"已在 activeCalls 里的请求）。
+     * 现在进锁前记下代次、进锁后校验，断开/重连后旧请求直接拒绝。</p>
      */
     @Override
-    public synchronized String send(String jsonRpcRequest) throws Exception {
-        String expectedId = jsonRpc.idOf(jsonRpcRequest);
-        Request request = buildPostRequest(jsonRpcRequest);
-        return executeRequest(request, expectedId);
+    public String send(String jsonRpcRequest) throws Exception {
+        long epochAtCall = connectionEpoch.get();
+        synchronized (this) {
+            if (epochAtCall != connectionEpoch.get())
+                throw new IOException("MCP transport disconnected");
+            String expectedId = jsonRpc.idOf(jsonRpcRequest);
+            Request request = buildPostRequest(jsonRpcRequest);
+            return executeRequest(request, expectedId);
+        }
     }
 
     @Override
@@ -181,9 +201,12 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
         // activeCalls 并发集合保证取消所有在途 Call（含 initialize/通知/send）。
         connected = false;
         sessionId = null;
+        connectionEpoch.incrementAndGet();   // 让排队等锁/进锁校验的旧代次请求失效
         for (Call call : activeCalls) {
             try { call.cancel(); } catch (Exception ignored) { }
         }
+        // 兜底取消 dispatcher 里尚未进入 activeCalls 登记窗口的调用
+        try { httpClient.dispatcher().cancelAll(); } catch (Exception ignored) { }
         log("MCP SSE transport disconnected", LogLevel.DEBUG);
     }
 

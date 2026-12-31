@@ -1446,6 +1446,10 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
             if (cron == null && delay == null && rec.schedule.get("cron") == null
                     && rec.schedule.get("delay") == null)
                 return fail("改调度需要给 cron 或 delay");
+            // 2026-12-31 审计 M7：先快照旧状态，任何一步失败都回滚（旧实现在 unRegist 之后
+            // buildRegistMsg 失败/重注册失败时直接 return fail：磁盘已是新调度、引擎旧任务已摘掉且不恢复）
+            Map<String, Object> oldSchedule = new LinkedHashMap<>(rec.schedule);
+            boolean wasEnabled = rec.enabled;
             // cron 与固定间隔二选一：同给时 cron 优先
             if (cron != null) {
                 rec.schedule.put("cron", cron);
@@ -1456,37 +1460,80 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
             }
             if (input.containsKey("unit")) {
                 String u = str(input, "unit", "s");
-                if (!u.equals("s") && !u.equals("m") && !u.equals("h")) return fail("unit must be s|m|h");
+                if (!u.equals("s") && !u.equals("m") && !u.equals("h")) {
+                    restoreSchedule(rec, oldSchedule, wasEnabled);
+                    return fail("unit must be s|m|h");
+                }
                 rec.schedule.put("unit", u);
             }
             if (input.containsKey("times")) rec.schedule.put("times", longOf(input, "times"));
             if (input.containsKey("begin")) rec.schedule.put("begin", longOf(input, "begin"));
             // 2026-12-30 审计：改调度不得隐式启用已暂停的任务（旧实现无条件 enabled=true 并注册，
             // 暂停任务改个 cron 就被悄悄启动）；未显式给 enabled 时保持原启用状态
-            boolean wasEnabled = rec.enabled;
             boolean desiredEnabled = wantEnabled != null ? wantEnabled.booleanValue() : wasEnabled;
             rec.enabled = desiredEnabled;
 
+            // 先构造注册消息（失败不动磁盘/引擎，旧实现放在 unRegist+落盘之后）
+            TLMsg reg = null;
+            if (desiredEnabled) {
+                reg = buildRegistMsg(rec);
+                if (reg == null) {
+                    restoreSchedule(rec, oldSchedule, wasEnabled);
+                    return fail("任务参数构造失败（见日志），记录未变更");
+                }
+            }
             // 先落盘新调度（重启恢复按新值），失败则回滚返回失败、不动引擎（旧实现只附警告仍
             // unRegist+regist → 磁盘旧值/引擎新值；recordsOf 每次从磁盘重读，mine 只是本次副本）
             String warn = saveRecords(userId, mine);
-            if (warn != null)
+            if (warn != null) {
+                restoreSchedule(rec, oldSchedule, wasEnabled);
                 return fail("更新任务持久化失败，已回滚（任务未变更）: " + warn);
+            }
 
             if (!desiredEnabled) {
-                if (wasEnabled)
-                    sendToEngine(createMsg().setAction("unRegistTask").setParam("taskid", fullId));
+                if (wasEnabled) {
+                    boolean okUnreg = unRegistForUpdate(fullId);
+                    if (!okUnreg) {
+                        // 引擎注销失败：回滚记录（原启用+旧调度）并尽力恢复旧注册
+                        restoreSchedule(rec, oldSchedule, wasEnabled);
+                        String warnRb = saveRecords(userId, mine);
+                        TLMsg oldReg = buildRegistMsg(rec);
+                        if (oldReg != null) sendToEngine(oldReg);
+                        return fail("引擎注销旧任务失败，已回滚（任务保持原调度）"
+                                + (warnRb != null ? "；⚠ 磁盘回滚失败: " + warnRb : ""));
+                    }
+                }
                 return ok("已更新任务 " + taskId + " 的调度：" + scheduleText(rec)
                         + "\n- 任务处于暂停状态（op=update enabled=true 可恢复）");
             }
 
-            sendToEngine(createMsg().setAction("unRegistTask").setParam("taskid", fullId));
-            TLMsg reg = buildRegistMsg(rec);
-            if (reg == null) return fail("任务参数构造失败（见日志）");
+            if (wasEnabled) {
+                boolean okUnreg = unRegistForUpdate(fullId);
+                if (!okUnreg) {
+                    restoreSchedule(rec, oldSchedule, wasEnabled);
+                    String warnRb = saveRecords(userId, mine);
+                    return fail("引擎注销旧任务失败，已回滚（任务未变更）"
+                            + (warnRb != null ? "；⚠ 磁盘回滚失败: " + warnRb : ""));
+                }
+            }
             TLMsg r = sendToEngine(reg);
-            if (r == null || !Boolean.TRUE.equals(r.getParam(RESULT)))
-                return fail("重注册失败: " + (r == null ? "引擎无响应" : r.getStringParam("error", "unknown"))
-                        + "（记录已更新，重启后按新调度恢复）");
+            if (r == null || !Boolean.TRUE.equals(r.getParam(RESULT))) {
+                String why = r == null ? "引擎无响应" : r.getStringParam("error", "unknown");
+                // 回滚磁盘记录到旧调度，并恢复旧调度注册（若原本启用）
+                restoreSchedule(rec, oldSchedule, wasEnabled);
+                String warnRb = saveRecords(userId, mine);
+                String rollbackNote;
+                if (wasEnabled) {
+                    TLMsg oldReg = buildRegistMsg(rec);
+                    TLMsg rr = oldReg == null ? null : sendToEngine(oldReg);
+                    boolean restored = rr != null && Boolean.TRUE.equals(rr.getParam(RESULT));
+                    rollbackNote = restored ? "旧调度注册已恢复" : "恢复旧调度注册也失败（重启后恢复）";
+                } else {
+                    rollbackNote = "任务保持暂停";
+                }
+                return fail("重注册失败: " + why + "，记录已回滚（" + rollbackNote + "）"
+                        + (warnRb != null ? "；⚠ 磁盘回滚失败: " + warnRb : ""));
+            }
 
             String next = nextFireText(fullId);
             StringBuilder out = new StringBuilder("已更新任务 ").append(taskId).append(" 的调度：")
@@ -1498,6 +1545,19 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
         if (enabledStr != null) {
             boolean enabled = wantEnabled.booleanValue();
             if (enabled == rec.enabled) {
+                if (enabled) {
+                    // 2026-12-31 审计 M7①：已启用 ≠ 已注册（上次启用注册失败/引擎重启丢注册）→
+                    // 不能无条件 no-op，核验引擎存在性，缺失则补注册；补注册失败如实报错
+                    // （旧实现 no-op 返回"已处于启用状态"，用户永远补不上注册）
+                    if (!isInEngine(fullId)) {
+                        TLMsg reg = buildRegistMsg(rec);
+                        TLMsg r = reg == null ? null : sendToEngine(reg);
+                        if (r == null || !Boolean.TRUE.equals(r.getParam(RESULT)))
+                            return fail("任务记录为启用但引擎中未注册，补注册失败: "
+                                    + (r == null ? "引擎无响应" : r.getStringParam("error", "unknown")));
+                        return ok("任务已处于启用状态，但引擎中缺失，已补注册: " + taskId);
+                    }
+                }
                 // 无实际变化：不落盘、不操作引擎
                 return ok((enabled ? "任务已处于启用状态: " : "任务已处于暂停状态: ") + taskId);
             }
@@ -1505,22 +1565,14 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
                 // 先落盘再启用：持久化失败不能把任务留在"引擎在跑/磁盘暂停"的半态
                 rec.enabled = true;
                 String warn = saveRecords(userId, mine);
-                if (warn != null)
+                if (warn != null) {
+                    rec.enabled = false;
                     return fail("启用任务持久化失败，已回滚（任务未启用）: " + warn);
+                }
                 // 重启后暂停/一次性跑完的任务不在引擎里（runStartMsg 只注册 enabled 的），
                 // 此时直接 startTask 会静默失败：doStartTask 无条件回 RESULT=true，内部
                 // startTask 却因 taskConfigs 找不到配置只打 ERROR 日志、不调度。所以先查引擎。
-                // 判据（TLMsgTask.doGetTask 带 taskid 分支）：任务存在时直接 copyFrom(config)——
-                // 返回消息【没有 RESULT 参数】，但 taskid/destination 等配置项齐全（正向证据
-                // 取 taskid==fullId）；任务不存在时回 RESULT=false + "任务不存在"；引擎模块缺失时
-                // sendToEngine 回只带 ignoreModuleIsNull 的空消息。故：
-                // inEngine = 非显式 false 且 taskid 对得上（避免把"引擎无响应"误判为在引擎里）
-                boolean inEngine = false;
-                TLMsg chk = sendToEngine(createMsg().setAction("getTasks").setParam("taskid", fullId));
-                if (chk != null && !Boolean.FALSE.equals(chk.getParam(RESULT))
-                        && fullId.equals(chk.getStringParam("taskid", null)))
-                    inEngine = true;
-
+                boolean inEngine = isInEngine(fullId);
                 TLMsg r = null;
                 if (inEngine) {
                     r = sendToEngine(createMsg().setAction("startTask").setParam("taskid", fullId));
@@ -1529,21 +1581,31 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
                     TLMsg reg = buildRegistMsg(rec);
                     if (reg != null) r = sendToEngine(reg);
                 }
-                StringBuilder out = new StringBuilder();
-                if (r == null || !Boolean.TRUE.equals(r.getParam(RESULT)))
-                    out.append("已启用任务 ").append(taskId).append("（引擎无响应；将在下次重启恢复时注册）");
-                else {
-                    String next = nextFireText(fullId);
-                    out.append("已恢复任务 ").append(taskId)
-                            .append("，下次执行: ").append(next == null ? "（已注册，等待引擎排期）" : next);
+                if (r == null || !Boolean.TRUE.equals(r.getParam(RESULT))) {
+                    // 2026-12-31 审计 M7①：启用失败不能返回 ok 留下 enabled=true（否则再次
+                    // enabled=true 命中无变化 no-op，永远补不上注册）——回滚磁盘为暂停并如实报错
+                    rec.enabled = false;
+                    String warnRb = saveRecords(userId, mine);
+                    return fail("启用任务失败（引擎注册/启动失败）: "
+                            + (r == null ? "引擎无响应" : r.getStringParam("error", "unknown"))
+                            + "，已回滚（任务保持暂停）"
+                            + (warnRb != null ? "；⚠ 磁盘回滚失败: " + warnRb : ""));
                 }
-                return ok(out.toString());
+                String next = nextFireText(fullId);
+                String out = "已恢复任务 " + taskId
+                        + "，下次执行: " + (next == null ? "（已注册，等待引擎排期）" : next);
+                return ok(out);
             } else {
                 // 此处 rec.enabled 必为 true（无变化已在上面返回）：暂停失败才需要 startTask 回滚
-                sendToEngine(createMsg().setAction("stopTask").setParam("taskid", fullId));
+                // 2026-12-31 审计 M7③：检查引擎 stopTask 响应（旧实现丢弃结果）
+                TLMsg stopR = sendToEngine(createMsg().setAction("stopTask").setParam("taskid", fullId));
+                if (!sendOk(stopR)) {
+                    return fail("暂停任务失败：引擎无响应或拒绝（任务保持启用）");
+                }
                 rec.enabled = false;
                 String warn = saveRecords(userId, mine);
                 if (warn != null) {
+                    rec.enabled = true;
                     sendToEngine(createMsg().setAction("startTask").setParam("taskid", fullId));
                     return fail("暂停任务持久化失败，已回滚（任务未暂停）: " + warn);
                 }
@@ -1552,6 +1614,35 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
             }
         }
         return fail("update 需要至少一个改动：enabled 或 cron/delay/unit/times/begin");
+    }
+
+    /** 回滚记录到快照（schedule 深复制 + enabled） */
+    private static void restoreSchedule(TaskRecord rec, Map<String, Object> oldSchedule, boolean oldEnabled) {
+        if (oldSchedule != null) {
+            rec.schedule.clear();
+            rec.schedule.putAll(oldSchedule);
+        }
+        rec.enabled = oldEnabled;
+    }
+
+    /** 引擎里该任务是否存在（getTasks(taskid) 正向证据：非显式 false 且 taskid 对得上；
+     * 引擎模块缺失/无响应返回 false，避免把"引擎无响应"误判为在引擎里） */
+    private boolean isInEngine(String fullId) {
+        TLMsg chk = sendToEngine(createMsg().setAction("getTasks").setParam("taskid", fullId));
+        return chk != null && !Boolean.FALSE.equals(chk.getParam(RESULT))
+                && fullId.equals(chk.getStringParam("taskid", null));
+    }
+
+    /** 引擎调用是否成功：RESULT=true，或引擎模块本身不存在（无引擎可动 = 视为成功） */
+    private static boolean sendOk(TLMsg r) {
+        if (r == null) return false;
+        if (Boolean.TRUE.equals(r.getParam(RESULT))) return true;
+        return r.getParam(IGNOREMODULEISNULL) != null;   // 引擎模块不存在时的标记消息
+    }
+
+    /** 向引擎注销旧注册；返回 true=引擎确认（或引擎模块不存在，无旧任务可跑） */
+    private boolean unRegistForUpdate(String fullId) {
+        return sendOk(sendToEngine(createMsg().setAction("unRegistTask").setParam("taskid", fullId)));
     }
 
     // ======================== 彻底删除用户：任务清理 ========================

@@ -298,6 +298,25 @@ public class ScriptSkillSelfTest extends TLScriptExecutionSkill {
                             && TLSubprocessEnv.isPythonCommand("C:\\Python313\\python.exe")
                             && TLSubprocessEnv.isPythonCommand("python3.13")
                             && !TLSubprocessEnv.isPythonCommand("node"), "");
+            // 2026-12-31 审计 N1/M8：Windows py 启动器也按 Python 处理；白名单移除 LD_LIBRARY_PATH、补齐常用变量
+            check("13e py/py.exe/pyw 启动器识别为 Python",
+                    TLSubprocessEnv.isPythonCommand("py")
+                            && TLSubprocessEnv.isPythonCommand("py.exe")
+                            && TLSubprocessEnv.isPythonCommand("C:\\Windows\\pyw.exe")
+                            && TLSubprocessEnv.isPythonCommand("\"C:\\Windows\\py.exe\""), "");
+            java.lang.ProcessBuilder pb13 = new java.lang.ProcessBuilder("cmd");
+            pb13.environment().put("LD_LIBRARY_PATH", "/evil/libs");
+            pb13.environment().put("DYLD_LIBRARY_PATH", "/evil/libs");
+            pb13.environment().put("APPDATA", "C:\\Users\\x\\AppData\\Roaming");
+            pb13.environment().put("JAVA_HOME", "C:\\jdk17");
+            pb13.environment().put("OPENAI_API_KEY", "sk-secret");
+            TLSubprocessEnv.applyWhitelist(pb13, null);
+            check("13f 环境白名单移除 LD_LIBRARY_PATH/DYLD_LIBRARY_PATH、保留 APPDATA/JAVA_HOME、清 API Key",
+                    !pb13.environment().containsKey("LD_LIBRARY_PATH")
+                            && !pb13.environment().containsKey("DYLD_LIBRARY_PATH")
+                            && pb13.environment().containsKey("APPDATA")
+                            && pb13.environment().containsKey("JAVA_HOME")
+                            && !pb13.environment().containsKey("OPENAI_API_KEY"), "");
         } catch (Throwable e) {
             check("13 run_script 环境隔离", false, e.toString());
         }

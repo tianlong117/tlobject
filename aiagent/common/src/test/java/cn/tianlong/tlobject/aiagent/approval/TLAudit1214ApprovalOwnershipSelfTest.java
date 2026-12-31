@@ -104,6 +104,38 @@ public class TLAudit1214ApprovalOwnershipSelfTest implements TLAiAgentParamStrin
         check("无属主历史请求仍可批准",
                 TLApprovalRequest.APPROVED.equals(legacyOk.getStringParam(AI_P_APPROVAL_STATE, "")));
 
+        // 2026-12-31 审计 M11：授权管理按调用方 userId 归属过滤/撤销；policy_unclassified 后缀须为合法工具名
+        TLMsg gAlice = gate.getMsg(null, new TLMsg().setAction(APPROVAL_GRANT)
+                .setParam("sessionId", "sess-grant")
+                .setParam("ruleId", "policy_unclassified:alice_tool")
+                .setSystemParam(AI_P_USERID, "alice"));
+        TLMsg gBob = gate.getMsg(null, new TLMsg().setAction(APPROVAL_GRANT)
+                .setParam("sessionId", "sess-grant")
+                .setParam("ruleId", "policy_unclassified:bob_tool")
+                .setSystemParam(AI_P_USERID, "bob"));
+        check("预授权按 userId 记录", gAlice.parseBoolean(RESULT, false) && gBob.parseBoolean(RESULT, false));
+        TLMsg listAlice = gate.getMsg(null, new TLMsg().setAction(APPROVAL_GRANTS)
+                .setParam("sessionId", "sess-grant").setSystemParam(AI_P_USERID, "alice"));
+        java.util.List<?> aliceRows = listAlice.getListParam("grants", new java.util.ArrayList<>());
+        check("grant 列表带 actor 时只看到自己的授权", aliceRows.size() == 1);
+        TLMsg rvBobByAlice = gate.getMsg(null, new TLMsg().setAction(APPROVAL_REVOKE)
+                .setParam("sessionId", "sess-grant")
+                .setParam("ruleId", "policy_unclassified:alice_tool")
+                .setSystemParam(AI_P_USERID, "alice"));
+        check("grant 撤销带 actor 时不删他人授权",
+                rvBobByAlice.getIntParam("removed", -1) == 1);
+        TLMsg listBob = gate.getMsg(null, new TLMsg().setAction(APPROVAL_GRANTS)
+                .setParam("sessionId", "sess-grant").setSystemParam(AI_P_USERID, "bob"));
+        check("bob 的授权仍在", listBob.getListParam("grants", new java.util.ArrayList<>()).size() == 1);
+        TLMsg badPregrant = gate.getMsg(null, new TLMsg().setAction(APPROVAL_GRANT)
+                .setParam("sessionId", "sess-grant")
+                .setParam("ruleId", "policy_unclassified:bad tool name"));
+        check("policy_unclassified 伪后缀预授权被拒", !badPregrant.parseBoolean(RESULT, true));
+        TLMsg goodPregrant = gate.getMsg(null, new TLMsg().setAction(APPROVAL_GRANT)
+                .setParam("sessionId", "sess-grant")
+                .setParam("ruleId", "policy_unclassified:my_tool"));
+        check("policy_unclassified 合法后缀预授权通过", goodPregrant.parseBoolean(RESULT, false));
+
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
     }

@@ -104,6 +104,7 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
             case "findIncomplete":  return doFindIncomplete(fromWho, msg);
             case "listSessions":    return doListSessions(fromWho, msg);
             case "sessionOwner":    return doSessionOwner(msg);
+            case "sessionExists":   return doSessionExists(msg);
             case "loadSession":     return doLoadSession(fromWho, msg);
             case "loadRound":       return doLoadRound(fromWho, msg);
             case SESSION_SEARCHHISTORY: return doSearchHistory(fromWho, msg);
@@ -313,6 +314,38 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
                 .setParam("supported", supportsSessionOwnerLookup())
                 .setParam("error", sessionOwnerLookupError())
                 .setParam("owner", found ? owner : "");
+    }
+
+    /**
+     * 会话是否存在（写回/复活防护用；2026-12-31 审计 M5）：
+     * 默认基于持久属主查询（DB 版：查 ai_sessions；查询故障返回 null）；文件版按会话文件是否存在覆盖。
+     * @return true/false；null = 无法确认（调用方 fail-closed 不写回）
+     */
+    protected Boolean sessionExistsOf(String sessionId, String userId) {
+        if (sessionId == null || sessionId.isEmpty()) return false;
+        clearSessionOwnerLookupError();
+        String owner = sessionOwnerOf(sessionId);
+        if (sessionOwnerLookupError()) return null;
+        if (owner == null) return false;
+        if (userId != null && !userId.isEmpty() && !owner.equals(userId)) return false;
+        return true;
+    }
+
+    private TLMsg doSessionExists(TLMsg msg) {
+        String sessionId = msg.getStringParam("sessionId", "");
+        String userId = msg.getStringParam("userId", "");
+        if (sessionId.isEmpty())
+            return createMsg().setParam(RESULT, false).setParam("error", "missing sessionId");
+        Boolean exists;
+        try {
+            exists = sessionExistsOf(sessionId, userId);
+        } catch (Exception e) {
+            exists = null;
+        }
+        if (exists == null)
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "session exists lookup failed");
+        return createMsg().setParam(RESULT, true).setParam("exists", exists);
     }
 
     /**

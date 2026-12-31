@@ -41,6 +41,7 @@ public class BrowserClickSemanticsSelfTest {
         srv.createContext("/a.html", ex -> respond(ex, "<html><body>"
                 + "<a id=\"normal\" href=\"b.html\">go</a>"
                 + "<a id=\"blank\" href=\"b.html\" target=\"_blank\">blank</a>"
+                + "<a id=\"ssrf\" href=\"http://169.254.169.254/latest/meta-data/\" target=\"_blank\">ssrf</a>"
                 + "<span id=\"dead\">dead</span>"
                 + "</body></html>"));
         srv.createContext("/b.html", ex -> respond(ex, "<html><body><h1>page b</h1></body></html>"));
@@ -84,6 +85,17 @@ public class BrowserClickSemanticsSelfTest {
             check("无变化点击 3：硬失败 ok=false",
                     Boolean.FALSE.equals(dead3.get("ok"))
                             && String.valueOf(dead3.get("error")).contains("repeated click"));
+
+            // 2026-12-31 审计 H1：target=_blank 弹窗指向云元数据地址必须被上下文级路由拦截
+            // （旧实现路由挂在单个 Page 上，新标签页在装路由前已加载 → 完整 SSRF 绕过）
+            engine.execute(input("action", "navigate", "url", urlA), 60000);
+            Map<String, Object> ssrf = engine.execute(
+                    input("action", "click", "selector", "#ssrf"), 60000);
+            check("弹窗指向 169.254.169.254 被 SSRF 路由拦截（ok=false 且带拒绝文案）",
+                    Boolean.FALSE.equals(ssrf.get("ok"))
+                            && String.valueOf(ssrf.get("error")).contains("被拒绝"));
+            if (Boolean.TRUE.equals(ssrf.get("ok")))
+                System.out.println("    ssrf result: " + ssrf);
 
             // navigate URL scheme 校验：file:// 等必须拒绝
             check("navigate 拒绝 file://",

@@ -279,22 +279,27 @@ public class JavaBrowserEngine {
             }
             ctx = playwright.chromium().launchPersistentContext(dir,
                     new BrowserType.LaunchPersistentContextOptions().setHeadless(cfg.headless));
+            installSsrfRouteOrClose(ctx);
             page = ctx.pages().isEmpty() ? ctx.newPage() : ctx.pages().get(0);
         } else {
             browser = playwright.chromium().launch(new BrowserType.LaunchOptions().setHeadless(cfg.headless));
-            page = browser.newPage();
+            ctx = browser.newContext();
+            installSsrfRouteOrClose(ctx);
+            page = ctx.newPage();
         }
         page.setDefaultTimeout(DEFAULT_PAGE_TIMEOUT_MS);
-        installSsrfRoute(page);
         startIdleKiller();
     }
 
-    // ======================== SSRF：导航前/请求路由解析后地址复核（2026-12-29 审计） ========================
+    // ======================== SSRF：导航前/请求路由解析后地址复核（2026-12-29 审计；2026-12-31 上下文级） ========================
 
-    /** 已安装 SSRF 路由拦截的 Page（Identity 集合，避免重复 route） */
-    private final Set<Page> ssrfRoutedPages =
+    /** 已安装 SSRF 路由拦截的 BrowserContext（Identity 集合，避免重复 route）。
+     *  2026-12-31 审计 H1：旧实现挂在单个 Page 上——点 target=_blank/window.open 弹出的新标签页
+     *  首文档与子资源在 adoptNewPage 装路由前就已加载（Playwright page.route 是页级，不覆盖新页）。
+     *  改在 BrowserContext 上装：上下文内所有 Page（含新建弹窗页）请求都先过路由。 */
+    private final Set<BrowserContext> ssrfRoutedContexts =
             Collections.newSetFromMap(new IdentityHashMap<>());
-    /** 路由拦截到的主框架导航被禁止地址（navigate 返回错误用；volatile 跨回调可见） */
+    /** 路由拦截到的主框架导航被禁止地址（navigate/click 返回错误用；volatile 跨回调可见） */
     private volatile String lastBlockedUrl;
     /** host → [blockedReason, expireAt]（DNS 解析结果短缓存，避免每个子请求都查 DNS）
      *  2026-12-30：缓存限容 + 10s TTL（原 60s 把 DNS rebinding 窗口放大到分钟级）；导航请求不复用缓存 */
@@ -307,14 +312,25 @@ public class JavaBrowserEngine {
         return TLSsrfPolicy.checkUrlResolved(url);
     }
 
-    /** 给 Page 安装请求级 SSRF 拦截：每个 http(s) 请求（含重定向、子资源）先校验解析后地址 */
-    private void installSsrfRoute(Page p) {
-        if (p == null) return;
-        synchronized (ssrfRoutedPages) {
-            if (!ssrfRoutedPages.add(p)) return;
+    /** 安装上下文级 SSRF 路由；失败 fail-closed（关浏览器并抛出，不带着无保护的页面继续） */
+    private void installSsrfRouteOrClose(BrowserContext c) {
+        try {
+            installSsrfRoute(c);
+        } catch (RuntimeException e) {
+            closeBrowser();
+            throw e;
+        }
+    }
+
+    /** 给 BrowserContext 安装请求级 SSRF 拦截：http(s) 请求（含重定向、子资源、新建弹窗页）
+     *  与 WebSocket 握手都先校验解析后地址；安装失败抛 RuntimeException（fail-closed）。 */
+    private void installSsrfRoute(BrowserContext c) {
+        if (c == null) return;
+        synchronized (ssrfRoutedContexts) {
+            if (!ssrfRoutedContexts.add(c)) return;
         }
         try {
-            p.route("**/*", route -> {
+            c.route("**/*", route -> {
                 boolean nav = false;
                 String u = null;
                 try {
@@ -329,8 +345,23 @@ public class JavaBrowserEngine {
                     try { route.resume(); } catch (Exception ignored) { }
                 }
             });
+            // WebSocket 握手：page/context 的普通 route 不拦 ws(s)，必须显式 routeWebSocket
+            // （否则已允许的外网页可对 ws://127.0.0.1 / ws://169.254.169.254 发起盲 SSRF）。
+            // 不调 connectToServer 则不会真正连到服务端；被拒时显式 close。
+            c.routeWebSocket("**/*", ws -> {
+                String u = null;
+                try { u = ws.url(); } catch (Exception ignored) { }
+                String reason = checkRouteUrl(u, false);
+                if (reason != null) {
+                    try { ws.close(); } catch (Exception ignored) { }
+                } else {
+                    try { ws.connectToServer(); } catch (Exception ignored) { }
+                }
+            });
         } catch (Exception e) {
-            System.out.println("[java-browser] ssrf route install failed: " + e);
+            try { c.unrouteAll(); } catch (Exception ignored) { }
+            synchronized (ssrfRoutedContexts) { ssrfRoutedContexts.remove(c); }
+            throw new RuntimeException("SSRF 路由安装失败，拒绝继续使用浏览器: " + e, e);
         }
     }
 
@@ -345,6 +376,13 @@ public class JavaBrowserEngine {
     private String checkRouteUrl(String url, boolean nav) {
         if (url == null) return null;
         String lower = url.toLowerCase(Locale.ROOT);
+        // WebSocket（routeWebSocket 回调）按等价 http(s) 做字面量 + DNS 复核
+        boolean ws = lower.startsWith("ws://") || lower.startsWith("wss://");
+        if (ws) {
+            int p = url.indexOf("://");
+            url = (lower.startsWith("ws://") ? "http://" : "https://") + url.substring(p + 3);
+            lower = url.toLowerCase(Locale.ROOT);
+        }
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) return null;
         String litErr = TLSsrfPolicy.checkUrlLiteral(url);
         if (litErr != null) return litErr;
@@ -366,19 +404,25 @@ public class JavaBrowserEngine {
         String hostForUrl = host.indexOf(':') >= 0 && !host.startsWith("[")
                 ? "[" + host + "]" : host;
         String reason = TLSsrfPolicy.checkUrlResolved("http://" + hostForUrl + "/");
-        if (ssrfHostCache.size() > SSRF_HOST_CACHE_MAX) ssrfHostCache.clear();
-        ssrfHostCache.put(key, new String[]{reason == null ? "" : reason,
-                String.valueOf(now + SSRF_HOST_CACHE_TTL_MS)});
+        // 2026-12-31 审计：DNS 解析失败时 checkUrlResolved 返回 null（放行交给工具报错），
+        // 这种"未知"结果不能缓存（否则域名解析恢复前 10s 内持续放行，且 DNS 故障被当允许）。
+        // 只缓存明确的拒绝或"解析成功且全部通过"的结果。
+        boolean cacheable = reason != null || TLSsrfPolicy.hostResolvable(host);
+        if (cacheable) {
+            if (ssrfHostCache.size() > SSRF_HOST_CACHE_MAX) ssrfHostCache.clear();
+            ssrfHostCache.put(key, new String[]{reason == null ? "" : reason,
+                    String.valueOf(now + SSRF_HOST_CACHE_TTL_MS)});
+        }
         return reason;
     }
 
     /** 清理 SSRF 路由表与 host 缓存（closeBrowser/recycle 时调用，防强引用已关闭 Page 与缓存无界增长） */
     private void clearSsrfState() {
-        synchronized (ssrfRoutedPages) {
-            for (Page p : ssrfRoutedPages) {
-                try { if (p != null) p.unroute("**/*"); } catch (Exception ignored) { }
+        synchronized (ssrfRoutedContexts) {
+            for (BrowserContext c : ssrfRoutedContexts) {
+                try { if (c != null) c.unrouteAll(); } catch (Exception ignored) { }
             }
-            ssrfRoutedPages.clear();
+            ssrfRoutedContexts.clear();
         }
         ssrfHostCache.clear();
     }
@@ -420,6 +464,7 @@ public class JavaBrowserEngine {
         browser = playwright.chromium().connectOverCDP(ep,
                 new BrowserType.ConnectOverCDPOptions().setTimeout(CDP_HANDSHAKE_TIMEOUT_MS));
         ctx = browser.contexts().isEmpty() ? browser.newContext() : browser.contexts().get(0);
+        installSsrfRouteOrClose(ctx);
         page = adoptOrCreatePage();
     }
 
@@ -675,7 +720,6 @@ public class JavaBrowserEngine {
         // 域名解析到内网元数据或 302 跳转都能绕过）
         String ssrfErr = checkNavigateSsrf(url.trim());
         if (ssrfErr != null) return err("navigate 被拒绝：" + ssrfErr);
-        installSsrfRoute(page);
         lastBlockedUrl = null;
         String beforeUrl = page.url();
         String beforeText = getText();
@@ -722,6 +766,7 @@ public class JavaBrowserEngine {
         String beforeText = getText();
         BrowserContext pageCtx = ctx != null ? ctx : (page != null ? page.context() : null);
         List<Page> beforePages = pageCtx == null ? new ArrayList<>() : new ArrayList<>(pageCtx.pages());
+        lastBlockedUrl = null;
         try {
             page.click(selector, new Page.ClickOptions().setTimeout(ACTION_TIMEOUT_MS));
         } catch (TimeoutError e) {
@@ -730,6 +775,10 @@ public class JavaBrowserEngine {
         }
         page.waitForTimeout(CLICK_SETTLE_MS);   // 等 UI 反应
         boolean popup = adoptNewPage(beforePages);
+        String blocked = lastBlockedUrl;
+        lastBlockedUrl = null;
+        if (blocked != null)
+            return err("click 被拒绝：打开了被 SSRF 策略禁止的地址 " + blocked);
         String afterUrl = page.url();
         String afterTitle = page.title();
         String afterText = getText();
@@ -761,7 +810,10 @@ public class JavaBrowserEngine {
         return m;
     }
 
-    /** 点击后若上下文多出新标签页：等它 DOM 就绪并切换为当前页；返回是否接管 */
+    /** 点击后若上下文多出新标签页：先复核新页 URL（禁止地址直接关闭、不接管），
+     *  再等它 DOM 就绪并切换为当前页；返回是否接管。
+     *  2026-12-31 审计 H1：拦截主体在 BrowserContext 级路由（新页加载前就生效），
+     *  这里再校验一次新页最终 URL 作为第二道防线（弹窗被 abort 会是错误页/禁止地址）。 */
     private boolean adoptNewPage(List<Page> beforePages) {
         BrowserContext pageCtx = ctx != null ? ctx : (page != null ? page.context() : null);
         if (pageCtx == null) return false;
@@ -773,7 +825,19 @@ public class JavaBrowserEngine {
             if (p != current && !p.isClosed() && !beforePages.contains(p)) target = p;
         }
         if (target == null) return false;
-        if (target == null) return false;
+        String purl = null;
+        try { purl = target.url(); } catch (Exception ignored) { }
+        String plower = purl == null ? "" : purl.toLowerCase(Locale.ROOT);
+        if (plower.startsWith("http://") || plower.startsWith("https://")
+                || plower.startsWith("ws://") || plower.startsWith("wss://")) {
+            String sErr = checkRouteUrl(purl, true);
+            if (sErr == null) sErr = checkNavigateSsrf(purl);
+            if (sErr != null) {
+                if (lastBlockedUrl == null) lastBlockedUrl = purl;
+                try { target.close(); } catch (Exception ignored) { }
+                return false;
+            }
+        }
         try {
             target.waitForLoadState(LoadState.DOMCONTENTLOADED,
                     new Page.WaitForLoadStateOptions().setTimeout(ACTION_TIMEOUT_MS));
@@ -781,7 +845,6 @@ public class JavaBrowserEngine {
             // 新标签打开慢不是错误：已切过去，后续 extract/navigate 会继续推进
         }
         page = target;
-        installSsrfRoute(target);
         return true;
     }
 

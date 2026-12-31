@@ -27,6 +27,7 @@ public class WorkflowCheckpointerSelfTest implements TLParamString, TLAiAgentPar
         beginRunRejectsExisting();
         appendSnapshotAssignsSeq();
         appendSnapshotFailureMarksDegraded();
+        appendSnapshotFailClosedWithoutAffectedRows();
         loadRunParsesRow();
         loadLatestSnapshotDecodesPayload();
         finishAndAbortUpdateStatus();
@@ -117,6 +118,18 @@ public class WorkflowCheckpointerSelfTest implements TLParamString, TLAiAgentPar
         }
         check("失败后标记 degraded", params != null
                 && ((Number) params.getOrDefault("degraded", 0)).intValue() == 1);
+    }
+
+    /** 2026-12-31 审计 M6：更新游标未返回 DB_R_RESULT（-1）必须 fail-closed，不插孤儿快照 */
+    private static void appendSnapshotFailClosedWithoutAffectedRows() {
+        Fixture f = new Fixture();
+        f.cp.beginRun("th-4b", "w", "u", "", "", "", "{}", "h", "{}", 5, 0L);
+        f.runs.responder = m -> DB_UPDATE.equals(m.getAction())
+                ? okResult()   // 无 DB_R_RESULT（自定义表实现不返回影响行数）
+                : okResult().setParam(DB_R_RESULT, 1);
+        boolean ok = f.cp.appendSnapshot("th-4b", simpleSnapshot("NODE_DONE", "a"));
+        check("游标更新无影响行数（-1）返回 false（不推进）", !ok);
+        check("未插孤儿快照", f.checkpoints.firstOf(DB_INSERT) == null);
     }
 
     // ======================== 3. 读取 ========================
@@ -277,10 +290,12 @@ public class WorkflowCheckpointerSelfTest implements TLParamString, TLAiAgentPar
 
     // ======================== 测试替身 ========================
 
-    /** 假表：记录收到的消息并返回脚本化结果（真实 TLTable 由数据库模块提供）。 */
+    /** 假表：记录收到的消息并返回脚本化结果（真实 TLTable 由数据库模块提供）。
+     *  2026-12-31：UPDATE 默认回影响行数 1（appendSnapshot 推进游标 fail-closed，缺失 DB_R_RESULT 视为失败）。 */
     static final class FakeTable implements IObject {
         final List<TLMsg> received = new ArrayList<>();
-        Function<TLMsg, TLMsg> responder = m -> okResult();
+        Function<TLMsg, TLMsg> responder = m -> DB_UPDATE.equals(m.getAction())
+                ? okResult().setParam(DB_R_RESULT, 1) : okResult();
 
         @Override public String getName() { return "fakeTable"; }
 

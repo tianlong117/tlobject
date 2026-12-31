@@ -196,7 +196,10 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
             String cmd = "python";
             // 先尝试python3
             try {
-                Process p = new ProcessBuilder("python3", "--version").start();
+                ProcessBuilder probePb = new ProcessBuilder("python3", "--version");
+                // 2026-12-31 审计：探测子进程不继承完整父环境（与正式执行同口径白名单）
+                TLSubprocessEnv.applyWhitelist(probePb, null);
+                Process p = probePb.start();
                 if (p.waitFor(3, TimeUnit.SECONDS) && p.exitValue() == 0) {
                     cmd = "python3";
                 } else {
@@ -258,11 +261,13 @@ public class TLCodeExecutionSkill extends TLBaseSkill {
                 pb.directory(ws.toFile());
             }
 
+            String scope = sessionScopeOf(msg);
+            long scopeEpoch = TLProcessRegistry.scopeEpoch(scope);   // 2026-12-31：start 前捕获代次（见 register 竞态注释）
             Process process = pb.start();
             Thread owner = Thread.currentThread();
-            String scope = sessionScopeOf(msg);
             TLProcessRegistry.register(owner, process);   // C：登记进程，供 stopChat 强杀
-            TLProcessRegistry.register(scope, process);   // 会话维度：并行工具线程也能被 stopChat 即时强杀
+            // 会话维度：并行工具线程也能被 stopChat 即时强杀；带代次——启动→登记之间已被 stop 过则立即销毁
+            TLProcessRegistry.register(scope, process, scopeEpoch);
             final StringBuilder output = new StringBuilder();
             final boolean[] truncated = {false};
 

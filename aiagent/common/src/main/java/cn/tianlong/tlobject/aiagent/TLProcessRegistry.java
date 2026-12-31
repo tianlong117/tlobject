@@ -23,8 +23,20 @@ public final class TLProcessRegistry {
     /** 按会话维度登记（2026-12-30）：并行工具跑在工具线程而非 chat worker 线程，
      *  stopChat 按 worker 线程 killByThread 命中不了；按 sessionId 维度可即时强杀。 */
     private static final Map<String, Set<Process>> BY_SCOPE = new ConcurrentHashMap<>();
+    /** scope → kill 代次（killByScope 递增）。用于关闭"pb.start() 成功 → register 之间 killByScope
+     *  已扫过该 scope"的竞态（2026-12-31 审计 M9）：那时代理进程不在集合里、没被杀，登记完
+     *  又进了新集合，stop 形同虚设。调用方在 pb.start() 前取 scopeEpoch，启动后用带代次的 register。 */
+    private static final Map<String, java.util.concurrent.atomic.AtomicLong> SCOPE_KILL_EPOCH =
+            new ConcurrentHashMap<>();
 
     private TLProcessRegistry() {}
+
+    /** 当前会话杀代次（启动子进程前捕获） */
+    public static long scopeEpoch(String scope) {
+        if (scope == null || scope.isEmpty()) return 0L;
+        java.util.concurrent.atomic.AtomicLong e = SCOPE_KILL_EPOCH.get(scope);
+        return e == null ? 0L : e.get();
+    }
 
     /** 登记：某线程启动了一个外部进程。 */
     public static void register(Thread owner, Process process) {
@@ -66,9 +78,28 @@ public final class TLProcessRegistry {
         });
     }
 
+    /**
+     * 带代次的会话登记（2026-12-31 审计 M9）：{@code expectedEpoch} 应在 {@code pb.start()} 之前用
+     * {@link #scopeEpoch(String)} 捕获。若启动到登记之间已发生 killByScope（代次变化），
+     * 说明那次 stop 没扫到该进程——立即销毁并撤销登记，返回 false。
+     */
+    public static boolean register(String scope, Process process, long expectedEpoch) {
+        if (scope == null || scope.isEmpty() || process == null) return false;
+        register(scope, process);
+        if (scopeEpoch(scope) != expectedEpoch) {
+            unregister(scope, process);
+            destroyTree(process);
+            return false;
+        }
+        return true;
+    }
+
     /** 强杀指定会话登记的所有仍存活进程（连同派生进程树）。@return 实际强杀的进程数 */
     public static int killByScope(String scope) {
         if (scope == null || scope.isEmpty()) return 0;
+        // 先递增代次再摘集合：与 register(scope, process, epoch) 的复查配对，覆盖"刚 start 还没登记"的进程
+        SCOPE_KILL_EPOCH.computeIfAbsent(scope, k -> new java.util.concurrent.atomic.AtomicLong())
+                .incrementAndGet();
         Set<Process> set = BY_SCOPE.remove(scope);
         if (set == null) return 0;
         int killed = 0;

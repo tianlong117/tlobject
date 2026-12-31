@@ -55,6 +55,17 @@ public class TLProcessRegistrySelfTest {
         check("killByScope null/空安全",
                 TLProcessRegistry.killByScope(null) == 0 && TLProcessRegistry.killByScope("") == 0);
 
+        // 2026-12-31 审计 M9：pb.start() → register 之间 killByScope 已扫过该 scope 的竞态
+        String raceScope = "scope-race-1";
+        long epochBeforeStart = TLProcessRegistry.scopeEpoch(raceScope);
+        Process p5 = new ProcessBuilder("cmd", "/c", "ping", "-n", "10", "127.0.0.1")
+                .redirectErrorStream(true).start();
+        TLProcessRegistry.killByScope(raceScope);   // 模拟 stopChat 在 start 与 register 之间到达
+        boolean raceRegistered = TLProcessRegistry.register(raceScope, p5, epochBeforeStart);
+        check("代次变化后带代次 register 立即销毁进程（返回 false）",
+                !raceRegistered && waitDead(p5, 5000));
+        check("该 scope 不残留已登记进程", TLProcessRegistry.killByScope(raceScope) == 0);
+
         // destroyTree：超时/停止时只杀直接子进程会留下脚本 fork 出去的孤儿。
         // 父进程打印子进程 PID 后长睡，destroyTree 必须把父子一起杀掉。
         String python = findPython();
