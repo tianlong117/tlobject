@@ -212,8 +212,8 @@ public class TLAiAgent extends TLBaseModule
     /**
      * 会话运行轮次计数（doChat + chatStream 统一登记；0=空闲）。多会话并行/后台任务注入排队的基础。
      * 与 sessionRoundLocks 配合：计数变更与"空闲判定+注入写 context"在同一把会话锁内，防 saveContextHistory
-     * 的 REPLACE 语义互相覆盖。计数归零即从 map 移除；锁对象由 clearSessionRuntime/purgeSessionRuntime
-     * 在持锁并锁内确认空闲后清理（purge 等锁期间有新轮开始则保留并返回 still_running）。
+     * 的 REPLACE 语义互相覆盖。计数归零即从 map 移除；锁对象在轮末归零（sessionRoundEnd）/clearSessionRuntime/
+     * purgeSessionRuntime 持锁并确认无其他使用者后清理（清理在表锁内校验 users<=1，有等待者时保留）。
      */
     private final Map<String, java.util.concurrent.atomic.AtomicInteger> sessionRunCounts = new ConcurrentHashMap<>();
     /**
@@ -308,6 +308,10 @@ public class TLAiAgent extends TLBaseModule
                 // 只在真正归零时 flush：count>0 说明同会话还有在跑轮次（上层已防，但这里保持 fail-safe）
                 if (getSessionRunCount(sessionId) == 0) {
                     flushPendingInjections(sessionId);
+                    // 2026-12-31 审计1231-3 N6：空闲且无其他使用者时摘除会话锁条目——旧实现只在
+                    // 删会话/删用户清，普通轮次结束后每会话留一个小对象长期累积（users 协议保证
+                    // 有其他使用者/等待者时不摘除，不产生双锁竞态）
+                    removeSessionLockIfUnused(sessionId, e);
                 }
             }
         } finally {

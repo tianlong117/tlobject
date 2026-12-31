@@ -58,6 +58,16 @@ public class TLAiAgentClearSessionRuntimeSelfTest implements TLAiAgentParamStrin
         check("空闲无状态会话 RESULT", r2.parseBoolean(RESULT, false));
         check("无状态 cleared=false", !r2.parseBoolean("cleared", true));
 
+        // 2026-12-31 审计1231-3 N6：普通轮次结束（计数归零且无其他使用者）即摘除会话锁条目
+        Method beginProbe = TLAiAgent.class.getDeclaredMethod("sessionRoundBegin", String.class);
+        beginProbe.setAccessible(true);
+        Method endProbe = TLAiAgent.class.getDeclaredMethod("sessionRoundEnd", String.class);
+        endProbe.setAccessible(true);
+        beginProbe.invoke(agent, "s3");
+        check("轮次进行中锁条目存在", locks.containsKey("s3"));
+        endProbe.invoke(agent, "s3");
+        check("N6 轮末归零后会话锁条目被摘除（旧实现每会话常驻直至删会话）", !locks.containsKey("s3"));
+
         // 3) 在跑会话：返回 busy，且不删任何状态
         Method begin = TLAiAgent.class.getDeclaredMethod("sessionRoundBegin", String.class);
         begin.setAccessible(true);

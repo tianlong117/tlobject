@@ -334,6 +334,14 @@ public class AgentBoundaryEnvelopeSelfTest implements TLAiAgentParamString {
                         && "poetA".equals(wchildren.get(0).get("callId"))
                         && wenv.get("data") instanceof Map
                         && Integer.valueOf(1).equals(((Map<?, ?>) wenv.get("data")).get("completedNodes")));
+        // 2026-12-31 审计1231-3 E：引擎 RESULT=true 且 skippedCount>0（条件分支正常跳过/回退成功
+        // 的 skip 是图语义）→ 信封 completed（旧实现一律 partial + partial_failure 错误）
+        TLMsg wskip = new TLMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, "回退成功");
+        TLMsg wresultSkip = new TLMsg().setParam(RESULT, true)
+                .setParam("completedCount", 2).setParam("failedCount", 0).setParam("skippedCount", 1);
+        Map<String, Object> wenvSkip = (Map<String, Object>) wm.invoke(wf, wskip, wresultSkip, wctx, nodes, 50L);
+        check("工作流信封：RESULT=true + skipped>0 → completed（非 partial_failure）",
+                "completed".equals(wenvSkip.get("status")) && wenvSkip.get("error") == null);
         TLMsg wfail = new TLMsg().setParam(RESULT, false).setParam(AI_P_RESPONSE, "节点失败");
         TLMsg wresultFail = new TLMsg().setParam(RESULT, false).setParam("completedCount", 0)
                 .setParam("failedCount", 1).setParam("skippedCount", 0);

@@ -1311,8 +1311,14 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         }
         String label = "approve".equals(sub) ? "审批已通过" : "工作流已恢复";
         // 2026-12-31 审计 N2：与 abort/reject/fork 对齐——运行期失败（RESULT=false 且非审批暂停等待）
-        // 不能顶层返回 success；审批暂停合法地回 RESULT=false + waiting=true，仍按成功返回
-        if (!resultOk && !waiting) {
+        // 不能顶层返回 success；审批暂停合法地回 RESULT=false：
+        //   - 工具等待者被交付时 waiting=true（resumeInternal 设置）
+        //   - 手动面板路径续跑后停在（下一个）审批点：无 waiter，waiting=false 但 pauseReason=APPROVAL_REQUIRED
+        // 2026-12-31 审计1231-3 N1：补 pausedAtApproval——否则手动多审批点工作流第二次批准/恢复后首次到达
+        // 审批点会被顶层报"工作流已恢复失败: partial"（审批事件其实已正常发布）
+        boolean pausedAtApproval = TLAgentWorkflow.PAUSE_APPROVAL_REQUIRED
+                .equals(r.getStringParam("pauseReason", ""));
+        if (!resultOk && !waiting && !pausedAtApproval) {
             return fail(label + "失败: " + r.getStringParam("message", ""), data);
         }
         return ok(label + ": " + r.getStringParam("message", ""), data);

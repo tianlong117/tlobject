@@ -35,6 +35,7 @@ public class ChatTurnMixedBatchSelfTest implements TLAiAgentParamString {
         testClarifiedKeepsExecutedResults();
         testBatchTimeoutRoutesToTimeout();
         testCheckpointDedup();
+        testSchemaGateDefersToPendingControlState();
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
     }
@@ -109,6 +110,31 @@ public class ChatTurnMixedBatchSelfTest implements TLAiAgentParamString {
         check("clarified：终态 Clarified", committer.lastOutcome instanceof TurnOutcome.Clarified);
         List<TLConversationHistory> h = committer.lastRecord.history;
         check("clarified：已执行结果 call_1 落 history", hasToolMsg(h, "call_1", "done-1"));
+    }
+
+    /** 2026-12-31 审计1231-3 N4：混批里 schema 预算达上限 + 同时有待审批工具 → 仍走
+     *  checkpointPending 落审批断点（旧实现 schema 门禁先 NoProgress 收尾，审批记录孤儿化）。 */
+    static void testSchemaGateDefersToPendingControlState() {
+        List<TLMsg> requests = new ArrayList<>();
+        QueueProvider provider = new QueueProvider(requests, toolCallResponse("fn_bad", "fn_gate"));
+        FakeCommitter committer = new FakeCommitter();
+        TLToolExecutor.ToolResult bad = result("call_1", "参数错误");
+        bad.errorCode = ERRORCODE_INVALID_ARGUMENTS;
+        TLMsg execResponse = new TLMsg().setParam(RESULT, true)
+                .setParam("pendingApproval", true)
+                .setParam("pendingToolCallId", "call_2")
+                .setParam(AI_P_APPROVAL_ID, "ap_2")
+                .setParam("finalResponse", "等待审批")
+                .setParam("results", results(bad));
+        TurnDeps deps = deps(provider, committer,
+                new FakeToolManager(), new FakeExecutor(execResponse), StreamSink.NullStreamSink.INSTANCE);
+        ChatTurn turn = new ChatTurn("turn:test:schemaPending",
+                seed(List.of(), "hi", StreamSink.NullStreamSink.INSTANCE), deps);
+        turn.setSchemaFailureConfig(true, 1, 1);
+        turn.run();
+        check("N4 schema 达上限 + pending：仍走 checkpointPending（不留孤儿审批）",
+                committer.lastOutcome instanceof TurnOutcome.PendingApproval
+                        && committer.pending != null);
     }
 
     // ==================== M4：批次超时 ====================

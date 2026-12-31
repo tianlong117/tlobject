@@ -161,6 +161,9 @@ public class SubmitResultSelfTest implements TLAiAgentParamString {
                 ChatTurnMixedBatchSelfTest.hasToolMsg(h, "call_1", "参数不合法")
                         && ChatTurnMixedBatchSelfTest.hasToolMsg(h, "call_2", "已接收"));
         check("非法后修正：2 次 LLM 请求", requests.size() == 2);
+        // 2026-12-31 审计1231-3 N3：非法回喂追加了 history 消息 → 置 historyDirty，下一个顶部安全点补写 checkpoint
+        check("N3 非法回喂后顶部安全点补写 checkpoint（historyDirty）",
+                committer.checkpointCount >= 1);
     }
 
     static void testMixedBatchRejected() {
@@ -186,6 +189,12 @@ public class SubmitResultSelfTest implements TLAiAgentParamString {
         check("混批：submit_result 收到“必须单独调用”错误",
                 ChatTurnMixedBatchSelfTest.hasToolMsg(h, "call_2", "必须单独调用")
                         && ChatTurnMixedBatchSelfTest.hasToolMsg(h, "call_1", "未执行"));
+        // 2026-12-31 审计1231-3 N5：混批 tool 消息 name 用各自工具名（call_1 应为 fn_exec，不是 submit_result）
+        boolean call1NameOk = false;
+        for (TLConversationHistory m : h) {
+            if ("call_1".equals(m.getToolCallId()) && "fn_exec".equals(m.getName())) call1NameOk = true;
+        }
+        check("N5 混批非 submit 工具消息 name 为其自身函数名（fn_exec）", call1NameOk);
         check("混批：2 次 LLM 请求", requests.size() == 2);
     }
 

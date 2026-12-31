@@ -130,12 +130,17 @@ public class TLAgentWorkflow extends TLBaseModule
     protected boolean sweepStaleRunsOnStart = true;
 
     /** 审批节点暂停原因 */
-    static final String PAUSE_APPROVAL_REQUIRED = "APPROVAL_REQUIRED";
+    public static final String PAUSE_APPROVAL_REQUIRED = "APPROVAL_REQUIRED";
     /** 工具路径等待审批的上限，毫秒（配置 approvalWaitMs；0=有接收者时一直等） */
     protected long approvalWaitMs = 0L;
 
     /** 工具调用内的审批等待者：threadId → waiter（approve/reject 唤醒并把续跑结果交回工具线程） */
     private final Map<String, ApprovalWaiter> approvalWaiters = new ConcurrentHashMap<>();
+
+    /** 审批决策互斥（2026-12-31 审计1231-3 C）：approve 的 CAS 抢占（+rejected 前置检查）、
+     *  reject/abort 的状态检查与唤醒 waiter 在同一锁内完成——否则 reject 先看到 INTERRUPTED、
+     *  approve 随后 CAS RUNNING 并交付结果时，迟到的 rejected 会把已批准结果翻成"用户拒绝"。 */
+    private final Object approvalDecisionLock = new Object();
 
     /** 节点线程异常回调动作（ThreadTask 的 exceptionMsg 发给本模块） */
     static final String NODE_ERROR_ACTION = "_workflowNodeError";
@@ -146,6 +151,9 @@ public class TLAgentWorkflow extends TLBaseModule
      * 否则引擎只看到空结果——FAILED:fail 无原因、下游也收不到"失败占位"。
      */
     private final Map<String, String> nodeErrors = new ConcurrentHashMap<>();
+    /** nodeErrors 条目上限（2026-12-31 审计1231-3 F）：节点超时/取消后迟到的异常回调其 errToken
+     *  再也不会被 getResult 消费，无界累积 → 超限按任意旧条目淘汰（正常在途节点远小于此值）。 */
+    private static final int NODE_ERRORS_MAX = 2048;
 
     /** 节点线程异常回调（ThreadTask.exceptionMsg）：记录原因，供 getResult 补全失败结果。
      *  优先按每次节点调用的唯一 errToken 记录（per-run：同 nid 并发多 run 不会串/残留）。 */
@@ -154,7 +162,17 @@ public class TLAgentWorkflow extends TLBaseModule
         String nid = msg != null ? msg.getStringParam("nodeId", "") : "";
         String key = (token != null && !token.isEmpty()) ? token : nid;
         Object ex = msg != null ? msg.getParam("exception") : null;
-        if (key != null && !key.isEmpty()) nodeErrors.put(key, ex == null ? "unknown" : String.valueOf(ex));
+        if (key != null && !key.isEmpty()) {
+            nodeErrors.put(key, ex == null ? "unknown" : String.valueOf(ex));
+            while (nodeErrors.size() > NODE_ERRORS_MAX) {
+                String victim = null;
+                for (String k : nodeErrors.keySet()) {
+                    if (!k.equals(key)) { victim = k; break; }
+                }
+                if (victim == null) break;
+                nodeErrors.remove(victim);
+            }
+        }
         return createMsg().setParam(RESULT, true);
     }
 
@@ -1356,8 +1374,10 @@ public class TLAgentWorkflow extends TLBaseModule
         int skipped = intParam(result, "skippedCount");
         String status;
         if (paused) status = TLAgentResult.STATUS_PENDING_APPROVAL;
-        else if (ok && failed == 0 && skipped == 0) status = TLAgentResult.STATUS_COMPLETED;
-        else if (ok) status = TLAgentResult.STATUS_PARTIAL;      // 有跳过节点但整体成功
+        // 2026-12-31 审计1231-3 E：引擎 RESULT=true 即"整体成功"（条件分支未命中/回退成功的
+        // skip 是正常图语义）——旧实现 skipped>0 一律标 partial + partial_failure 错误，与引擎层
+        // "回退成功=completed" 矛盾，条件分支工作流会把正常跳过上报成部分失败
+        else if (ok) status = TLAgentResult.STATUS_COMPLETED;
         else if (completed > 0) status = TLAgentResult.STATUS_PARTIAL;
         else status = TLAgentResult.STATUS_FAILED;
         String response = ret == null ? "" : ret.getStringParam(AI_P_RESPONSE, "");
@@ -1650,14 +1670,27 @@ public class TLAgentWorkflow extends TLBaseModule
         }
         // 续跑异常时交回工具等待者的失败结果（finally 兜底唤醒，防 approvalWaitMs=0 永久等待）
         TLMsg waiterFailure = null;
+        boolean waiterDelivered = false;
         try {
             // 进行中状态对外可见（列表/其他标签页）；跨进程/并发恢复由 CAS 抢占
             // （仅观察到的状态 st 可转 RUNNING；另一实例已抢占/终态时影响 0 行 → 冲突拒绝）
-            if (!store.casStatus(threadId, "RUNNING", "resume started", st)) {
-                resumingThreadIds.remove(threadId);
-                return createMsg().setParam(RESULT, false)
-                        .setParam("error", "run status changed concurrently (resume conflict): "
-                                + threadId + " (was " + st + ")");
+            // 2026-12-31 审计1231-3 C：CAS 抢占与 reject/abort 的决策在同一锁内互斥——
+            // explicitApproval 时若 waiter 已被 reject 先标拒绝，则不再执行审批续跑（reject 胜出）。
+            synchronized (approvalDecisionLock) {
+                if (explicitApproval) {
+                    ApprovalWaiter w = approvalWaiters.get(threadId);
+                    if (w != null && w.rejected) {
+                        resumingThreadIds.remove(threadId);
+                        return createMsg().setParam(RESULT, false)
+                                .setParam("error", "approval already rejected (reject arrived first): " + threadId);
+                    }
+                }
+                if (!store.casStatus(threadId, "RUNNING", "resume started", st)) {
+                    resumingThreadIds.remove(threadId);
+                    return createMsg().setParam(RESULT, false)
+                            .setParam("error", "run status changed concurrently (resume conflict): "
+                                    + threadId + " (was " + st + ")");
+                }
             }
             TLWorkflowContext context;
             TLWorkflowEngine engine;
@@ -1731,14 +1764,19 @@ public class TLAgentWorkflow extends TLBaseModule
                 ret.setParam("waiting", true).setParam("delivered", true);
                 waiter.result = ret;
                 waiter.latch.countDown();
+                // 2026-12-31 审计1231-3 B：交付完立即标记——工具线程被唤醒后可能马上为下一个
+                // 审批点注册新 waiter 并替换 map 里的条目；finally 若重取 waiter 会把新 waiter
+                // 当成"未交付"兜底标 rejected → 第二个审批点未经用户操作就被自动拒绝
+                waiterDelivered = true;
             } else if (PAUSE_APPROVAL_REQUIRED.equals(ret.getStringParam("pauseReason", ""))) {
                 publishWorkflowApproval(input, ret, threadId, false);
             }
             return ret;
         } finally {
             // 异常路径兜底：工具线程注册的等待者必须被唤醒（否则 approvalWaitMs=0 永久挂起）。
-            // 正常交付路径 waiter.result/rejected 已置位，这里不会重复交付。
-            ApprovalWaiter waiter = explicitApproval ? approvalWaiters.get(threadId) : null;
+            // 正常交付路径 waiterDelivered=true 跳过（不能重取 map——可能已是下一个审批点的新 waiter）。
+            ApprovalWaiter waiter = explicitApproval && !waiterDelivered
+                    ? approvalWaiters.get(threadId) : null;
             if (waiter != null && waiter.result == null && !waiter.rejected) {
                 if (waiterFailure != null) {
                     waiter.result = waiterFailure;
@@ -1783,33 +1821,51 @@ public class TLAgentWorkflow extends TLBaseModule
         // approve 已交付/已续跑（RUNNING 或终态）而工具线程尚未摘掉 waiter 的窗口里，迟到的 reject
         // 仍被接受并把 waiter.rejected 置真——awaitApprovalsForTool 先看 rejected 再看 result，
         // 已批准的结果会被翻成拒绝；run 已终态也会回"已拒绝"。现统一先校验 run 状态与最新快照。
-        String st = run.status == null ? "" : run.status;
-        if ("RUNNING".equals(st) || "COMPLETED".equals(st)
-                || "ABORTED".equals(st) || "EXPIRED".equals(st)) {
-            return createMsg().setParam(RESULT, false)
-                    .setParam("error", "run is not waiting for approval: " + threadId + " (status=" + st + ")");
-        }
-        TLWorkflowSnapshot snapshot = store.loadLatestSnapshot(threadId);
-        if (snapshot == null || !PAUSE_APPROVAL_REQUIRED.equals(snapshot.reason)) {
-            return createMsg().setParam(RESULT, false)
-                    .setParam("error", "run is not waiting for approval: " + threadId);
-        }
-        String nodeId = snapshot.nodeId == null ? "" : snapshot.nodeId;
-        ApprovalWaiter waiter = approvalWaiters.get(threadId);
-        // waiter 必须对应当前暂停节点（旧 waiter 可能属于已批准的上一个审批点，不能被误标拒绝）
-        if (waiter != null && (waiter.nodeId == null || waiter.nodeId.isEmpty()
-                || waiter.nodeId.equals(nodeId))) {
-            waiter.rejected = true;
-            waiter.latch.countDown();
+        // 2026-12-31 审计1231-3 C：检查与唤醒决策放进 approvalDecisionLock（与 resumeInternal 的
+        // CAS 抢占互斥，锁内重读状态作决策基准）——消除 approve/reject 并发时"approve 已 CAS
+        // RUNNING 并续跑、reject 仍按旧 INTERRUPTED 接受"的窗口。
+        synchronized (approvalDecisionLock) {
+            WorkflowCheckpointStore.RunRecord cur = store.loadRun(threadId);
+            if (cur == null) {
+                return createMsg().setParam(RESULT, false)
+                        .setParam("error", "no checkpoint for threadId=" + threadId);
+            }
+            String st = cur.status == null ? "" : cur.status;
+            if ("RUNNING".equals(st) || "COMPLETED".equals(st)
+                    || "ABORTED".equals(st) || "EXPIRED".equals(st)) {
+                return createMsg().setParam(RESULT, false)
+                        .setParam("error", "run is not waiting for approval: " + threadId + " (status=" + st + ")");
+            }
+            TLWorkflowSnapshot snapshot = store.loadLatestSnapshot(threadId);
+            if (snapshot == null || !PAUSE_APPROVAL_REQUIRED.equals(snapshot.reason)) {
+                return createMsg().setParam(RESULT, false)
+                        .setParam("error", "run is not waiting for approval: " + threadId);
+            }
+            String nodeId = snapshot.nodeId == null ? "" : snapshot.nodeId;
+            ApprovalWaiter waiter = approvalWaiters.get(threadId);
+            if (waiter != null) {
+                // 2026-12-31 审计1231-3 N2：waiter 属于已批准的上一个审批点（nodeId 对不上当前
+                // 暂停节点）时不能静默走"已拒绝"成功——既没唤醒也没记拒绝，用户以为拒绝了而
+                // 工具线程随后会为新节点注册 waiter 无限等待。回可重试错误让 UI 刷新后重试。
+                if (waiter.nodeId != null && !waiter.nodeId.isEmpty()
+                        && !waiter.nodeId.equals(nodeId)) {
+                    return createMsg().setParam(RESULT, false)
+                            .setParam("error", "审批点已变化（当前暂停节点 " + nodeId
+                                    + "，等待者属于 " + waiter.nodeId + "），请刷新后重试")
+                            .setParam("retryable", true);
+                }
+                waiter.rejected = true;
+                waiter.latch.countDown();
+                return createMsg().setParam(RESULT, true)
+                        .setParam("rejected", true).setParam("waiting", true)
+                        .setParam("threadId", threadId).setParam("pausedNode", nodeId)
+                        .setParam("pauseReason", "APPROVAL_REJECTED");
+            }
             return createMsg().setParam(RESULT, true)
-                    .setParam("rejected", true).setParam("waiting", true)
+                    .setParam("rejected", true).setParam("waiting", false)
                     .setParam("threadId", threadId).setParam("pausedNode", nodeId)
-                    .setParam("pauseReason", "APPROVAL_REJECTED");
+                    .setParam("pauseReason", "APPROVAL_REJECTED").setParam("message", "paused");
         }
-        return createMsg().setParam(RESULT, true)
-                .setParam("rejected", true).setParam("waiting", false)
-                .setParam("threadId", threadId).setParam("pausedNode", nodeId)
-                .setParam("pauseReason", "APPROVAL_REJECTED").setParam("message", "paused");
     }
 
     /** 状态演进序列（包级可见供自测驱动）。 */
@@ -2082,29 +2138,38 @@ public class TLAgentWorkflow extends TLBaseModule
                     .setParam("error", "run belongs to workflow '" + run.workflowName
                             + "'; use module " + run.workflowName);
         }
-        String st = run.status == null ? "" : run.status;
-        // abort 只改状态、不终止引擎：对 RUNNING 无意义且会被 finishRun 覆盖
-        if ("RUNNING".equals(st)) {
-            return createMsg().setParam(RESULT, false)
-                    .setParam("error", "run is running; abort 不会终止正在执行的任务");
+        // 2026-12-31 审计1231-3 C：与 resumeInternal 的 CAS 抢占互斥（锁内重读状态 → abort CAS →
+        // 成功后才唤醒 waiter；abort 失败不再先把 waiter 误标拒绝）
+        synchronized (approvalDecisionLock) {
+            WorkflowCheckpointStore.RunRecord cur = store.loadRun(threadId);
+            if (cur == null) {
+                return createMsg().setParam(RESULT, false)
+                        .setParam("error", "no checkpoint for threadId=" + threadId);
+            }
+            String st = cur.status == null ? "" : cur.status;
+            // abort 只改状态、不终止引擎：对 RUNNING 无意义且会被 finishRun 覆盖
+            if ("RUNNING".equals(st)) {
+                return createMsg().setParam(RESULT, false)
+                        .setParam("error", "run is running; abort 不会终止正在执行的任务");
+            }
+            if ("COMPLETED".equals(st) || "ABORTED".equals(st) || "EXPIRED".equals(st)) {
+                return createMsg().setParam(RESULT, false).setParam("error", "run is terminal: " + st);
+            }
+            boolean ok = store.abort(threadId);
+            if (!ok) {
+                return createMsg().setParam(RESULT, false)
+                        .setParam("error", "abort failed: " + threadId);
+            }
+            // 工具路径正在等审批：abort 成功后再唤醒（按拒绝收口），避免面板 abort 后线程仍挂着
+            ApprovalWaiter waiter = approvalWaiters.get(threadId);
+            if (waiter != null) {
+                waiter.rejected = true;
+                waiter.latch.countDown();
+            }
+            return createMsg().setParam(RESULT, true)
+                    .setParam("threadId", threadId)
+                    .setParam("status", "ABORTED");
         }
-        if ("COMPLETED".equals(st) || "ABORTED".equals(st) || "EXPIRED".equals(st)) {
-            return createMsg().setParam(RESULT, false).setParam("error", "run is terminal: " + st);
-        }
-        // 工具路径正在等审批：先唤醒（按拒绝收口），避免面板 abort 后线程仍挂着
-        ApprovalWaiter waiter = approvalWaiters.get(threadId);
-        if (waiter != null) {
-            waiter.rejected = true;
-            waiter.latch.countDown();
-        }
-        boolean ok = store.abort(threadId);
-        if (!ok) {
-            return createMsg().setParam(RESULT, false)
-                    .setParam("error", "abort failed: " + threadId);
-        }
-        return createMsg().setParam(RESULT, true)
-                .setParam("threadId", threadId)
-                .setParam("status", "ABORTED");
     }
 
     /** 彻底删除用户数据（编排器经控制中心注册表发现本模块后按 phase 调用）。 */

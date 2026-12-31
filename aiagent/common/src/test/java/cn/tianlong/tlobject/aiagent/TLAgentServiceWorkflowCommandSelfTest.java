@@ -36,6 +36,7 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
         rejectMapsRequestAndWaiting();
         resumeErrorPassthrough();
         resumeFailureNotWaitingFails();
+        pausedAtApprovalIsSuccess();
         fileVersionDeletedSessionNotPersisted();
         traceMapsRequest();
         tracePassesRange();
@@ -304,6 +305,36 @@ public class TLAgentServiceWorkflowCommandSelfTest implements TLAiAgentParamStri
         TLMsg r2 = svc2.checkMsgAction(null, cmd("resume").setParam("threadId", "th-w")
                 .setSystemParam(AI_P_USERID, "u1"));
         check("N2 waiting=true 的审批暂停仍返回 success", r2.parseBoolean("success", false));
+    }
+
+    /** 2026-12-31 审计1231-3 N1：手动 resume/approve 合法停在审批点（RESULT=false、waiting=false，
+     *  但 pauseReason=APPROVAL_REQUIRED）时顶层必须按成功返回（旧实现报"…失败: partial"）。 */
+    private static void pausedAtApprovalIsSuccess() {
+        TestService svc = new TestService();
+        FakeWorkflow wf = new FakeWorkflow("poemWorkflow");
+        wf.response = new TLMsg().setParam(RESULT, false).setParam("waiting", false)
+                .setParam("pauseReason", "APPROVAL_REQUIRED").setParam("pausedNode", "gate2")
+                .setParam("message", "partial").setParam("threadId", "th-pause");
+        svc.registryEntries.add(entry("aiagent_master:poemWorkflow", wf));
+        TLMsg r = svc.checkMsgAction(null, cmd("approve").setParam("threadId", "th-pause")
+                .setSystemParam(AI_P_USERID, "u1"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> data = (Map<String, Object>) r.getParam("data");
+        check("N1 手动 approve 停在下一个审批点 → 顶层成功 + pauseReason 透传",
+                r.parseBoolean("success", false)
+                        && data != null && "APPROVAL_REQUIRED".equals(data.get("pauseReason")));
+        TLMsg r2 = svc.checkMsgAction(null, cmd("resume").setParam("threadId", "th-pause")
+                .setSystemParam(AI_P_USERID, "u1"));
+        check("N1 手动 resume 停在审批点 → 顶层成功", r2.parseBoolean("success", false));
+        // 真失败（RESULT=false 且无 APPROVAL_REQUIRED pauseReason）仍顶层失败
+        TestService svc2 = new TestService();
+        FakeWorkflow wfFail = new FakeWorkflow("poemWorkflow");
+        wfFail.response = new TLMsg().setParam(RESULT, false).setParam("message", "node failed")
+                .setParam("pauseReason", "");
+        svc2.registryEntries.add(entry("aiagent_master:poemWorkflow", wfFail));
+        TLMsg rf = svc2.checkMsgAction(null, cmd("resume").setParam("threadId", "th-fail")
+                .setSystemParam(AI_P_USERID, "u1"));
+        check("N1 真失败（无 pauseReason）仍顶层失败", !rf.parseBoolean("success", true));
     }
 
     /** 2026-12-31 审计 M5：文件版会话管理器（supported=false）走 sessionExists，已删会话不得写回复活 */

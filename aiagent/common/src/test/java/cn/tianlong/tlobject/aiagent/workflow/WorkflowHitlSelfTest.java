@@ -34,6 +34,8 @@ public class WorkflowHitlSelfTest implements TLParamString, TLAiAgentParamString
         hostXmlApprovalsOverridesExpressionNode();
         hostToolWaitsThenApprovesInSameRun();
         hostToolRejectThenReapprove();
+        hostToolTwoApprovalsContinueAfterApprove();
+        rejectStaleWaiterMismatchReturnsRetryable();
         rejectRequiresApprovalPauseState();
         rejectIgnoresStaleWaiterOnNonApprovalRun();
         hostNoAckDoesNotBlockTool();
@@ -272,6 +274,76 @@ public class WorkflowHitlSelfTest implements TLParamString, TLAiAgentParamString
                 && "COMPLETED".equals(wf.statusOf(tid)));
     }
 
+    // ======================== 5a. 多审批点（审计1231-3 B） ========================
+
+    /** 两个审批点的工具等待：第一个 approve 续跑到第二个审批点后，新 waiter 不得被 finally 兜底
+     *  误标 rejected（旧实现可能把第二个审批点未经用户操作自动拒绝）。 */
+    private static void hostToolTwoApprovalsContinueAfterApprove() throws Exception {
+        FakeBus bus = new FakeBus(true);
+        BusTestWorkflow wf = new BusTestWorkflow("wf-two-gates", bus);
+        AtomicReference<TLMsg> out = new AtomicReference<>();
+        Thread worker = new Thread(() -> out.set(wf.doWorkflowAsTool(toolMsgTwoGates(wf))), "wf-two-gates");
+        worker.start();
+        TLMsg evt1 = waitForApprovalEvent(bus, 3000);
+        String tid = evt1 != null ? evt1.getStringParam("threadId", "") : "";
+        check("B 首个审批事件 gate1", evt1 != null && "gate1".equals(evt1.getStringParam("nodeId", "")));
+        TLMsg a1 = wf.doWorkflowApprove(wf.createMsg()
+                .setSystemParam("userId", "u1").setSystemParam("workflowThreadId", tid));
+        check("B 第一次 approve 交付（waiting=true）", a1 != null && a1.parseBoolean("waiting", false));
+
+        TLMsg evt2 = waitForApprovalEventAt(bus, 1, 3000);
+        check("B 第二个审批点事件 gate2 发布",
+                evt2 != null && "gate2".equals(evt2.getStringParam("nodeId", "")));
+        Thread.sleep(150);
+        check("B 工具线程仍在等待第二个审批（未被自动拒绝）", worker.isAlive());
+        if (!worker.isAlive()) {
+            TLMsg early = out.get();
+            System.out.println("    early return: " + (early == null ? "null"
+                    : early.getStringParam("rejectReason", early.getStringParam("message", ""))));
+        }
+        TLMsg a2 = wf.doWorkflowApprove(wf.createMsg()
+                .setSystemParam("userId", "u1").setSystemParam("workflowThreadId", tid));
+        check("B 第二次 approve 交付（waiting=true）", a2 != null && a2.parseBoolean("waiting", false));
+        worker.join(5000);
+        TLMsg toolRet = out.get();
+        check("B 两个审批点批准后完成（同 run、无重复 run）",
+                toolRet != null && toolRet.parseBoolean(RESULT, false)
+                        && "COMPLETED".equals(wf.statusOf(tid)) && wf.runCount() == 1);
+    }
+
+    /** 2026-12-31 审计1231-3 N2：waiter 属于别的审批点（过期 waiter）时 reject 回可重试错误，
+     *  不能静默返回"已拒绝"成功（旧实现空转、工作流实际卡住等新 waiter）。 */
+    @SuppressWarnings("unchecked")
+    private static void rejectStaleWaiterMismatchReturnsRetryable() throws Exception {
+        FakeBus bus = new FakeBus(true);
+        BusTestWorkflow wf = new BusTestWorkflow("wf-reject-stale-node", bus);
+        TLMsg first = wf.doWorkflow(toolMsg(wf));   // 非工具路径：停在 gate
+        String tid = first.getStringParam("threadId", "");
+        java.lang.reflect.Field wfField = TLAgentWorkflow.class.getDeclaredField("approvalWaiters");
+        wfField.setAccessible(true);
+        Map<String, Object> waiters = (Map<String, Object>) wfField.get(wf);
+        Class<?> waiterCls = Class.forName(
+                "cn.tianlong.tlobject.aiagent.workflow.TLAgentWorkflow$ApprovalWaiter");
+        java.lang.reflect.Constructor<?> ctor = waiterCls.getDeclaredConstructor(String.class);
+        ctor.setAccessible(true);
+        Object stale = ctor.newInstance("other_gate");
+        waiters.put(tid, stale);
+        TLMsg reject = wf.doWorkflowReject(wf.createMsg()
+                .setSystemParam("userId", "u1").setSystemParam("workflowThreadId", tid));
+        java.lang.reflect.Field rejF = waiterCls.getDeclaredField("rejected");
+        rejF.setAccessible(true);
+        check("N2 过期 waiter（nodeId 不匹配）reject 回可重试错误且不置 rejected",
+                !reject.parseBoolean(RESULT, true)
+                        && reject.getStringParam("error", "").contains("审批点已变化")
+                        && reject.parseBoolean("retryable", false)
+                        && !rejF.getBoolean(stale));
+        waiters.remove(tid);
+        TLMsg reject2 = wf.doWorkflowReject(wf.createMsg()
+                .setSystemParam("userId", "u1").setSystemParam("workflowThreadId", tid));
+        check("N2 移除过期 waiter 后正常 manual reject 成功",
+                reject2.parseBoolean(RESULT, false) && !reject2.parseBoolean("waiting", true));
+    }
+
     // ======================== 5b. reject 状态校验（审计1231-2） ========================
 
     /** reject 只对审批暂停态有效：RUNNING（并发恢复中）与终态必须拒绝 */
@@ -443,6 +515,30 @@ public class WorkflowHitlSelfTest implements TLParamString, TLAiAgentParamString
         return msg;
     }
 
+    /** 动态图：prev(JOIN) -> gate1(APPROVAL) -> gate2(APPROVAL) -> done(JOIN)（多审批点）。 */
+    static TLMsg toolMsgTwoGates(TLAgentWorkflow wf) {
+        TLMsg msg = wf.createMsg().setParam("userMessage", "hi")
+                .setSystemParam("userId", "u1")
+                .setSystemParam("sessionId", "s1")
+                .setSystemParam("roundId", "r1");
+        Map<String, Map<String, String>> nodes = new LinkedHashMap<>();
+        Map<String, String> n1 = new LinkedHashMap<>();
+        n1.put("type", "JOIN");
+        nodes.put("n1", n1);
+        for (String g : new String[]{"gate1", "gate2"}) {
+            Map<String, String> gate = new LinkedHashMap<>();
+            gate.put("type", "APPROVAL");
+            gate.put("message", "确认继续？");
+            nodes.put(g, gate);
+        }
+        Map<String, String> n3 = new LinkedHashMap<>();
+        n3.put("type", "JOIN");
+        nodes.put("n3", n3);
+        msg.setParam("nodes", nodes);
+        msg.setParam("edges", dynamicEdges("n1", "gate1", "gate2", "n3"));
+        return msg;
+    }
+
     private static List<Map<String, String>> dynamicEdges(String... ids) {
         List<Map<String, String>> edges = new ArrayList<>();
         for (int i = 0; i + 1 < ids.length; i++) {
@@ -452,6 +548,16 @@ public class WorkflowHitlSelfTest implements TLParamString, TLAiAgentParamString
             edges.add(e);
         }
         return edges;
+    }
+
+    /** 等 FakeBus 收到第 index（0 基）个审批事件（多审批点用）。 */
+    static TLMsg waitForApprovalEventAt(FakeBus bus, int index, long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (bus.approvals.size() > index) return bus.approvals.get(index);
+            Thread.sleep(20);
+        }
+        return bus.approvals.size() > index ? bus.approvals.get(index) : null;
     }
 
     /** 等 FakeBus 收到审批事件（工具线程已注册 waiter 并发布）。 */
@@ -537,10 +643,11 @@ public class WorkflowHitlSelfTest implements TLParamString, TLAiAgentParamString
         }
     }
 
-    /** 可 ack 的假消息总线：记录最后一条审批事件。 */
+    /** 可 ack 的假消息总线：记录最后一条审批事件 + 全部事件列表（多审批点用）。 */
     static final class FakeBus implements cn.tianlong.tlobject.base.IObject {
         private final boolean ack;
         volatile TLMsg lastApproval;
+        final List<TLMsg> approvals = new java.util.concurrent.CopyOnWriteArrayList<>();
 
         FakeBus(boolean ack) { this.ack = ack; }
 
@@ -555,6 +662,7 @@ public class WorkflowHitlSelfTest implements TLParamString, TLAiAgentParamString
         public TLMsg getMsg(Object fromWho, TLMsg msg) {
             if (msg != null && WORKFLOW_APPROVAL_TOPIC.equals(msg.getAction())) {
                 lastApproval = msg;
+                approvals.add(msg);
             }
             return ack ? new TLMsg().setParam(TLParamString.RESULT, true) : null;
         }

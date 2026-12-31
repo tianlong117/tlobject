@@ -41,6 +41,9 @@ public class WorkflowEngineHardeningSelfTest implements TLAiAgentParamString {
     public static void main(String[] args) throws Exception {
         fallbackDownstreamRuns();
         fallbackNotStartedBeforeActivation();
+        fallbackNotTriggeredExclusiveDownstreamSkipped();
+        fallbackNotTriggeredJoinDownstreamRuns();
+        fallbackRevivesDescendantSkippedByOtherFailure();
         plainFailCascadesDeadEdges();
         groupedJoinOrFallback();
         joinResultAggregatesUpstreamFailure();
@@ -79,8 +82,71 @@ public class WorkflowEngineHardeningSelfTest implements TLAiAgentParamString {
         Map<String, TLWorkflowNode> nodes = nodes(agent("A"), agent("fb"));
         nodes.get("A").setFallbackNodeId("fb");
         CountingRunner r = new CountingRunner();
-        engine(nodes, new ArrayList<>(), r).execute();
+        TLMsg ret = engine(nodes, new ArrayList<>(), r).execute();
         check("fallback：主节点成功时降级节点不执行", r.count("A") == 1 && r.count("fb") == 0);
+        // 2026-12-31 审计1231-3 A：未激活的降级目标收口为 SKIPPED——主路径成功时整体必须
+        // completed（旧实现 fb 永远无终态 → allDone=false → RESULT=false/partial）
+        Map<?, ?> status = ret.getParam("nodeStatus") instanceof Map
+                ? (Map<?, ?>) ret.getParam("nodeStatus") : Map.of();
+        check("fallback：未触发时整体 RESULT=true / completed",
+                ret.parseBoolean(RESULT, false)
+                        && "completed".equals(ret.getStringParam("message", "")));
+        check("fallback：未激活的降级目标标 SKIPPED",
+                "SKIPPED".equals(String.valueOf(status.get("fb"))));
+    }
+
+    /** 主节点成功、fallback 未触发：降级目标的独占下游也应级联 SKIPPED，整体 completed。 */
+    static void fallbackNotTriggeredExclusiveDownstreamSkipped() {
+        Map<String, TLWorkflowNode> nodes = nodes(agent("A"), agent("fb"), agent("D"));
+        nodes.get("A").setFallbackNodeId("fb");
+        CountingRunner r = new CountingRunner();
+        TLMsg ret = engine(nodes, edges(new TLWorkflowEdge("A", "fb", null),
+                new TLWorkflowEdge("fb", "D", null)), r).execute();
+        Map<?, ?> status = ret.getParam("nodeStatus") instanceof Map
+                ? (Map<?, ?>) ret.getParam("nodeStatus") : Map.of();
+        check("fallback 未触发：独占下游不执行且 SKIPPED，整体 completed",
+                r.count("A") == 1 && r.count("fb") == 0 && r.count("D") == 0
+                        && ret.parseBoolean(RESULT, false)
+                        && "SKIPPED".equals(String.valueOf(status.get("D"))));
+    }
+
+    /** 主节点成功、fallback 未触发：下游合流若有主路径活入边，降级边按死边后合流仍应执行。 */
+    static void fallbackNotTriggeredJoinDownstreamRuns() {
+        Map<String, TLWorkflowNode> nodes = nodes(agent("A"), agent("fb"), join("J"));
+        nodes.get("A").setFallbackNodeId("fb");
+        CountingRunner r = new CountingRunner();
+        TLMsg ret = engine(nodes, edges(new TLWorkflowEdge("A", "fb", null),
+                new TLWorkflowEdge("A", "J", null),
+                new TLWorkflowEdge("fb", "J", null)), r).execute();
+        Map<?, ?> status = ret.getParam("nodeStatus") instanceof Map
+                ? (Map<?, ?>) ret.getParam("nodeStatus") : Map.of();
+        check("fallback 未触发：带活上游的合流下游照常执行（JOIN DONE）、整体 completed",
+                r.count("fb") == 0
+                        && "DONE".equals(String.valueOf(status.get("J")))
+                        && ret.parseBoolean(RESULT, false));
+    }
+
+    /**
+     * 2026-12-31 审计1231-3 D：降级目标被其他失败上游（X）先级联跳过，随后 A 失败激活它时，
+     * 沿死边被级联跳过的下游 D 必须复活并执行（旧实现只移出 fb 自己，D 永久 skipped）。
+     * 拓扑：R/X 为根；A 依赖 R(成功)+X(失败) 两个上游保证 X 的级联先发生；X→fb、fb→D；A.fallbackNodeId=fb。
+     */
+    static void fallbackRevivesDescendantSkippedByOtherFailure() {
+        Map<String, TLWorkflowNode> nodes = nodes(agent("R"), agent("X"), agent("A"),
+                agent("fb"), agent("D"));
+        nodes.get("A").setFallbackNodeId("fb");
+        CountingRunner r = new CountingRunner();
+        r.failNodes.add("X");
+        r.failNodes.add("A");
+        TLMsg ret = engine(nodes, edges(new TLWorkflowEdge("R", "A", null),
+                new TLWorkflowEdge("X", "A", null),
+                new TLWorkflowEdge("X", "fb", null),
+                new TLWorkflowEdge("fb", "D", null)), r).execute();
+        Map<?, ?> status = ret.getParam("nodeStatus") instanceof Map
+                ? (Map<?, ?>) ret.getParam("nodeStatus") : Map.of();
+        check("D 降级复活：fb 被激活执行", r.count("fb") == 1);
+        check("D 降级复活：先被级联跳过的下游 D 复活执行且 DONE",
+                r.count("D") == 1 && "DONE".equals(String.valueOf(status.get("D"))));
     }
 
     // ==================== #5 普通失败死边 ====================
@@ -271,6 +337,19 @@ public class WorkflowEngineHardeningSelfTest implements TLAiAgentParamString {
         check("errToken 隔离：对应 token 取到异常且只消费一次",
                 rA != null && rA.getStringParam(AI_P_RESPONSE, "").contains("boomA")
                         && wf2.nodeResultOrError(null, "tokA") == null);
+
+        // 2026-12-31 审计1231-3 F：超时/取消后迟到的异常回调其 token 永不被消费 → nodeErrors 有界
+        TLAgentWorkflow wf3 = new TLAgentWorkflow("wf-hardening-probe3");
+        for (int i = 0; i < 3000; i++) {
+            wf3.handleNodeException(wf3.createMsg().setAction(TLAgentWorkflow.NODE_ERROR_ACTION)
+                    .setParam("nodeId", "n").setParam("errToken", "leak-" + i)
+                    .setParam("exception", "late-" + i));
+        }
+        int size = -1;
+        try {
+            size = ((Map<?, ?>) field(wf3, "nodeErrors")).size();
+        } catch (Exception ignored) { }
+        check("F nodeErrors 有界（<=2048；旧实现无界累积）", size <= 2048 && size > 0);
     }
 
     // ==================== #12 空属主 ====================

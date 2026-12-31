@@ -384,6 +384,10 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 if (submitCall != null) {
                     TurnOutcome submitOutcome = handleSubmitResultCall(toolCalls, aMsg);
                     if (submitOutcome != null) return finish(submitOutcome);
+                    // 2026-12-31 审计1231-3 N3：非法回喂/插话续跑往 history 追加了消息——
+                    // 置 historyDirty 让顶部安全点补写 checkpoint（否则本轮随后 Failed 时
+                    // 断点里缺这段反馈，恢复后模型看不到）
+                    historyDirty = true;
                     continue;
                 }
             }
@@ -441,8 +445,16 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             // 参数失败预算：同一工具连续 schema 不合法（模型换非法参数也能绕开收敛签名时兜底）
             TurnOutcome schemaStop = checkSchemaFailures(execResult, tasks);
             if (schemaStop != null) {
-                appendToolResults(tasks, resultsOf(execResult));
-                return finish(schemaStop);
+                // 2026-12-31 审计1231-3 N4：混批里同时有 pending/rejected/clarified 时先走下方
+                // 控制态门禁收口——pending 必须 checkpointPending 落审批断点（否则审批记录被
+                // 孤儿化）；schema 预算已计数，留待下轮继续生效
+                boolean hasControlState = execResult.parseBoolean("pendingApproval", false)
+                        || execResult.parseBoolean("rejected", false)
+                        || execResult.parseBoolean("clarified", false);
+                if (!hasControlState) {
+                    appendToolResults(tasks, resultsOf(execResult));
+                    return finish(schemaStop);
+                }
             }
 
             // 收敛门禁：同一批 tool+args+result 连续重复，说明模型在原地打转。
@@ -796,9 +808,12 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
     }
 
     private void appendSubmitToolMessage(TLToolCall tc, String content) {
+        // 2026-12-31 审计1231-3 N5：tool 消息 name 用该 tool_call 自己的函数名——混批时
+        // 非 submit 的调用此前也被写成 submit_result（provider 按 id 配对不受影响，但 trace/回放语义被污染）
+        String fn = tc.getFunctionName() != null && !tc.getFunctionName().isEmpty()
+                ? tc.getFunctionName() : SubmitResultController.FUNCTION_NAME;
         history.add(new TLConversationHistory(
-                tc.getId() != null ? tc.getId() : "",
-                SubmitResultController.FUNCTION_NAME, content));
+                tc.getId() != null ? tc.getId() : "", fn, content));
     }
 
     private TLMsg buildLlmMsg(List<TLConversationHistory> sendList) {

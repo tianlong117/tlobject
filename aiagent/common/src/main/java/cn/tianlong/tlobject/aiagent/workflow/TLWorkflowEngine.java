@@ -339,7 +339,13 @@ public class TLWorkflowEngine implements TLParamString {
 
                 List<String> ready = collectReady();
                 if (ready.isEmpty()) {
-                    if (running.isEmpty()) break;
+                    if (running.isEmpty()) {
+                        // 2026-12-31 审计1231-3 A：正常收尾前把未激活的降级目标按 SKIPPED 收口并传播
+                        // 死边——主路径成功时降级节点（及其独占下游）此前永远无终态 → allDone=false
+                        // → RESULT=false/partial。传播后若"带活上游的合流下游"变为就绪则继续跑。
+                        if (finalizeUnactivatedFallbacks()) continue;
+                        break;
+                    }
                     pollRunningTasks(100);
                     expireNodeTimeouts();
                     continue;
@@ -484,6 +490,29 @@ public class TLWorkflowEngine implements TLParamString {
             }
         }
         return ready;
+    }
+
+    /**
+     * 2026-12-31 审计1231-3 A：正常收尾时（无就绪节点且在跑为空）把**未激活的降级目标**按 SKIPPED
+     * 收口并传播死边。否则主路径成功、降级未触发时它们永远不在 completed/skipped/failed →
+     * allDone=false → RESULT=false/partial，且其独占下游永久悬空。
+     * cascadeSkip 后若某合流下游因活上游变为就绪，调用方 continue 让主循环继续执行它。
+     * @return 是否收口了至少一个降级目标
+     */
+    private boolean finalizeUnactivatedFallbacks() {
+        if (fallbackTargets.isEmpty()) return false;
+        boolean changed = false;
+        for (String fb : fallbackTargets) {
+            if (fallbackActivated.contains(fb) || completed.contains(fb)
+                    || failed.contains(fb) || skipped.contains(fb) || running.containsKey(fb)) continue;
+            skipped.add(fb);
+            setStatus(fb, "SKIPPED", 0L, "fallback not triggered");
+            changed = true;
+            for (TLWorkflowEdge out : outEdges.getOrDefault(fb, Collections.emptyList())) {
+                cascadeSkip(fb, out);
+            }
+        }
+        return changed;
     }
 
     private void pollRunningTasks(int sleepMs) throws InterruptedException {
@@ -1024,10 +1053,14 @@ public class TLWorkflowEngine implements TLParamString {
         // fb 自己移出 skipped —— fb 执行完下游仍永远不被选中。
         // 同时若 fb 已终态（多个失败节点指向同一 fb / fallbackNodeId 写错），不再改写状态。
         if (wantFallback && !completed.contains(fb) && !failed.contains(fb)) {
-            skipped.remove(fb);
+            // 2026-12-31 审计1231-3 D：fb 可能已被其他失败上游级联跳过（X→fb 先失败把 fb 与下游
+            // 打 SKIPPED）——激活时撤销"因 fb 被跳过"打在其出边上的死边判定并把级联跳过的下游
+            // 放回待执行，否则 fb 跑完下游仍永久 skipped。另：fb 正在跑时不覆盖 RUNNING 状态展示。
+            boolean wasSkipped = skipped.remove(fb);
             fallbackActivated.add(fb);
             inDegree.put(fb, 0);
-            setStatus(fb, "FALLBACK_READY", 0L, "");
+            if (!running.containsKey(fb)) setStatus(fb, "FALLBACK_READY", 0L, "");
+            if (wasSkipped) reviveSkippedAlongDeadEdges(fb);
             fallbackFired = true;
         }
         if ("skip".equals(strategy) || "timeout(skip)".equals(strategy)) {
@@ -1042,6 +1075,26 @@ public class TLWorkflowEngine implements TLParamString {
         }
         // 原子转移：失败终态 + 出边死传播 + fallback 激活全部完成后才落快照
         checkpoint(fallbackFired ? "FALLBACK_ACTIVATED" : "NODE_FAILED", nid);
+    }
+
+    /**
+     * 2026-12-31 审计1231-3 D：降级目标被提前级联跳过、随后又被另一失败节点激活时调用。
+     * 撤销"因 fb 被跳过"打在其出边上的死边判定（edgeDecisions/decidedIn/inDegree 还原），
+     * 并把沿该死边级联跳过的下游递归放回待执行——fb 真正完成时 onNodeDone 会重新按 LIVE
+     * 传播，下游照常就绪（conditional 分支未命中则再由 cascadeSkip 正常跳过）。
+     */
+    private void reviveSkippedAlongDeadEdges(String nid) {
+        for (TLWorkflowEdge out : outEdges.getOrDefault(nid, Collections.emptyList())) {
+            String to = out.getTo();
+            String key = edgeKey(nid, out);
+            if (!"DEAD".equals(edgeDecisions.get(key))) continue;
+            edgeDecisions.remove(key);
+            decidedIn.computeIfPresent(to, (k, v) -> Math.max(0, v - 1));
+            inDegree.computeIfPresent(to, (k, v) -> v + 1);
+            if (skipped.remove(to)) {
+                reviveSkippedAlongDeadEdges(to);
+            }
+        }
     }
 
     // ==================== 条件求值 ====================
