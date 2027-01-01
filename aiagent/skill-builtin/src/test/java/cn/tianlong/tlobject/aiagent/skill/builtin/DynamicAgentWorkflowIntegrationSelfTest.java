@@ -110,6 +110,7 @@ public class DynamicAgentWorkflowIntegrationSelfTest implements TLAiAgentParamSt
         fullSkillFlow(factory, dir);
         providedTasksFlow(factory, dir);
         personalToolInDynamicNode(factory, dir);
+        planProgressWiring(factory);
 
         System.out.println("\n[DynamicAgentWorkflowIntegrationSelfTest] pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
@@ -357,7 +358,8 @@ public class DynamicAgentWorkflowIntegrationSelfTest implements TLAiAgentParamSt
                     }
                 }
                 String s = all.toString();
-                if (s.contains("子任务一：读取文件并概述") && s.contains("检查 foo.java 并写总结")) upOk = true;
+                // 新契约：叶子只看到自己的 instruction（不再注入原始任务全文，避免每个源叶子重复执行全局任务）
+                if (s.contains("子任务一：读取文件并概述") && !s.contains("检查 foo.java 并写总结")) upOk = true;
                 if (s.contains("子任务二：基于上游写总结") && s.contains("节点1结果")) downOk = true;
                 Object defsObj = r.getParam(AI_P_FUNCTIONDEFS);
                 if (defsObj instanceof List) {
@@ -369,9 +371,129 @@ public class DynamicAgentWorkflowIntegrationSelfTest implements TLAiAgentParamSt
                 }
             }
         }
-        check("源节点 prompt = task 前缀 + 原始任务", upOk);
+        check("源节点 prompt = 自己的 instruction（不含原始任务全文，避免重复执行全局任务）", upOk);
         check("下游节点 prompt = task 前缀 + 上游输出", downOk);
         check("节点注入 toolManagerClass=userToolManager 生效：节点工具定义含个人工具（userId it_u 透传）", personalOk);
+    }
+
+    /** 4. 动态计划进度接线：_ui.* 过滤 / depth 与父计划透传 / publisher 字段 / nodeSessionId。 */
+    private static void planProgressWiring(TLObjectFactory factory) throws Exception {
+        System.out.println("\n== 4. 动态计划进度接线：_ui.* 过滤 / depth 与父计划透传 / publisher 字段");
+        factory.getModule("msgBus");   // 确保 FakeBus 已创建（getModuleInFactory 只取现成实例）
+        FakeBus.events.clear();
+        ProbeNode.reset();
+        TLBaseModule wf = (TLBaseModule) factory.getModule("workflow");
+        Map<String, Map<String, String>> nodes = new LinkedHashMap<>();
+        Map<String, String> n = new LinkedHashMap<>();
+        n.put("module", "probeNode");
+        n.put("task", "探查节点任务");
+        n.put("displayName", "探查");
+        n.put("_ui.taskId", "pt1");
+        n.put("_ui.groupId", "g1");
+        n.put("_ui.groupTitle", "检查组");
+        n.put("_ui.groupPath", "检查组");
+        n.put("_ui.groupTotal", "2");
+        n.put("_ui.parentId", "g1");
+        n.put("_ui.depth", "2");
+        n.put("_ui.agentLabel", "探查助手");
+        nodes.put("p1", n);
+        TLMsg msg = wf.createMsg().setAction(WORKFLOW_EXECUTE)
+                .setParam("userMessage", "原始任务")
+                .setParam("nodes", nodes).setParam("edges", new ArrayList<>())
+                .setSystemParam(AI_P_SESSIONID, "it_plan_sid")
+                .setSystemParam("rootSessionId", "it_plan_sid")
+                .setSystemParam("userId", "it_u")
+                .setSystemParam(AI_P_ROUNDID, "r_plan")
+                .setSystemParam(AI_P_PLAN_ID, "dpplan1")
+                .setSystemParam(AI_P_PLAN_REVISION, "3")
+                .setSystemParam(AI_P_PLAN_DEPTH, "0")
+                .setSystemParam(AI_P_DYNAMIC_DEPTH, "1");
+        TLMsg ret = factory.putMsg(wf, msg);
+        Map<?, ?> ns = ret != null && ret.getParam("nodeStatus") instanceof Map
+                ? (Map<?, ?>) ret.getParam("nodeStatus") : null;
+        check("probe 节点 DONE", ret != null && ret.parseBoolean(RESULT, false)
+                && ns != null && "DONE".equals(ns.get("p1")));
+        TLMsg pm = ProbeNode.lastMsg;
+        check("节点消息不含 _ui.* 参数（不传给 worker）", pm != null
+                && !pm.containsParam("_ui.taskId") && !pm.containsParam("_ui.groupTitle")
+                && "探查节点任务".equals(pm.getStringParam("task", "")));
+        check("节点 systemArgs：depth/父计划/父任务 透传",
+                pm != null
+                        && "1".equals(String.valueOf(pm.getSystemParam(AI_P_DYNAMIC_DEPTH, "")))
+                        && "dpplan1".equals(String.valueOf(pm.getSystemParam(AI_P_PARENT_PLAN_ID, "")))
+                        && "pt1".equals(String.valueOf(pm.getSystemParam(AI_P_PARENT_TASK_ID, ""))));
+        TLMsg ev = null;
+        for (TLMsg e : FakeBus.events)
+            if ("p1".equals(e.getStringParam("nodeId", ""))) { ev = e; break; }
+        check("workflowProgress 事件带 planId/planRevision/planDepth",
+                ev != null && "dpplan1".equals(ev.getStringParam("planId", ""))
+                        && ev.getIntParam("planRevision", -1) == 3
+                        && ev.getIntParam("planDepth", -1) == 0);
+        check("workflowProgress 节点事件带 taskId/groupId/groupTitle/groupPath/groupTotal/parentId/depth/agentLabel",
+                ev != null && "pt1".equals(ev.getStringParam("taskId", ""))
+                        && "g1".equals(ev.getStringParam("groupId", ""))
+                        && "检查组".equals(ev.getStringParam("groupTitle", ""))
+                        && "检查组".equals(ev.getStringParam("groupPath", ""))
+                        && ev.getIntParam("groupTotal", -1) == 2
+                        && "g1".equals(ev.getStringParam("parentId", ""))
+                        && ev.getIntParam("depth", -1) == 2
+                        && "探查助手".equals(ev.getStringParam("agentLabel", "")));
+        check("workflowProgress 节点事件带 nodeSessionId（workflow_p1:it_plan_sid）",
+                ev != null && "workflow_p1:it_plan_sid".equals(ev.getStringParam("nodeSessionId", "")));
+        TLMsg wfEv = null;
+        for (TLMsg e : FakeBus.events)
+            if ("_workflow".equals(e.getStringParam("nodeId", ""))) wfEv = e;
+        check("_workflow 事件带 planId 但不带 nodeSessionId",
+                wfEv != null && "dpplan1".equals(wfEv.getStringParam("planId", ""))
+                        && !wfEv.containsParam("nodeSessionId"));
+
+        // 非 dynamic 计划工作流事件不带 planId/nodeSessionId（兼容不变）
+        FakeBus.events.clear();
+        Map<String, Map<String, String>> plain = new LinkedHashMap<>();
+        Map<String, String> p = new LinkedHashMap<>();
+        p.put("module", "probeNode");
+        p.put("task", "普通节点");
+        plain.put("q1", p);
+        TLMsg msg2 = wf.createMsg().setAction(WORKFLOW_EXECUTE).setParam("userMessage", "x")
+                .setParam("nodes", plain).setParam("edges", new ArrayList<>())
+                .setSystemParam(AI_P_SESSIONID, "it_plan_sid2")
+                .setSystemParam("rootSessionId", "it_plan_sid2")
+                .setSystemParam("userId", "it_u");
+        factory.putMsg(wf, msg2);
+        boolean hasPlan = false, hasNodeSess = false;
+        for (TLMsg e : FakeBus.events) {
+            if (e.containsParam("planId")) hasPlan = true;
+            if (e.containsParam("nodeSessionId")) hasNodeSess = true;
+        }
+        check("非计划工作流事件不带 planId/nodeSessionId（兼容）", !hasPlan && !hasNodeSess);
+    }
+
+    /** 记录收到的消息（验证 _ui.* 不传给 worker、depth/父链接 systemArgs 透传）。 */
+    public static class ProbeNode extends TLBaseModule {
+        static volatile TLMsg lastMsg;
+        public ProbeNode() { super(); }
+        public ProbeNode(String name) { super(name); }
+        public ProbeNode(String name, TLObjectFactory factory) { super(name, factory); }
+        static void reset() { lastMsg = null; }
+        @Override protected TLBaseModule init() { return this; }
+        @Override protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
+            lastMsg = msg;
+            return createMsg().setParam(RESULT, true).setParam(AI_P_RESPONSE, "probe-ok");
+        }
+    }
+
+    /** 假 msgBus：记录 workflowProgress 等事件。 */
+    public static class FakeBus implements cn.tianlong.tlobject.base.IObject {
+        static final List<TLMsg> events = new CopyOnWriteArrayList<>();
+        @Override public String getName() { return "msgBus"; }
+        @Override public TLMsg putMsg(cn.tianlong.tlobject.base.IObject toWho, TLMsg msg) {
+            events.add(msg);
+            return new TLMsg().setParam(RESULT, true);
+        }
+        @Override public TLMsg getMsg(Object fromWho, TLMsg msg) {
+            events.add(msg);
+            return new TLMsg().setParam(RESULT, true);
+        }
     }
 
     private static Map<String, String> workerNode(String task, String displayName) {
@@ -401,6 +523,8 @@ public class DynamicAgentWorkflowIntegrationSelfTest implements TLAiAgentParamSt
                 + "    <module name=\"aiagent\" classfile=\"cn.tianlong.tlobject.aiagent.TLAiAgent\" singleton=\"false\"/>\n"
                 + "    <module name=\"mockProvider\" classfile=\"cn.tianlong.tlobject.aiagent.TLMockProvider\" singleton=\"true\" defaultModel=\"mock-model\"/>\n"
                 + "    <module name=\"workflow\" classfile=\"cn.tianlong.tlobject.aiagent.workflow.TLAgentWorkflow\" singleton=\"false\" configfile=\"wf_config.xml\"/>\n"
+                + "    <module name=\"msgBus\" classfile=\"cn.tianlong.tlobject.aiagent.skill.builtin.DynamicAgentWorkflowIntegrationSelfTest$FakeBus\" singleton=\"true\"/>\n"
+                + "    <module name=\"probeNode\" classfile=\"cn.tianlong.tlobject.aiagent.skill.builtin.DynamicAgentWorkflowIntegrationSelfTest$ProbeNode\" singleton=\"true\"/>\n"
                 + "    <module name=\"dynamicSkill\" classfile=\"cn.tianlong.tlobject.aiagent.skill.builtin.TLDynamicAgentSkill\" singleton=\"false\""
                 + " dataDir=\"" + xmlEscape(dir.toAbsolutePath().toString()) + "\""
                 + " providerModule=\"mockProvider\" workflowModule=\"workflow\""
@@ -438,7 +562,7 @@ public class DynamicAgentWorkflowIntegrationSelfTest implements TLAiAgentParamSt
                 + "    <ifLog value=\"false\"/>\n"
                 + "    <displayName value=\"测试动态工作流\"/>\n"
                 + "    <maxParallel value=\"2\"/>\n"
-                + "    <progressToBus value=\"false\"/>\n"
+                + "    <progressToBus value=\"true\"/>\n"
                 + "    <checkpointEnabled value=\"false\"/>\n"
                 + "    <workflowTimeout value=\"0\"/>\n"
                 + "  </params>\n"

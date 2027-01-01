@@ -103,6 +103,9 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
      */
     private static final List<String> RESERVED_TOOL_ARG_KEYS = List.of(
             AI_P_SKILLINPUT, AI_P_TOOLNAME, AI_P_TOOLARGUMENTS, AI_P_TOOLID, AI_P_AGENTINPUT);
+    /** 递归动态编排上下文系统参数：消息→工具执行消息透传（depth 守卫 / 嵌套计划父链接）。 */
+    private static final String[] DYNAMIC_CTX_SYS_KEYS = {
+            AI_P_DYNAMIC_DEPTH, AI_P_PARENT_PLAN_ID, AI_P_PARENT_TASK_ID};
 
     // ======================== 数据结构 ========================
 
@@ -670,6 +673,12 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         // 读的是内部消息的 systemParam。旧实现只拷了身份字段，scope 在此丢失 → 幂等恒不生效。
         String idemScope = TLMsgUtils.getSystemParamNonEmpty(msg, AI_P_IDEMPOTENCY_SCOPE, null);
         String idemSeqBase = TLMsgUtils.getSystemParamNonEmpty(msg, AI_P_IDEMPOTENCY_SEQ, null);
+        // 递归动态编排上下文（嵌套深度/父计划链接）：透传到 _toolExecInternal 再透传到工具执行消息
+        Map<String, Object> dynCtxSys = new HashMap<>();
+        for (String k : DYNAMIC_CTX_SYS_KEYS) {
+            Object v = msg.getSystemParam(k, null);
+            if (v != null) dynCtxSys.put(k, v);
+        }
 
         if (tasks == null || tasks.isEmpty()) {
             return createMsg().setParam(RESULT, true)
@@ -728,6 +737,8 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                     String seq = idemSeqBase == null ? String.valueOf(idx) : idemSeqBase + ":" + idx;
                     execMsg.setSystemParam(AI_P_IDEMPOTENCY_SEQ, seq);
                 }
+                for (Map.Entry<String, Object> e : dynCtxSys.entrySet())
+                    execMsg.setSystemParam(e.getKey(), e.getValue());
                 // 每个 task 可单独设超时，传给 ThreadTask
                 if (task.timeoutMs > 0)
                     execMsg.setSystemParam(TASKTIMEOUT, task.timeoutMs);
@@ -1570,6 +1581,11 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             // 嵌套 agent 工具共享幂等 scope（子 Agent 作为工具时按同一 scope 重放/防重）
             Object execIdemScope = msg.getSystemParam(AI_P_IDEMPOTENCY_SCOPE, null);
             if (execIdemScope != null) execMsg.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, execIdemScope);
+            // 递归动态编排上下文：嵌套深度/父计划链接透传给技能（dynamic_agent 递归分解守卫与计划归属）
+            for (String k : DYNAMIC_CTX_SYS_KEYS) {
+                Object v = msg.getSystemParam(k, null);
+                if (v != null) execMsg.setSystemParam(k, v);
+            }
             // 调用方 Agent 名：共享黑板等技能用于记录 producer（身份只信 systemArgs）
             if (state.agentName != null && !state.agentName.isEmpty())
                 execMsg.setSystemParam(AI_P_AGENTNAME, state.agentName);

@@ -490,7 +490,10 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
             return "  ⇄ [" + wf + "] " + label;
         }
 
-        String tag = "[" + wf + "] " + nodeLabel;
+        String groupPath = msg.getStringParam("groupPath", "");
+        String tag = "[" + wf + "] "
+                + (groupPath != null && !groupPath.trim().isEmpty() ? groupPath.trim() + " / " : "")
+                + nodeLabel;
         if (status.startsWith("FAILED:")) {
             String strategy = status.substring("FAILED:".length());
             if ("retry(exhausted)".equals(strategy)) strategy = "重试耗尽";
@@ -2901,7 +2904,7 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                 }
                 System.out.println("AI > " + aiResponse);
                 if (!notifyOnly && cancelled) {
-                    System.out.println("    (" + (System.currentTimeMillis() - currentStart) + "ms)");
+                    System.out.println("    (" + formatElapsed(System.currentTimeMillis() - currentStart) + ")");
                 } else if (!notifyOnly) {
                     int pt = response.getIntParam(AI_P_PROMPTTOKENS, 0);
                     int ct = response.getIntParam(AI_P_COMPLETIONTOKENS, 0);
@@ -2928,7 +2931,7 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                         accTotal = sessUsage.getLongParam(AI_P_TOTALTOKENS, 0L).intValue();
                     }
                     String tokenInfo = tt > 0
-                            ? "，tokens 输入 " + pt + "/输出 " + ct + "/合计 " + tt + "，会话累计 " + accTotal
+                            ? "，tokens 输入 " + pt + "/输出 " + ct + "/合计 " + tt + "，会话累计 tokens " + accTotal
                             : "";
                     StringBuilder cacheInfo = new StringBuilder();
                     long cacheTotal = cacheHit + cacheMiss;
@@ -2946,9 +2949,9 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                     }
                     TLMsg procUsage = queryProcessTokenUsage();
                     if (procUsage != null) {
-                        tokenInfo += "，总累计 " + procUsage.getLongParam(AI_P_TOTALTOKENS_PROCESS, 0L);
+                        tokenInfo += "，总累计 tokens " + procUsage.getLongParam(AI_P_TOTALTOKENS_PROCESS, 0L);
                     }
-                    System.out.println("    (" + (System.currentTimeMillis() - currentStart) + "ms" + tokenInfo + cacheInfo + ")");
+                    System.out.println("    (" + formatElapsed(System.currentTimeMillis() - currentStart) + tokenInfo + cacheInfo + ")");
                 }
             } else {
                 System.out.println("AI > [错误] " + (aiResponse.isEmpty() ? "空响应" : aiResponse));
@@ -3060,7 +3063,7 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
             String tokenInfo = accTotal > 0 ? "，会话累计 tokens " + accTotal : "";
             TLMsg procUsage = queryProcessTokenUsage();
             if (procUsage != null) {
-                tokenInfo += "，总累计 " + procUsage.getLongParam(AI_P_TOTALTOKENS_PROCESS, 0L);
+                tokenInfo += "，总累计 tokens " + procUsage.getLongParam(AI_P_TOTALTOKENS_PROCESS, 0L);
             }
 
             TLMsg cacheStats = putSafe(serviceModule, createMsg().setAction("getCacheStats")
@@ -3083,7 +3086,7 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
             } else {
                 cacheInfo.append(" | 缓存: —");
             }
-            System.out.println("    (" + (System.currentTimeMillis() - currentStart) + "ms" + tokenInfo + cacheInfo + ")");
+            System.out.println("    (" + formatElapsed(System.currentTimeMillis() - currentStart) + tokenInfo + cacheInfo + ")");
         }
         busy = false;
         currentTask = null;
@@ -3092,6 +3095,17 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
         printPrompt();
         System.out.flush();
         flushTerminal();
+    }
+
+    /** 耗时（毫秒）→ 人读：<1s → N毫秒；<60s → X.X秒；≥60s → X分Y秒；≥1h → X时Y分 */
+    static String formatElapsed(long ms) {
+        if (ms < 0) ms = 0;
+        if (ms < 1000) return ms + "毫秒";
+        if (ms < 60000) return String.format(java.util.Locale.ROOT, "%.1f秒", ms / 1000.0);
+        long totalSec = Math.round(ms / 1000.0);
+        long m = totalSec / 60, s = totalSec % 60;
+        if (m < 60) return m + "分" + s + "秒";
+        return (m / 60) + "时" + (m % 60) + "分";
     }
 
     /** 显示推理过程（折叠/展开） */

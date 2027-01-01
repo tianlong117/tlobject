@@ -19,6 +19,8 @@ public class TLMemoryEntry implements Serializable {
     private String tag;       // 分类标签
     private long createdAt;
     private long expiresAt;   // 0 = 永不过期
+    /** 最近一次访问时间（毫秒，短期记忆 LRU 用；transient：不随 JSON/序列化持久化） */
+    private transient long lastAccessAt;
     private Map<String, Object> metadata;
 
     public TLMemoryEntry() {
@@ -49,6 +51,9 @@ public class TLMemoryEntry implements Serializable {
 
     public long getExpiresAt() { return expiresAt; }
     public void setExpiresAt(long expiresAt) { this.expiresAt = expiresAt; }
+
+    public long getLastAccessAt() { return lastAccessAt; }
+    public void setLastAccessAt(long lastAccessAt) { this.lastAccessAt = lastAccessAt; }
 
     public Map<String, Object> getMetadata() { return metadata; }
     public void setMetadata(Map<String, Object> metadata) { this.metadata = metadata; }

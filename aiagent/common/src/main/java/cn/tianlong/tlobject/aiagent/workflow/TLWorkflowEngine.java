@@ -1,5 +1,6 @@
 package cn.tianlong.tlobject.aiagent.workflow;
 
+import cn.tianlong.tlobject.aiagent.TLAiAgentParamString;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLParamString;
 
@@ -904,6 +905,14 @@ public class TLWorkflowEngine implements TLParamString {
             // 副作用幂等作用域（2026-12-28）：透传 run 级 scope 给节点（宿主在 runAgentNode 拼 nodeId）
             if (initial.containsSystemParam("idempotencyScope"))
                 input.setSystemParam("idempotencyScope", initial.getSystemParam("idempotencyScope", ""));
+            // 动态编排递归深度 + 计划/分组进度元数据（dynamic_agent 层级计划/嵌套计划）：透传给节点
+            String[] extra = {TLAiAgentParamString.AI_P_DYNAMIC_DEPTH, TLAiAgentParamString.AI_P_PLAN_ID,
+                    TLAiAgentParamString.AI_P_PLAN_REVISION, TLAiAgentParamString.AI_P_PLAN_DEPTH,
+                    TLAiAgentParamString.AI_P_PARENT_PLAN_ID, TLAiAgentParamString.AI_P_PARENT_TASK_ID};
+            for (String k : extra) {
+                if (initial.containsSystemParam(k))
+                    input.setSystemParam(k, initial.getSystemParam(k, ""));
+            }
         }
         return input;
     }

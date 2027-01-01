@@ -2684,6 +2684,14 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         evt.put("userId", userId);
         evt.put("rootSessionId", msg.getStringParam("rootSessionId", ""));
         evt.put("roundId", msg.getStringParam("roundId", ""));
+        // —— dynamic_agent 层级计划/分工进度元数据（仅 dynamic 计划触发的工作流才有 planId）——
+        for (String k : new String[]{"planId", "parentPlanId", "parentTaskId", "taskId",
+                "groupId", "groupTitle", "groupPath", "parentId", "agentLabel", "nodeSessionId"}) {
+            if (msg.containsParam(k)) evt.put(k, msg.getStringParam(k, ""));
+        }
+        for (String k : new String[]{"planRevision", "planDepth", "groupTotal", "depth"}) {
+            if (msg.containsParam(k)) evt.put(k, msg.getIntParam(k, 0));
+        }
         String json = GSON.toJson(evt);
         try {
             workflowProgressWriter.execute(() -> writeToEventChannels(userId, json));
@@ -2760,6 +2768,14 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         evt.put("inProgressCount", msg.getIntParam("inProgressCount", 0));
         evt.put("completedCount", msg.getIntParam("completedCount", 0));
         evt.put("failedCount", msg.getIntParam("failedCount", 0));
+        // dynamic_agent 结构化计划树（层级/分组/agentLabel）+ 嵌套计划关联（无 plan 的旧 todo 事件不变）
+        for (String k : new String[]{"planId", "parentPlanId", "parentTaskId"}) {
+            if (msg.containsParam(k)) evt.put(k, msg.getStringParam(k, ""));
+        }
+        if (msg.containsParam("planRevision")) evt.put("planRevision", msg.getIntParam("planRevision", 0));
+        if (msg.containsParam("planDepth")) evt.put("planDepth", msg.getIntParam("planDepth", 0));
+        Object planObj = msg.getParam("plan");
+        if (planObj instanceof Map) evt.put("plan", planObj);
         if (!sid.isEmpty()) lastTodoBySession.put(sid, evt);   // 先留档再推送：推送失败（无通道）也得能重放
         return broadcastToUser(userId, GSON.toJson(evt));
     }

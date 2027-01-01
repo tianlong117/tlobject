@@ -217,12 +217,20 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         }
 
         // 同名 key 重新写入：撤销之前的删除标记（否则 retrieve/compact 会把它当已删）
-        if (deletedKeys != null) deletedKeys.remove(entry.getKey());
-        cache.put(entry.getKey(), entry);
-        // 强制maxCacheEntries限制
-        ensureCapacity();
-        // 增量异步写入：只追加新条目到JSONL文件
-        pendingWrites.add(entry);
+        // 与 compact/delete/clearAll 同锁，避免 compact 读 cache 与写盘期间并发改动；
+        // 待写队列先剔除同 key 旧条目再入队（否则同 key 多行持续追加、JSONL 膨胀）。
+        final TLMemoryEntry pendingEntry = entry;
+        synchronized (this) {
+            if (deletedKeys != null) deletedKeys.remove(pendingEntry.getKey());
+            cache.put(pendingEntry.getKey(), pendingEntry);
+            // 强制maxCacheEntries限制
+            ensureCapacity();
+            // 增量异步写入：只追加新条目到JSONL文件
+            if (pendingWrites != null) {
+                pendingWrites.removeIf(e -> e != null && pendingEntry.getKey().equals(e.getKey()));
+                pendingWrites.add(pendingEntry);
+            }
+        }
         schedulePersist();
 
         // 摘要模式：碎片照常落库（不改动现有长期记忆）+ 进攒批缓冲；满批 LLM 提炼
@@ -243,8 +251,13 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
     /** 摘要条目持久化：内存缓存 + 异步追加 JSONL（与碎片同通道）。返回是否已登记落盘 */
     @Override
     protected boolean storeSummaryEntry(TLMemoryEntry entry) {
-        cache.put(entry.getKey(), entry);
-        pendingWrites.add(entry);
+        synchronized (this) {
+            cache.put(entry.getKey(), entry);
+            if (pendingWrites != null) {
+                pendingWrites.removeIf(e -> e != null && entry.getKey().equals(e.getKey()));
+                pendingWrites.add(entry);
+            }
+        }
         schedulePersist();
         return true;
     }
@@ -409,13 +422,40 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         return stringToVector(v.toString());
     }
 
-    /** float[] → 逗号分隔字符串（存入 JSON/DB） */
+    /** float[] → 逗号分隔字符串（存入 JSON/DB；保留 6 位小数并去尾零，控制 embedding 存储膨胀） */
     static String vectorToString(float[] vec) {
         if (vec == null) return null;
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder(vec.length * 8);
         for (int i = 0; i < vec.length; i++) {
             if (i > 0) sb.append(',');
-            sb.append(vec[i]);
+            float v = vec[i];
+            if (Float.isNaN(v) || Float.isInfinite(v) || Math.abs(v) > 1e9f) {
+                sb.append(v);
+                continue;
+            }
+            long scaled = Math.round((double) v * 1_000_000d);
+            if (scaled == 0) {
+                sb.append('0');
+                continue;
+            }
+            if (scaled < 0) {
+                sb.append('-');
+                scaled = -scaled;
+            }
+            sb.append(scaled / 1_000_000L);
+            long frac = scaled % 1_000_000L;
+            if (frac > 0) {
+                int start = sb.length();
+                sb.append('.');
+                long div = 100_000L;
+                for (int d = 0; d < 6; d++) {
+                    sb.append((char) ('0' + (frac / div) % 10));
+                    div /= 10;
+                }
+                int end = sb.length();
+                while (end > start + 1 && sb.charAt(end - 1) == '0') end--;
+                sb.setLength(end);
+            }
         }
         return sb.toString();
     }
@@ -501,6 +541,7 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
             cache.clear();
             // 未写盘的条目同样要清，否则清空后异步 append 会把旧记忆写回
             if (pendingWrites != null) pendingWrites.clear();
+            clearAllSummaryState();   // 摘要缓冲同样清空，避免清空后残留碎片再生成摘要写回
             // deletedKeys 由 compact 写盘成功后统一清（失败时留待下次重试）
             scheduleCompact();
             putLog("All long-term memory cleared: " + size + " entries", LogLevel.DEBUG);
@@ -523,6 +564,7 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
             if (pendingWrites != null) {
                 pendingWrites.removeIf(e -> userId.equals(extractUserId(e.getKey())));
             }
+            clearSummaryStateForUser(userId);   // 清该用户的摘要缓冲（按 collect 时记录的 session 归属）
             scheduleCompact();
             putLog("Long-term memory cleared for user: " + userId + " (" + toRemove.size() + " entries)", LogLevel.DEBUG);
             return createMsg().setParam(RESULT, true).setParam("cleared", toRemove.size());
@@ -545,6 +587,8 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         for (Path filePath : storeFiles) {
             totalLoaded += loadFromFile(filePath);
         }
+        // 重启加载同样遵守 maxCacheEntries（旧实现全量装入，缓存可远超上限）
+        ensureCapacity();
         loaded = true;
         putLog("Memory store loaded from " + storeFiles.size() + " user(s), " + totalLoaded + " entries total.", LogLevel.DEBUG);
     }
@@ -594,10 +638,11 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
                         pendingRemoved++;
                 }
             }
-            if (deletedKeys != null)
-                deletedKeys.removeIf(k -> userId.equals(extractUserId(k)));
+            // deletedKeys 不在此清理：留到文件删除成功后同步清除，避免中间窗口内残留条目
+            // 被下一次 compact 当存活条目写回（彻底删除的用户复活）
         }
         clearSummaryState(sessionIds);
+        clearSummaryStateForUser(userId);   // 会话列表缺省/不全时按 collect 记录的归属兜底
         // 等在途 append/compact 结束（单线程 executor 的 barrier），再删文件，避免被写回
         try {
             if (writeExecutor != null && !writeExecutor.isShutdown()) {
@@ -626,6 +671,10 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
                         .setParam("cacheCleared", cacheCleared)
                         .setParam("pendingRemoved", pendingRemoved);
             }
+            // 文件删除成功后再清 deletedKeys，并把窗口期内并发 store 进 cache/pending 的该用户条目再清一次
+            if (cache != null) cache.keySet().removeIf(k -> userId.equals(extractUserId(k)));
+            if (pendingWrites != null) pendingWrites.removeIf(e -> e != null && userId.equals(extractUserId(e.getKey())));
+            if (deletedKeys != null) deletedKeys.removeIf(k -> userId.equals(extractUserId(k)));
         }
         return createMsg().setParam(RESULT, true)
                 .setParam("cacheCleared", cacheCleared)
@@ -782,6 +831,16 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
                 if (unreadableUsers.contains(uid)) continue;
                 perUser.computeIfAbsent(uid, k -> new LinkedHashMap<>()).put(e.getKey(), e);
             }
+            // 3.5) 待写队列里的条目同样并入（含已被缓存淘汰但尚未落盘的最新值），队列最新值优先
+            if (pendingWrites != null) {
+                for (TLMemoryEntry e : new ArrayList<>(pendingWrites)) {
+                    if (e == null || e.getKey() == null) continue;
+                    if (e.isExpired() || deletedKeys.contains(e.getKey())) continue;
+                    String uid = extractUserId(e.getKey());
+                    if (unreadableUsers.contains(uid)) continue;
+                    perUser.computeIfAbsent(uid, k -> new LinkedHashMap<>()).put(e.getKey(), e);
+                }
+            }
 
             // 4) 写回
             for (Map.Entry<String, Map<String, TLMemoryEntry>> ue : perUser.entrySet()) {
@@ -822,7 +881,17 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
                 }
             }
 
-            if (allOk) deletedKeys.clear();
+            if (allOk) {
+                // compact 已把 cache/待写队列的最新值全部落盘（全程持 this 锁，期间无新 store）：
+                // 队列里本轮回写已覆盖或已标删的条目作废，避免下一轮 persistPending 重复追加同 key 行
+                if (pendingWrites != null && !pendingWrites.isEmpty()) {
+                    java.util.Set<String> covered = new java.util.HashSet<>();
+                    for (Map<String, TLMemoryEntry> m : perUser.values()) covered.addAll(m.keySet());
+                    pendingWrites.removeIf(e -> e != null && e.getKey() != null
+                            && (covered.contains(e.getKey()) || deletedKeys.contains(e.getKey())));
+                }
+                deletedKeys.clear();
+            }
             putLog("Memory store compacted: " + cache.size() + " entries cached, " + perUser.size() + " user(s)", LogLevel.DEBUG);
         } catch (Exception e) {
             allOk = false;

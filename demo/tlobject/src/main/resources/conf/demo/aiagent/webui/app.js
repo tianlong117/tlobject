@@ -83,6 +83,7 @@ function switchSessionView(sid) {
 /** 清空某会话内容（新会话/清除上下文用） */
 function clearSessionBox(sid) {
   clearWorkflowProgress(sid);   // 面板随内容一起清，避免留下已脱离 DOM 的引用
+  clearPlanPanels(sid);
   const v = viewOf(sid);
   v.box.innerHTML = '';
   v.currentHolder = null;
@@ -865,6 +866,10 @@ function applyToolProgress(evt) {
   const known = knownSid(sid);
   if (!known) return;
   const v = viewOf(sid);
+  // 动态计划：节点派生会话的工具进度 → 归到对应子任务卡片的展开步骤（不进通用工具面板）
+  if (v.planNodeSessions && evt.sessionId && v.planNodeSessions[evt.sessionId]) {
+    if (applyPlanNodeToolProgress(v, evt)) return;
+  }
   // 只渲染本标签页正在运行的会话：/stop 的迟到 aborted、其他标签页、后台注入轮都不重建清单。
   if (!v.box || !v.busy) return;
 
@@ -977,6 +982,9 @@ function workflowStatusIcon(status) {
  * 与工具进度分开，避免父子 executionId 交替清屏；只在这条链路 busy 的已知会话渲染。
  */
 function applyWorkflowProgress(evt) {
+  if (!evt) return;
+  // dynamic_agent 层级计划/嵌入式计划：走截图式三块动态计划面板（任务清单/分工/运行状态行）
+  if (evt.planId) { applyPlanWorkflowProgress(evt); return; }
   const isGroup = evt.source === 'group';
   const attempt = evt.attempt || 1;
   const known = s => s && (s === state.sessionId || !!(state.sessions && state.sessions[s]));
@@ -1075,6 +1083,402 @@ function clearWorkflowProgress(sid) {
   if (!v || !v.workflowPanels) return;
   Object.values(v.workflowPanels).forEach(p => { if (p && p.parentNode) p.remove(); });
   v.workflowPanels = null;
+}
+
+// ======================== 动态计划面板（dynamic_agent：任务清单 / 分工 / 运行状态行） ========================
+const PLAN_MARK = { pending: '○', running: '~', done: '✓', failed: '✗', skipped: '⊘' };
+function planMarkClass(st) {
+  if (st === 'done') return 'tk-x';
+  if (st === 'running') return 'tk-prog';
+  if (st === 'failed' || st === 'skipped') return 'tk-fail';
+  return 'tk-pend';
+}
+function fmtPlanDur(ms) {
+  ms = Math.max(0, Number(ms) || 0);
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return s + '秒';
+  const m = Math.floor(s / 60), r = s % 60;
+  if (m < 60) return m + '分' + String(r).padStart(2, '0') + '秒';
+  return Math.floor(m / 60) + '时' + String(m % 60).padStart(2, '0') + '分';
+}
+function clearPlanPanels(sid) {
+  const v = state.sessions && state.sessions[sid];
+  if (!v) return;
+  if (v.planPanels) {
+    Object.values(v.planPanels).forEach(p => {
+      if (p) stopPlanTimer(p);
+      if (p && p.el && p.el.parentNode) p.el.remove();
+    });
+  }
+  v.planPanels = null;
+  v.planNodeSessions = null;
+}
+function stopPlanTimer(panel) {
+  if (panel && panel.timer) { clearInterval(panel.timer); panel.timer = null; }
+}
+function ensurePlanPanel(v, planId) {
+  if (!v || !planId) return null;
+  v.planPanels = v.planPanels || {};
+  let panel = v.planPanels[planId];
+  if (panel && panel.el) return panel;
+  if (panel) stopPlanTimer(panel);
+  const el = document.createElement('div');
+  el.className = 'plan-panel';
+  el.innerHTML =
+      '<div class="plan-card plan-todo-card">'
+    +   '<div class="plan-card-title">任务清单</div>'
+    +   '<div class="plan-todo-list"></div>'
+    + '</div>'
+    + '<div class="plan-card plan-fen-card">'
+    +   '<div class="plan-card-head plan-fen-head"><span class="plan-card-title-inline">分工</span>'
+    +   '<span class="plan-fen-count"></span><span class="plan-collapse">▾</span></div>'
+    +   '<div class="plan-fen-list"></div>'
+    + '</div>'
+    + '<div class="plan-status-row">'
+    +   '<div class="plan-status-head"><span class="ps-dot">●</span><span class="ps-text"></span>'
+    +   '<span class="plan-collapse">▾</span></div>'
+    +   '<div class="plan-status-extra hidden"></div>'
+    + '</div>';
+  panel = {
+    view: v, planId: planId, plan: null, planRevision: null,
+    startedAt: Date.now(), wfStatus: '', status: 'active', terminal: false,
+    leafState: {}, steps: {}, activeTool: {}, expanded: {}, todoExpanded: {},
+    subplans: {}, itemById: {}, rootItems: [],
+    todoCollapsed: false, fenCollapsed: false, statusCollapsed: true,
+    el: el,
+    todoListEl: el.querySelector('.plan-todo-list'),
+    fenHeadEl: el.querySelector('.plan-fen-head'),
+    fenCountEl: el.querySelector('.plan-fen-count'),
+    fenListEl: el.querySelector('.plan-fen-list'),
+    statusRowEl: el.querySelector('.plan-status-row'),
+    statusHeadEl: el.querySelector('.plan-status-head'),
+    psTextEl: el.querySelector('.ps-text'),
+    statusExtraEl: el.querySelector('.plan-status-extra')
+  };
+  panel.fenHeadEl.onclick = () => { panel.fenCollapsed = !panel.fenCollapsed; renderPlanPanel(panel); };
+  panel.statusHeadEl.onclick = () => { panel.statusCollapsed = !panel.statusCollapsed; renderPlanPanel(panel); };
+  panel.todoListEl.onclick = (e) => {
+    const row = e.target && e.target.closest ? e.target.closest('.plan-todo-item[data-expandable="1"]') : null;
+    if (!row || !row.dataset.taskId) return;
+    panel.todoExpanded[row.dataset.taskId] = !panel.todoExpanded[row.dataset.taskId];
+    renderPlanPanel(panel);
+  };
+  panel.fenListEl.onclick = (e) => {
+    const row = e.target && e.target.closest ? e.target.closest('.plan-leaf-row') : null;
+    if (!row || !row.dataset.taskId) return;
+    panel.expanded[row.dataset.taskId] = !panel.expanded[row.dataset.taskId];
+    renderPlanPanel(panel);
+  };
+  // 插到当前助手气泡之前（与既有工作流面板同位置）；无 holder 追加末尾
+  const holderEl = v.currentHolder && v.currentHolder.el;
+  if (holderEl && holderEl.parentNode === v.box) v.box.insertBefore(el, holderEl);
+  else v.box.appendChild(el);
+  v.planPanels[planId] = panel;
+  panel.timer = setInterval(() => { if (!panel.terminal) updatePlanStatusRow(panel); }, 1000);
+  return panel;
+}
+function applyPlanTodoEvent(v, evt) {
+  const plan = evt.plan;
+  if (!plan || !plan.planId) return;
+  const panel = ensurePlanPanel(v, plan.planId);
+  if (!panel) return;
+  panel.plan = plan;
+  if (plan.revision != null) panel.planRevision = plan.revision;
+  panel.status = plan.status || panel.status;
+  const parentPlanId = plan.parentPlanId || evt.parentPlanId || '';
+  const parentTaskId = plan.parentTaskId || evt.parentTaskId || '';
+  const flat = [];
+  const walk = (items) => (items || []).forEach(it => {
+    if (!it) return;
+    flat.push(it);
+    if (it.children) walk(it.children);
+  });
+  walk(plan.items);
+  flat.forEach(item => {
+    panel.itemById[item.id] = item;
+    if (item.kind === 'group') return;
+    const cur = panel.leafState[item.id] || {};
+    const next = Object.assign({}, cur, {
+      status: item.status || cur.status || 'pending',
+      title: item.title || cur.title || item.id,
+      agentLabel: item.agentLabel || cur.agentLabel || ''
+    });
+    panel.leafState[item.id] = next;
+  });
+  panel.rootItems = plan.items || [];
+  if (plan.status === 'done' || plan.status === 'failed' || plan.status === 'partial') {
+    panel.terminal = true;
+    stopPlanTimer(panel);
+  }
+  // 嵌套计划：挂到父任务卡片展开区的子计划块（双向链接；父面板后到时由父 todoEvent 补链）
+  if (parentPlanId && parentTaskId) {
+    panel.parentPlanId = parentPlanId;
+    panel.parentTaskId = parentTaskId;
+    const parent = v.planPanels && v.planPanels[parentPlanId];
+    if (parent) {
+      parent.subplans = parent.subplans || {};
+      parent.subplans[parentTaskId] = plan.planId;
+      parent.expanded[parentTaskId] = true;
+      renderPlanPanel(parent);
+    }
+  }
+  if (v.planPanels) {
+    Object.values(v.planPanels).forEach(p => {
+      if (!p || p === panel || !p.plan) return;
+      const pp = p.plan.parentPlanId || '';
+      if (pp === plan.planId && p.plan.parentTaskId) {
+        panel.subplans = panel.subplans || {};
+        panel.subplans[p.plan.parentTaskId] = p.plan.planId;
+        panel.expanded[p.plan.parentTaskId] = true;
+      }
+    });
+  }
+  renderPlanPanel(panel);
+}
+function applyPlanWorkflowProgress(evt) {
+  const known = s => s && (s === state.sessionId || !!(state.sessions && state.sessions[s]));
+  const sid = known(evt.sessionId) ? evt.sessionId : (known(evt.rootSessionId) ? evt.rootSessionId : '');
+  if (!sid) return;
+  const v = viewOf(sid);
+  if (!v.box) return;
+  if (!v.busy && !v.workflowResuming && !(v.planPanels && v.planPanels[evt.planId])) return;
+  const panel = ensurePlanPanel(v, evt.planId);
+  if (!panel) return;
+  if (evt.planRevision != null) {
+    const rev = Number(evt.planRevision);
+    if (panel.planRevision != null && rev < panel.planRevision) return;   // 迟到旧版本进度：忽略
+    if (panel.planRevision == null) panel.planRevision = rev;
+  }
+  if (evt.nodeId === '_workflow') {
+    panel.wfStatus = evt.status || '';
+    if (['DONE', 'PARTIAL', 'INTERRUPTED', 'WORKFLOW_TIMEOUT', 'CYCLE_DETECTED',
+         'FAILED', 'WORKFLOW_ERROR', 'WORKFLOW_TERMINAL'].includes(panel.wfStatus)) {
+      panel.terminal = true;
+      stopPlanTimer(panel);
+    }
+    renderPlanPanel(panel);
+    return;
+  }
+  if (evt.taskId) {
+    const ls = panel.leafState[evt.taskId] || {};
+    const item = panel.itemById[evt.taskId];
+    if (!ls.title) ls.title = (item && item.title) || evt.nodeDisplayName || evt.taskId;
+    if (evt.agentLabel) ls.agentLabel = evt.agentLabel;
+    const st = evt.status || '';
+    if (st === 'RUNNING') {
+      if (!ls.status || ls.status === 'pending') ls._startedAt = Date.now();
+      ls.status = 'running';
+    } else if (st.startsWith('FAILED') || st === 'INTERRUPTED' || st === 'WORKFLOW_TIMEOUT') {
+      ls.status = 'failed';
+      if (evt.durationMs) ls.durationMs = evt.durationMs;
+    } else if (st === 'DONE') {
+      ls.status = 'done';
+      if (evt.durationMs) ls.durationMs = evt.durationMs;
+    } else if (st === 'SKIPPED') {
+      ls.status = 'skipped';
+    } else if (st.startsWith('RETRY')) {
+      ls.status = 'running';
+    } else if (st === 'FALLBACK_READY') {
+      ls.status = 'pending';
+    }
+    if (ls.status === 'done' || ls.status === 'failed' || ls.status === 'skipped') {
+      if (panel.activeTool) delete panel.activeTool[evt.taskId];
+    }
+    panel.leafState[evt.taskId] = ls;
+    if (evt.nodeSessionId) {
+      v.planNodeSessions = v.planNodeSessions || {};
+      v.planNodeSessions[evt.nodeSessionId] = { planId: evt.planId, taskId: evt.taskId };
+    }
+  }
+  renderPlanPanel(panel);
+}
+function applyPlanNodeToolProgress(v, evt) {
+  const ref = v.planNodeSessions && v.planNodeSessions[evt.sessionId];
+  if (!ref) return false;
+  const panel = v.planPanels && v.planPanels[ref.planId];
+  if (!panel) return false;
+  const tid = ref.taskId;
+  panel.steps = panel.steps || {};
+  panel.steps[tid] = panel.steps[tid] || {};
+  const key = evt.toolCallId || ((evt.toolName || 'tool') + '_' + (evt.index || 0));
+  const prev = panel.steps[tid][key] || {};
+  const name = evt.toolDisplayName || evt.toolName || prev.name || '工具';
+  panel.steps[tid][key] = {
+    name: name,
+    status: evt.status || prev.status || '',
+    durationMs: evt.durationMs || prev.durationMs || 0
+  };
+  panel.activeTool = panel.activeTool || {};
+  if (evt.status === 'starting' || evt.status === 'running') {
+    panel.activeTool[tid] = name;
+  } else if (['done', 'error', 'timeout', 'aborted', 'skipped', 'rejected'].includes(evt.status)) {
+    if (panel.activeTool[tid] === name) delete panel.activeTool[tid];
+  }
+  renderPlanPanel(panel);
+  return true;
+}
+function collectPlanLeavesFromTree(items, out) {
+  out = out || [];
+  (items || []).forEach(it => {
+    if (!it) return;
+    if (it.kind === 'group') collectPlanLeavesFromTree(it.children, out);
+    else out.push(it);
+  });
+  return out;
+}
+function planTodoItemsHtml(panel, items) {
+  return (items || []).map(it => {
+    if (!it) return '';
+    const isGroup = it.kind === 'group';
+    const ls = !isGroup ? (panel.leafState[it.id] || {}) : null;
+    const status = ls && ls.status ? ls.status : (it.status || 'pending');
+    const cnt = it.counts || {};
+    const mark = isGroup
+      ? (it.status === 'done' ? '✓' : (it.status === 'running' ? '~' : (it.status === 'failed' ? '✗' : '○')))
+      : (PLAN_MARK[status] || '○');
+    const expandable = !isGroup && (it.result || it.error);
+    const expanded = expandable && !!(panel.todoExpanded && panel.todoExpanded[it.id]);
+    let html = '<div class="plan-todo-item ' + planMarkClass(status) + (isGroup ? ' plan-todo-group' : '')
+      + '" data-task-id="' + esc(it.id) + '"' + (expandable ? ' data-expandable="1"' : '') + '>'
+      + '<span class="plan-mark">' + (expandable ? (expanded ? '▾ ' : '▸ ') : '') + esc(mark) + '</span>'
+      + '<span class="plan-title">' + esc(it.title || it.id) + '</span>'
+      + (isGroup ? ' <span class="plan-counts">(' + (cnt.done || 0) + '/' + (cnt.total || 0) + ')</span>' : '')
+      + '</div>';
+    if (isGroup) html += '<div class="plan-todo-children">' + planTodoItemsHtml(panel, it.children) + '</div>';
+    if (expandable && expanded)
+      html += '<div class="plan-todo-detail">' + esc(it.error || it.result || '') + '</div>';
+    return html;
+  }).join('');
+}
+function planFenLeafHtml(panel, it) {
+  const ls = panel.leafState[it.id] || {};
+  const status = ls.status || it.status || 'pending';
+  const expanded = !!panel.expanded[it.id];
+  const active = panel.activeTool ? panel.activeTool[it.id] : '';
+  let stateText;
+  if (status === 'running') stateText = '进行中 · 正在：' + esc(active || '思考中…');
+  else if (status === 'done') stateText = '已完成' + (ls.durationMs ? ' · ' + fmtPlanDur(ls.durationMs) : '');
+  else if (status === 'failed') stateText = '失败';
+  else if (status === 'skipped') stateText = '跳过';
+  else stateText = '待执行';
+  const label = ls.agentLabel || it.agentLabel || '';
+  const icon = status === 'done' ? '✓' : (status === 'failed' ? '✗' : (status === 'running' ? '◔' : '○'));
+  let html = '<div class="plan-leaf-row ' + planMarkClass(status) + '" data-task-id="' + esc(it.id) + '">'
+    + '<span class="plan-leaf-icon">' + icon + '</span>'
+    + '<span class="plan-leaf-title">' + esc(ls.title || it.title || it.id) + '</span>'
+    + '<span class="plan-leaf-state">' + (label ? esc(label) + ' · ' : '') + stateText + '</span>'
+    + '<span class="plan-leaf-caret">' + (expanded ? '▾' : '▸') + '</span>'
+    + '</div>';
+  if (expanded) html += planLeafStepsHtml(panel, it.id);
+  return html;
+}
+function planLeafStepsHtml(panel, taskId) {
+  const steps = (panel.steps && panel.steps[taskId]) || {};
+  const keys = Object.keys(steps);
+  let html = '<div class="plan-steps">';
+  if (!keys.length) html += '<div class="plan-step-empty">（暂无子任务步骤）</div>';
+  keys.forEach(k => {
+    const s = steps[k];
+    const done = s.status === 'done';
+    const err = ['error', 'timeout', 'aborted', 'skipped', 'rejected'].includes(s.status);
+    const running = s.status === 'starting' || s.status === 'running' || !s.status;
+    const ic = done ? '✓' : (err ? '✗' : (running ? '◔' : '○'));
+    const cls = done ? 'tp-done' : (err ? 'tp-error' : 'tp-running');
+    const dur = s.durationMs ? ' ' + fmtPlanDur(s.durationMs) : '';
+    html += '<div class="plan-step ' + cls + '"><span class="ps-ic">' + ic + '</span>'
+      + '<span class="plan-step-name">' + esc(s.name || '工具') + '</span>'
+      + '<span class="plan-step-st"> ' + esc(s.status || '') + dur + '</span></div>';
+  });
+  const subPlanId = panel.subplans && panel.subplans[taskId];
+  if (subPlanId) html += '<div class="plan-subplan-slot" data-subplan="' + esc(subPlanId) + '"></div>';
+  html += '</div>';
+  return html;
+}
+function planFenListHtml(panel) {
+  const rows = [];
+  const walk = (items) => (items || []).forEach(it => {
+    if (!it) return;
+    if (it.kind === 'group') {
+      const cnt = it.counts || {};
+      rows.push('<div class="plan-fen-group ' + planMarkClass(it.status || 'pending') + '">'
+        + '<span class="plan-group-title">' + esc(it.title || it.id) + '</span>'
+        + '<span class="plan-counts"> ' + (cnt.done || 0) + '/' + (cnt.total || 0) + '</span></div>');
+      walk(it.children);
+    } else {
+      rows.push(planFenLeafHtml(panel, it));
+    }
+  });
+  walk(panel.rootItems || (panel.plan && panel.plan.items) || []);
+  return rows.join('');
+}
+function updatePlanStatusRow(panel) {
+  if (!panel || !panel.psTextEl) return;
+  const leaves = collectPlanLeavesFromTree(panel.rootItems || []);
+  const running = leaves.filter(it => ((panel.leafState[it.id] || {}).status || it.status || 'pending') === 'running');
+  const doneCnt = leaves.filter(it => ((panel.leafState[it.id] || {}).status || it.status) === 'done').length;
+  const failedCnt = leaves.filter(it => {
+    const st = (panel.leafState[it.id] || {}).status || it.status;
+    return st === 'failed' || st === 'skipped';
+  }).length;
+  let stepCount = 0;
+  Object.keys(panel.steps || {}).forEach(tid => { stepCount += Object.keys(panel.steps[tid] || {}).length; });
+  const elapsed = panel.elapsedFinal != null ? panel.elapsedFinal : (Date.now() - panel.startedAt);
+  let text;
+  if (!panel.terminal && running.length > 0) {
+    const cur = running.find(it => panel.activeTool && panel.activeTool[it.id]) || running[running.length - 1];
+    const ls = panel.leafState[cur.id] || {};
+    const who = ls.agentLabel ? '分派给 ' + ls.agentLabel + '：' : '';
+    text = '进行中 ' + fmtPlanDur(elapsed) + ' · ' + stepCount + ' 步 · 正在：' + who
+      + (ls.title || cur.title || cur.id) + (running.length > 1 ? '（等 ' + running.length + ' 项）' : '');
+  } else if (!panel.terminal) {
+    text = '进行中 ' + fmtPlanDur(elapsed) + ' · ' + stepCount + ' 步';
+  } else {
+    let stText = '已完成';
+    if (panel.wfStatus === 'INTERRUPTED') stText = '已中断';
+    else if (panel.wfStatus === 'WORKFLOW_TIMEOUT') stText = '超时';
+    else if (failedCnt > 0 || panel.status === 'failed' || panel.status === 'partial')
+      stText = (doneCnt > 0 ? '部分完成' : '失败');
+    text = stText + ' ' + fmtPlanDur(elapsed) + ' · ' + stepCount + ' 步'
+      + (leaves.length ? ' · 完成 ' + doneCnt + '/' + leaves.length : '');
+  }
+  panel.psTextEl.textContent = text;
+  panel.statusRowEl.classList.toggle('plan-done', !!panel.terminal);
+}
+function renderPlanPanel(panel) {
+  if (!panel || !panel.el || !panel.el.parentNode) return;
+  // 任务清单卡片
+  const items = panel.rootItems || (panel.plan && panel.plan.items) || [];
+  panel.todoListEl.innerHTML = items.length ? planTodoItemsHtml(panel, items) : '';
+  // 分工卡片：N 项，M 项进行中
+  const leaves = collectPlanLeavesFromTree(items);
+  const inProg = leaves.filter(it => ((panel.leafState[it.id] || {}).status || it.status || 'pending') === 'running').length;
+  const doneCnt = leaves.filter(it => ((panel.leafState[it.id] || {}).status || it.status) === 'done').length;
+  let head;
+  if (inProg > 0) head = leaves.length + ' 项，' + inProg + ' 项进行中';
+  else if (leaves.length && doneCnt === leaves.length) head = leaves.length + ' 项，全部完成';
+  else if (leaves.length) head = leaves.length + ' 项，完成 ' + doneCnt;
+  else head = '0 项';
+  panel.fenCountEl.textContent = head;
+  panel.fenListEl.classList.toggle('hidden', !!panel.fenCollapsed);
+  panel.fenListEl.innerHTML = planFenListHtml(panel);
+  // 嵌套子计划面板：挂到父任务卡片的展开槽
+  panel.fenListEl.querySelectorAll('.plan-subplan-slot').forEach(slot => {
+    const subId = slot.getAttribute('data-subplan');
+    const sub = panel.view && panel.view.planPanels && panel.view.planPanels[subId];
+    if (sub && sub.el) slot.appendChild(sub.el);
+  });
+  // 运行状态行
+  panel.statusExtraEl.classList.toggle('hidden', panel.statusCollapsed);
+  if (!panel.statusCollapsed) {
+    const lines = [];
+    Object.keys(panel.steps || {}).forEach(tid => {
+      const t = (panel.leafState[tid] && panel.leafState[tid].title) || tid;
+      const names = Object.keys(panel.steps[tid] || {}).map(k => panel.steps[tid][k].name);
+      if (names.length) lines.push(t + '：' + names.join('、'));
+    });
+    panel.statusExtraEl.textContent = lines.length ? lines.join('\n') : '（暂无步骤）';
+  }
+  updatePlanStatusRow(panel);
 }
 
 function renderToolResult(toolName, output, box, toolDisplayName) {
@@ -1259,6 +1663,17 @@ function appendReasoning(el, reasoning) {
   det.open = false;
   el.insertBefore(det, el.firstChild);
 }
+/** 耗时（毫秒）→ 人读：<1s → N 毫秒；<60s → X.X 秒；≥60s → X 分 Y 秒；≥1h → X 时 Y 分 */
+function fmtElapsedMs(ms) {
+  ms = Number(ms) || 0;
+  if (ms < 0) ms = 0;
+  if (ms < 1000) return Math.round(ms) + ' 毫秒';
+  if (ms < 60000) return (ms / 1000).toFixed(1) + ' 秒';
+  const totalSec = Math.round(ms / 1000);
+  const m = Math.floor(totalSec / 60), s = totalSec % 60;
+  if (m < 60) return m + ' 分 ' + s + ' 秒';
+  return Math.floor(m / 60) + ' 时 ' + (m % 60) + ' 分';
+}
 function finishAssistantMsg(holder, evt) {
   // 收尾统一渲染 Markdown（流式期间保持纯文本），再移除光标
   if (holder.renderTimer) { clearTimeout(holder.renderTimer); holder.renderTimer = null; }
@@ -1289,10 +1704,13 @@ function finishAssistantMsg(holder, evt) {
   const meta = document.createElement('div');
   meta.className = 'meta';
   const t = evt.tokens || {};
-  let info = evt.ms ? '(' + evt.ms + 'ms' : '';
-  if (t.sessionTotal || t.processTotal) info += (info ? '，' : '(') + '会话累计 ' + t.sessionTotal + '，总累计 ' + t.processTotal;
-  info += (info ? ')' : '');
-  meta.textContent = info;
+  const metaParts = [];
+  if (evt.ms) metaParts.push('耗时 ' + fmtElapsedMs(evt.ms));
+  if (t.sessionTotal || t.processTotal) {
+    metaParts.push('会话累计 tokens ' + (t.sessionTotal || 0)
+        + '，总累计 tokens ' + (t.processTotal || 0));
+  }
+  meta.textContent = metaParts.length ? '(' + metaParts.join('，') + ')' : '';
   holder.el.appendChild(meta);
   if (files.length) renderDownloadBox(holder.el, files);
   attachActions(holder.el);     // 气泡可能被移到末尾、下载框刚插入——操作条跟到最后
@@ -1748,6 +2166,23 @@ function todoItemsHtml(text) {
       + '<span class="tk-mark">[' + esc(m[1]) + ']</span><span class="tk-text">' + esc(m[2]) + '</span></div>')
     .join('');
 }
+/** 结构化 plan 树 → 清单条 HTML（层级缩进；容器行带 (done/total)；无 plan 时回退旧文本解析）。 */
+function todoPlanItemsHtml(items) {
+  return (items || []).map(it => {
+    if (!it) return '';
+    const isGroup = it.kind === 'group';
+    const st = it.status || 'pending';
+    const mark = isGroup
+      ? (st === 'done' ? 'x' : (st === 'running' ? '~' : (st === 'failed' ? '✗' : ' ')))
+      : ({ pending: ' ', running: '~', done: 'x', failed: '✗', skipped: '✗' }[st] || ' ');
+    const cnt = it.counts || {};
+    let html = '<div class="todo-item ' + todoMarkClass(mark) + (isGroup ? ' todo-group' : '') + '">'
+      + '<span class="tk-mark">[' + esc(mark) + ']</span><span class="tk-text">' + esc(it.title || it.id)
+      + (isGroup ? ' (' + (cnt.done || 0) + '/' + (cnt.total || 0) + ')' : '') + '</span></div>';
+    if (isGroup) html += '<div class="todo-children">' + todoPlanItemsHtml(it.children) + '</div>';
+    return html;
+  }).join('');
+}
 function renderTodoBar() {
   const bar = $('#todoBar');
   if (!bar) return;
@@ -1758,13 +2193,14 @@ function renderTodoBar() {
   const completed = Number(t.completedCount) || 0;
   const total = completed + (Number(t.inProgressCount) || 0)
       + (Number(t.pendingCount) || 0) + (Number(t.failedCount) || 0);
+  const plan = (t.plan && Array.isArray(t.plan.items)) ? t.plan : null;
   $('#todoSummary').textContent = '任务清单（' + completed + '/' + total + ' 完成）';
   $('#todoToggle').textContent = v.todoExpanded ? '▾' : '▸';
   const items = $('#todoItems');
   // 折叠时清空：长清单不必留在 DOM 里（展开再按最新事件重渲染，内容不会过期）
   if (!v.todoExpanded) { items.classList.add('hidden'); items.innerHTML = ''; return; }
   items.classList.remove('hidden');
-  items.innerHTML = todoItemsHtml(t.text);
+  items.innerHTML = plan ? todoPlanItemsHtml(plan.items) : todoItemsHtml(t.text);
 }
 /** 落一条 todo 事件到其所属会话视图；命中当前显示会话才立即重渲染（非当前会话切过去时由
  *  switchSessionView 渲染；viewOf 对未知 sid 会建空视图——与 kicked 事件同一既有约定） */
@@ -1775,7 +2211,15 @@ function applyTodoEvent(evt) {
   // 派生业务会话（biz:<sid>）的清单事件按 rootSessionId 归到人类会话视图
   if (!knownSid(sid) && evt.rootSessionId && knownSid(evt.rootSessionId)) sid = evt.rootSessionId;
   if (!sid) return;
-  viewOf(sid).todo = evt;
+  const v = viewOf(sid);
+  const plan = evt.plan || null;
+  const parentPlanId = plan ? (plan.parentPlanId || evt.parentPlanId || '') : (evt.parentPlanId || '');
+  if (plan && plan.planId) {
+    applyPlanTodoEvent(v, evt);
+    // 嵌套计划：渲染在父任务卡片展开区的子计划块，不覆盖根计划 todoBar 单槽
+    if (parentPlanId) return;
+  }
+  v.todo = evt;
   if (sid === state.sessionId) renderTodoBar();
 }
 function bindTodoBar() {

@@ -153,6 +153,16 @@ public class TLAiAgent extends TLBaseModule
     protected boolean todoGateEnabled = true;
     /** 同一轮最多强制续跑次数（0=关闭），防止模型反复空转 */
     protected int todoGateMaxRetries = 2;
+    /** 清单门（mid-loop stale todo gate，借鉴龙小智 todo-gate）：自上次 todo 更新后做满 N 次操作提醒、
+     *  连续 M 步提醒不理拒绝整步、每轮最多拒 K 次后重置放行；todoStaleEvery<=0 关闭。 */
+    protected int todoStaleEvery = 6;
+    protected int todoStaleReminds = 3;
+    protected int todoStaleMaxRefusals = 3;
+    /** 不计数/不拦截的工具（逗号分隔，functionName contains 匹配，大小写不敏感） */
+    protected String todoStaleSkipTools = "todo,request_clarification";
+    /** 输出长度截断（finish_reason=length/incomplete）自动续写拼接（节点/子代理开启；主控默认关） */
+    protected boolean autoContinueOnLength = false;
+    protected int continueOnLengthMax = 1;
     /** 收敛门禁：相同 tool+args+result 连续重复 → 先提醒、再 no_progress 收尾 */
     protected boolean convergenceGateEnabled = true;
     protected int convergenceRepeatThreshold = 3;
@@ -903,6 +913,27 @@ public class TLAiAgent extends TLBaseModule
                 catch (NumberFormatException ignored) {}
                 if (todoGateMaxRetries < 0) todoGateMaxRetries = 0;
             }
+            if (params.get("todoStaleEvery") != null) {
+                try { todoStaleEvery = Integer.parseInt(params.get("todoStaleEvery").trim()); }
+                catch (NumberFormatException ignored) {}
+            }
+            if (params.get("todoStaleReminds") != null) {
+                try { todoStaleReminds = Math.max(0, Integer.parseInt(params.get("todoStaleReminds").trim())); }
+                catch (NumberFormatException ignored) {}
+            }
+            if (params.get("todoStaleMaxRefusals") != null) {
+                try { todoStaleMaxRefusals = Math.max(0, Integer.parseInt(params.get("todoStaleMaxRefusals").trim())); }
+                catch (NumberFormatException ignored) {}
+            }
+            todoStaleSkipTools = getParamNonEmpty("todoStaleSkipTools", todoStaleSkipTools);
+            if (params.get("autoContinueOnLength") != null) {
+                String av = params.get("autoContinueOnLength").trim();
+                autoContinueOnLength = "true".equalsIgnoreCase(av) || "1".equals(av);
+            }
+            if (params.get("continueOnLengthMax") != null) {
+                try { continueOnLengthMax = Math.max(0, Integer.parseInt(params.get("continueOnLengthMax").trim())); }
+                catch (NumberFormatException ignored) {}
+            }
             if (params.get("enableCheckpoint") != null)
                 enableCheckpoint = "true".equals(params.get("enableCheckpoint"));
             if (params.get("autoSessionTitle") != null)
@@ -1244,6 +1275,10 @@ public class TLAiAgent extends TLBaseModule
             meta.put("iterations", r.iterations);
             meta.put("toolCallCount", r.toolCallCount);
             meta.put("toolErrorCount", r.toolErrorCount);
+        }
+        if (r != null && r.finishReason != null && !r.finishReason.isEmpty()) {
+            meta.put("finishReason", r.finishReason);
+            if (r.outputTruncated) meta.put("outputTruncated", true);
         }
         TurnOutcome.Tokens t = outcome.tokens();
         if (t != null) {
@@ -1797,6 +1832,10 @@ public class TLAiAgent extends TLBaseModule
         TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, AI_P_ROUNDID);
         // 副作用幂等作用域透传（workflow 节点/Agent 组内的嵌套 agent 工具调用共享同一 scope）
         TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, AI_P_IDEMPOTENCY_SCOPE);
+        // 递归动态编排上下文：深度/父计划链接透传（子 Agent 内再调 dynamic_agent 时用于深度守卫与计划归属）
+        TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, AI_P_DYNAMIC_DEPTH);
+        TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, AI_P_PARENT_PLAN_ID);
+        TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, AI_P_PARENT_TASK_ID);
         // 嵌套审批恢复：对话 Agent 恢复其 pending 工具调用（本 Agent 的 SKILL_EXECUTE）时，
         // 执行器带 approvalDecision=approved。本 Agent 自己的会话里可能存着待批断点
         // （pending_approval）——加载自身会话断点并走标准 pending_approval 恢复路径。
@@ -2453,6 +2492,10 @@ public class TLAiAgent extends TLBaseModule
                             .setSystemParam(AI_P_APPROVAL_ORIGIN, approvalOrigin);  // 只跳过来源门禁
                     if (resumeIdemScope != null && !String.valueOf(resumeIdemScope).trim().isEmpty())
                         resumeExecMsg.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, String.valueOf(resumeIdemScope));
+                    for (String dk : new String[]{AI_P_DYNAMIC_DEPTH, AI_P_PARENT_PLAN_ID, AI_P_PARENT_TASK_ID}) {
+                        Object dv = msg.getSystemParam(dk, null);
+                        if (dv != null) resumeExecMsg.setSystemParam(dk, dv);
+                    }
                     TLMsg singleExecResult = singleTask.isEmpty() ? null
                             : putMsg(toolExecutor, resumeExecMsg);
                     List<TLAttachmentRef> pendingImages = new ArrayList<>();
@@ -2977,6 +3020,14 @@ public class TLAiAgent extends TLBaseModule
                     ctx.noHistory, intentCacheEnabled, turnMax, thinkingBudget,
                     todoGateEnabled, todoGateMaxRetries,
                     sink, () -> runCtx.cancelled.get(), null);
+            // 清单门（mid-loop）/ 截断续写拼接：经 TurnSeed 可变字段传给 ChatTurn（不改构造签名兼容测试）
+            seed.todoStaleGateEnabled = todoGateEnabled && todoStaleEvery > 0;
+            seed.todoStaleEvery = todoStaleEvery;
+            seed.todoStaleReminds = todoStaleReminds;
+            seed.todoStaleMaxRefusals = todoStaleMaxRefusals;
+            seed.todoStaleSkipTools = todoStaleSkipTools;
+            seed.autoContinueOnLength = autoContinueOnLength;
+            seed.continueOnLengthMax = continueOnLengthMax;
             TurnRoles roles = new TurnRoles(ctx);
             TurnDeps turnDeps = new TurnDeps(getFactory(), this, llmProvider,
                     toolManager, toolExecutor, roles, roles, roles,
@@ -3320,6 +3371,9 @@ public class TLAiAgent extends TLBaseModule
         }
         if (outcome instanceof TurnOutcome.Truncated) ret.setParam(AI_P_TRUNCATED, true);
         if (outcome instanceof TurnOutcome.DirectAnswer) ret.setParam(AI_P_FINALANSWER, true);
+        if (r.finishReason != null && !r.finishReason.isEmpty())
+            ret.setParam(AI_P_FINISH_REASON, r.finishReason);
+        if (r.outputTruncated) ret.setParam("outputTruncated", true);
         if (r.reasoning != null && !r.reasoning.isEmpty())
             ret.setParam(AI_P_REASONING, r.reasoning);
         ret.setParam(AI_P_TURN_FILES, fileReport.files);

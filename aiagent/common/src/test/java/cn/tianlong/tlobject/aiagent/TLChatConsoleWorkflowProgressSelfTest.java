@@ -153,6 +153,21 @@ public class TLChatConsoleWorkflowProgressSelfTest implements TLAiAgentParamStri
                 supervisorNamed.contains("[食品询价组] 询价监理 审核中（第1轮）")
                         && !supervisorNamed.contains("监理 询价监理"));
 
+        String groupPathLine = console.formatWorkflowProgress(new TLMsg()
+                .setParam("workflowName", "dynamicWorkflow")
+                .setParam("nodeId", "nid1")
+                .setParam("nodeDisplayName", "模块A")
+                .setParam("groupPath", "检查模块 / 子组")
+                .setParam("status", "RUNNING"));
+        check("节点行带 groupPath 组前缀",
+                groupPathLine.contains("[dynamicWorkflow] 检查模块 / 子组 / 模块A 运行中"));
+
+        check("耗时格式化：毫秒/秒/分/时（人读）",
+                "488毫秒".equals(TLChatConsole.formatElapsed(488))
+                        && "48.9秒".equals(TLChatConsole.formatElapsed(48879))
+                        && "2分5秒".equals(TLChatConsole.formatElapsed(125000))
+                        && "1时1分".equals(TLChatConsole.formatElapsed(3660000)));
+
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
     }

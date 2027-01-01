@@ -37,6 +37,10 @@ final class TurnRecord {
     final java.util.Map<String, Object> submitPayload;
     /** 本轮所有 agent 类工具返回的子信封（{callId, tool, result}，供聚合 children） */
     final List<java.util.Map<String, Object>> children;
+    /** 最后一次终答 LLM 的 finish_reason（stop/length/incomplete…；ChatTurn 写入，用于截断标记） */
+    String finishReason = "";
+    /** 终答仍被输出长度限制截断（length/incomplete；自动续写后仍未完整时为 true） */
+    boolean outputTruncated = false;
 
     TurnRecord(TurnIdentity id, TurnPlan plan, String userMessage,
                List<TLConversationHistory> history, int msgStartIdx,

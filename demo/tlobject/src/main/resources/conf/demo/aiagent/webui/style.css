@@ -814,3 +814,50 @@ header .user-tag #userName { max-width: 140px; overflow: hidden; text-overflow: 
 
 /* 轮内插话气泡状态行 */
 .steer-meta { font-size: 12px; color: var(--text-dim); margin-top: 4px; }
+
+/* ===== 动态计划面板（dynamic_agent：任务清单卡片 / 分工卡片 / 运行状态行，截图式三块） ===== */
+.plan-panel { align-self: stretch; margin: 6px 0; display: flex; flex-direction: column; gap: 6px; }
+.plan-panel .plan-card { border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg-card); padding: 8px 12px; font-size: 12px; }
+.plan-panel .plan-card-title { color: var(--text-dim); margin-bottom: 4px; }
+.plan-panel .plan-card-head { display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
+.plan-panel .plan-card-title-inline { color: var(--text); }
+.plan-fen-count { color: var(--text-dim); font-size: 12px; }
+.plan-collapse { margin-left: auto; color: var(--text-dim); }
+.plan-todo-item, .plan-leaf-row, .plan-fen-group { display: flex; align-items: baseline; gap: 4px; line-height: 1.9; }
+.plan-todo-item[data-expandable="1"] { cursor: pointer; }
+.plan-todo-item .plan-mark { color: var(--text-dim); min-width: 2.2em; }
+.plan-todo-item.tk-x .plan-mark { color: var(--ok); }
+.plan-todo-item.tk-prog .plan-mark { color: var(--warn); }
+.plan-todo-item.tk-fail .plan-mark { color: var(--err); }
+.plan-todo-item .plan-title { color: var(--text-todo); }
+.plan-todo-children { margin-left: 18px; }
+.plan-todo-detail { margin: 0 0 4px 24px; color: var(--text-dim); white-space: pre-wrap; word-break: break-word; }
+.plan-fen-group { color: var(--text-dim); margin-top: 2px; }
+.plan-fen-group .plan-counts { color: var(--text-dim); }
+.plan-leaf-row { cursor: pointer; flex-wrap: wrap; }
+.plan-leaf-row .plan-leaf-icon { min-width: 1.2em; color: var(--text-dim); }
+.plan-leaf-row.tk-x .plan-leaf-icon { color: var(--ok); }
+.plan-leaf-row.tk-prog .plan-leaf-icon { color: var(--warn); }
+.plan-leaf-row.tk-fail .plan-leaf-icon { color: var(--err); }
+.plan-leaf-title { color: var(--text); }
+.plan-leaf-state { color: var(--text-dim); }
+.plan-leaf-caret { margin-left: auto; color: var(--text-dim); }
+.plan-steps { margin: 2px 0 6px 20px; padding-left: 8px; border-left: 1px solid var(--border); font-size: 12px; }
+.plan-step { line-height: 1.8; color: var(--text-dim); }
+.plan-step .ps-ic { margin-right: 4px; }
+.plan-step.tp-done .ps-ic { color: var(--ok); }
+.plan-step.tp-error .ps-ic { color: var(--err); }
+.plan-step.tp-running .ps-ic { color: var(--warn); }
+.plan-step-empty { color: var(--text-dim); }
+.plan-status-row { border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg-card); padding: 6px 12px; font-size: 12px; }
+.plan-status-head { display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; color: var(--text-dim); }
+.plan-status-row .ps-dot { color: var(--warn); }
+.plan-status-row.plan-done .ps-dot { color: var(--ok); }
+.plan-status-row .ps-text { color: var(--text); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plan-status-extra { margin-top: 4px; color: var(--text-dim); white-space: pre-wrap; word-break: break-word; }
+.plan-subplan-slot { margin-top: 4px; }
+.plan-subplan-slot .plan-card { background: var(--bg-sub, var(--bg-card)); }
+.todo-item.todo-group .tk-mark { color: var(--text-dim); }
+.todo-children { margin-left: 16px; }

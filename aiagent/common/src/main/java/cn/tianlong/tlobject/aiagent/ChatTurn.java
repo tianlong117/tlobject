@@ -48,6 +48,19 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
     private int finalAssistantIdx = -1;
     /** 本轮因"清单未完成"被强制续跑的次数（上限 seed.todoGateMaxRetries） */
     private int todoGateRetries;
+    /** 最后一次终答 LLM 的 finish_reason 与是否仍被输出长度截断（→ TurnRecord → 信封 meta） */
+    private String lastFinishReason = "";
+    private boolean outputTruncated;
+    /** 截断续写拼接（finish_reason=length/incomplete）：已续写次数 + 已收集段落 */
+    private int lengthContinueCount;
+    private final List<String> lengthSegments = new ArrayList<>();
+    /** 清单门（mid-loop stale todo gate，借鉴龙小智 todo-gate）：自上次 todo 更新后操作数 / 本轮提醒/拒绝计数 */
+    private int todoStaleExecuted;
+    private int todoStaleFrom;
+    private int todoStaleReminded;
+    private int todoStaleRefused;
+    private int todoStaleRemindStep = -1;
+    private int todoStaleRefuseStep = -1;
     /** 本轮是否调用过文件类工具（fileAgent/word 等）：文件交付门禁用 */
     private boolean fileToolCalled;
     /** 文件交付门禁：用户要求文件但直出/终答未生成文件时的续跑次数 */
@@ -274,7 +287,44 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                                 + collected.length() + " chars)", LogLevel.WARN);
                     }
                 }
-                String finalResponse = deps.observer.withTruncationNotice(rawResponse, turnFinish);
+                // 截断续写拼接（finish_reason=length/incomplete）：开启 autoContinueOnLength 时，把本段
+                // 原样入史 + hidden user 续写指令并继续循环，最后拼接全文；续写用尽/未开启保持原行为
+                // （withTruncationNotice 加提示 + outputTruncated 标记，动态节点按失败处理）。
+                boolean lengthCut = isLengthCut(turnFinish);
+                if (lengthCut && seed.autoContinueOnLength
+                        && lengthContinueCount < seed.continueOnLengthMax) {
+                    lengthContinueCount++;
+                    if (rawResponse != null && !rawResponse.isEmpty()) lengthSegments.add(rawResponse);
+                    TLConversationHistory partial = new TLConversationHistory(
+                            TLConversationHistory.Role.assistant,
+                            rawResponse == null ? "" : rawResponse);
+                    if (assistantReasoning != null && !assistantReasoning.isEmpty())
+                        partial.setReasoningContent(assistantReasoning);
+                    copyThinkingBlocks(llmResponse, partial);
+                    history.add(partial);
+                    history.add(new TLConversationHistory(TLConversationHistory.Role.user,
+                            "继续，从上次截断处接着写，不要重复已写内容。"));
+                    historyDirty = true;
+                    putLog("[turn:" + seed.roundId + "] length truncation → auto continue ("
+                            + lengthContinueCount + "/" + seed.continueOnLengthMax + ")", LogLevel.INFO);
+                    continue;
+                }
+                String finalResponse;
+                if (lengthSegments.isEmpty()) {
+                    finalResponse = deps.observer.withTruncationNotice(rawResponse, turnFinish);
+                    outputTruncated = lengthCut;
+                } else {
+                    if (rawResponse != null && !rawResponse.isEmpty()) lengthSegments.add(rawResponse);
+                    String joined = joinLengthSegments(lengthSegments);
+                    if (lengthCut) {
+                        finalResponse = deps.observer.withTruncationNotice(joined, turnFinish);
+                        outputTruncated = true;
+                    } else {
+                        finalResponse = joined;
+                        outputTruncated = false;
+                    }
+                }
+                lastFinishReason = turnFinish == null ? "" : turnFinish;
                 if (finalResponse.isEmpty())
                     finalResponse = deps.observer.emptyHistoryPlaceholder(turnFinish);
                 // 清单门禁：本轮写过 todo 且仍有 pending/in_progress → 不接收尾，提醒继续。
@@ -363,6 +413,11 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
 
             putLog("[turn:" + seed.roundId + "] Tool calls: " + toolCalls.size()
                     + " (iter " + iteration + ")", LogLevel.DEBUG);
+            // 续写后模型改走工具调用：之前的截断文本已在 history 中，不再参与最终拼接
+            if (!lengthSegments.isEmpty()) {
+                lengthSegments.clear();
+                lengthContinueCount = 0;
+            }
             TLConversationHistory aMsg = new TLConversationHistory(
                     TLConversationHistory.Role.assistant, new ArrayList<>(toolCalls));
             if (llmResponse.containsParam(AI_P_RESPONSE))
@@ -418,6 +473,24 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 finalAssistantIdx = history.size() - 1;
                 return finish(new TurnOutcome.Completed(fail, iteration, tokens(),
                         reasoningOut(), finalAssistantIdx));
+            }
+            // 清单门（mid-loop，before-batch）：清单未完成且连续多步提醒不理 → 整步拒绝本批工具调用
+            // （不执行、无审批/幂等/副作用；整步拒防半执行）
+            String staleRefusal = todoStaleRejectBeforeBatch(tasks);
+            if (staleRefusal != null) {
+                List<TLToolExecutor.ToolResult> refusals = new ArrayList<>();
+                for (TLToolExecutor.ToolTask t : tasks) {
+                    TLToolExecutor.ToolResult rr = new TLToolExecutor.ToolResult(
+                            t == null ? "unknown" : t.toolCallId, staleRefusal);
+                    rr.finalStatus = "skipped";
+                    refusals.add(rr);
+                }
+                deps.appender.appendAll(history, tasks, refusals, seed.sessionId, seed.userId, null);
+                historyDirty = true;
+                putLog("[turn:" + seed.roundId + "] todo stale gate refuse ("
+                        + todoStaleRefused + "/" + seed.todoStaleMaxRefusals + ")", LogLevel.INFO);
+                deps.committer.checkpoint(record());
+                continue;
             }
             // 文件交付门禁：记录本轮是否已调用文件类工具（跨迭代累计）
             for (TLToolExecutor.ToolTask t : tasks) {
@@ -669,6 +742,8 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 history.add(new TLConversationHistory(TLConversationHistory.Role.assistant,
                         finalResponse.isEmpty() ? "（无输出）" : finalResponse));
                 finalAssistantIdx = history.size() - 1;
+                lastFinishReason = "";
+                outputTruncated = false;
                 return finish(new TurnOutcome.DirectAnswer(finalResponse, iteration, tokens(),
                         finalAssistantIdx));
             }
@@ -888,6 +963,13 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             // 完全相同的多次合法调用；重跑时轮次从 1 重新递增，已成功调用仍能命中重放
             execMsg.setSystemParam(AI_P_IDEMPOTENCY_SEQ, String.valueOf(iteration));
         }
+        // 递归动态编排上下文（节点 agent 内再调 dynamic_agent）：深度/父计划链接透传到工具执行消息
+        if (seed.msg != null) {
+            for (String k : new String[]{AI_P_DYNAMIC_DEPTH, AI_P_PARENT_PLAN_ID, AI_P_PARENT_TASK_ID}) {
+                Object v = seed.msg.getSystemParam(k, null);
+                if (v != null) execMsg.setSystemParam(k, v);
+            }
+        }
         execMsg.setSource(seed.agentName);
         return putMsg(deps.toolExecutor, execMsg);
     }
@@ -902,6 +984,7 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                         : (name, displayName, output) ->
                                 seed.sink.onToolEvent(name, displayName, output));
         recordChildEnvelopes(tasks, results);
+        todoStaleAfterBatch(tasks, results);   // 清单门（mid-loop）：计数/提醒
     }
 
     /**
@@ -1004,6 +1087,148 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 return true;
         }
         return false;
+    }
+
+    // ==================== 清单门（mid-loop stale todo gate，借鉴龙小智 todo-gate） ====================
+
+    /** 清单门 SKIP 工具：不计操作数、不参与拒绝（逗号分隔，functionName contains 匹配、大小写不敏感）。 */
+    private boolean isTodoStaleSkip(String functionName) {
+        if (functionName == null || functionName.isEmpty()) return false;
+        String fn = functionName.toLowerCase(java.util.Locale.ROOT);
+        String skip = seed.todoStaleSkipTools == null ? "" : seed.todoStaleSkipTools;
+        for (String s : skip.split(",")) {
+            String k = s.trim().toLowerCase(java.util.Locale.ROOT);
+            if (!k.isEmpty() && fn.contains(k)) return true;
+        }
+        return false;
+    }
+
+    /** 本批非 SKIP 操作数（每个非 SKIP 工具调用计 1；todo 自身在 SKIP 里）。 */
+    private int countTodoStaleOps(List<TLToolExecutor.ToolTask> tasks) {
+        if (tasks == null) return 0;
+        int n = 0;
+        for (TLToolExecutor.ToolTask t : tasks) {
+            if (t == null) continue;
+            String fn = t.functionName != null && !t.functionName.isEmpty()
+                    ? t.functionName : (t.moduleName == null ? "" : t.moduleName);
+            if (isTodoStaleSkip(fn)) continue;
+            n++;
+        }
+        return n;
+    }
+
+    /** 本批 todo 工具是否有成功结果（成功才视为清单已更新并重置计数）。 */
+    private static boolean todoResultSuccess(List<TLToolExecutor.ToolTask> tasks,
+                                             List<TLToolExecutor.ToolResult> results) {
+        if (tasks == null || results == null || results.isEmpty()) return false;
+        for (int i = 0; i < tasks.size(); i++) {
+            TLToolExecutor.ToolTask t = tasks.get(i);
+            if (t == null || t.functionName == null
+                    || !t.functionName.toLowerCase(java.util.Locale.ROOT).contains("todo")) continue;
+            TLToolExecutor.ToolResult r = null;
+            if (t.toolCallId != null) {
+                for (TLToolExecutor.ToolResult x : results)
+                    if (x != null && t.toolCallId.equals(x.toolCallId)) { r = x; break; }
+            }
+            if (r == null && i < results.size()) r = results.get(i);
+            if (r == null) continue;
+            String fs = r.finalStatus == null ? "" : r.finalStatus;
+            String st = r.state == null ? "" : r.state;
+            if ("error".equals(fs) || "timeout".equals(fs) || "aborted".equals(fs)
+                    || "skipped".equals(fs) || "rejected".equals(fs) || "pending".equals(fs)) continue;
+            if ("error".equals(st) || "pending".equals(st) || "rejected".equals(st)
+                    || "clarified".equals(st)) continue;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * 清单门（before-batch）：清单有未完成项且连续多步提醒不理 → 返回拒绝文案（整批不执行）。
+     * 返回 null=放行。每轮最多拒 todoStaleMaxRefusals 步后重置放行（不堵死长任务）。
+     */
+    private String todoStaleRejectBeforeBatch(List<TLToolExecutor.ToolTask> tasks) {
+        if (!seed.todoStaleGateEnabled || seed.todoStaleEvery <= 0) return null;
+        if (tasks == null || tasks.isEmpty()) return null;
+        if (hasTodoTask(tasks)) return null;              // 本批含 todo：更新清单，放行
+        if (countTodoStaleOps(tasks) <= 0) return null;   // 全是 SKIP 工具
+        String unfinished = TLTodoReminder.latestUnfinishedItems(history, msgStartIdx);
+        if (unfinished == null) return null;              // 无未完成清单
+        if (todoStaleReminded < seed.todoStaleReminds) return null;
+        if (todoStaleRemindStep == iteration) return null; // 与提醒同一步：模型还没看到提醒
+        if (todoStaleRefused >= seed.todoStaleMaxRefusals) {
+            // 每轮上限：重置放行（再做满 EVERY 次重新开始提醒）
+            todoStaleFrom = todoStaleExecuted;
+            todoStaleReminded = 0;
+            todoStaleRefused = 0;
+            todoStaleRemindStep = -1;
+            todoStaleRefuseStep = -1;
+            return null;
+        }
+        todoStaleRefused++;
+        todoStaleRefuseStep = iteration;
+        String head = unfinished.trim();
+        int nl = head.indexOf('\n');
+        if (nl > 0) head = head.substring(0, nl);
+        if (head.length() > 80) head = head.substring(0, 80) + "…";
+        return "[清单门] 这次调用没有执行：任务清单上还有未完成项（" + head + "），自上次更新清单以来已经做了 "
+                + Math.max(0, todoStaleExecuted - todoStaleFrom)
+                + " 次操作。请先调用 todo(operation=write) 对照实际进度更新清单"
+                + "（做完的标 completed / 正在做的标 in_progress），然后再重新调用刚才的工具。";
+    }
+
+    /** 清单门（after-batch）：todo 成功 → 重置计数；否则按操作数决定是否注入瞬态提醒（每步一次）。 */
+    private void todoStaleAfterBatch(List<TLToolExecutor.ToolTask> tasks,
+                                     List<TLToolExecutor.ToolResult> results) {
+        if (!seed.todoStaleGateEnabled || seed.todoStaleEvery <= 0) return;
+        if (hasTodoTask(tasks)) {
+            if (todoResultSuccess(tasks, results)) {
+                todoStaleExecuted = 0;
+                todoStaleFrom = 0;
+                todoStaleReminded = 0;
+                todoStaleRefused = 0;
+                todoStaleRemindStep = -1;
+                todoStaleRefuseStep = -1;
+            }
+            return;
+        }
+        int ops = countTodoStaleOps(tasks);
+        if (ops <= 0) return;
+        todoStaleExecuted += ops;
+        String unfinished = TLTodoReminder.latestUnfinishedItems(history, msgStartIdx);
+        if (unfinished == null) return;
+        if (todoStaleExecuted - todoStaleFrom < seed.todoStaleEvery) return;
+        if (todoStaleReminded >= seed.todoStaleReminds) return;
+        if (todoStaleRemindStep == iteration) return;     // 每步只提醒一次
+        todoStaleReminded++;
+        todoStaleRemindStep = iteration;
+        transientSystems.removeIf(h -> h != null && h.getContent() != null
+                && h.getContent().startsWith("[清单提醒]"));
+        transientSystems.add(new TLConversationHistory(TLConversationHistory.Role.system,
+                "[清单提醒] 自上次更新清单以来已做 " + (todoStaleExecuted - todoStaleFrom)
+                        + " 次操作。任务清单上还有未完成项：\n" + unfinished
+                        + "下一步先调用 todo(operation=write) 对照实际进度更新清单"
+                        + "（做完的标 completed，正在做的标 in_progress），再接着做；"
+                        + "一直不更新的话，后面的操作会被拒绝。更新清单可以和接下来的操作放在同一步里一起调用（todo 写在前面）。"));
+        putLog("[turn:" + seed.roundId + "] todo stale gate remind ("
+                + todoStaleReminded + "/" + seed.todoStaleReminds
+                + ", ops=" + (todoStaleExecuted - todoStaleFrom) + ")", LogLevel.INFO);
+    }
+
+    /** 输出长度截断（finish_reason=length/incomplete）判定。 */
+    private static boolean isLengthCut(String finishReason) {
+        return "length".equals(finishReason) || "incomplete".equals(finishReason);
+    }
+
+    /** 截断续写各段拼接（段间换行；空段跳过）。 */
+    private static String joinLengthSegments(List<String> segs) {
+        StringBuilder sb = new StringBuilder();
+        for (String s : segs) {
+            if (s == null || s.isEmpty()) continue;
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(s);
+        }
+        return sb.toString();
     }
 
     /**
@@ -1209,12 +1434,15 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
     }
 
     private TurnRecord record() {
-        return new TurnRecord(seed.identity(), seed.plan, seed.userMessage, history, msgStartIdx,
+        TurnRecord rec = new TurnRecord(seed.identity(), seed.plan, seed.userMessage, history, msgStartIdx,
                 seed.resumeRoundMessages, seed.noHistory, seed.model, seed.temperature,
                 seed.maxTokens, seed.reasoningMode, seed.reasoningVisible,
                 iteration, tokens(), finalAssistantIdx, reasoningOut(),
                 System.currentTimeMillis() - turnStartTs, toolErrorCount, toolCallCount,
                 fileTracker, submitPayload, childEntries);
+        rec.finishReason = lastFinishReason;
+        rec.outputTruncated = outputTruncated;
+        return rec;
     }
 
     /**

@@ -64,9 +64,10 @@ public abstract class TLBaseMemory extends TLBaseModule
     private final Map<String, Long> summaryCoverSeq = new ConcurrentHashMap<>();
     /** sessionId → 摘要生成中（同会话只允许一个 LLM 调用；失败后移除以便下轮重试） */
     private final Set<String> summaryGenerating = ConcurrentHashMap.newKeySet();
-    /** 历史碎片补批防重入（并发 search 只触发一次） */
-    private final java.util.concurrent.atomic.AtomicBoolean summarySeedInProgress =
-            new java.util.concurrent.atomic.AtomicBoolean(false);
+    /** sessionId → 最近一次碎片入库的 userId（用户级 clearAll 精确清该用户摘要缓冲用） */
+    private final Map<String, String> summarySessionOwner = new ConcurrentHashMap<>();
+    /** 历史碎片补批防重入（按 userId 粒度：同用户并发 search 只触发一次，不同用户互不阻塞） */
+    private final Set<String> summarySeedInProgress = ConcurrentHashMap.newKeySet();
     /** 最近一次 store 的 agentName（后台补批借用 agent LLM 用；无则退回 summaryProvider 自建） */
     protected volatile String lastAgentName;
     /**
@@ -228,6 +229,46 @@ public abstract class TLBaseMemory extends TLBaseModule
                 summaryBuffer.remove(sid);
                 summaryCoverSeq.remove(sid);
                 summaryGenerating.remove(sid);
+                summarySessionOwner.remove(sid);
+            }
+        }
+    }
+
+    /**
+     * 清空全部会话的摘要缓冲（全局 clearAll 用）：递增 epoch 阻止在途摘要落库，
+     * 同时清掉缓冲/覆盖游标/生成标记，避免清空后残留碎片再次生成摘要写回。
+     */
+    protected void clearAllSummaryState() {
+        synchronized (summaryLock) {
+            summaryEpoch.incrementAndGet();
+            synchronized (summaryBuffer) {
+                summaryBuffer.clear();
+                summaryCoverSeq.clear();
+                summaryGenerating.clear();
+                summarySessionOwner.clear();
+            }
+        }
+    }
+
+    /**
+     * 清指定用户的摘要缓冲（用户级 clearAll / purgeUser 用）：按 collectSummaryFragment
+     * 记录的 session 归属清该用户的会话；其他用户的缓冲保留。
+     */
+    protected void clearSummaryStateForUser(String userId) {
+        if (userId == null || userId.isEmpty()) return;
+        synchronized (summaryLock) {
+            summaryEpoch.incrementAndGet();
+            synchronized (summaryBuffer) {
+                java.util.List<String> owned = new ArrayList<>();
+                for (Map.Entry<String, String> e : summarySessionOwner.entrySet()) {
+                    if (userId.equals(e.getValue())) owned.add(e.getKey());
+                }
+                for (String sid : owned) {
+                    summaryBuffer.remove(sid);
+                    summaryCoverSeq.remove(sid);
+                    summaryGenerating.remove(sid);
+                    summarySessionOwner.remove(sid);
+                }
             }
         }
     }
@@ -246,6 +287,7 @@ public abstract class TLBaseMemory extends TLBaseModule
         synchronized (summaryBuffer) {
             List<String> buffer = summaryBuffer.computeIfAbsent(sessionId, k -> new ArrayList<>());
             buffer.add(fragmentValue);
+            summarySessionOwner.put(sessionId, userId == null ? "" : userId);
             // 本条碎片对应的 context 最大 seq 作为本批 coverSeq 候选（agent 传入的最新 seq）
             summaryCoverSeq.put(sessionId, maxSeq);
             // 硬上限：LLM 持续失败时缓冲不能无限增长（丢最旧，摘要仍能基于新碎片推进）
@@ -521,17 +563,18 @@ public abstract class TLBaseMemory extends TLBaseModule
      */
     protected void ensureSummarySeed(String userId, long fromTs) {
         if (!summaryEnabled) return;
-        if (!summarySeedInProgress.compareAndSet(false, true)) return;
+        final String seedKey = userId == null ? "" : userId;
+        if (!summarySeedInProgress.add(seedKey)) return;
         try {
             List<String> fragments = seedSummaryBuffer(userId, fromTs);
             if (fragments == null || fragments.isEmpty()) {
-                summarySeedInProgress.set(false);
+                summarySeedInProgress.remove(seedKey);
                 return;
             }
             // 不足一批不浓缩：碎片继续累积（search 每轮复查触发），与 summaryBatchSize 攒批语义一致。
             // 原实现 Math.min 只限制批量上限，1-2 条碎片也会立即生成摘要 → 碎片与摘要 1:1 膨胀。
             if (fragments.size() < summaryBatchSize) {
-                summarySeedInProgress.set(false);
+                summarySeedInProgress.remove(seedKey);
                 return;
             }
             final long epoch = summaryEpoch.get();
@@ -563,13 +606,13 @@ public abstract class TLBaseMemory extends TLBaseModule
                 } catch (Exception e) {
                     putLog("summary seed failed: " + e.toString(), LogLevel.WARN);
                 } finally {
-                    summarySeedInProgress.set(false);
+                    summarySeedInProgress.remove(seedKey);
                 }
             }, "memory-summary-seed");
             t.setDaemon(true);
             t.start();
         } catch (Exception e) {
-            summarySeedInProgress.set(false);
+            summarySeedInProgress.remove(seedKey);
             putLog("summary seed start failed: " + e.toString(), LogLevel.WARN);
         }
     }
@@ -584,7 +627,8 @@ public abstract class TLBaseMemory extends TLBaseModule
 
     /** 构建补批摘要条目（历史碎片无会话归属：sessionId=null、coverSeq=0，仅作召回内容） */
     protected TLMemoryEntry createSeedSummaryEntry(String userId, String summary) {
-        String key = "sum_legacy_" + System.currentTimeMillis();
+        String key = "sum_legacy_" + System.currentTimeMillis() + "_"
+                + java.util.UUID.randomUUID().toString().substring(0, 6);
         String scopedKey = buildScopedKey(userId + ":" + TAG_SESSION_SUMMARY + ":" + key);
         TLMemoryEntry sEntry = new TLMemoryEntry(scopedKey, summary, memoryType);
         sEntry.setTag(TAG_SESSION_SUMMARY);

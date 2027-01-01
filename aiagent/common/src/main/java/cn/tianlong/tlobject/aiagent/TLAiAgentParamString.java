@@ -268,6 +268,17 @@ public interface TLAiAgentParamString extends TLParamString {
      * （如连续创建两笔相同订单）；重跑时 ChatTurn 从头开始序号一致，已成功调用仍能命中重放。
      */
     String AI_P_IDEMPOTENCY_SEQ = "idempotencyCallSeq";
+    /**
+     * 动态编排嵌套深度（dynamic_agent 递归分解）：主控调用=0，其工作流节点 agent=父+1；
+     * 沿 workflow→节点→executor→工具 execMsg→skill 系统参数链透传，技能按 maxNestedDepth 判定是否拒绝。
+     */
+    String AI_P_DYNAMIC_DEPTH = "dynamicDepth";
+    /** 动态计划/分工进度元数据（工作流输入系统参数；publisher 读取后写入 workflowProgress 事件） */
+    String AI_P_PLAN_ID = "_uiPlanId";
+    String AI_P_PLAN_REVISION = "_uiPlanRevision";
+    String AI_P_PLAN_DEPTH = "_uiPlanDepth";
+    String AI_P_PARENT_PLAN_ID = "_uiParentPlanId";
+    String AI_P_PARENT_TASK_ID = "_uiParentTaskId";
     /** LLM 消息直入（trace 定点重放等）：调用方提供完整 messages 列表，agent 直接以其为历史进入迭代循环，不追加用户消息 */
     String AI_P_LLMINPUT = "llmInput";
     String AI_P_USERMESSAGE = "userMessage";

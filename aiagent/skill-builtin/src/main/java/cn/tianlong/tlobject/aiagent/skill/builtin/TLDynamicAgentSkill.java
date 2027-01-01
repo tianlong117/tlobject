@@ -70,12 +70,24 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
     private static final String WORKER_DEFAULT_CATALOG =
             "worker|aiagent|dynamicWorker_config.xml|通用执行助手（默认）：可读写文件、访问网页、委托公共 Agent 等，适合分析/整理/写作类子任务";
+    /** 清单树层级硬上限（maxDepth 配置值钳制到 1..5） */
+    static final int MAX_DEPTH_HARD = 5;
+    /** 递归分解（dynamic_agent 嵌套）深度硬上限（maxNestedDepth 配置值钳制到 1..5） */
+    static final int MAX_NESTED_DEPTH_HARD = 5;
 
     private String providerAgent = "aiagent_master";
     private String providerModule = "";
     private String workflowModule = "dynamicWorkflow";
     private String dataDir = "data";
     private int maxTasks = 8;
+    /** 单个计划内清单树最大层级（根=1）：按复杂度自适应；1=只允许扁平叶子（不分组） */
+    private int maxDepth = 3;
+    /** 单个计划总条目预算（含容器）；<=0 时派生为 maxTasks*2，且不小于 maxTasks */
+    private int maxItems = 0;
+    /** 递归分解（dynamic_agent 嵌套）深度上限：1=仅主控可调（等同龙小智 1 级）；2=允许 worker 再分解一层；默认 3 */
+    private int maxNestedDepth = 3;
+    /** 嵌套调用（depth>=1）创建的 dynamic workflow 并发上限（顶层仍用 dynamicWorkflow_config 的 maxParallel） */
+    private int nestedMaxParallel = 4;
     private int nodeTimeoutMs = 600000;
     private int decomposeMaxTokens = 2048;
     private String decomposeModel = "";
@@ -113,6 +125,21 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             // 按机器性能/需求调大（注意节点模块在开跑前一次性建好，越大内存/初始化耗时越高）。
             maxTasks = intParam(params.get("maxTasks"), maxTasks);
             if (maxTasks < 1) maxTasks = 1;
+            // 清单树层级（按复杂度自适应拆几级）：默认 3，钳 1..5
+            maxDepth = intParam(params.get("maxDepth"), maxDepth);
+            if (maxDepth < 1) maxDepth = 1;
+            if (maxDepth > MAX_DEPTH_HARD) maxDepth = MAX_DEPTH_HARD;
+            // 总条目预算（含分组容器）：<=0 默认 maxTasks*2，不小于 maxTasks
+            maxItems = intParam(params.get("maxItems"), maxItems);
+            if (maxItems <= 0) maxItems = maxTasks * 2;
+            if (maxItems < maxTasks) maxItems = maxTasks;
+            // 递归分解深度上限（dynamic_agent 嵌套层数）：默认 3（允许两层嵌套）；1=仅主控可调
+            maxNestedDepth = intParam(params.get("maxNestedDepth"), maxNestedDepth);
+            if (maxNestedDepth < 1) maxNestedDepth = 1;
+            if (maxNestedDepth > MAX_NESTED_DEPTH_HARD) maxNestedDepth = MAX_NESTED_DEPTH_HARD;
+            nestedMaxParallel = intParam(params.get("nestedMaxParallel"), nestedMaxParallel);
+            if (nestedMaxParallel < 1) nestedMaxParallel = 1;
+            if (nestedMaxParallel > 8) nestedMaxParallel = 8;
             nodeTimeoutMs = intParam(params.get("nodeTimeoutMs"), nodeTimeoutMs);
             if (nodeTimeoutMs < 0) nodeTimeoutMs = 0;
             decomposeMaxTokens = intParam(params.get("decomposeMaxTokens"), decomposeMaxTokens);
@@ -130,15 +157,20 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             if (decomposeMaxAttempts > 3) decomposeMaxAttempts = 3;
         }
         if (skillDescription == null || skillDescription.isEmpty()) {
-            skillDescription = "把复杂任务动态拆解为带依赖的子任务，并调度子 Agent 按依赖并行执行；"
+            skillDescription = "把复合任务动态拆解为带依赖的子任务，并调度子 Agent 按依赖并行执行；"
                     + "任务分解与执行进度落盘（WebUI 任务清单同步显示），可续跑。"
-                    + "适用且必须使用的场景（复杂任务）：用户要求对多个对象分别/各自处理（多组文件各自合并/整理/翻译、多份材料分别分析再汇总、多个主题分别说明再比较）；"
-                    + "需要 2 个及以上可并行的独立子任务（如并行调研多个方案再汇总、同时处理多批文件）；需要多个子 Agent/工具协同且拆解不确定的复杂任务（综合调研、检查代码并汇总报告）。"
-                    + "不适用于简单串行流程（如「先写内容再导出 Word/Excel」、几次连续文件读写等步骤明确且不需要并行的多步任务）——这类用 todo 清单 + 直接调用工具/委托现有 Agent 即可，不要调用本工具。"
-                    + "这类复杂任务不要自己用 todo + fileAgent/file_operation 逐步硬做，应调用本工具统一拆解并并行执行。"
+                    + "适用且必须使用的场景（按任务结构判断，不需要用户明说「拆分/并行/分别/各自」——用户通常只给目标，是否拆解由你主动决定）："
+                    + "任务包含 2 个及以上可独立处理的对象/部分，处理后需要汇总/合并/对比（多组文件、多份材料、多主题/模块/方案/章节/表格等，用户只说「整理一下这些」「帮我看看这几份」「把这些合并/整理成…」也算）；"
+                    + "可拆出 2 个及以上彼此独立、能同时推进的子任务（即使每一步都有现成 fileAgent/codeAgent 可用，也应统一编排并行，不要串行逐个委托）；"
+                    + "需要多个子 Agent/工具协同且拆解不确定的复杂任务（综合调研、检查多个模块并汇总报告）。"
+                    + "不适用于只有一个对象/交付物的简单串行流程（如「先写内容再导出 Word/Excel」、几次连续文件读写等步骤明确且不需要并行的多步任务）——这类用 todo 清单 + 直接调用工具/委托现有 Agent 即可，不要调用本工具；真正的单一动作直接做。"
+                    + "这类多对象/可并行任务不要自己用 todo + fileAgent/file_operation 逐步硬做，应调用本工具统一拆解并并行执行。"
                     + "推荐用法：你先按 tasks 参数说明把任务拆成 tasks 一并传入（task=目标/上下文/完成判据），工具不会再调内部拆解 LLM；"
                     + "不传 tasks 时工具内部自动拆解兜底。task 仍建议填写（作为计划目标与工作流初始输入）。"
-                    + "resume=true=继续当前会话未完成的计划（不用带 task/tasks）。";
+                    + "resume=true=继续当前会话未完成的计划（不用带 task/tasks）。"
+                    + "按复杂度自适应层级（简单任务 1 级扁平即可；必要时用 subtasks 逐层展开，最多 3 级）；"
+                    + "复杂子任务可由 worker 再递归调用 dynamic_agent（深度上限 maxNestedDepth）；"
+                    + "fromTodo=true=直接按当前会话未完成的 todo 清单执行（可选）。";
         }
         if (parameterSchema == null || parameterSchema.isEmpty()) {
             parameterSchema = new LinkedHashMap<>();
@@ -154,6 +186,12 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             resumeProp.put("type", "boolean");
             resumeProp.put("description", "true=继续当前会话未完成的动态任务计划（无需带 task/tasks）");
             parameterSchema.put("resume", resumeProp);
+
+            Map<String, Object> fromTodoProp = new LinkedHashMap<>();
+            fromTodoProp.put("type", "boolean");
+            fromTodoProp.put("description", "true=直接按当前会话未完成的 todo 清单执行（task/tasks 为空且清单存在时生效；"
+                    + "清单未完成条目作为顶层任务，默认 worker 执行）");
+            parameterSchema.put("fromTodo", fromTodoProp);
         }
     }
 
@@ -172,34 +210,52 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         }
         StringBuilder desc = new StringBuilder();
         desc.append("【推荐由主控自己先拆解任务再把结果数组传入本参数；不传时工具内部自动拆解】");
-        desc.append("元素结构 {id,title,instruction,deps,agent}：");
-        desc.append("1) 1~").append(maxTasks).append(" 个子任务，id 仅字母/数字/下划线/连字符且以字母开头（如 t1、t2），不重复；通常 2~4 个，按对象分组即可；");
-        desc.append("2) 没有依赖的源子任务会看到「原始任务全文 + instruction」；有依赖的子任务只看到「上游任务输出 + instruction」，看不到原始任务全文——有依赖任务的 instruction 必须自包含背景/输入/动作/完成判据并说明如何使用上游结果；");
-        desc.append("3) 没有依赖的任务并行执行；只有真正需要另一个任务结果时才在 deps 写它（如 [\"t1\"]），不能成环；");
-        desc.append("4) instruction 简短可直接执行：写明输入/输出文件精确路径；不要额外加「清点目录/生成中间清单/写校验报告」步骤（除非用户明确要求），不要自行加码用户没要求的编码/BOM/字节级/备份改名约束；下游可直接读源文件，不要求先生成中间清单文件；");
-        desc.append("5) 只操作任务给出的目录/文件或用户工作区相关路径，不要搜索上级目录/整个工作区；");
-        desc.append("6) agent 从可用执行代理中选择（不填默认 ").append(defaultAlias).append("）：").append(aliases).append("。");
+        desc.append("元素结构 {id,title,instruction,deps,agent,subtasks?}：");
+        desc.append("1) 按复杂度自适应层级（最多 ").append(maxDepth).append(" 级）：简单任务保持 1 级——直接给可执行叶子（不要 subtasks），甚至只有 1 项；只有当某一项本身是一组可并行的子任务时才在该项下加 subtasks 再拆一层；仅当子组自身还有并行结构才继续到第 3 级。不要为装饰/单个子任务的链/无必要中间步骤建组。");
+        desc.append("2) 叶子任务总计 1~").append(maxTasks).append(" 个（总条目 ≤ ").append(maxItems).append("，含分组项）；id 仅字母/数字/下划线/连字符且以字母开头（如 t1、g1），全计划唯一；");
+        desc.append("3) 分组项（带 subtasks 的项）只需要 id/title（可省略 instruction/agent），不执行、只汇总子项状态；叶子必须有 instruction；");
+        desc.append("4) title 是给用户看的简短任务标签（3~5 个词/短语）；每个叶子只看到自己的 instruction（以及上游已完成任务的结果），看不到原始任务全文或其他子任务指令——所有叶子的 instruction 必须自包含背景/输入/动作/完成判据（子任务会话从空白上下文开始），有依赖的还要说明如何使用上游结果；");
+        desc.append("4b) 完成判据写可直接确认的简单条件（文件已写入/包含指定小节/给出结论）；不要写需要精确统计或写脚本核验的约束（如精确字数 150~250、无 emoji、逐字节校验），除非用户明确要求——执行代理没有通用代码执行能力，反复核对会耗尽迭代上限；");
+        desc.append("5) 没有依赖的并行执行；只有真正需要另一个任务结果时才在 deps 写它（叶子 id，或分组项 id = 依赖该组全部叶子），不能成环；");
+        desc.append("6) instruction 简短可直接执行：写明输入/输出文件精确路径；不要额外加「清点目录/生成中间清单/写校验报告」步骤（除非用户明确要求），不要自行加码用户没要求的编码/BOM/字节级/备份改名约束；下游可直接读源文件，不要求先生成中间清单文件；");
+        desc.append("7) 只操作任务给出的目录/文件或用户工作区相关路径，不要搜索上级目录/整个工作区；");
+        desc.append("8) agent 从可用执行代理中选择（叶子不填默认 ").append(defaultAlias).append("）：").append(aliases).append("；");
+        desc.append("9) 简单任务不必事事分派——能一项直接做完就给 1 项叶子。");
 
         Map<String, Object> tasksProp = new LinkedHashMap<>();
         tasksProp.put("type", "array");
         tasksProp.put("description", desc.toString());
+        tasksProp.put("items", taskItemSchema(1, catalog, defaultAlias));
+        return tasksProp;
+    }
 
+    /** 按 maxDepth 显式逐层展开的嵌套任务项 schema（不递归 $ref/anyOf，保证工具定义 token 有界）。 */
+    private Map<String, Object> taskItemSchema(int level, Map<String, AgentType> catalog, String defaultAlias) {
         Map<String, Object> itemSchema = new LinkedHashMap<>();
         itemSchema.put("type", "object");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("id", propSchema("string", "任务 id（字母/数字/下划线/连字符，字母开头，唯一，如 t1）"));
-        props.put("title", propSchema("string", "简短标题"));
-        props.put("instruction", propSchema("string", "给执行代理的完整任务说明（含输入路径、动作、完成判据）"));
+        props.put("id", propSchema("string", "任务 id（字母/数字/下划线/连字符，字母开头，全计划唯一，如 t1）"));
+        props.put("title", propSchema("string", "给用户看的简短标题（3~5 个词）"));
+        props.put("instruction", propSchema("string",
+                level == 1
+                        ? "给执行代理的完整任务说明（含输入路径、动作、完成判据）；分组项（有 subtasks）可省略"
+                        : "叶子任务必填：完整任务说明（子任务会话从空白上下文开始，含输入路径、动作、完成判据）"));
         Map<String, Object> depsProp = new LinkedHashMap<>();
         depsProp.put("type", "array");
         depsProp.put("items", propSchema("string", "依赖的任务 id"));
-        depsProp.put("description", "依赖的任务 id 列表；没有依赖给空数组 []");
+        depsProp.put("description", "依赖的任务 id 列表（叶子 id；或分组项 id=依赖该组全部叶子）；没有依赖给空数组 []");
         props.put("deps", depsProp);
         props.put("agent", propSchema("string", "执行代理别名（" + catalogAliases(catalog) + "；不填默认 " + defaultAlias + "）"));
+        if (level < maxDepth) {
+            Map<String, Object> subProp = new LinkedHashMap<>();
+            subProp.put("type", "array");
+            subProp.put("description", "可选：仅在「这一项本身是一组可并行的子任务」时把该项再拆为子任务（叶子仍受总叶子预算限制）；简单项不要加");
+            subProp.put("items", taskItemSchema(level + 1, catalog, defaultAlias));
+            props.put("subtasks", subProp);
+        }
         itemSchema.put("properties", props);
-        itemSchema.put("required", new ArrayList<>(java.util.Arrays.asList("id", "instruction")));
-        tasksProp.put("items", itemSchema);
-        return tasksProp;
+        itemSchema.put("required", new ArrayList<>(java.util.Arrays.asList("id")));
+        return itemSchema;
     }
 
     private static Map<String, Object> propSchema(String type, String desc) {
@@ -231,15 +287,31 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                 input = new LinkedHashMap<>();
                 if (msg.containsParam("task")) input.put("task", msg.getParam("task"));
                 if (msg.containsParam("tasks")) input.put("tasks", msg.getParam("tasks"));
+                if (msg.containsParam("subtasks")) input.put("subtasks", msg.getParam("subtasks"));
                 if (msg.containsParam("resume")) input.put("resume", msg.getParam("resume"));
+                if (msg.containsParam("fromTodo")) input.put("fromTodo", msg.getParam("fromTodo"));
+            }
+            // 递归分解深度上限（worker 配了 dynamic_agent 可继续分解；深度沿系统参数链透传，超限才拒绝）
+            int callDepth = parseDepth(msg.getSystemParam(AI_P_DYNAMIC_DEPTH, null));
+            if (callDepth >= maxNestedDepth) {
+                int shown = callDepth;
+                return createMsg().setParam(RESULT, false)
+                        .setParam(AI_P_ERRORCODE, "dynamic_depth_exceeded")
+                        .setParam(AI_P_SKILLOUTPUT, "动态任务编排失败：嵌套深度超限（当前深度 " + shown
+                                + "，上限 maxNestedDepth=" + maxNestedDepth
+                                + "）。请直接完成本子任务或改用现有工具/Agent，不要继续派发 dynamic_agent。");
             }
             String task = asStr(input.get("task"), "").trim();
             boolean resume = parseBool(input.get("resume"), false);
+            boolean fromTodo = parseBool(input.get("fromTodo"), false);
             Object rawTasks = input.get("tasks");
+            if (rawTasks == null || (rawTasks instanceof String && ((String) rawTasks).trim().isEmpty()))
+                rawTasks = input.get("subtasks");
             boolean hasTasks = rawTasks != null
                     && !(rawTasks instanceof String && ((String) rawTasks).trim().isEmpty());
 
             Ctx ctx = buildCtx(msg);
+            ctx.depth = callDepth;
             Map<String, AgentType> catalog = parseCatalog();
             String defaultAlias = defaultAlias(catalog);
 
@@ -266,6 +338,17 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                     goal = (first.title != null && !first.title.isEmpty()) ? first.title : first.instruction;
                 }
                 plan = newPlan(goal, po.tasks, ctx);
+                resumed = false;
+                savePlan(plan, jsonFile, mdFile, ctx);
+            } else if (fromTodo) {
+                // 可选：直接按当前会话未完成 todo 清单执行（清单单一来源，免二次拆解）
+                List<TaskState> todoTasks = loadUnfinishedTodoTasks(ctx, defaultAlias);
+                if (todoTasks == null)
+                    return fail("当前会话没有未完成的 todo 清单（fromTodo=true 需要先建立 todo 清单）");
+                if (todoTasks.size() > maxTasks)
+                    return fail("todo 清单未完成条目 " + todoTasks.size() + " 超过上限 " + maxTasks
+                            + "（可调大 maxTasks 或先缩减清单）");
+                plan = newPlan(task.isEmpty() ? "执行当前 todo 清单" : task, todoTasks, ctx);
                 resumed = false;
                 savePlan(plan, jsonFile, mdFile, ctx);
             } else if (task.isEmpty()) {
@@ -306,6 +389,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
 
     private static PlanState newPlan(String goal, List<TaskState> tasks, Ctx ctx) {
         PlanState plan = new PlanState();
+        plan.schemaVersion = 2;
         plan.planId = newPlanId();
         plan.goal = goal == null ? "" : goal;
         plan.status = "active";
@@ -315,20 +399,25 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         plan.sessionId = ctx.sessionId;
         plan.rootSessionId = ctx.rootSessionId;
         plan.userId = ctx.userId;
+        plan.depth = ctx.depth;
+        plan.parentPlanId = ctx.parentPlanId == null ? "" : ctx.parentPlanId;
+        plan.parentTaskId = ctx.parentTaskId == null ? "" : ctx.parentTaskId;
         plan.tasks = tasks;
         return plan;
     }
 
     private TLMsg executePlan(PlanState plan, Ctx ctx, Map<String, AgentType> catalog,
                               String defaultAlias, Path jsonFile, Path mdFile) throws IOException {
-        // 依赖的上游已失败/跳过的 pending 任务直接标 skipped（续跑场景）
+        refreshDerived(plan);
+        // 依赖的上游已失败/跳过的 pending 叶子直接标 skipped（续跑场景）
         propagateDependencyFailures(plan);
         List<TaskState> runnable = new ArrayList<>();
         for (TaskState t : plan.tasks)
-            if ("pending".equals(t.status)) runnable.add(t);
+            if (isLeaf(plan, t) && "pending".equals(t.status)) runnable.add(t);
 
         if (runnable.isEmpty()) {
             plan.revision++;
+            refreshDerived(plan);
             plan.status = derivePlanStatus(plan);
             savePlan(plan, jsonFile, mdFile, ctx);
             return buildPlanResult(plan, null, null);
@@ -358,6 +447,8 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             // 每个节点独立会话（workflow 派生 {wf}_{node}:{sid}）；noHistory 防同一节点跨运行累积历史
             attrs.put("noHistory", "true");
             if (nodeTimeoutMs > 0) attrs.put("timeout", String.valueOf(nodeTimeoutMs));
+            // 分工/进度可视化元数据（_ui. 前缀：TLAgentWorkflow.runAgentNode 过滤、不传给 worker）
+            putUiMeta(attrs, plan, t, runnable, at);
             nodes.put(nid, attrs);
             nodeToTask.put(nid, t.id);
         }
@@ -373,20 +464,17 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             }
         }
 
-        long now = System.currentTimeMillis();
-        for (TaskState t : runnable) {
-            t.status = "running";
-            t.startedAt = now;
-            t.finishedAt = 0L;
-            t.result = "";
-            t.error = "";
-        }
+        // 开始快照保持 pending（实时状态由进度事件驱动，最终回写为准）
         plan.revision++;
+        refreshDerived(plan);
         plan.status = derivePlanStatus(plan);
         savePlan(plan, jsonFile, mdFile, ctx);
 
+        // 不把 plan.goal（完整原始任务）作为工作流初始输入下发给节点：叶子只应拿到自己的
+        // instruction（自包含）——否则每个源叶子都会看到全局任务，各自重复执行/核对全部子任务
+        // （2027-01-01 真机：fileAgent 叶子据此把 6 个文件+汇总全写一遍并反复核验，撞 30 次
+        // 迭代上限被 nodeEnvelopeIssue 误判失败）。
         TLMsg wfMsg = createMsg().setAction(WORKFLOW_EXECUTE)
-                .setParam("userMessage", plan.goal == null ? "" : plan.goal)
                 .setParam("nodes", nodes)
                 .setParam("edges", edges);
         String wfSid = !ctx.sysSid.isEmpty() ? ctx.sysSid : ctx.sessionId;
@@ -397,6 +485,18 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         if (!ctx.sysUserId.isEmpty()) wfMsg.setSystemParam("userId", ctx.sysUserId);
         if (!ctx.sysRoundId.isEmpty()) wfMsg.setSystemParam(AI_P_ROUNDID, ctx.sysRoundId);
         if (!ctx.sysAgentName.isEmpty()) wfMsg.setSystemParam(AI_P_AGENTNAME, ctx.sysAgentName);
+        // 计划/分组进度与嵌套关联：工作流 publisher 读取 input 的 plan 系统参数并写入 workflowProgress
+        wfMsg.setSystemParam(AI_P_PLAN_ID, plan.planId);
+        wfMsg.setSystemParam(AI_P_PLAN_REVISION, String.valueOf(plan.revision));
+        wfMsg.setSystemParam(AI_P_PLAN_DEPTH, String.valueOf(plan.depth));
+        if (plan.parentPlanId != null && !plan.parentPlanId.isEmpty())
+            wfMsg.setSystemParam(AI_P_PARENT_PLAN_ID, plan.parentPlanId);
+        if (plan.parentTaskId != null && !plan.parentTaskId.isEmpty())
+            wfMsg.setSystemParam(AI_P_PARENT_TASK_ID, plan.parentTaskId);
+        // 节点 agent 的动态编排嵌套深度 = 本计划深度 + 1（节点内再调 dynamic_agent 时守卫据此判定）
+        wfMsg.setSystemParam(AI_P_DYNAMIC_DEPTH, String.valueOf(plan.depth + 1));
+        // 嵌套调用创建的 workflow 并发钳制（顶层仍用 dynamicWorkflow_config 的 maxParallel）
+        if (plan.depth >= 1) wfMsg.setParam("maxParallel", nestedMaxParallel);
 
         lastWorkflowFamilyName = workflowModule;
         TLMsg wfRet;
@@ -415,6 +515,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         if (wfRet == null) {
             resetRunningToPending(plan, runnable);
             plan.revision++;
+            refreshDerived(plan);
             plan.status = derivePlanStatus(plan);
             savePlan(plan, jsonFile, mdFile, ctx);
             return fail("工作流模块无响应（" + workflowModule + "），本轮未执行子任务。\n"
@@ -429,6 +530,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             String err = wfRet.getStringParam("error", wfRet.getStringParam(AI_P_RESPONSE, "工作流执行失败"));
             resetRunningToPending(plan, runnable);
             plan.revision++;
+            refreshDerived(plan);
             plan.status = derivePlanStatus(plan);
             savePlan(plan, jsonFile, mdFile, ctx);
             return fail("工作流执行失败：" + err + "\n" + buildOutputText(plan));
@@ -450,7 +552,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             if ("DONE".equals(st)) {
                 String envIssue = nodeEnvelopeIssue(out);
                 if (envIssue != null) {
-                    // 节点 Agent 信封非 completed（迭代上限截断/请求澄清/失败等）：
+                    // 节点 Agent 信封非 completed（迭代上限截断/请求澄清/失败/输出截断等）：
                     // 工作流只看 RESULT 会把它当 DONE，编排层按失败处理，避免下游误以为已完成
                     t.status = "failed";
                     t.error = truncate(envIssue, 2000);
@@ -482,12 +584,73 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         }
         propagateDependencyFailures(plan);
         plan.revision++;
+        refreshDerived(plan);
         plan.status = derivePlanStatus(plan);
         savePlan(plan, jsonFile, mdFile, ctx);
         return buildPlanResult(plan, files, deletedFiles);
     }
 
+    /** 叶子节点 attrs 的分工/进度元数据（_ui. 前缀；runAgentNode 过滤不传给 worker，publisher 读取发事件）。 */
+    private static void putUiMeta(Map<String, String> attrs, PlanState plan, TaskState t,
+                                  List<TaskState> runnable, AgentType at) {
+        boolean grouped = t.parentId != null && !t.parentId.isEmpty();
+        TaskState top = grouped ? topAncestor(plan, t) : t;
+        String groupId = grouped && top != null ? top.id : "";
+        String groupTitle = grouped && top != null ? displayTitle(top) : "";
+        StringBuilder path = new StringBuilder();
+        if (grouped) {
+            for (TaskState a : ancestorChain(plan, t)) {
+                if (path.length() > 0) path.append(" / ");
+                path.append(displayTitle(a));
+            }
+        }
+        int groupTotal = 1;
+        if (grouped && top != null) {
+            groupTotal = 0;
+            for (TaskState r : runnable) if (topAncestor(plan, r) == top) groupTotal++;
+            if (groupTotal < 1) groupTotal = 1;
+        }
+        attrs.put("_ui.taskId", t.id);
+        attrs.put("_ui.groupId", groupId);
+        attrs.put("_ui.groupTitle", groupTitle);
+        attrs.put("_ui.groupPath", path.toString());
+        attrs.put("_ui.groupTotal", String.valueOf(groupTotal));
+        attrs.put("_ui.parentId", t.parentId == null ? "" : t.parentId);
+        attrs.put("_ui.depth", String.valueOf(depthOf(plan, t)));
+        attrs.put("_ui.agentLabel", agentLabelOf(at));
+    }
+
     // ======================== 分解（LLM） ========================
+
+    /** fromTodo=true：读当前会话未完成 todo 清单（- [ ] / - [~] 行）→ 顶层任务（默认 worker）。无则返回 null。 */
+    private List<TaskState> loadUnfinishedTodoTasks(Ctx ctx, String defaultAlias) {
+        Path md = Paths.get(dataDir).resolve(ctx.userId).resolve("tasks").resolve(ctx.sessionId + ".md");
+        if (!Files.exists(md)) return null;
+        List<String> items = new ArrayList<>();
+        try {
+            for (String line : Files.readAllLines(md, StandardCharsets.UTF_8)) {
+                String t = line.trim();
+                if (!(t.startsWith("- [ ]") || t.startsWith("- [~]"))) continue;
+                if (t.length() <= 5) continue;
+                String text = t.substring(5).trim();
+                if (!text.isEmpty()) items.add(text);
+            }
+        } catch (IOException e) {
+            return null;
+        }
+        if (items.isEmpty()) return null;
+        List<TaskState> out = new ArrayList<>();
+        for (int i = 0; i < items.size(); i++) {
+            String text = items.get(i);
+            TaskState ts = new TaskState();
+            ts.id = "t" + (i + 1);
+            ts.title = text.length() > 60 ? text.substring(0, 60) : text;
+            ts.instruction = text;
+            ts.agent = defaultAlias;
+            out.add(ts);
+        }
+        return out;
+    }
 
     private DecomposeOutcome decompose(String task, Map<String, AgentType> catalog,
                                        String defaultAlias, Ctx ctx) {
@@ -544,29 +707,34 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
 
     private String buildDecomposeSystemPrompt(Map<String, AgentType> catalog, String defaultAlias) {
         StringBuilder sb = new StringBuilder();
-        sb.append("你是动态任务编排器的【任务分解器】。用户会给出一个复杂任务，你要把它拆成若干个子任务，交给执行代理按依赖关系调度执行。\n\n");
-        sb.append("输出要求：只输出一个 JSON 对象，不要 markdown 代码块、不要任何解释或多余文字。格式示例：\n");
-        sb.append("{\"tasks\":[{\"id\":\"t1\",\"title\":\"简短标题\",\"instruction\":\"给执行代理的完整任务说明\",\"deps\":[],\"agent\":\"worker\"}]}\n\n");
+        sb.append("你是动态任务编排器的【任务分解器】。用户会给出一个复杂任务，你要把它拆成带依赖的子任务（可按复杂度分层，不是固定两级），交给执行代理按依赖关系调度执行。\n\n");
+        sb.append("输出要求：只输出一个 JSON 对象，不要 markdown 代码块、不要任何解释或多余文字。扁平格式示例（简单任务 1 级，推荐优先）：\n");
+        sb.append("{\"tasks\":[{\"id\":\"t1\",\"title\":\"简短标题\",\"instruction\":\"给执行代理的完整任务说明\",\"deps\":[],\"agent\":\"worker\"}]}\n");
+        sb.append("分组格式示例（某一项本身是一组并行子任务时才用，最多 ").append(maxDepth).append(" 级）：\n");
+        sb.append("{\"tasks\":[{\"id\":\"g1\",\"title\":\"分组标题\",\"subtasks\":[{\"id\":\"t1\",\"title\":\"子任务\",\"instruction\":\"...\",\"deps\":[],\"agent\":\"worker\"}]}]}\n\n");
         sb.append("规则：\n");
-        sb.append("1. 子任务数量 1~").append(maxTasks).append(" 个；id 只能由字母/数字/下划线/连字符组成且以字母开头（如 t1、t2），不可重复。\n");
-        sb.append("2. 没有依赖的子任务会并行执行；只有真正需要另一个子任务的结果时才在 deps 中写它（如 [\"t1\"]），依赖不能成环。\n");
-        sb.append("3. 重要：没有依赖的源子任务会看到「原始任务全文 + instruction」；有依赖的子任务只会看到「上游任务输出 + instruction」，看不到原始任务全文——所以有依赖任务的 instruction 必须自包含所需背景、输入、要做的动作和完成判据，并说明如何使用上游结果。\n");
-        sb.append("4. instruction 要具体、可独立执行：写清输入（文件路径/信息）、要做的步骤、完成判据（产出什么、写到哪）；需要产出文件时写明文件名/路径要求。\n");
-        sb.append("5. agent 必须从以下可用执行代理中选择一个（不填默认 ").append(defaultAlias).append("）：\n");
+        sb.append("1. 按复杂度自适应层级，不要过度拆：简单任务保持 1 级扁平（直接给可执行任务，不要 subtasks，甚至只有 1 项）；仅当某一项本身是一组可并行的子任务时才在它下面加 subtasks；仅当子组自身还有并行结构才继续展开；最多 ").append(maxDepth).append(" 级。不要为装饰/单子链/无必要中间步骤建组。\n");
+        sb.append("2. 叶子任务（没有 subtasks 的可执行项）总数 1~").append(maxTasks).append(" 个；含分组项的总条目 ≤ ").append(maxItems).append(" 个；id 只能由字母/数字/下划线/连字符组成且以字母开头（如 t1、t2），全计划唯一。\n");
+        sb.append("3. 分组项（带 subtasks）只需 id/title，不执行、只汇总子项状态；叶子必须有 instruction。\n");
+        sb.append("4. 没有依赖的叶子会并行执行；只有真正需要另一个任务结果时才在 deps 中写它（叶子 id；或分组项 id = 依赖该组全部叶子，如 [\"t1\"]），依赖不能成环。\n");
+        sb.append("5. 重要：每个叶子只看到自己的 instruction（以及上游已完成任务的结果），看不到原始任务全文或其他子任务指令——所以所有叶子的 instruction 必须自包含所需背景、输入、要做的动作和完成判据；有依赖任务的 instruction 还要说明如何使用上游结果。\n");
+        sb.append("6. title 是给用户看的 3~5 个词简短标签；instruction 要具体、可独立执行（子任务会话从空白上下文开始）：写清输入（文件路径/信息）、要做的步骤、完成判据（产出什么、写到哪）；需要产出文件时写明文件名/路径要求。\n");
+        sb.append("7. agent 必须从以下可用执行代理中选择一个（叶子不填默认 ").append(defaultAlias).append("）：\n");
         for (AgentType at : catalog.values()) {
             sb.append("   - ").append(at.alias).append("：").append(at.description).append('\n');
         }
-        sb.append("6. 合理粒度：通常 2~4 个子任务，能并行的尽量并行；同一类操作按对象分组即可（如 groupA 一个任务、groupB 一个任务、必要时再加一个简短汇总/校验任务），不要再额外拆出「清点目录/生成中间清单/写校验报告」等步骤，除非用户明确要求验收报告。\n");
-        sb.append("7. 每个子任务必须有明确产出（分析结论/文件/报告/数据），最终能汇总回答用户。\n");
-        sb.append("8. 子任务指令要简短、可直接执行：直接写明要处理的文件/目录（精确路径）与输出文件；下游任务需要数据时可直接读取源文件，不要要求先生成中间清单文件再让下游读取；不要要求做字节级/二进制/编码行尾探测或写临时探测脚本（执行代理没有通用代码执行能力）。\n");
-        sb.append("9. 只允许操作任务中明确给出的目录/文件或用户工作区内的相关路径；不要在指令里要求搜索上级目录或整个工作区（越界会触发人工路径审批而阻塞）。\n");
+        sb.append("8. 合理粒度：能一项直接做完就给 1 项叶子（简单任务不必事事分派）；需要并行时通常 2~4 个叶子，能并行的尽量并行；同一类操作按对象分组即可（如 groupA 一个任务、groupB 一个任务、必要时再加一个简短汇总/校验任务），不要再额外拆出「清点目录/生成中间清单/写校验报告」等步骤，除非用户明确要求验收报告。\n");
+        sb.append("9. 每个叶子必须有明确产出（分析结论/文件/报告/数据），最终能汇总回答用户。\n");
+        sb.append("10. 指令要简短、可直接执行：直接写明要处理的文件/目录（精确路径）与输出文件；下游任务需要数据时可直接读取源文件，不要要求先生成中间清单文件再让下游读取；不要要求做字节级/二进制/编码行尾探测或写临时探测脚本（执行代理没有通用代码执行能力）。\n");
+        sb.append("11. 只允许操作任务中明确给出的目录/文件或用户工作区内的相关路径；不要在指令里要求搜索上级目录或整个工作区（越界会触发人工路径审批而阻塞）。\n");
         List<String> hints = new ArrayList<>();
         if (catalog.containsKey("file")) hints.add("文件创建/读取/修改/合并/整理/Word/流程图类子任务必须用 file（不要用 worker 做文件读写）");
         if (catalog.containsKey("code")) hints.add("需要写并运行代码计算/验证的用 code");
         if (catalog.containsKey("worker")) hints.add("分析、写作、综合、知识整理类用 worker");
         if (!hints.isEmpty())
-            sb.append("10. 代理选择：").append(String.join("；", hints)).append("（仅限上面可用列表）。\n");
-        sb.append("11. 不要自行加码：用户没要求的编码/BOM/字节级/备份改名/校验报告等额外约束不要写进 instruction；按用户要求产出文件或结论即可，保持任务简单。\n");
+            sb.append("12. 代理选择：").append(String.join("；", hints)).append("（仅限上面可用列表）。\n");
+        sb.append("13. 不要自行加码：用户没要求的编码/BOM/字节级/备份改名/校验报告等额外约束不要写进 instruction；按用户要求产出文件或结论即可，保持任务简单。\n");
+        sb.append("14. 完成判据写可直接确认的简单条件（文件已写入且包含要求小节/给出结论）；不要写需要精确统计或写脚本核验的约束（如精确字数、无 emoji、逐字节校验），除非用户明确要求——执行代理没有通用代码执行能力，反复核对会耗尽迭代上限。\n");
         return sb.toString();
     }
 
@@ -576,44 +744,64 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
      * agent ∈ catalog；不合法返回明确错误文案（由主控改一轮重试）。
      */
     private ParseOutcome parseProvidedTasks(Object raw, Map<String, AgentType> catalog, String defaultAlias) {
-        List<?> list = null;
-        if (raw instanceof List) {
-            list = (List<?>) raw;
-        } else if (raw instanceof Map) {
-            List<Object> one = new ArrayList<>();
-            one.add(raw);
-            list = one;
-        } else if (raw instanceof String) {
+        Object root = raw;
+        if (raw instanceof String) {
             String s = ((String) raw).trim();
-            if (!s.isEmpty()) {
-                try {
-                    JsonElement el = JsonParser.parseString(s);
-                    if (el != null && el.isJsonArray()) {
-                        List<Object> parsed = new ArrayList<>();
-                        for (JsonElement je : el.getAsJsonArray()) parsed.add(jsonToObj(je));
-                        list = parsed;
-                    } else if (el != null && el.isJsonObject()) {
-                        List<Object> one = new ArrayList<>();
-                        one.add(jsonToObj(el));
-                        list = one;
-                    } else {
-                        return ParseOutcome.error("tasks 不是数组");
-                    }
-                } catch (Exception e) {
-                    return ParseOutcome.error("tasks JSON 解析失败: " + e.getMessage());
-                }
+            if (s.isEmpty()) return ParseOutcome.error("tasks 必须是任务对象数组 [{id,title,instruction,deps,agent}]");
+            try {
+                JsonElement el = JsonParser.parseString(s);
+                if (el == null || (!el.isJsonArray() && !el.isJsonObject()))
+                    return ParseOutcome.error("tasks 不是数组");
+                root = jsonToObj(el);
+            } catch (Exception e) {
+                return ParseOutcome.error("tasks JSON 解析失败: " + e.getMessage());
             }
         }
-        if (list == null) return ParseOutcome.error("tasks 必须是任务对象数组 [{id,title,instruction,deps,agent}]");
+        List<?> list;
+        if (root instanceof List) {
+            list = (List<?>) root;
+        } else if (root instanceof Map) {
+            List<Object> one = new ArrayList<>();
+            one.add(root);
+            list = one;
+        } else {
+            return ParseOutcome.error("tasks 必须是任务对象数组 [{id,title,instruction,deps,agent}]");
+        }
         if (list.isEmpty()) return ParseOutcome.error("tasks 为空");
-        if (list.size() > maxTasks)
-            return ParseOutcome.error("子任务数量 " + list.size() + " 超过上限 " + maxTasks);
+        return parseTreeList(list, catalog, defaultAlias, "tasks");
+    }
+
+    /** 统一解析入口（扁平 tasks 与嵌套 subtasks 同一条路径）：解析 → 预算校验 → 依赖归一化。 */
+    private ParseOutcome parseTreeList(List<?> roots, Map<String, AgentType> catalog,
+                                       String defaultAlias, String ctxName) {
         List<TaskState> tasks = new ArrayList<>();
         Set<String> ids = new HashSet<>();
+        String err = parseTreeNodes(roots, "", 1, tasks, ids, catalog, defaultAlias, ctxName);
+        if (err != null) return ParseOutcome.error(err);
+        if (tasks.isEmpty()) return ParseOutcome.error(ctxName + " 为空");
+        if (tasks.size() > maxItems)
+            return ParseOutcome.error("任务条目数量 " + tasks.size() + " 超过上限 " + maxItems);
+        Set<String> parentIds = new HashSet<>();
+        for (TaskState t : tasks) if (t.parentId != null && !t.parentId.isEmpty()) parentIds.add(t.parentId);
+        int leaves = 0;
+        for (TaskState t : tasks) if (!parentIds.contains(t.id)) leaves++;
+        if (leaves > maxTasks)
+            return ParseOutcome.error("子任务数量 " + leaves + " 超过上限 " + maxTasks);
+        String depErr = normalizeAndValidateDependencies(tasks);
+        if (depErr != null) return ParseOutcome.error(depErr);
+        return ParseOutcome.ok(tasks);
+    }
+
+    private String parseTreeNodes(List<?> list, String parentId, int level,
+                                  List<TaskState> out, Set<String> ids,
+                                  Map<String, AgentType> catalog, String defaultAlias, String ctxName) {
+        if (level > maxDepth)
+            return "任务层级超过上限 " + maxDepth + "（分组不能嵌套超过 " + maxDepth + " 级）";
         for (int i = 0; i < list.size(); i++) {
             Object el = list.get(i);
             String id, titleRaw, instruction, agent;
             Object depsRaw = null;
+            List<?> subList = null;
             if (el instanceof Map) {
                 Map<?, ?> m = (Map<?, ?>) el;
                 id = objStr(m.get("id")).trim();
@@ -621,33 +809,59 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                 instruction = objStr(m.get("instruction")).trim();
                 agent = objStr(m.get("agent")).trim();
                 depsRaw = m.get("deps");
+                Object subRaw = m.get("subtasks");
+                if (subRaw instanceof List) {
+                    subList = (List<?>) subRaw;
+                } else if (subRaw instanceof String) {
+                    String ss = ((String) subRaw).trim();
+                    if (!ss.isEmpty()) {
+                        try {
+                            Object parsed = jsonToObj(JsonParser.parseString(ss));
+                            if (parsed instanceof List) subList = (List<?>) parsed;
+                            else return ctxName + "[" + i + "] 的 subtasks 不是数组";
+                        } catch (Exception e) {
+                            return ctxName + "[" + i + "] 的 subtasks JSON 解析失败: " + e.getMessage();
+                        }
+                    }
+                } else if (subRaw != null) {
+                    return ctxName + "[" + i + "] 的 subtasks 不是数组";
+                }
             } else if (el instanceof String && !((String) el).trim().isEmpty()) {
                 // 容错：纯字符串元素当 instruction，自动生成 id
-                id = "t" + (i + 1);
+                String gen = "t" + (out.size() + 1);
+                while (ids.contains(gen)) gen = gen + "x";
+                id = gen;
                 titleRaw = "";
                 instruction = ((String) el).trim();
                 agent = "";
             } else {
-                return ParseOutcome.error("tasks[" + i + "] 不是对象");
+                return ctxName + "[" + i + "] 不是对象";
             }
-            if (id.isEmpty()) return ParseOutcome.error("tasks[" + i + "] 缺少 id");
+            if (id.isEmpty()) return ctxName + "[" + i + "] 缺少 id";
             if (!id.matches("[A-Za-z][A-Za-z0-9_-]{0,31}"))
-                return ParseOutcome.error("任务 id 不合法: " + id + "（只能字母/数字/下划线/连字符，以字母开头，最长32）");
-            if (!ids.add(id)) return ParseOutcome.error("任务 id 重复: " + id);
-            if (instruction.isEmpty()) return ParseOutcome.error("任务 " + id + " 缺少 instruction");
+                return "任务 id 不合法: " + id + "（只能字母/数字/下划线/连字符，以字母开头，最长32）";
+            if (!ids.add(id)) return "任务 id 重复: " + id;
+            boolean container = subList != null && !subList.isEmpty();
+            if (!container && instruction.isEmpty()) return "任务 " + id + " 缺少 instruction";
             if (instruction.length() > 4000) instruction = instruction.substring(0, 4000);
             String title = titleRaw.replaceAll("\\s+", " ").trim();
             if (title.isEmpty()) title = id;
             if (title.length() > 60) title = title.substring(0, 60);
-            if (agent.isEmpty()) agent = defaultAlias;
-            if (!catalog.containsKey(agent))
-                return ParseOutcome.error("任务 " + id + " 的 agent 不在可用列表: " + agent
-                        + "（可用: " + catalog.keySet() + "）");
+            if (container) {
+                // 分组/清单项：不执行，agent 仅作展示兜底（不强制校验）
+                if (agent.isEmpty() || !catalog.containsKey(agent)) agent = defaultAlias;
+            } else {
+                if (agent.isEmpty()) agent = defaultAlias;
+                if (!catalog.containsKey(agent))
+                    return "任务 " + id + " 的 agent 不在可用列表: " + agent
+                            + "（可用: " + catalog.keySet() + "）";
+            }
             TaskState t = new TaskState();
             t.id = id;
             t.title = title;
             t.instruction = instruction;
             t.agent = agent;
+            t.parentId = parentId == null ? "" : parentId;
             if (depsRaw != null) {
                 if (depsRaw instanceof List) {
                     for (Object d : (List<?>) depsRaw) {
@@ -660,14 +874,18 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                         if (!ds.isEmpty() && !t.deps.contains(ds)) t.deps.add(ds);
                     }
                 } else {
-                    return ParseOutcome.error("任务 " + id + " 的 deps 不是数组");
+                    return "任务 " + id + " 的 deps 不是数组";
                 }
             }
-            tasks.add(t);
+            out.add(t);
+            if (out.size() > maxItems)
+                return "任务条目数量超过上限 " + maxItems;
+            if (container) {
+                String subErr = parseTreeNodes(subList, id, level + 1, out, ids, catalog, defaultAlias, ctxName);
+                if (subErr != null) return subErr;
+            }
         }
-        String depErr = validateDependencyGraph(tasks);
-        if (depErr != null) return ParseOutcome.error(depErr);
-        return ParseOutcome.ok(tasks);
+        return null;
     }
 
     private static String objStr(Object v) {
@@ -707,57 +925,74 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         }
         JsonElement tasksEl = root.get("tasks");
         if (tasksEl == null || !tasksEl.isJsonArray()) return ParseOutcome.error("缺少 tasks 数组");
-        JsonArray arr = tasksEl.getAsJsonArray();
-        if (arr.size() == 0) return ParseOutcome.error("tasks 为空");
-        if (arr.size() > maxTasks) return ParseOutcome.error("子任务数量 " + arr.size() + " 超过上限 " + maxTasks);
-        List<TaskState> tasks = new ArrayList<>();
-        Set<String> ids = new HashSet<>();
-        for (int i = 0; i < arr.size(); i++) {
-            JsonElement el = arr.get(i);
-            if (el == null || !el.isJsonObject()) return ParseOutcome.error("tasks[" + i + "] 不是对象");
-            JsonObject o = el.getAsJsonObject();
-            String id = jsonString(o.get("id")).trim();
-            if (id.isEmpty()) return ParseOutcome.error("tasks[" + i + "] 缺少 id");
-            if (!id.matches("[A-Za-z][A-Za-z0-9_-]{0,31}"))
-                return ParseOutcome.error("任务 id 不合法: " + id + "（只能字母/数字/下划线/连字符，以字母开头，最长32）");
-            if (!ids.add(id)) return ParseOutcome.error("任务 id 重复: " + id);
-            String instruction = jsonString(o.get("instruction")).trim();
-            if (instruction.isEmpty()) return ParseOutcome.error("任务 " + id + " 缺少 instruction");
-            if (instruction.length() > 4000) instruction = instruction.substring(0, 4000);
-            String title = jsonString(o.get("title")).replaceAll("\\s+", " ").trim();
-            if (title.isEmpty()) title = id;
-            if (title.length() > 60) title = title.substring(0, 60);
-            String agent = jsonString(o.get("agent")).trim();
-            if (agent.isEmpty()) agent = defaultAlias;
-            if (!catalog.containsKey(agent))
-                return ParseOutcome.error("任务 " + id + " 的 agent 不在可用列表: " + agent
-                        + "（可用: " + catalog.keySet() + "）");
-            TaskState t = new TaskState();
-            t.id = id;
-            t.title = title;
-            t.instruction = instruction;
-            t.agent = agent;
-            JsonElement depsEl = o.get("deps");
-            if (depsEl != null && !depsEl.isJsonNull()) {
-                if (depsEl.isJsonArray()) {
-                    for (JsonElement d : depsEl.getAsJsonArray()) {
-                        String ds = jsonString(d).trim();
-                        if (!ds.isEmpty() && !t.deps.contains(ds)) t.deps.add(ds);
-                    }
-                } else if (depsEl.isJsonPrimitive()) {
-                    for (String ds : jsonString(depsEl).split(",")) {
-                        ds = ds.trim();
-                        if (!ds.isEmpty() && !t.deps.contains(ds)) t.deps.add(ds);
-                    }
+        if (tasksEl.getAsJsonArray().size() == 0) return ParseOutcome.error("tasks 为空");
+        Object parsed = jsonToObj(tasksEl);
+        if (!(parsed instanceof List)) return ParseOutcome.error("tasks 不是数组");
+        return parseTreeList((List<?>) parsed, catalog, defaultAlias, "tasks");
+    }
+
+    /**
+     * 依赖归一化 + 校验（树形计划）：容器 deps 作用于其全部后代叶子；容器作依赖目标展开为全部后代叶子；
+     * 叶子有效依赖 = 自身 deps ∪ 各祖先容器 deps（全部展开为叶子）；持久化只存归一化后的叶子 deps，
+     * 容器 deps 清空。最后校验自依赖/未知/环。
+     */
+    private static String normalizeAndValidateDependencies(List<TaskState> tasks) {
+        Map<String, TaskState> byId = new LinkedHashMap<>();
+        for (TaskState t : tasks) byId.put(t.id, t);
+        Map<String, List<String>> children = new HashMap<>();
+        for (TaskState t : tasks) {
+            String p = t.parentId == null ? "" : t.parentId;
+            children.computeIfAbsent(p, k -> new ArrayList<>()).add(t.id);
+        }
+        Map<String, List<String>> rawDeps = new LinkedHashMap<>();
+        for (TaskState t : tasks)
+            rawDeps.put(t.id, new ArrayList<>(t.deps == null ? new ArrayList<>() : t.deps));
+        for (TaskState t : tasks) {
+            for (String d : rawDeps.get(t.id)) {
+                if (d.equals(t.id)) return "任务 " + t.id + " 不能依赖自己";
+                if (!byId.containsKey(d)) return "任务 " + t.id + " 的依赖不存在: " + d;
+            }
+        }
+        List<TaskState> leaves = new ArrayList<>();
+        for (TaskState t : tasks) {
+            if (children.containsKey(t.id)) {
+                t.deps = new ArrayList<>();   // 容器 deps 已展开到后代叶子，持久化清空
+                continue;
+            }
+            leaves.add(t);
+            List<String> eff = new ArrayList<>(rawDeps.get(t.id));
+            String p = t.parentId == null ? "" : t.parentId;
+            Set<String> seenAnc = new HashSet<>();
+            while (!p.isEmpty() && seenAnc.add(p)) {
+                TaskState pt = byId.get(p);
+                if (pt == null) break;
+                eff.addAll(rawDeps.get(pt.id));
+                p = pt.parentId == null ? "" : pt.parentId;
+            }
+            LinkedHashSet<String> normalized = new LinkedHashSet<>();
+            for (String d : eff) {
+                TaskState dt = byId.get(d);
+                if (dt == null) continue;
+                if (children.containsKey(dt.id)) {
+                    collectLeafIds(dt.id, children, normalized);
                 } else {
-                    return ParseOutcome.error("任务 " + id + " 的 deps 不是数组");
+                    normalized.add(dt.id);
                 }
             }
-            tasks.add(t);
+            if (normalized.contains(t.id))
+                return "任务 " + t.id + " 不能依赖自己（或依赖了包含自己的分组）";
+            t.deps = new ArrayList<>(normalized);
         }
-        String depErr = validateDependencyGraph(tasks);
-        if (depErr != null) return ParseOutcome.error(depErr);
-        return ParseOutcome.ok(tasks);
+        return validateDependencyGraph(leaves);
+    }
+
+    private static void collectLeafIds(String id, Map<String, List<String>> children, Set<String> out) {
+        List<String> ch = children.get(id);
+        if (ch == null || ch.isEmpty()) {
+            out.add(id);
+            return;
+        }
+        for (String c : ch) collectLeafIds(c, children, out);
     }
 
     private static String extractJsonObject(String raw) {
@@ -824,6 +1059,9 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         c.sysUserId = asStr(msg.getSystemParam("userId", ""), "");
         c.sysRoundId = asStr(msg.getSystemParam(AI_P_ROUNDID, ""), "");
         c.sysAgentName = asStr(msg.getSystemParam(AI_P_AGENTNAME, ""), "");
+        // 嵌套计划关联（父 dynamic 节点调用本技能时由工作流节点消息注入的系统参数；顶层为空）
+        c.parentPlanId = asStr(msg.getSystemParam(AI_P_PARENT_PLAN_ID, ""), "").trim();
+        c.parentTaskId = asStr(msg.getSystemParam(AI_P_PARENT_TASK_ID, ""), "").trim();
         String sidForFile = c.sysSid.isEmpty() ? "default" : c.sysSid;
         if (sidForFile.startsWith(INTERNAL_SESSION_PREFIX) && !c.sysRoot.isEmpty()) {
             c.eventSid = c.sysRoot;   // 派生业务会话（biz:<sid>）的清单归到人类根会话
@@ -866,6 +1104,11 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
     private static String validateLoadedPlan(PlanState plan) {
         if (plan == null || plan.tasks == null) return "计划为空";
         if (plan.planId == null || plan.planId.isEmpty()) return "缺少 planId";
+        if (plan.schemaVersion < 2) {
+            // v1 扁平计划自动迁移为 v2（parentId 空=根；依赖不变）
+            plan.schemaVersion = 2;
+            for (TaskState t : plan.tasks) if (t != null && t.parentId == null) t.parentId = "";
+        }
         Set<String> ids = new HashSet<>();
         for (TaskState t : plan.tasks) {
             if (t == null || t.id == null || t.id.isEmpty()) return "存在缺少 id 的任务";
@@ -877,25 +1120,155 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             if (t.title == null) t.title = t.id;
             if (t.result == null) t.result = "";
             if (t.error == null) t.error = "";
+            if (t.parentId == null) t.parentId = "";
         }
         if (plan.goal == null) plan.goal = "";
-        return null;
+        if (plan.parentPlanId == null) plan.parentPlanId = "";
+        if (plan.parentTaskId == null) plan.parentTaskId = "";
+        // 结构校验（不按当前 maxDepth/maxTasks/maxItems 限制旧计划）：父存在 / 无父子环 / 依赖合法
+        Map<String, TaskState> byId = new LinkedHashMap<>();
+        for (TaskState t : plan.tasks) byId.put(t.id, t);
+        for (TaskState t : plan.tasks) {
+            if (t.parentId.isEmpty()) continue;
+            Set<String> seen = new HashSet<>();
+            String p = t.parentId;
+            while (!p.isEmpty()) {
+                if (!byId.containsKey(p)) return "任务 " + t.id + " 的父任务不存在: " + p;
+                if (p.equals(t.id) || !seen.add(p)) return "任务父子关系存在环: " + t.id;
+                TaskState pt = byId.get(p);
+                p = pt.parentId == null ? "" : pt.parentId;
+            }
+        }
+        return validateDependencyGraph(plan.tasks);
+    }
+
+    /** 子节点（按列表顺序）。 */
+    private static List<TaskState> childrenOf(PlanState plan, String parentId) {
+        List<TaskState> out = new ArrayList<>();
+        if (plan == null || plan.tasks == null) return out;
+        String pid = parentId == null ? "" : parentId;
+        for (TaskState t : plan.tasks) {
+            String tp = t == null || t.parentId == null ? "" : t.parentId;
+            if (tp.equals(pid)) out.add(t);
+        }
+        return out;
+    }
+
+    /** 叶子（无子节点）= 可执行任务、唯一 workflow 节点。 */
+    private static boolean isLeaf(PlanState plan, TaskState t) {
+        if (t == null) return false;
+        if (plan == null || plan.tasks == null) return true;
+        for (TaskState o : plan.tasks)
+            if (o != null && t.id != null && t.id.equals(o.parentId)) return false;
+        return true;
+    }
+
+    private static List<TaskState> leavesOf(PlanState plan) {
+        List<TaskState> out = new ArrayList<>();
+        if (plan == null || plan.tasks == null) return out;
+        for (TaskState t : plan.tasks) if (isLeaf(plan, t)) out.add(t);
+        return out;
+    }
+
+    private static int countLeaves(PlanState plan) {
+        return leavesOf(plan).size();
+    }
+
+    private static TaskState topAncestor(PlanState plan, TaskState t) {
+        if (plan == null || t == null) return t;
+        TaskState cur = t;
+        Set<String> seen = new HashSet<>();
+        while (cur.parentId != null && !cur.parentId.isEmpty()) {
+            if (!seen.add(cur.id)) break;
+            TaskState p = plan.findTask(cur.parentId);
+            if (p == null) break;
+            cur = p;
+        }
+        return cur;
+    }
+
+    /** 祖先链（根 → ... → 父节点，不含自身）。 */
+    private static List<TaskState> ancestorChain(PlanState plan, TaskState t) {
+        List<TaskState> chain = new ArrayList<>();
+        if (plan == null || t == null) return chain;
+        Set<String> seen = new HashSet<>();
+        String p = t.parentId == null ? "" : t.parentId;
+        while (!p.isEmpty()) {
+            if (!seen.add(p)) break;
+            TaskState pt = plan.findTask(p);
+            if (pt == null) break;
+            chain.add(0, pt);
+            p = pt.parentId == null ? "" : pt.parentId;
+        }
+        return chain;
+    }
+
+    /** 树深度（根=1）。 */
+    private static int depthOf(PlanState plan, TaskState t) {
+        return ancestorChain(plan, t).size() + 1;
+    }
+
+    /** 某节点下所有叶子 id（自身为叶子时返回自身）。 */
+    private static List<String> descendantLeafIds(PlanState plan, String id) {
+        List<String> out = new ArrayList<>();
+        TaskState t = plan == null ? null : plan.findTask(id);
+        if (t == null) return out;
+        collectLeafIdsOf(plan, t, out);
+        return out;
+    }
+
+    private static void collectLeafIdsOf(PlanState plan, TaskState t, List<String> out) {
+        if (isLeaf(plan, t)) {
+            out.add(t.id);
+            return;
+        }
+        for (TaskState c : childrenOf(plan, t.id)) collectLeafIdsOf(plan, c, out);
+    }
+
+    /** 后代叶子状态计数 {pending, running, done, failed+skipped}（叶子按自身状态）。 */
+    private static int[] leafCountsOf(PlanState plan, TaskState t) {
+        int[] c = new int[4];
+        for (String id : descendantLeafIds(plan, t.id)) {
+            TaskState l = plan.findTask(id);
+            if (l == null) continue;
+            if ("running".equals(l.status)) c[1]++;
+            else if ("done".equals(l.status)) c[2]++;
+            else if ("failed".equals(l.status) || "skipped".equals(l.status)) c[3]++;
+            else c[0]++;
+        }
+        return c;
+    }
+
+    /** 自底向上刷新容器状态（有 running→running；全 done→done；有 failed/skipped→failed；否则 pending）。 */
+    private static void refreshDerived(PlanState plan) {
+        if (plan == null || plan.tasks == null) return;
+        List<TaskState> containers = new ArrayList<>();
+        for (TaskState t : plan.tasks) if (!isLeaf(plan, t)) containers.add(t);
+        containers.sort((a, b) -> depthOf(plan, b) - depthOf(plan, a));
+        for (TaskState c : containers) {
+            int[] cnt = leafCountsOf(plan, c);
+            int total = cnt[0] + cnt[1] + cnt[2] + cnt[3];
+            if (cnt[1] > 0) c.status = "running";
+            else if (cnt[0] > 0) c.status = "pending";
+            else if (total > 0 && cnt[2] == total) c.status = "done";
+            else c.status = "failed";
+        }
     }
 
     private static boolean hasPending(PlanState plan) {
-        for (TaskState t : plan.tasks) if ("pending".equals(t.status)) return true;
+        for (TaskState t : leavesOf(plan)) if ("pending".equals(t.status)) return true;
         return false;
     }
 
     private static boolean hasUnfinished(PlanState plan) {
-        for (TaskState t : plan.tasks)
+        for (TaskState t : leavesOf(plan))
             if ("pending".equals(t.status) || "running".equals(t.status)) return true;
         return false;
     }
 
     private static void resetInterrupted(PlanState plan) {
         boolean changed = false;
-        for (TaskState t : plan.tasks) {
+        for (TaskState t : leavesOf(plan)) {
             if ("running".equals(t.status)) {
                 t.status = "pending";
                 t.startedAt = 0L;
@@ -903,14 +1276,17 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                 changed = true;
             }
         }
-        if (changed) plan.revision++;
+        if (changed) {
+            refreshDerived(plan);
+            plan.revision++;
+        }
     }
 
     private static void propagateDependencyFailures(PlanState plan) {
         boolean changed = true;
         while (changed) {
             changed = false;
-            for (TaskState t : plan.tasks) {
+            for (TaskState t : leavesOf(plan)) {
                 if (!"pending".equals(t.status)) continue;
                 for (String d : t.deps) {
                     TaskState dep = plan.findTask(d);
@@ -924,6 +1300,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                 }
             }
         }
+        if (changed) refreshDerived(plan);
     }
 
     private static void resetRunningToPending(PlanState plan, List<TaskState> runnable) {
@@ -939,7 +1316,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
 
     private static String derivePlanStatus(PlanState plan) {
         int pending = 0, failed = 0, done = 0;
-        for (TaskState t : plan.tasks) {
+        for (TaskState t : leavesOf(plan)) {
             if ("pending".equals(t.status) || "running".equals(t.status)) pending++;
             else if ("failed".equals(t.status) || "skipped".equals(t.status)) failed++;
             else if ("done".equals(t.status)) done++;
@@ -951,46 +1328,104 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
 
     private String effectiveInstruction(PlanState plan, TaskState t, Set<String> runnableIds) {
         StringBuilder sb = new StringBuilder(t.instruction == null ? "" : t.instruction);
+        List<TaskState> doneDeps = new ArrayList<>();
         for (String depId : t.deps) {
             if (runnableIds != null && runnableIds.contains(depId)) continue;   // 上游在本次图里，结果经工作流传入
             TaskState dep = plan.findTask(depId);
             if (dep == null || !"done".equals(dep.status)) continue;
             String r = dep.result == null ? "" : dep.result;
             if (r.isEmpty()) continue;
-            sb.append("\n\n【上游任务 ").append(dep.id).append(" 的结果】\n").append(shorten(r, 2000));
+            doneDeps.add(dep);
+        }
+        if (doneDeps.isEmpty()) return sb.toString().trim();
+        final int budget = 6000;
+        int used = 0;
+        // 无分组的上游叶子：保持原格式；有分组的上游按顶层祖先分组输出（组标题 + 各叶子结果，预算约 6000 字符）
+        List<TaskState> plain = new ArrayList<>();
+        Map<String, List<TaskState>> grouped = new LinkedHashMap<>();
+        for (TaskState dep : doneDeps) {
+            boolean groupedDep = dep.parentId != null && !dep.parentId.isEmpty();
+            if (!groupedDep) {
+                plain.add(dep);
+                continue;
+            }
+            TaskState top = topAncestor(plan, dep);
+            String gid = top != null ? top.id : "";
+            grouped.computeIfAbsent(gid, k -> new ArrayList<>()).add(dep);
+        }
+        for (TaskState dep : plain) {
+            String r = dep.result == null ? "" : dep.result;
+            String piece = "\n\n【上游任务 " + dep.id + " 的结果】\n" + shorten(r, 2000);
+            if (used + piece.length() > budget) break;
+            sb.append(piece);
+            used += piece.length();
+        }
+        for (Map.Entry<String, List<TaskState>> en : grouped.entrySet()) {
+            TaskState top = plan.findTask(en.getKey());
+            String gtitle = top != null ? displayTitle(top) : en.getKey();
+            StringBuilder gb = new StringBuilder();
+            gb.append("\n\n【上游分组「").append(gtitle).append("」的结果】");
+            for (TaskState dep : en.getValue()) {
+                String r = dep.result == null ? "" : dep.result;
+                String piece = "\n- " + dep.id + " " + displayTitle(dep) + "：" + shorten(r, 1200);
+                if (used + gb.length() + piece.length() > budget) break;
+                gb.append(piece);
+            }
+            if (gb.length() > 0) {
+                sb.append(gb);
+                used += gb.length();
+            }
         }
         return sb.toString().trim();
     }
 
-    /** 计划 → 供 todo 显示的 md 文本（与 TLTodoSkill 同款格式/标记）。 */
+    /** 计划 → 供 todo 显示的 md 文本（与 TLTodoSkill 同款格式/标记；层级计划子项缩进，容器行带 (done/total)）。 */
     static String renderPlanText(PlanState plan) {
-        int[] c = countStatuses(plan);   // {pending, running, done, failed+skipped}
+        int[] c = countStatuses(plan);   // {pending, running, done, failed+skipped}（只计叶子）
+        int leafTotal = c[0] + c[1] + c[2] + c[3];
         List<String> counts = new ArrayList<>();
         if (c[1] > 0) counts.add(c[1] + " 进行中");
         if (c[2] > 0) counts.add(c[2] + " 完成");
         if (c[0] > 0) counts.add(c[0] + " 待执行");
         if (c[3] > 0) counts.add(c[3] + " 失败");
         StringBuilder sb = new StringBuilder();
-        sb.append("任务清单（").append(plan.tasks == null ? 0 : plan.tasks.size()).append(" 项");
+        sb.append("任务清单（").append(leafTotal).append(" 项");
         if (!counts.isEmpty()) sb.append("：").append(String.join(" / ", counts));
         sb.append("）：\n");
-        if (plan.tasks != null) {
-            for (TaskState t : plan.tasks) {
-                sb.append("- [").append(marker(t.status)).append("] ").append(displayTitle(t)).append('\n');
+        if (plan != null && plan.tasks != null) appendPlanLines(sb, plan, "", 0);
+        return sb.toString();
+    }
+
+    private static void appendPlanLines(StringBuilder sb, PlanState plan, String parentId, int level) {
+        String indent = level == 0 ? "" : repeatStr("  ", level);
+        for (TaskState t : plan.tasks) {
+            String tp = t.parentId == null ? "" : t.parentId;
+            if (!tp.equals(parentId == null ? "" : parentId)) continue;
+            sb.append(indent).append("- [").append(marker(t.status)).append("] ").append(displayTitle(t));
+            if (isLeaf(plan, t)) {
+                sb.append('\n');
+            } else {
+                int[] cnt = leafCountsOf(plan, t);
+                int total = cnt[0] + cnt[1] + cnt[2] + cnt[3];
+                sb.append(" (").append(cnt[2]).append("/").append(total).append(")\n");
+                appendPlanLines(sb, plan, t.id, level + 1);
             }
         }
+    }
+
+    private static String repeatStr(String s, int n) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n; i++) sb.append(s);
         return sb.toString();
     }
 
     static int[] countStatuses(PlanState plan) {
         int[] c = new int[4];
-        if (plan != null && plan.tasks != null) {
-            for (TaskState t : plan.tasks) {
-                if ("running".equals(t.status)) c[1]++;
-                else if ("done".equals(t.status)) c[2]++;
-                else if ("failed".equals(t.status) || "skipped".equals(t.status)) c[3]++;
-                else c[0]++;
-            }
+        for (TaskState t : leavesOf(plan)) {
+            if ("running".equals(t.status)) c[1]++;
+            else if ("done".equals(t.status)) c[2]++;
+            else if ("failed".equals(t.status) || "skipped".equals(t.status)) c[3]++;
+            else c[0]++;
         }
         return c;
     }
@@ -1008,11 +1443,67 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         return title.isEmpty() ? t.id : title;
     }
 
+    /** 执行代理的人读标签（来自 agentCatalog 描述首段，如「通用执行助手（默认）：…」→「通用执行助手」；空则回退 alias）。 */
+    private static String agentLabelOf(AgentType at) {
+        if (at == null) return "";
+        String d = at.description == null ? "" : at.description.trim();
+        if (!d.isEmpty()) {
+            int i1 = d.indexOf('：');
+            int i2 = d.indexOf(':');
+            int idx = -1;
+            if (i1 >= 0 && i2 >= 0) idx = Math.min(i1, i2);
+            else if (i1 >= 0) idx = i1;
+            else if (i2 >= 0) idx = i2;
+            if (idx > 0) d = d.substring(0, idx).trim();
+            d = d.replaceAll("[（(].*?[)）]", "").trim();
+            if (!d.isEmpty()) return d;
+        }
+        return at.alias == null ? "" : at.alias;
+    }
+
+    private static List<Object> planItemsPayload(PlanState plan, String parentId, Map<String, String> labels) {
+        List<Object> out = new ArrayList<>();
+        for (TaskState t : childrenOf(plan, parentId)) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", t.id == null ? "" : t.id);
+            m.put("parentId", t.parentId == null ? "" : t.parentId);
+            m.put("depth", depthOf(plan, t));
+            boolean leaf = isLeaf(plan, t);
+            m.put("kind", leaf ? "task" : "group");
+            m.put("title", displayTitle(t));
+            m.put("status", t.status == null ? "pending" : t.status);
+            m.put("agent", t.agent == null ? "" : t.agent);
+            String agentKey = t.agent == null ? "" : t.agent;
+            m.put("agentLabel", labels == null ? agentKey : labels.getOrDefault(agentKey, agentKey));
+            int[] cnt = leafCountsOf(plan, t);
+            Map<String, Object> counts = new LinkedHashMap<>();
+            counts.put("done", cnt[2]);
+            counts.put("total", cnt[0] + cnt[1] + cnt[2] + cnt[3]);
+            counts.put("running", cnt[1]);
+            counts.put("pending", cnt[0]);
+            counts.put("failed", cnt[3]);
+            m.put("counts", counts);
+            if (leaf) {
+                // 叶子结果/错误摘要（供任务清单行展开查看；非完整 result，截断 300/200 字符）
+                if (t.result != null && !t.result.isEmpty()) m.put("result", shorten(t.result, 300));
+                if (t.error != null && !t.error.isEmpty()) m.put("error", shorten(t.error, 200));
+            }
+            if (!leaf) m.put("children", planItemsPayload(plan, t.id, labels));
+            out.add(m);
+        }
+        return out;
+    }
+
     private void publishTodoEvent(String text, PlanState plan, Ctx ctx) {
         try {
             Object bus = getModuleInFactory("msgBus");
             if (!(bus instanceof IObject)) return;
             int[] c = countStatuses(plan);
+            Map<String, String> labels = new LinkedHashMap<>();
+            try {
+                for (Map.Entry<String, AgentType> e : parseCatalog().entrySet())
+                    labels.put(e.getKey(), agentLabelOf(e.getValue()));
+            } catch (Throwable ignored) { }
             TLMsg evt = createMsg().setAction("todoEvent")
                     .setParam("text", text)
                     .setParam("sessionId", ctx.eventSid)
@@ -1021,7 +1512,13 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                     .setParam("pendingCount", c[0])
                     .setParam("inProgressCount", c[1])
                     .setParam("completedCount", c[2])
-                    .setParam("failedCount", c[3]);
+                    .setParam("failedCount", c[3])
+                    .setParam("planId", plan.planId == null ? "" : plan.planId)
+                    .setParam("planRevision", plan.revision)
+                    .setParam("planDepth", plan.depth)
+                    .setParam("parentPlanId", plan.parentPlanId == null ? "" : plan.parentPlanId)
+                    .setParam("parentTaskId", plan.parentTaskId == null ? "" : plan.parentTaskId)
+                    .setParam("plan", buildPlanPayload(plan, labels));
             evt.setDestination("todoEvent");
             putMsg((IObject) bus, evt);
         } catch (Throwable t) {
@@ -1031,18 +1528,38 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         }
     }
 
+    private static Map<String, Object> buildPlanPayload(PlanState plan, Map<String, String> labels) {
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("planId", plan.planId == null ? "" : plan.planId);
+        root.put("revision", plan.revision);
+        root.put("status", plan.status == null ? "" : plan.status);
+        root.put("depth", plan.depth);
+        root.put("parentPlanId", plan.parentPlanId == null ? "" : plan.parentPlanId);
+        root.put("parentTaskId", plan.parentTaskId == null ? "" : plan.parentTaskId);
+        int[] c = countStatuses(plan);
+        Map<String, Object> top = new LinkedHashMap<>();
+        top.put("pending", c[0]);
+        top.put("inProgress", c[1]);
+        top.put("completed", c[2]);
+        top.put("failed", c[3]);
+        root.put("topCounts", top);
+        root.put("items", planItemsPayload(plan, "", labels));
+        return root;
+    }
+
     // ======================== 结果汇总 ========================
 
     private TLMsg buildPlanResult(PlanState plan, Set<String> files, Set<String> deletedFiles) {
-        int done = 0, pending = 0, running = 0;
-        for (TaskState t : plan.tasks) {
+        int done = 0, pending = 0, running = 0, leaves = 0;
+        for (TaskState t : leavesOf(plan)) {
+            leaves++;
             if ("done".equals(t.status)) done++;
             else if ("pending".equals(t.status)) pending++;
             else if ("running".equals(t.status)) running++;
         }
         String text = buildOutputText(plan);
         TLMsg ret = createMsg().setParam(AI_P_SKILLOUTPUT, text);
-        boolean okResult = done > 0 || plan.tasks.isEmpty();
+        boolean okResult = done > 0 || leaves == 0;
         ret.setParam(RESULT, okResult);
         if (!okResult) {
             ret.setParam(AI_P_ERRORCODE, pending + running > 0 ? "dynamic_task_incomplete" : "dynamic_task_failed");
@@ -1054,8 +1571,9 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
     }
 
     private String buildOutputText(PlanState plan) {
-        int done = 0, failed = 0, skipped = 0, pending = 0, running = 0;
-        for (TaskState t : plan.tasks) {
+        int done = 0, failed = 0, skipped = 0, pending = 0, running = 0, leaves = 0;
+        for (TaskState t : leavesOf(plan)) {
+            leaves++;
             if ("done".equals(t.status)) done++;
             else if ("failed".equals(t.status)) failed++;
             else if ("skipped".equals(t.status)) skipped++;
@@ -1064,28 +1582,44 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         }
         StringBuilder sb = new StringBuilder();
         sb.append("动态任务计划 ").append(plan.planId).append("（")
-                .append(statusLabel(plan.status)).append("）：共 ").append(plan.tasks.size())
+                .append(statusLabel(plan.status)).append("）：共 ").append(leaves)
                 .append(" 项，完成 ").append(done).append("，失败 ").append(failed);
         if (skipped > 0) sb.append("，跳过 ").append(skipped);
         if (pending + running > 0) sb.append("，未完成 ").append(pending + running);
         if (plan.goal != null && !plan.goal.isEmpty())
             sb.append("\n目标：").append(shorten(plan.goal, 200));
-        for (TaskState t : plan.tasks) {
-            sb.append("\n- [").append(marker(t.status)).append("] ").append(t.id).append(" ").append(displayTitle(t));
-            if ("done".equals(t.status)) {
-                if (t.result != null && !t.result.isEmpty())
-                    sb.append("\n  结果：").append(shorten(t.result, maxResultChars));
-            } else if ("failed".equals(t.status)) {
-                sb.append("\n  错误：").append(shorten(t.error == null || t.error.isEmpty() ? "任务执行失败" : t.error, 600));
-            } else if ("skipped".equals(t.status)) {
-                sb.append("（").append(t.error == null || t.error.isEmpty() ? "未执行" : shorten(t.error, 200)).append("）");
-            }
-        }
+        appendOutputLines(sb, plan, "", 0);
         int unfinished = pending + running;
         if (unfinished > 0) {
             sb.append("\n还有 ").append(unfinished).append(" 项任务未完成，可调用 dynamic_agent(resume=true) 继续执行。");
         }
         return truncate(sb.toString(), maxTotalChars);
+    }
+
+    private void appendOutputLines(StringBuilder sb, PlanState plan, String parentId, int level) {
+        String indent = repeatStr("  ", level);
+        for (TaskState t : childrenOf(plan, parentId)) {
+            if (!isLeaf(plan, t)) {
+                int[] cnt = leafCountsOf(plan, t);
+                int total = cnt[0] + cnt[1] + cnt[2] + cnt[3];
+                sb.append("\n").append(indent).append("- [").append(marker(t.status)).append("] ")
+                        .append(t.id).append(" ").append(displayTitle(t))
+                        .append(" (").append(cnt[2]).append("/").append(total).append(")");
+                appendOutputLines(sb, plan, t.id, level + 1);
+                continue;
+            }
+            sb.append("\n").append(indent).append("- [").append(marker(t.status)).append("] ")
+                    .append(t.id).append(" ").append(displayTitle(t));
+            if ("done".equals(t.status)) {
+                if (t.result != null && !t.result.isEmpty())
+                    sb.append("\n").append(indent).append("  结果：").append(shorten(t.result, maxResultChars));
+            } else if ("failed".equals(t.status)) {
+                sb.append("\n").append(indent).append("  错误：")
+                        .append(shorten(t.error == null || t.error.isEmpty() ? "任务执行失败" : t.error, 600));
+            } else if ("skipped".equals(t.status)) {
+                sb.append("（").append(t.error == null || t.error.isEmpty() ? "未执行" : shorten(t.error, 200)).append("）");
+            }
+        }
     }
 
     private static String statusLabel(String status) {
@@ -1107,7 +1641,17 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         Map<?, ?> env = (Map<?, ?>) envObj;
         Object stObj = env.get("status");
         String status = stObj == null ? "" : String.valueOf(stObj);
-        if (status.isEmpty() || TLAgentResult.STATUS_COMPLETED.equals(status)) return null;
+        boolean outTruncated = false;
+        Object metaObj = env.get(TLAgentResult.F_META);
+        if (metaObj instanceof Map) {
+            Object ot = ((Map<?, ?>) metaObj).get("outputTruncated");
+            outTruncated = ot != null && Boolean.parseBoolean(String.valueOf(ot));
+        }
+        if (status.isEmpty() || TLAgentResult.STATUS_COMPLETED.equals(status)) {
+            if (outTruncated)
+                return "子任务输出被截断（自动续写后仍未完整）：" + shorten(extractNodeOutput(out), 300);
+            return null;
+        }
         String code = "";
         String msg = "";
         Object errObj = env.get("error");
@@ -1347,12 +1891,21 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         catch (NumberFormatException e) { return def; }
     }
 
+    private static int parseDepth(Object raw) {
+        if (raw == null) return 0;
+        if (raw instanceof Number) return Math.max(0, ((Number) raw).intValue());
+        try { return Math.max(0, Integer.parseInt(String.valueOf(raw).trim())); }
+        catch (NumberFormatException e) { return 0; }
+    }
+
     // ======================== 数据结构 ========================
 
     private static final class Ctx {
         String sysSid = "", sysRoot = "", sysUserId = "", sysRoundId = "", sysAgentName = "";
         String eventSid = "", eventRoot = "", eventUserId = "";
         String sessionId = "", rootSessionId = "", userId = "";
+        int depth = 0;
+        String parentPlanId = "", parentTaskId = "";
     }
 
     private static final class AgentType {
@@ -1360,7 +1913,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
     }
 
     static final class PlanState {
-        int schemaVersion = 1;
+        int schemaVersion = 2;
         String planId;
         String goal;
         String status = "active";
@@ -1370,6 +1923,10 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         String sessionId;
         String rootSessionId;
         String userId;
+        /** 嵌套计划关联：父计划 id / 父计划里的任务 id（顶层为空）；depth=调用深度（主控=0） */
+        String parentPlanId = "";
+        String parentTaskId = "";
+        int depth = 0;
         List<TaskState> tasks = new ArrayList<>();
 
         TaskState findTask(String id) {
@@ -1383,6 +1940,8 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         String id;
         String title;
         String instruction;
+        /** 扁平存储 + parentId 派生树：空串=根；有子节点的是容器（清单项/分组），无子节点的是可执行叶子 */
+        String parentId = "";
         List<String> deps = new ArrayList<>();
         String agent = "worker";
         String status = "pending";

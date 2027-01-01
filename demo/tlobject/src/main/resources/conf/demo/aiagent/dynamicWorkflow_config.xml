@@ -11,6 +11,11 @@
         <displayName value="动态任务编排"/>
         <summary value="按动态任务计划生成的依赖图并行调度执行"/>
         <maxParallel value="8"/>
+        <!-- 动态节点线程池隔离（dynamic_agent 递归分解防嵌套饥饿）：按计划深度奇偶交替——
+             planDepth 偶数（顶层 0、两层嵌套 2…）节点用 dynamicNodePool，奇数用 threadPool。
+             池模块不存在时节点自动回退默认线程池（WARN 一次）。 -->
+        <nodeThreadPool value="dynamicNodePool"/>
+        <nodeThreadPoolOdd value="threadPool"/>
         <progressToBus value="true"/>
         <checkpointEnabled value="false"/>
         <workflowTimeout value="0"/>

@@ -66,6 +66,12 @@ public class TLAgentWorkflow extends TLBaseModule
     /** 最大并行节点数 */
     private int maxParallel = 5;
 
+    /** 动态节点线程池隔离（dynamic_agent 递归防嵌套饥饿）：偶数层 planDepth 用 nodeThreadPool、
+     *  奇数层用 nodeThreadPoolOdd（空=默认池）；仅当工厂存在该线程池模块时生效。 */
+    private String nodeThreadPool = "";
+    private String nodeThreadPoolOdd = "";
+    private final java.util.Set<String> missingPoolWarned = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     /** 工作流总超时（毫秒，0=不限制） */
     private long workflowTimeout;
 
@@ -254,6 +260,8 @@ public class TLAgentWorkflow extends TLBaseModule
                 try { maxParallel = Integer.parseInt(params.get("maxParallel")); }
                 catch (NumberFormatException ignored) {}
             }
+            nodeThreadPool = getParamNonEmpty("nodeThreadPool", nodeThreadPool);
+            nodeThreadPoolOdd = getParamNonEmpty("nodeThreadPoolOdd", nodeThreadPoolOdd);
             if (params.get("workflowTimeout") != null) {
                 try { workflowTimeout = Long.parseLong(params.get("workflowTimeout")); }
                 catch (NumberFormatException ignored) {}
@@ -1131,6 +1139,13 @@ public class TLAgentWorkflow extends TLBaseModule
         // 回落到它，节点进度才有父会话可路由（UI 按 rootSessionId 兜底）
         if (!input.containsSystemParam("rootSessionId") && input.containsSystemParam(AI_P_SESSIONID))
             input.setSystemParam("rootSessionId", input.getSystemParam(AI_P_SESSIONID, ""));
+        // 动态编排：递归深度 + 计划/分组进度元数据（dynamic_agent 层级/嵌套计划，publisher 读 input）
+        String[] extraSys = {AI_P_DYNAMIC_DEPTH, AI_P_PLAN_ID, AI_P_PLAN_REVISION,
+                AI_P_PLAN_DEPTH, AI_P_PARENT_PLAN_ID, AI_P_PARENT_TASK_ID};
+        for (String k : extraSys) {
+            if (msg.containsSystemParam(k))
+                input.setSystemParam(k, msg.getSystemParam(k, ""));
+        }
 
         return input;
     }
@@ -1164,7 +1179,19 @@ public class TLAgentWorkflow extends TLBaseModule
         // 构建上下文并执行
         TLWorkflowContext context = new TLWorkflowContext(input);
         TLWorkflowEngine engine = new TLWorkflowEngine(workflowNodes, workflowEdges, context, this);
-        engine.setMaxParallel(maxParallel);
+        // 运行时并发覆盖（dynamic_agent 嵌套层传 nestedMaxParallel）：调用方 args 的 maxParallel 优先
+        int effectiveMaxParallel = maxParallel;
+        if (input != null) {
+            Object mpObj = input.getParam("maxParallel");
+            if (mpObj != null) {
+                try {
+                    int v = Integer.parseInt(String.valueOf(mpObj).trim());
+                    if (v > 0) effectiveMaxParallel = v;
+                } catch (NumberFormatException ignored) { }
+                input.removeParam("maxParallel");   // 不把运行时控制参数透传给节点
+            }
+        }
+        engine.setMaxParallel(effectiveMaxParallel);
         engine.setWorkflowTimeout(workflowTimeout);
 
         // checkpoint：登记运行 + 挂全量快照 sink。未启用/不可用时 store=null，
@@ -1209,7 +1236,7 @@ public class TLAgentWorkflow extends TLBaseModule
                     stringSystemParam(input, AI_P_SESSIONID),
                     stringSystemParam(input, "rootSessionId"),
                     stringSystemParam(input, AI_P_ROUNDID),
-                    graphJson, graphHash, inputJson, maxParallel, workflowTimeout);
+                    graphJson, graphHash, inputJson, effectiveMaxParallel, workflowTimeout);
             if (!br.ok) {
                 return createMsg().setParam(RESULT, false)
                         .setParam("error", "workflow checkpoint: " + br.error);
@@ -2400,6 +2427,7 @@ public class TLAgentWorkflow extends TLBaseModule
             for (Map.Entry<String, String> e : node.getParams().entrySet()) {
                 if (e.getKey().startsWith(TLWorkflowNode.MERGE_KEY_PREFIX)) continue;
                 if (WORKFLOW_CONTROL_PARAMS.contains(e.getKey())) continue;
+                if (e.getKey() != null && e.getKey().startsWith("_ui.")) continue;   // 可视化元数据：不传给 worker
                 msg.setParam(e.getKey(), e.getValue());
             }
         }
@@ -2427,6 +2455,33 @@ public class TLAgentWorkflow extends TLBaseModule
             String idemScope = idemScopeObj == null ? "" : String.valueOf(idemScopeObj).trim();
             if (!idemScope.isEmpty() && !"null".equals(idemScope))
                 msg.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, idemScope + ":" + nid);
+        }
+        // 动态编排递归深度 + 嵌套计划父链接（节点内再调 dynamic_agent 时用于深度守卫/计划归属）
+        if (nodeInput != null) {
+            Object dynDepth = nodeInput.getSystemParam(AI_P_DYNAMIC_DEPTH, null);
+            if (dynDepth != null) msg.setSystemParam(AI_P_DYNAMIC_DEPTH, dynDepth);
+            Object planIdObj = nodeInput.getSystemParam(AI_P_PLAN_ID, null);
+            if (planIdObj != null && !String.valueOf(planIdObj).trim().isEmpty())
+                msg.setSystemParam(AI_P_PARENT_PLAN_ID, String.valueOf(planIdObj).trim());
+        }
+        if (node.getParams() != null) {
+            String uiTaskId = node.getParams().get("_ui.taskId");
+            if (uiTaskId != null && !uiTaskId.isEmpty())
+                msg.setSystemParam(AI_P_PARENT_TASK_ID, uiTaskId);
+        }
+        // 动态节点线程池隔离（按计划深度奇偶交替；池模块不存在时回退默认池，不拖垮批量节点）
+        if (nodeThreadPool != null && !nodeThreadPool.isEmpty()) {
+            int planDepth = 0;
+            if (nodeInput != null) {
+                Object pd = nodeInput.getSystemParam(AI_P_PLAN_DEPTH, null);
+                if (pd != null) {
+                    try { planDepth = Integer.parseInt(String.valueOf(pd).trim()); }
+                    catch (NumberFormatException ignored) { }
+                }
+            }
+            String pool = (planDepth % 2 == 0) ? nodeThreadPool : nodeThreadPoolOdd;
+            if (pool != null && !pool.isEmpty() && nodePoolExists(pool))
+                msg.setSystemParam(THREADPOOLNAME, pool);
         }
 
         // 节点 id 即模块名（<modules> 中定义），优先用已建好的私有实例；
@@ -2463,6 +2518,17 @@ public class TLAgentWorkflow extends TLBaseModule
         @Override public TLMsg getResult() { return nodeResultOrError(task.getResult(), errKey); }
         /** 与 TLToolExecutor 的取消同法：先标记结束（阻止排队中的任务再执行），再打断执行线程 */
         @Override public void cancel() { task.cancelTask(); task.interrupt(); }
+    }
+
+    /** 节点线程池模块是否存在（不存在时回退默认池；告警一次）。 */
+    private boolean nodePoolExists(String poolName) {
+        try {
+            if (getExistintModule(poolName) != null) return true;
+        } catch (Throwable ignored) { }
+        if (missingPoolWarned.add(poolName))
+            putLog("Workflow [" + name + "] 配置的节点线程池 [" + poolName
+                    + "] 不存在，节点回退默认线程池", LogLevel.WARN);
+        return false;
     }
 
     /** 工作流人读名称：配置 displayName，未配置回退模块名。 */
@@ -2583,11 +2649,63 @@ public class TLAgentWorkflow extends TLBaseModule
                         .setParam("roundId",
                                 String.valueOf(input.getSystemParam(AI_P_ROUNDID, "")))
                         .setDestination(WORKFLOW_PROGRESS_TOPIC);
+                // —— dynamic_agent 层级计划/分工进度元数据（仅 dynamic 计划触发的工作流才有 planId）——
+                String planId = input != null ? strSys(input, AI_P_PLAN_ID) : "";
+                if (!planId.isEmpty()) {
+                    evt.setParam("planId", planId);
+                    String rev = input != null ? strSys(input, AI_P_PLAN_REVISION) : "";
+                    if (!rev.isEmpty()) {
+                        try { evt.setParam("planRevision", Integer.parseInt(rev)); }
+                        catch (NumberFormatException ignored) { }
+                    }
+                    String pdepth = input != null ? strSys(input, AI_P_PLAN_DEPTH) : "";
+                    if (!pdepth.isEmpty()) {
+                        try { evt.setParam("planDepth", Integer.parseInt(pdepth)); }
+                        catch (NumberFormatException ignored) { }
+                    }
+                    String parentPlan = input != null ? strSys(input, AI_P_PARENT_PLAN_ID) : "";
+                    if (!parentPlan.isEmpty()) evt.setParam("parentPlanId", parentPlan);
+                    String parentTask = input != null ? strSys(input, AI_P_PARENT_TASK_ID) : "";
+                    if (!parentTask.isEmpty()) evt.setParam("parentTaskId", parentTask);
+                }
+                if (node != null && node.getParams() != null) {
+                    Map<String, String> np = node.getParams();
+                    String taskId = np.get("_ui.taskId");
+                    if (taskId != null && !taskId.isEmpty()) {
+                        evt.setParam("taskId", taskId);
+                        // 节点派生会话 id（与 runAgentNode 公式一致）：WebUI 据此把节点工具进度归到子任务卡片
+                        evt.setParam("nodeSessionId", name + "_" + nodeId + ":" + sid);
+                    }
+                    putIfNonEmpty(evt, "groupId", np.get("_ui.groupId"));
+                    putIfNonEmpty(evt, "groupTitle", np.get("_ui.groupTitle"));
+                    putIfNonEmpty(evt, "groupPath", np.get("_ui.groupPath"));
+                    putIfNonEmpty(evt, "parentId", np.get("_ui.parentId"));
+                    putIfNonEmpty(evt, "agentLabel", np.get("_ui.agentLabel"));
+                    String gt = np.get("_ui.groupTotal");
+                    if (gt != null && !gt.isEmpty()) {
+                        try { evt.setParam("groupTotal", Integer.parseInt(gt)); }
+                        catch (NumberFormatException ignored) { }
+                    }
+                    String dep = np.get("_ui.depth");
+                    if (dep != null && !dep.isEmpty()) {
+                        try { evt.setParam("depth", Integer.parseInt(dep)); }
+                        catch (NumberFormatException ignored) { }
+                    }
+                }
                 putMsg((IObject) bus, evt);
             } catch (Throwable t) {
                 try { putLog("workflow progress publish failed: " + t, LogLevel.DEBUG); }
                 catch (Throwable ignored) {}
             }
+        }
+
+        private String strSys(TLMsg m, String key) {
+            Object v = m.getSystemParam(key, null);
+            return v == null ? "" : String.valueOf(v).trim();
+        }
+
+        private void putIfNonEmpty(TLMsg evt, String key, String val) {
+            if (val != null && !val.isEmpty()) evt.setParam(key, val);
         }
     }
 

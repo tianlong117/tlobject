@@ -58,6 +58,7 @@ public class TLWebChatModuleProgressSelfTest implements TLAiAgentParamString {
         workflowProgress();
         workflowApproval();
         broadcast();
+        dynamicPlanForwarding();
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
@@ -277,6 +278,88 @@ public class TLWebChatModuleProgressSelfTest implements TLAiAgentParamString {
         List<TLWebChannel> list = (List<TLWebChannel>) channels.get("u3");
         check("广播：死通道被摘除，只留活通道",
                 list != null && list.size() == 1 && list.get(0) == live);
+    }
+
+    /** 动态计划进度/清单事件白名单：plan 树与分组/计划字段透传到 SSE JSON。 */
+    private static void dynamicPlanForwarding() throws Exception {
+        TLWebChatModule module = new TLWebChatModule("planForwardSelfTest");
+        BlockingChannel ch = new BlockingChannel(0);
+        module.registerEventsChannel("u9", ch);
+        Method m = TLWebChatModule.class.getDeclaredMethod(
+                "checkMsgAction", Object.class, TLMsg.class);
+        m.setAccessible(true);
+
+        TLMsg evt = new TLMsg()
+                .setAction(WORKFLOW_PROGRESS_TOPIC)
+                .setParam("source", "workflow")
+                .setParam("workflowName", "dynamicWorkflow")
+                .setParam("runId", "wf_plan1")
+                .setParam("nodeId", "dp_x_t1")
+                .setParam("status", "RUNNING")
+                .setParam("totalNodes", 2)
+                .setParam("sessionId", "wf_sid")
+                .setParam("rootSessionId", "human_sid")
+                .setParam("userId", "u9")
+                .setParam("planId", "dp_x")
+                .setParam("planRevision", 3)
+                .setParam("planDepth", 0)
+                .setParam("taskId", "t1")
+                .setParam("groupId", "g1")
+                .setParam("groupTitle", "检查组")
+                .setParam("groupPath", "检查组")
+                .setParam("groupTotal", 2)
+                .setParam("parentId", "g1")
+                .setParam("depth", 2)
+                .setParam("agentLabel", "数据分析师")
+                .setParam("nodeSessionId", "dynamicWorkflow_dp_x_t1:human_sid")
+                .setParam("parentPlanId", "pp")
+                .setParam("parentTaskId", "pt");
+        m.invoke(module, null, evt);
+        long deadline = System.currentTimeMillis() + 3000;
+        while (ch.json == null && System.currentTimeMillis() < deadline) Thread.sleep(10);
+        check("workflowProgress 透传 plan/分组/agentLabel/nodeSessionId",
+                ch.json != null && ch.json.contains("\"planId\":\"dp_x\"")
+                        && ch.json.contains("\"planRevision\":3")
+                        && ch.json.contains("\"planDepth\":0")
+                        && ch.json.contains("\"taskId\":\"t1\"")
+                        && ch.json.contains("\"groupId\":\"g1\"")
+                        && ch.json.contains("\"groupTitle\":\"检查组\"")
+                        && ch.json.contains("\"groupPath\":\"检查组\"")
+                        && ch.json.contains("\"groupTotal\":2")
+                        && ch.json.contains("\"parentId\":\"g1\"")
+                        && ch.json.contains("\"depth\":2")
+                        && ch.json.contains("\"agentLabel\":\"数据分析师\"")
+                        && ch.json.contains("\"nodeSessionId\":\"dynamicWorkflow_dp_x_t1:human_sid\"")
+                        && ch.json.contains("\"parentPlanId\":\"pp\"")
+                        && ch.json.contains("\"parentTaskId\":\"pt\""));
+
+        BlockingChannel tch = new BlockingChannel(0);
+        module.registerEventsChannel("u8", tch);
+        Map<String, Object> plan = new java.util.LinkedHashMap<>();
+        plan.put("planId", "dp_x");
+        plan.put("revision", 4);
+        plan.put("items", new java.util.ArrayList<>());
+        TLMsg todo = new TLMsg().setAction("todoEvent")
+                .setParam("sessionId", "human_sid")
+                .setParam("rootSessionId", "human_sid")
+                .setParam("userId", "u8")
+                .setParam("text", "任务清单（1 项：1 完成）：\n- [x] t1")
+                .setParam("pendingCount", 0).setParam("inProgressCount", 0)
+                .setParam("completedCount", 1).setParam("failedCount", 0)
+                .setParam("planId", "dp_x").setParam("planRevision", 4).setParam("planDepth", 0)
+                .setParam("parentPlanId", "pp").setParam("parentTaskId", "pt")
+                .setParam("plan", plan);
+        m.invoke(module, null, todo);
+        deadline = System.currentTimeMillis() + 3000;
+        while (tch.json == null && System.currentTimeMillis() < deadline) Thread.sleep(10);
+        check("todoEvent 透传 plan 树与 planId/planRevision/parent 链接",
+                tch.json != null && tch.json.contains("\"plan\":{")
+                        && tch.json.contains("\"planId\":\"dp_x\"")
+                        && tch.json.contains("\"planRevision\":4")
+                        && tch.json.contains("\"planDepth\":0")
+                        && tch.json.contains("\"parentPlanId\":\"pp\"")
+                        && tch.json.contains("\"parentTaskId\":\"pt\"")
+                        && tch.json.contains("\"completedCount\":1"));
     }
 
     static class ThrowingChannel implements TLWebChannel {

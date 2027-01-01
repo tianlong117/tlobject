@@ -46,6 +46,17 @@ final class TurnSeed {
     final CancelSignal cancel;
     final ApprovalResume approvalResume;
 
+    // 清单门（mid-loop stale todo gate，借鉴龙小智 todo-gate）：默认关闭——TLAiAgent 按配置设置；
+    // 测试直接构造 seed 不受影响（旧行为不变）。
+    boolean todoStaleGateEnabled = false;
+    int todoStaleEvery = 6;
+    int todoStaleReminds = 3;
+    int todoStaleMaxRefusals = 3;
+    String todoStaleSkipTools = "todo,request_clarification";
+    // 截断续写拼接（finish_reason=length/incomplete）：默认关闭，节点/子代理按配置开启
+    boolean autoContinueOnLength = false;
+    int continueOnLengthMax = 1;
+
     TurnSeed(TLMsg msg,
              String sessionId, String rootSessionId, String roundId, String userId, String agentName,
              String userMessage, TurnPlan plan,

@@ -29,8 +29,8 @@ public class TLShortTermMemoryModule extends TLBaseMemory {
     /** 上次清理时间 */
     protected long lastCleanupTime = System.currentTimeMillis();
 
-    /** 清理间隔（毫秒） */
-    protected long cleanupInterval = 60000; // 1分钟
+    /** 清理间隔（毫秒；配置 cleanupInterval 单位为秒，setModuleParams 解析时 *1000） */
+    protected long cleanupInterval = 60000; // 1分钟（60000ms，配置写 60 秒）
 
     public TLShortTermMemoryModule() {
         super();
@@ -73,12 +73,12 @@ public class TLShortTermMemoryModule extends TLBaseMemory {
     @Override
     @SuppressWarnings("unchecked")
     protected TLMsg store(Object fromWho, TLMsg msg) {
-        ensureCapacity();
         cleanupExpired();
 
         // 支持从msg直接构建或传入entry
-        TLMemoryEntry entry = (TLMemoryEntry) msg.getParam("entry", TLMemoryEntry.class);
-        if (entry == null) {
+        TLMemoryEntry passed = (TLMemoryEntry) msg.getParam("entry", TLMemoryEntry.class);
+        TLMemoryEntry entry;
+        if (passed == null) {
             String key = msg.getStringParam(AI_P_MEMORYKEY, "");
             if (key.isEmpty()) {
                 // 自动生成key
@@ -96,6 +96,20 @@ public class TLShortTermMemoryModule extends TLBaseMemory {
             if (msg.containsParam("metadata")) {
                 entry.setMetadata((Map<String, Object>) msg.getMapParam("metadata", new HashMap<>()));
             }
+        } else {
+            // 外部传入 entry：用副本，不改调用方对象（key 重挂/默认过期等不得污染调用方）
+            String rawKey = passed.getKey();
+            if (rawKey == null || rawKey.isEmpty())
+                rawKey = "mem_" + UUID.randomUUID().toString().substring(0, 8);
+            entry = new TLMemoryEntry(rawKey, passed.getValue(), passed.getType());
+            entry.setTag(passed.getTag());
+            entry.setCreatedAt(passed.getCreatedAt());
+            entry.setExpiresAt(passed.getExpiresAt());
+            entry.setMetadata(passed.getMetadata());
+            entry.setLastAccessAt(passed.getLastAccessAt());
+            int exptimeMinutes = msg.getIntParam(AI_P_MEMORYEXPTIME, -1);
+            if (entry.getExpiresAt() <= 0 && (exptimeMinutes > 0 || defaultExptime > 0))
+                entry.setExpiresAt(calculateExpiresAt(exptimeMinutes));
         }
 
         // 构建session-scoped key（含Agent命名空间）
@@ -103,7 +117,11 @@ public class TLShortTermMemoryModule extends TLBaseMemory {
         String scopedKey = buildScopedKey(sessionId + ":" + entry.getKey());
         entry.setKey(scopedKey);
 
-        store.put(scopedKey, entry);
+        // put 后再收敛容量；与 ensureCapacity 同锁，保证并发 store 时也不超上限
+        synchronized (store) {
+            store.put(scopedKey, entry);
+            ensureCapacity();
+        }
         putLog("Memory stored: " + scopedKey + " (tag=" + entry.getTag() + ")", LogLevel.DEBUG);
         return createMsg().setParam(RESULT, true).setParam("key", scopedKey);
     }
@@ -122,6 +140,7 @@ public class TLShortTermMemoryModule extends TLBaseMemory {
             return createMsg().setParam(RESULT, false)
                     .setParam(AI_P_MEMORYRESULT, null);
         }
+        entry.setLastAccessAt(System.currentTimeMillis());   // LRU：命中刷新最近访问时间
 
         return createMsg().setParam(RESULT, true)
                 .setParam(AI_P_MEMORYVALUE, entry.getValue())
@@ -142,7 +161,7 @@ public class TLShortTermMemoryModule extends TLBaseMemory {
         List<TLMemoryEntry> results = store.values().stream()
                 .filter(e -> !e.isExpired())
                 .filter(e -> {
-                    // session过滤
+                    // session过滤：sessionId="global" 表示不限会话（通配全部会话，与长期记忆版口径一致）
                     if (!"global".equals(sessionId) && !e.getKey().startsWith(scopedPrefix)) {
                         return false;
                     }
@@ -162,6 +181,8 @@ public class TLShortTermMemoryModule extends TLBaseMemory {
                 .sorted(Comparator.comparingLong(TLMemoryEntry::getCreatedAt).reversed())
                 .limit(topK)
                 .collect(Collectors.toList());
+        long accessTs = System.currentTimeMillis();
+        results.forEach(e -> e.setLastAccessAt(accessTs));   // 检索命中同样刷新 LRU 访问时间
 
         return createMsg().setParam(RESULT, true)
                 .setParam(AI_P_MEMORYRESULT, results)
@@ -231,6 +252,7 @@ public class TLShortTermMemoryModule extends TLBaseMemory {
             }
         }
         clearSummaryState(sessionIds);
+        clearSummaryStateForUser(userId);   // 会话列表缺省/不全时按 collect 记录的归属兜底清该用户摘要缓冲
         return createMsg().setParam(RESULT, true)
                 .setParam("cacheCleared", cleared)
                 .setParam("pendingRemoved", 0);
@@ -258,17 +280,26 @@ public class TLShortTermMemoryModule extends TLBaseMemory {
     }
 
     /**
-     * 确保容量不超限（LRU淘汰）
+     * 确保容量不超限（真 LRU 淘汰）：按最近访问时间（未访问过回落 createdAt）循环驱逐，
+     * 直到 size <= maxEntries。调用方 store 在 put 之后持 store 锁调用。
      */
     protected void ensureCapacity() {
-        if (store.size() < maxEntries) return;
+        int guard = 0;
+        while (store.size() > maxEntries && guard++ < 256) {
+            TLMemoryEntry oldest = store.values().stream()
+                    .min(Comparator.comparingLong(TLShortTermMemoryModule::lastAccessTime))
+                    .orElse(null);
+            if (oldest == null) return;
+            if (store.remove(oldest.getKey(), oldest)) {
+                putLog("Memory capacity limit reached, evicted: " + oldest.getKey(), LogLevel.DEBUG);
+                continue;
+            }
+            // 并发下同 key 刚被替换（remove(key, old) 失败）：换一个再试
+        }
+    }
 
-        // 找到最旧的条目并移除
-        store.values().stream()
-                .min(Comparator.comparingLong(TLMemoryEntry::getCreatedAt))
-                .ifPresent(oldest -> {
-                    store.remove(oldest.getKey());
-                    putLog("Memory capacity limit reached, evicted: " + oldest.getKey(), LogLevel.DEBUG);
-                });
+    private static long lastAccessTime(TLMemoryEntry e) {
+        long access = e.getLastAccessAt();
+        return access > 0 ? access : e.getCreatedAt();
     }
 }

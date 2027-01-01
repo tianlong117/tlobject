@@ -16,6 +16,9 @@
         <module name="singleThreadPool" classfile="cn.tianlong.tlobject.modules.TLThreadPool" poolType="single" />
         <module name="cachedThreadPool" classfile="cn.tianlong.tlobject.modules.TLThreadPool" poolType="cached" />
         <module name="fixedThreadPool" classfile="cn.tianlong.tlobject.modules.TLThreadPool" poolType="fixed" poolSize="10"/>
+        <!-- 动态编排节点专用线程池（dynamic_agent 递归分解防嵌套饥饿：dynamicWorkflow_config.xml
+             nodeThreadPool 按计划深度奇偶在 dynamicNodePool / threadPool 间交替） -->
+        <module name="dynamicNodePool" sameClassAs="threadPool" poolType="fixed" poolSize="24"/>
         <module name="logThreadPool" sameClassAs="threadPool" poolType="single" ifLog="false" ifMonitor="false"/>
         <module name="moduleMonitor" classfile="cn.tianlong.tlobject.modules.TLModuleMonitor" />
         <module name="moduleRegistry" classfile="cn.tianlong.tlobject.modules.TLModuleRegistry" />

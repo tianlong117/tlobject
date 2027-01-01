@@ -88,8 +88,8 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
             if (msg.containsParam("metadata")) {
                 entry.setMetadata((Map<String, Object>) msg.getMapParam("metadata", new HashMap<>()));
             }
-            ensureSession(sessionId, userId);
         }
+        ensureSession(sessionId, userId);   // 自建条目与外部传入 entry 两条路径都要登记会话
 
         // embedding：文本向量化并存入 entry metadata（与 longTerm 对称）
         Object embedText = entry.getValue();
@@ -183,7 +183,13 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
             Object sidObj = entry.getMetadata().get("sessionId");
             if (sidObj != null) sid = String.valueOf(sidObj);
         }
-        if (sid == null || sid.isEmpty()) sid = extractSessionId(entry.getKey());
+        if (sid == null || sid.isEmpty()) {
+            // 旧实现按 key 第一段猜 sessionId，会把 userId/namespace 写进 session_id 列
+            //（按会话 clearAll/purge 匹配不到、还可能造出假会话）；缺失就写空串并提示。
+            sid = "";
+            putLog("DB memory summary entry missing sessionId metadata, stored with empty session_id: "
+                    + entry.getKey(), LogLevel.WARN);
+        }
         LinkedHashMap<String, Object> sqlparams = new LinkedHashMap<>();
         sqlparams.put("session_id", sid);
         sqlparams.put("mem_key", entry.getKey());
@@ -212,8 +218,7 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
                 .setParam(DB_P_SQL, "select mem_value from [table] where mem_key like ? escape '!' "
                         + "and tag = ? and created_at > ? order by created_at")
                 .setParam(DB_P_PARAMS, sqlparams));
-        List<Map<String, Object>> rows = (List<Map<String, Object>>)
-                result.getListParam(DB_R_RESULT, new ArrayList<>());
+        List<Map<String, Object>> rows = getResultList(result);
         List<String> frags = new ArrayList<>();
         if (rows != null) {
             for (Map<String, Object> row : rows) {
@@ -266,6 +271,7 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
         String tag = msg.getStringParam(AI_P_MEMORYTAG, null);
         int topK = msg.getIntParam(AI_P_TOPK, 5);
         String userId = msg.getStringParam("userId", sessionId);
+        // 过滤口径：userId=="global" 且 sessionId=="global" 时不分用户/会话（历史行为：global=不限）
         // 摘要模式路由：碎片仅当"已被该用户摘要覆盖"（created_at <= 最新摘要时间）时才排除；
         // 未被覆盖的碎片（开启前的历史碎片、补批残余）照常召回——不丢记忆。
         // 存在未覆盖碎片时触发后台增量补批（一次性）。
@@ -431,9 +437,27 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
                 return createMsg().setParam(RESULT, false).setParam("error", "clear failed");
             }
             int size = cache.size(); cache.clear();
+            clearAllSummaryState();   // 清空全部摘要缓冲，避免清空后残留碎片再生成摘要写回
             putLog("All DB memory cleared: " + size + " entries", LogLevel.DEBUG);
             return createMsg().setParam(RESULT, true).setParam("cleared", size);
         } else {
+            // SQL 按 session_id 删；缓存 key 是 [ns:]userId:[tag:]key（前缀是 userId 不是 sessionId）：
+            // 先查出本会话被删行的 mem_key 精确清缓存，再按 metadata.sessionId 兜底清同会话条目。
+            // 不能用 userId 前缀整片清（会把同一用户其他会话的缓存一起清掉），也不能用
+            // sessionId 前缀清（缺 userId 时缓存 key 是 alice:...，前缀 s1: 清不到 → 残留可读回）。
+            LinkedHashMap<String, Object> qp = new LinkedHashMap<>();
+            qp.put("session_id", sessionId);
+            TLMsg qr = sendToTable(memTable, createMsg().setAction(DB_QUERY)
+                    .setParam(DB_P_SQL, "select mem_key from [table] where session_id = ?")
+                    .setParam(DB_P_PARAMS, qp));
+            List<Map<String, Object>> keyRows = getResultList(qr);
+            Set<String> sessionKeys = new HashSet<>();
+            if (keyRows != null) {
+                for (Map<String, Object> row : keyRows) {
+                    Object mk = row == null ? null : row.get("mem_key");
+                    if (mk != null) sessionKeys.add(String.valueOf(mk));
+                }
+            }
             LinkedHashMap<String, Object> sqlparams = new LinkedHashMap<>();
             sqlparams.put("session_id", sessionId);
             TLMsg r = sendToTable(memTable, createMsg().setAction(DB_DELETE)
@@ -443,18 +467,17 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
                 putLog("DB memory clearAll for session failed: " + sessionId, LogLevel.ERROR);
                 return createMsg().setParam(RESULT, false).setParam("error", "clear failed");
             }
-            // 缓存 key 与 store 同构：buildScopedKey(userId + ":[tag:]key")，前缀是 userId 不是
-            // sessionId（userId 优先，缺省回落 sessionId）——用错前缀清空后旧记忆仍能从缓存读回
-            String userId = msg.getStringParam("userId", sessionId);
-            cache.keySet().removeIf(k -> k.startsWith(cacheKeyPrefix(userId)));
+            cache.entrySet().removeIf(e -> {
+                if (sessionKeys.contains(e.getKey())) return true;
+                TLMemoryEntry me = e.getValue();
+                Object sid = me != null && me.getMetadata() != null
+                        ? me.getMetadata().get("sessionId") : null;
+                return sid != null && sessionId.equals(String.valueOf(sid));
+            });
+            clearSummaryState(Collections.singletonList(sessionId));
             putLog("DB memory cleared for session: " + sessionId, LogLevel.DEBUG);
             return createMsg().setParam(RESULT, true).setParam("cleared", -1);
         }
-    }
-
-    /** 缓存 key 的 uid 前缀（与 store/retrieve/delete 同一构造规则：含 agentNamespace） */
-    private String cacheKeyPrefix(String userId) {
-        return buildScopedKey(userId + ":");
     }
 
     // ======================== 用户级清理（彻底删除用户） ========================
@@ -507,6 +530,7 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
             cacheCleared = before - cache.size();
         }
         clearSummaryState(sessionIds);
+        clearSummaryStateForUser(userId);   // 会话列表缺省/不全时按 collect 记录的归属兜底
         return createMsg().setParam(RESULT, ok)
                 .setParam("dbEntries", dbEntries)
                 .setParam("cacheCleared", cacheCleared);
@@ -605,6 +629,7 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
 
     @SuppressWarnings("unchecked")
     private List<Map<String, Object>> getResultList(TLMsg result) {
+        if (result == null) return null;
         List<Map<String, Object>> list = (List<Map<String, Object>>) result.getListParam(DB_R_RESULT, null);
         if (list != null) return list;
         Map<String, Object> single = (Map<String, Object>) result.getParam(DB_R_RESULT, Map.class);
@@ -646,11 +671,6 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
             meta.putIfAbsent("sessionId", String.valueOf(sid));
         }
         return entry;
-    }
-
-    private String extractSessionId(String scopedKey) {
-        int idx = scopedKey.indexOf(':');
-        return idx > 0 ? scopedKey.substring(0, idx) : scopedKey;
     }
 
     private Long toLong(Object val, long defaultVal) {

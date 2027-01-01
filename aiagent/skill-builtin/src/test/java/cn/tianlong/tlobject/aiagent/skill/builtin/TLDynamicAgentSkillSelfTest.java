@@ -131,6 +131,12 @@ public class TLDynamicAgentSkillSelfTest extends TLDynamicAgentSkill {
         providedTasksSkipsDecomposeLlm();
         providedTasksInvalid();
         maxTasksParamTunable();
+        hierarchicalPlanAndExecution();
+        hierarchicalValidation();
+        recursiveDepthGuardAndLinkage();
+        schemaDepthBounded();
+        v1PlanMigrationAndValidation();
+        fromTodoMode();
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
@@ -620,9 +626,460 @@ public class TLDynamicAgentSkillSelfTest extends TLDynamicAgentSkill {
         return out;
     }
 
+    // ======================== 18. 层级计划：解析/依赖归一化/叶子执行/派生状态/展示 ========================
+
+    private static Map<String, Object> group(String id, String title, Object... subtasks) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", id);
+        m.put("title", title);
+        m.put("subtasks", Arrays.asList(subtasks));
+        return m;
+    }
+
+    private static void hierarchicalPlanAndExecution() throws Exception {
+        section("18. 层级计划：容器不执行/叶子执行/依赖归一化/派生状态/plan 事件树");
+        Path dir = Files.createTempDirectory("dynagent-18");
+        TLDynamicAgentSkillSelfTest s = newSkill(dir);
+        Map<String, Object> t1 = taskMap("t1", "读A", null, "worker");
+        t1.put("title", "模块A");
+        Map<String, Object> t2 = taskMap("t2", "读B", Arrays.asList("t1"), "file");
+        t2.put("title", "模块B");
+        Map<String, Object> g1 = group("g1", "检查模块", t1, t2);
+        Map<String, Object> t3 = taskMap("t3", "汇总", Arrays.asList("g1"), "worker");
+        t3.put("title", "汇总报告");
+        Map<String, Object> in = new LinkedHashMap<>();
+        in.put("task", "检查两个模块并汇总");
+        in.put("tasks", Arrays.asList(g1, t3));
+        TLMsg r = call(s, "webchat_u1_18", "webchat_u1_18", "u1", in);
+        check("层级 tasks 执行成功", r.parseBoolean(RESULT, false)
+                && r.getStringParam(AI_P_SKILLOUTPUT, "").contains("完成 3"));
+
+        TLMsg wf = s.workflowRequests.get(0);
+        Map<String, Map<String, String>> nodes = wfNodes(wf);
+        check("工作流不向叶子注入原始任务全文（无 userMessage；节点 task 不含 plan.goal）",
+                wf.getParam("userMessage") == null
+                        && !nodes.get(keyOf(nodes, "t1")).get("task").contains("检查两个模块并汇总")
+                        && !nodes.get(keyOf(nodes, "t3")).get("task").contains("检查两个模块并汇总")
+                        && "检查两个模块并汇总".equals(readPlan(dir, "u1", "webchat_u1_18")
+                        .get("goal").getAsString()));
+        String k1 = keyOf(nodes, "t1"), k2 = keyOf(nodes, "t2"), k3 = keyOf(nodes, "t3");
+        check("只给叶子建节点（容器 g1 不执行；3 个叶子 3 节点）",
+                nodes.size() == 3 && k1 != null && k2 != null && k3 != null
+                        && keyOf(nodes, "g1") == null);
+        List<Map<String, String>> edges = wfEdges(wf);
+        boolean e12 = false, e13 = false, e23 = false;
+        for (Map<String, String> e : edges) {
+            if (k1.equals(e.get("from")) && k2.equals(e.get("to"))) e12 = true;
+            if (k1.equals(e.get("from")) && k3.equals(e.get("to"))) e13 = true;
+            if (k2.equals(e.get("from")) && k3.equals(e.get("to"))) e23 = true;
+        }
+        check("依赖边：兄弟 t1→t2；容器 g1→t3 展开为 t1→t3 与 t2→t3",
+                edges.size() == 3 && e12 && e13 && e23);
+
+        // 节点 _ui.* 元数据（可视化用；runAgentNode 负责过滤不传给 worker）
+        Map<String, String> n1 = nodes.get(k1), n3 = nodes.get(k3);
+        check("叶子节点带 _ui.* 元数据（taskId/groupId/groupTitle/groupPath/groupTotal/depth/agentLabel）",
+                "t1".equals(n1.get("_ui.taskId")) && "g1".equals(n1.get("_ui.groupId"))
+                        && "检查模块".equals(n1.get("_ui.groupTitle"))
+                        && "检查模块".equals(n1.get("_ui.groupPath"))
+                        && "2".equals(n1.get("_ui.groupTotal"))
+                        && "g1".equals(n1.get("_ui.parentId"))
+                        && "2".equals(n1.get("_ui.depth"))
+                        && n1.get("_ui.agentLabel") != null && !n1.get("_ui.agentLabel").isEmpty());
+        check("根叶子无分组元数据（groupId/groupPath 空、depth=1）",
+                "".equals(n3.get("_ui.groupId")) && "".equals(n3.get("_ui.groupPath"))
+                        && "1".equals(n3.get("_ui.depth")) && "t3".equals(n3.get("_ui.taskId")));
+
+        JsonObject pj = readPlan(dir, "u1", "webchat_u1_18");
+        check("计划 schemaVersion=2", pj.has("schemaVersion") && pj.get("schemaVersion").getAsInt() == 2);
+        check("扁平存储 + parentId（g1 根、t1/t2 父 g1、t3 根）",
+                parentIdOf(pj, "g1").equals("") && "g1".equals(parentIdOf(pj, "t1"))
+                        && "g1".equals(parentIdOf(pj, "t2")) && "".equals(parentIdOf(pj, "t3")));
+        check("持久化只存归一化后的叶子 deps（容器 g1 deps 清空；t3 deps=[t1,t2]）",
+                taskDepsOf(pj, "g1").isEmpty()
+                        && taskDepsOf(pj, "t3").contains("t1") && taskDepsOf(pj, "t3").contains("t2")
+                        && taskDepsOf(pj, "t2").contains("t1"));
+        check("叶子状态 done；容器状态派生为 done",
+                "done".equals(taskStatus(pj, "t1")) && "done".equals(taskStatus(pj, "t2"))
+                        && "done".equals(taskStatus(pj, "t3")) && "done".equals(taskStatus(pj, "g1")));
+        String mdText = new String(Files.readAllBytes(
+                dir.resolve("u1").resolve("tasks").resolve("webchat_u1_18.md")), StandardCharsets.UTF_8);
+        check("md 层级缩进 + 容器计数 (2/2)",
+                mdText.contains("- [x] 检查模块 (2/2)") && mdText.contains("  - [x] 模块A")
+                        && mdText.contains("  - [x] 模块B") && mdText.contains("- [x] 汇总报告"));
+        String out = r.getStringParam(AI_P_SKILLOUTPUT, "");
+        check("输出文本含层级与结果", out.contains("检查模块 (2/2)") && out.contains("结果-t1")
+                && out.contains("结果-t3") && out.contains("共 3 项"));
+
+        TLMsg lastEvt = s.bus.events.get(s.bus.events.size() - 1);
+        Object planObj = lastEvt.getParam("plan");
+        check("todoEvent 带结构化 plan 树", planObj instanceof Map && lastEvt.containsParam("planId"));
+        Map<?, ?> plan = (Map<?, ?>) planObj;
+        check("plan 载荷：planId/revision/topCounts/items",
+                plan != null && plan.get("planId") != null && plan.get("topCounts") instanceof Map
+                        && plan.get("items") instanceof List);
+        Map<?, ?> tc = plan != null && plan.get("topCounts") instanceof Map
+                ? (Map<?, ?>) plan.get("topCounts") : null;
+        check("plan topCounts completed=3", tc != null
+                && String.valueOf(tc.get("completed")).equals("3"));
+        List<?> items = plan != null && plan.get("items") instanceof List
+                ? (List<?>) plan.get("items") : new ArrayList<>();
+        Map<?, ?> gi = items.size() >= 1 && items.get(0) instanceof Map ? (Map<?, ?>) items.get(0) : null;
+        check("plan 树：g1 为 group 带 children（2 个 task），不含 instruction/result 之外未泄漏 instruction",
+                gi != null && "group".equals(gi.get("kind")) && "g1".equals(gi.get("id"))
+                        && gi.get("children") instanceof List
+                        && ((List<?>) gi.get("children")).size() == 2
+                        && !gi.containsKey("instruction"));
+    }
+
+    private static String parentIdOf(JsonObject plan, String id) {
+        String v = taskString(plan, id, "parentId");
+        return v == null ? "" : v;
+    }
+
+    private static List<String> taskDepsOf(JsonObject plan, String id) {
+        List<String> out = new ArrayList<>();
+        for (JsonElement el : plan.getAsJsonArray("tasks")) {
+            JsonObject t = el.getAsJsonObject();
+            if (id.equals(t.get("id").getAsString()) && t.has("deps") && t.get("deps").isJsonArray()) {
+                for (JsonElement d : t.getAsJsonArray("deps")) out.add(d.getAsString());
+            }
+        }
+        return out;
+    }
+
+    private static void hierarchicalValidation() throws Exception {
+        section("19. 层级校验：深度上限/叶子预算/条目预算/环/缺 instruction/容器自依赖");
+        Path dir = Files.createTempDirectory("dynagent-19");
+        TLDynamicAgentSkillSelfTest s = newSkill(dir);
+
+        // 深度超限：maxDepth=2 传 3 级
+        Map<String, Object> leaf = taskMap("t1", "做", null, "worker");
+        Map<String, Object> g2 = group("g2", "二级组", leaf);
+        Map<String, Object> g1 = group("g1", "一级组", g2);
+        Map<String, Object> in = new LinkedHashMap<>();
+        in.put("task", "x");
+        in.put("tasks", Arrays.asList(g1));
+        TLDynamicAgentSkillSelfTest s2 = newSkillWith(dir, "maxDepth", "2");
+        TLMsg r = call(s2, "webchat_u1_19a", "webchat_u1_19a", "u1", in);
+        check("超过 maxDepth 拒绝（tasks 不合法：层级超过上限）",
+                !r.parseBoolean(RESULT, true)
+                        && r.getStringParam(AI_P_SKILLOUTPUT, "").contains("tasks 不合法")
+                        && r.getStringParam(AI_P_SKILLOUTPUT, "").contains("层级超过上限"));
+
+        // 叶子预算：maxTasks=3 但 4 个叶子
+        TLDynamicAgentSkillSelfTest s3 = newSkillWith(dir, "maxTasks", "3", "maxItems", "10");
+        List<Object> gs = new ArrayList<>();
+        gs.add(group("g1", "组1", taskMap("t1", "a", null, "worker"), taskMap("t2", "b", null, "worker")));
+        gs.add(group("g2", "组2", taskMap("t3", "c", null, "worker"), taskMap("t4", "d", null, "worker")));
+        Map<String, Object> in3 = new LinkedHashMap<>();
+        in3.put("task", "x");
+        in3.put("tasks", gs);
+        TLMsg r3 = call(s3, "webchat_u1_19b", "webchat_u1_19b", "u1", in3);
+        check("叶子数超 maxTasks 拒绝（含 '超过上限 3'）", !r3.parseBoolean(RESULT, true)
+                && r3.getStringParam(AI_P_SKILLOUTPUT, "").contains("超过上限 3"));
+
+        // 条目预算：maxItems=3 但 1 组 + 3 叶子 = 4 条目
+        TLDynamicAgentSkillSelfTest s4 = newSkillWith(dir, "maxTasks", "2", "maxItems", "3");
+        Map<String, Object> in4 = new LinkedHashMap<>();
+        in4.put("task", "x");
+        in4.put("tasks", Arrays.asList(group("g1", "组1",
+                taskMap("t1", "a", null, "worker"), taskMap("t2", "b", null, "worker"),
+                taskMap("t3", "c", null, "worker"))));
+        TLMsg r4 = call(s4, "webchat_u1_19c", "webchat_u1_19c", "u1", in4);
+        check("条目数超 maxItems 拒绝", !r4.parseBoolean(RESULT, true)
+                && r4.getStringParam(AI_P_SKILLOUTPUT, "").contains("条目"));
+
+        // 叶子依赖含自身所在分组 → 不能依赖自己
+        Map<String, Object> selfLeaf = taskMap("t1", "读", Arrays.asList("g1"), "worker");
+        Map<String, Object> in5 = new LinkedHashMap<>();
+        in5.put("task", "x");
+        in5.put("tasks", Arrays.asList(group("g1", "组", selfLeaf)));
+        TLMsg r5 = call(s, "webchat_u1_19d", "webchat_u1_19d", "u1", in5);
+        check("叶子依赖包含自己的分组 → 拒绝（不能依赖自己）",
+                !r5.parseBoolean(RESULT, true)
+                        && r5.getStringParam(AI_P_SKILLOUTPUT, "").contains("不能依赖自己"));
+
+        // 叶子缺 instruction
+        Map<String, Object> noInstr = new LinkedHashMap<>();
+        noInstr.put("id", "t1");
+        noInstr.put("title", "缺指令");
+        Map<String, Object> in6 = new LinkedHashMap<>();
+        in6.put("task", "x");
+        in6.put("tasks", Arrays.asList(noInstr));
+        TLMsg r6 = call(s, "webchat_u1_19e", "webchat_u1_19e", "u1", in6);
+        check("叶子缺 instruction 拒绝", !r6.parseBoolean(RESULT, true)
+                && r6.getStringParam(AI_P_SKILLOUTPUT, "").contains("缺少 instruction"));
+
+        // 组间环：g1 依赖 g2 且 g2 依赖 g1
+        Map<String, Object> gA = group("ga", "A", taskMap("t1", "a", null, "worker"));
+        gA.put("deps", Arrays.asList("gb"));
+        Map<String, Object> gB = group("gb", "B", taskMap("t2", "b", null, "worker"));
+        gB.put("deps", Arrays.asList("ga"));
+        Map<String, Object> in7 = new LinkedHashMap<>();
+        in7.put("task", "x");
+        in7.put("tasks", Arrays.asList(gA, gB));
+        TLMsg r7 = call(s, "webchat_u1_19f", "webchat_u1_19f", "u1", in7);
+        check("容器间依赖成环拒绝（含 环）", !r7.parseBoolean(RESULT, true)
+                && r7.getStringParam(AI_P_SKILLOUTPUT, "").contains("环"));
+
+        // maxDepth=1 时不允许 subtasks
+        TLDynamicAgentSkillSelfTest s8 = newSkillWith(dir, "maxDepth", "1");
+        Map<String, Object> in8 = new LinkedHashMap<>();
+        in8.put("task", "x");
+        in8.put("tasks", Arrays.asList(group("g1", "组", taskMap("t1", "a", null, "worker"))));
+        TLMsg r8 = call(s8, "webchat_u1_19g", "webchat_u1_19g", "u1", in8);
+        check("maxDepth=1 禁止分组（层级超过上限 1）", !r8.parseBoolean(RESULT, true)
+                && r8.getStringParam(AI_P_SKILLOUTPUT, "").contains("层级超过上限 1"));
+        // maxDepth=1 时扁平 tasks 正常（直传单叶子）
+        Map<String, Object> in9 = new LinkedHashMap<>();
+        in9.put("task", "x");
+        in9.put("tasks", Arrays.asList(taskMap("t1", "做", null, "worker")));
+        TLMsg r9 = call(s8, "webchat_u1_19h", "webchat_u1_19h", "u1", in9);
+        check("maxDepth=1 扁平 tasks 正常执行", r9.parseBoolean(RESULT, false)
+                && wfNodes(s8.workflowRequests.get(0)).size() == 1);
+    }
+
+    // ======================== 20. 递归分解深度守卫与嵌套关联 ========================
+
+    private static void recursiveDepthGuardAndLinkage() throws Exception {
+        section("20. 递归分解：深度守卫/父计划链接/nestedMaxParallel");
+        Path dir = Files.createTempDirectory("dynagent-20");
+        TLDynamicAgentSkillSelfTest s = newSkill(dir);
+        Map<String, Object> tasks = new LinkedHashMap<>();
+        tasks.put("task", "嵌套子任务");
+        tasks.put("tasks", Arrays.asList(taskMap("t1", "做", null, "worker")));
+
+        // depth=1（worker 再调）：默认 maxNestedDepth=3 允许；计划 depth=1 关联父计划；workflow 深度+1=2
+        TLMsg msg = new TLMsg().setParam(AI_P_SKILLINPUT, tasks)
+                .setSystemParam("sessionId", "wf_g1:u1s")
+                .setSystemParam("rootSessionId", "u1root")
+                .setSystemParam("userId", "u1")
+                .setSystemParam("roundId", "r1")
+                .setSystemParam("agentName", "dynamicWorker")
+                .setSystemParam(AI_P_DYNAMIC_DEPTH, "1")
+                .setSystemParam(AI_P_PARENT_PLAN_ID, "parentPlan1")
+                .setSystemParam(AI_P_PARENT_TASK_ID, "ptask1");
+        TLMsg r = s.execute(null, msg);
+        check("depth=1（<maxNestedDepth=3）允许递归分解执行", r.parseBoolean(RESULT, false));
+        JsonObject pj = readPlan(dir, "u1", TLTodoSkill.sanitizeId("wf_g1:u1s", "default"));
+        check("嵌套计划落盘 depth=1/parentPlanId/parentTaskId",
+                pj.get("depth").getAsInt() == 1
+                        && "parentPlan1".equals(pj.get("parentPlanId").getAsString())
+                        && "ptask1".equals(pj.get("parentTaskId").getAsString()));
+        TLMsg wf = s.workflowRequests.get(0);
+        check("workflow 输入：dynamicDepth=depth+1=2、plan 元数据、parent 链接",
+                "2".equals(String.valueOf(wf.getSystemParam(AI_P_DYNAMIC_DEPTH, "")))
+                        && pj.get("planId").getAsString().equals(
+                                String.valueOf(wf.getSystemParam(AI_P_PLAN_ID, "")))
+                        && "1".equals(String.valueOf(wf.getSystemParam(AI_P_PLAN_DEPTH, "")))
+                        && "parentPlan1".equals(String.valueOf(wf.getSystemParam(AI_P_PARENT_PLAN_ID, "")))
+                        && "ptask1".equals(String.valueOf(wf.getSystemParam(AI_P_PARENT_TASK_ID, ""))));
+        check("嵌套调用钳制 workflow 并发（maxParallel=nestedMaxParallel 默认 4）",
+                String.valueOf(wf.getParam("maxParallel")).equals("4"));
+
+        // depth=2 在 maxNestedDepth=2 时拒绝
+        TLDynamicAgentSkillSelfTest s2 = newSkillWith(dir, "maxNestedDepth", "2");
+        TLMsg deepMsg = new TLMsg().setParam(AI_P_SKILLINPUT, tasks)
+                .setSystemParam("sessionId", "wf_deep:s")
+                .setSystemParam("rootSessionId", "root2")
+                .setSystemParam("userId", "u2")
+                .setSystemParam("roundId", "r1")
+                .setSystemParam(AI_P_DYNAMIC_DEPTH, "2");
+        TLMsg rDeep = s2.execute(null, deepMsg);
+        check("depth=2 >= maxNestedDepth=2 → 拒绝（dynamic_depth_exceeded，不调工作流不落盘）",
+                !rDeep.parseBoolean(RESULT, true)
+                        && "dynamic_depth_exceeded".equals(rDeep.getStringParam(AI_P_ERRORCODE, ""))
+                        && rDeep.getStringParam(AI_P_SKILLOUTPUT, "").contains("嵌套深度超限")
+                        && s2.workflowRequests.isEmpty()
+                        && !Files.exists(dir.resolve("u2").resolve("tasks").resolve(
+                                TLTodoSkill.sanitizeId("wf_deep:s", "default") + ".json")));
+
+        // maxNestedDepth=1（等同龙小智 1 级）：depth=1 拒绝
+        TLDynamicAgentSkillSelfTest s3 = newSkillWith(dir, "maxNestedDepth", "1");
+        TLMsg r3 = s3.execute(null, msg);
+        check("maxNestedDepth=1 时 worker(depth=1) 被拒（只允许主控 depth=0）",
+                !r3.parseBoolean(RESULT, true)
+                        && "dynamic_depth_exceeded".equals(r3.getStringParam(AI_P_ERRORCODE, "")));
+        TLMsg rTop = s3.execute(null, new TLMsg().setParam(AI_P_SKILLINPUT, tasks)
+                .setSystemParam("sessionId", "webchat_u3_top")
+                .setSystemParam("rootSessionId", "webchat_u3_top")
+                .setSystemParam("userId", "u3")
+                .setSystemParam("roundId", "r1"));
+        check("maxNestedDepth=1 时主控(depth=0) 正常执行", rTop.parseBoolean(RESULT, false));
+
+        // 顶层（无 dynamicDepth）默认允许；workflow 深度=1；不设 maxParallel 覆盖
+        TLMsg wfTop = s3.workflowRequests.get(s3.workflowRequests.size() - 1);
+        check("顶层 workflow dynamicDepth=1 且不钳制 maxParallel（用配置 8）",
+                "1".equals(String.valueOf(wfTop.getSystemParam(AI_P_DYNAMIC_DEPTH, "")))
+                        && wfTop.getParam("maxParallel") == null);
+
+        // maxNestedDepth=0 钳到 1：顶层允许、depth=1 拒
+        TLDynamicAgentSkillSelfTest s4 = newSkillWith(dir, "maxNestedDepth", "0");
+        TLMsg r4 = s4.execute(null, new TLMsg().setParam(AI_P_SKILLINPUT, tasks)
+                .setSystemParam("sessionId", "webchat_u4_top")
+                .setSystemParam("rootSessionId", "webchat_u4_top")
+                .setSystemParam("userId", "u4")
+                .setSystemParam("roundId", "r1"));
+        check("maxNestedDepth=0 钳制为 1（顶层仍可执行）", r4.parseBoolean(RESULT, false));
+    }
+
+    // ======================== 21. 按 maxDepth 展开的 schema ========================
+
+    @SuppressWarnings("unchecked")
+    private static void schemaDepthBounded() throws Exception {
+        section("21. tasks 参数 schema 按 maxDepth 逐层展开且有界");
+        Path dir = Files.createTempDirectory("dynagent-21");
+        TLDynamicAgentSkillSelfTest s = newSkill(dir);   // maxDepth 默认 3
+        java.lang.reflect.Method m = TLDynamicAgentSkill.class.getDeclaredMethod("buildTasksParamSchema");
+        m.setAccessible(true);
+        Map<String, Object> schema = (Map<String, Object>) m.invoke(s);
+        Map<String, Object> item1 = (Map<String, Object>) schema.get("items");
+        Map<String, Object> props1 = (Map<String, Object>) item1.get("properties");
+        Map<String, Object> sub1 = (Map<String, Object>) props1.get("subtasks");
+        Map<String, Object> item2 = sub1 != null ? (Map<String, Object>) sub1.get("items") : null;
+        Map<String, Object> props2 = item2 != null ? (Map<String, Object>) item2.get("properties") : null;
+        Map<String, Object> sub2 = props2 != null ? (Map<String, Object>) props2.get("subtasks") : null;
+        Map<String, Object> item3 = sub2 != null ? (Map<String, Object>) sub2.get("items") : null;
+        Map<String, Object> props3 = item3 != null ? (Map<String, Object>) item3.get("properties") : null;
+        check("默认 maxDepth=3：1/2 级有 subtasks，第 3 级不再带 subtasks（有界无递归）",
+                sub1 != null && sub2 != null && props3 != null && !props3.containsKey("subtasks"));
+        check("1 级 description 含自适应层级/预算规则",
+                String.valueOf(schema.get("description")).contains("自适应层级")
+                        && String.valueOf(schema.get("description")).contains("16"));   // maxItems=8*2
+
+        TLDynamicAgentSkillSelfTest s2 = newSkillWith(dir, "maxDepth", "1");
+        Map<String, Object> schema2 = (Map<String, Object>) m.invoke(s2);
+        Map<String, Object> i1 = (Map<String, Object>) schema2.get("items");
+        Map<String, Object> p1 = (Map<String, Object>) i1.get("properties");
+        check("maxDepth=1：顶层 item 无 subtasks 属性", !p1.containsKey("subtasks"));
+    }
+
+    // ======================== 22. v1 迁移与加载校验 ========================
+
+    private static void v1PlanMigrationAndValidation() throws Exception {
+        section("22. v1 计划自动迁移 + 加载结构校验（父存在/父子环/不受当前预算限制）");
+        Path dir = Files.createTempDirectory("dynagent-22");
+        TLDynamicAgentSkillSelfTest s = newSkill(dir);
+        // v1 计划（无 schemaVersion/parentId）resume：迁移为 v2 并正常运行 pending 叶子
+        Path tasksDir = dir.resolve("u1").resolve("tasks");
+        Files.createDirectories(tasksDir);
+        String v1 = "{\"schemaVersion\":1,\"planId\":\"dpv1\",\"goal\":\"旧计划\",\"status\":\"active\","
+                + "\"revision\":2,\"sessionId\":\"webchat_u1_22\",\"rootSessionId\":\"webchat_u1_22\","
+                + "\"userId\":\"u1\",\"tasks\":["
+                + "{\"id\":\"t1\",\"title\":\"旧一\",\"instruction\":\"做一\",\"deps\":[],\"agent\":\"worker\","
+                + "\"status\":\"done\",\"result\":\"R1\",\"error\":\"\"},"
+                + "{\"id\":\"t2\",\"title\":\"旧二\",\"instruction\":\"做二\",\"deps\":[\"t1\"],\"agent\":\"worker\","
+                + "\"status\":\"pending\",\"result\":\"\",\"error\":\"\"}]}";
+        Files.write(tasksDir.resolve("webchat_u1_22.json"), v1.getBytes(StandardCharsets.UTF_8));
+        Map<String, Object> resumeIn = new LinkedHashMap<>();
+        resumeIn.put("resume", true);
+        TLMsg r = call(s, "webchat_u1_22", "webchat_u1_22", "u1", resumeIn);
+        check("v1 计划 resume 成功且只跑 pending 叶子 t2", r.parseBoolean(RESULT, false)
+                && wfNodes(s.workflowRequests.get(0)).size() == 1
+                && keyOf(wfNodes(s.workflowRequests.get(0)), "t2") != null);
+        JsonObject migrated = readPlan(dir, "u1", "webchat_u1_22");
+        check("加载后迁移 schemaVersion=2 且 parentId 为空",
+                migrated.get("schemaVersion").getAsInt() == 2
+                        && "".equals(parentIdOf(migrated, "t1")) && "".equals(parentIdOf(migrated, "t2")));
+        check("旧计划叶子依赖保留（t2 仍依赖 t1）", taskDepsOf(migrated, "t2").contains("t1"));
+
+        // 损坏 parentId（父不存在）
+        String badParent = v1.replace("\"schemaVersion\":1", "\"schemaVersion\":2")
+                .replace("\"id\":\"t2\",\"title\":\"旧二\"", "\"id\":\"t2\",\"parentId\":\"nope\",\"title\":\"旧二\"")
+                .replace("webchat_u1_22", "webchat_u1_22b");
+        Files.write(tasksDir.resolve("webchat_u1_22b.json"), badParent.getBytes(StandardCharsets.UTF_8));
+        TLMsg rb = call(s, "webchat_u1_22b", "webchat_u1_22b", "u1", resumeIn);
+        check("损坏 parentId（父不存在）→ resume 拒绝并报父任务不存在",
+                !rb.parseBoolean(RESULT, true)
+                        && rb.getStringParam(AI_P_SKILLOUTPUT, "").contains("父任务不存在"));
+
+        // 父子环
+        String cycle = "{\"schemaVersion\":2,\"planId\":\"dpc\",\"goal\":\"g\",\"status\":\"active\","
+                + "\"revision\":1,\"sessionId\":\"webchat_u1_22c\",\"rootSessionId\":\"webchat_u1_22c\","
+                + "\"userId\":\"u1\",\"tasks\":["
+                + "{\"id\":\"t1\",\"parentId\":\"t2\",\"title\":\"a\",\"instruction\":\"a\",\"deps\":[],\"agent\":\"worker\",\"status\":\"pending\"},"
+                + "{\"id\":\"t2\",\"parentId\":\"t1\",\"title\":\"b\",\"instruction\":\"b\",\"deps\":[],\"agent\":\"worker\",\"status\":\"pending\"}]}";
+        Files.write(tasksDir.resolve("webchat_u1_22c.json"), cycle.getBytes(StandardCharsets.UTF_8));
+        TLMsg rc = call(s, "webchat_u1_22c", "webchat_u1_22c", "u1", resumeIn);
+        check("父子关系成环 → resume 拒绝", !rc.parseBoolean(RESULT, true)
+                && rc.getStringParam(AI_P_SKILLOUTPUT, "").contains("父子关系存在环"));
+
+        // 旧计划不受当前 maxDepth=1 限制（3 级树照常加载续跑）
+        TLDynamicAgentSkillSelfTest sLimit = newSkillWith(dir, "maxDepth", "1", "maxTasks", "1");
+        String deepPlan = "{\"schemaVersion\":2,\"planId\":\"dpd\",\"goal\":\"g\",\"status\":\"active\","
+                + "\"revision\":1,\"sessionId\":\"webchat_u1_22d\",\"rootSessionId\":\"webchat_u1_22d\","
+                + "\"userId\":\"u1\",\"tasks\":["
+                + "{\"id\":\"g1\",\"parentId\":\"\",\"title\":\"组\",\"instruction\":\"\",\"deps\":[],\"agent\":\"worker\",\"status\":\"pending\"},"
+                + "{\"id\":\"g2\",\"parentId\":\"g1\",\"title\":\"子组\",\"instruction\":\"\",\"deps\":[],\"agent\":\"worker\",\"status\":\"pending\"},"
+                + "{\"id\":\"t1\",\"parentId\":\"g2\",\"title\":\"叶\",\"instruction\":\"做\",\"deps\":[],\"agent\":\"worker\",\"status\":\"pending\"}]}";
+        Files.write(tasksDir.resolve("webchat_u1_22d.json"), deepPlan.getBytes(StandardCharsets.UTF_8));
+        TLMsg rd = call(sLimit, "webchat_u1_22d", "webchat_u1_22d", "u1", resumeIn);
+        check("旧嵌套计划不受当前 maxDepth=1/maxTasks=1 限制（照常续跑叶子）",
+                rd.parseBoolean(RESULT, false)
+                        && sLimit.workflowRequests.size() >= 1
+                        && wfNodes(sLimit.workflowRequests.get(0)).size() == 1);
+    }
+
+    // ======================== 23. fromTodo：按现有 todo 清单执行 ========================
+
+    private static void fromTodoMode() throws Exception {
+        section("23. fromTodo：直接按当前会话未完成 todo 清单执行");
+        Path dir = Files.createTempDirectory("dynagent-23");
+        TLDynamicAgentSkillSelfTest s = newSkill(dir);
+        Path tasksDir = dir.resolve("u1").resolve("tasks");
+        Files.createDirectories(tasksDir);
+        String todoMd = "任务清单（3 项：1 完成 / 1 进行中 / 1 待执行）：\n"
+                + "- [x] 已完成事项\n- [~] 进行中事项\n- [ ] 待执行事项\n";
+        Files.write(tasksDir.resolve("webchat_u1_23.md"), todoMd.getBytes(StandardCharsets.UTF_8));
+        Map<String, Object> in = new LinkedHashMap<>();
+        in.put("fromTodo", true);
+        TLMsg r = call(s, "webchat_u1_23", "webchat_u1_23", "u1", in);
+        check("fromTodo 成功：未完成 2 条生成 2 个节点（不含已完成项）",
+                r.parseBoolean(RESULT, false) && wfNodes(s.workflowRequests.get(0)).size() == 2);
+        Map<String, Map<String, String>> nodes = wfNodes(s.workflowRequests.get(0));
+        boolean hasRun = false, hasPend = false, hasDone = false;
+        for (String k : nodes.keySet()) {
+            String task = nodes.get(k).get("task");
+            if (task.contains("进行中事项")) hasRun = true;
+            if (task.contains("待执行事项")) hasPend = true;
+            if (task.contains("已完成事项")) hasDone = true;
+        }
+        check("fromTodo 节点 task=清单条目文本（含进行中/待执行，不含已完成）",
+                hasRun && hasPend && !hasDone);
+        JsonObject pj = readPlan(dir, "u1", "webchat_u1_23");
+        check("fromTodo 计划落盘：goal=执行当前 todo 清单 + 2 个叶子",
+                "执行当前 todo 清单".equals(pj.get("goal").getAsString())
+                        && pj.getAsJsonArray("tasks").size() == 2);
+        check("fromTodo 计划已回写完成", "done".equals(pj.get("status").getAsString()));
+
+        // 无 todo 清单 → 明确失败
+        Map<String, Object> in2 = new LinkedHashMap<>();
+        in2.put("fromTodo", true);
+        TLMsg r2 = call(s, "webchat_u1_23b", "webchat_u1_23b", "u1", in2);
+        check("fromTodo 无清单 → 明确失败（不调工作流）",
+                !r2.parseBoolean(RESULT, true)
+                        && r2.getStringParam(AI_P_SKILLOUTPUT, "").contains("没有未完成的 todo 清单")
+                        && s.workflowRequests.size() == 1);
+
+        // tasks 优先于 fromTodo
+        Map<String, Object> in3 = new LinkedHashMap<>();
+        in3.put("fromTodo", true);
+        in3.put("task", "显式任务");
+        in3.put("tasks", Arrays.asList(taskMap("x1", "显式拆解", null, "worker")));
+        TLMsg r3 = call(s, "webchat_u1_23", "webchat_u1_23", "u1", in3);
+        check("tasks 存在时优先用 tasks（忽略 fromTodo）", r3.parseBoolean(RESULT, false)
+                && wfNodes(s.workflowRequests.get(1)).size() == 1
+                && keyOf(wfNodes(s.workflowRequests.get(1)), "x1") != null);
+    }
+
     // ======================== 工具 ========================
 
     private static TLDynamicAgentSkillSelfTest newSkill(Path dir) {
+        return newSkillWith(dir);
+    }
+
+    private static TLDynamicAgentSkillSelfTest newSkillWith(Path dir, String... kv) {
         TLDynamicAgentSkillSelfTest s = new TLDynamicAgentSkillSelfTest();
         s.params = new HashMap<>();
         s.params.put("dataDir", dir.toString());
@@ -633,6 +1090,7 @@ public class TLDynamicAgentSkillSelfTest extends TLDynamicAgentSkill {
         s.params.put("agentCatalog", "worker|aiagent|dynamicWorker_config.xml|通用执行助手;"
                 + "file|aiagent|fileAgent_config.xml|文件操作专家;"
                 + "code|aiagent|codeAgent_config.xml|代码执行");
+        for (int i = 0; i + 1 < kv.length; i += 2) s.params.put(kv[i], kv[i + 1]);
         s.setModuleParams();
         return s;
     }
