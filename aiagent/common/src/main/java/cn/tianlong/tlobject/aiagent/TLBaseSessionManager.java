@@ -388,6 +388,13 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         String userId = msg.getStringParam("userId", null);
         String sessionId = msg.getStringParam("sessionId", null);
         java.util.Map<String, Object> meta = findIncompleteMeta(userId, sessionId);
+        // 纵深防御：全局断点探测（未指定 sessionId）不返回内部派生业务会话（biz:*）——
+        // 子 Agent 的断点不是用户可恢复的断点；显式按 sessionId 查仍可定位（排障/内部路径）
+        if (meta != null && (sessionId == null || sessionId.isEmpty())
+                && TLAiAgentParamString.isInternalSessionId(
+                        String.valueOf(meta.getOrDefault("sessionId", "")))) {
+            meta = null;
+        }
         if (meta == null) return createMsg().setParam(RESULT, false);
         String state = String.valueOf(meta.getOrDefault("state", ""));
         // approvalId 统一从轮次明细取（会话汇总表无该列；取该会话最后一个待批轮）。

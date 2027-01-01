@@ -282,6 +282,11 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
                 if (sessionId != null && !sessionId.isEmpty()) {
                     sql += " and session_id=?";
                     p.put("session_id", sessionId);
+                } else {
+                    // 全局断点探测忽略内部派生业务会话（biz:*，如 dialogAgent 的子 Agent aiagent_master）：
+                    // 其失败/待批由父轮转成 tool 结果并收口，不是用户可恢复的断点（显式 sessionId 查询不受限）
+                    sql += " and session_id not like ?";
+                    p.put("excludeInternalPrefix", INTERNAL_SESSION_PREFIX + "%");
                 }
                 sql += " order by created_at desc limit 1";
                 TLMsg pr = putMsg(roundsTable, createMsg().setAction(DB_QUERY)
@@ -314,6 +319,9 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
             if (sessionId != null && !sessionId.isEmpty()) {
                 sql += " and session_id=?";
                 p.put("session_id", sessionId);
+            } else {
+                sql += " and session_id not like ?";
+                p.put("excludeInternalPrefix", INTERNAL_SESSION_PREFIX + "%");
             }
             sql += " order by last_active desc limit 1";
             TLMsg result = putMsg(sessTable, createMsg().setAction(DB_QUERY)

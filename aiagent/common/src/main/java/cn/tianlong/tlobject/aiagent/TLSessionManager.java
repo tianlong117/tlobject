@@ -256,13 +256,24 @@ public class TLSessionManager extends TLBaseSessionManager {
                     String fn = f.getName();
                     if (!fn.endsWith("_" + sidFilter + ".json") && !fn.equals(sidFilter + ".json")) continue;
                 }
-                java.util.Map<String, Object> pr = findOpenPendingRound(f);
+                TLMsg meta = readLastLineMeta(f);
+                String metaSid = meta == null ? "" : meta.getStringParam("sessionId", "");
+                // 全局断点探测（未指定 sessionId）忽略内部派生业务会话（biz:*，如 dialogAgent 的子 Agent
+                // aiagent_master）：子 Agent 的失败/待批由其父轮消费并收口，不是用户可恢复的断点；
+                // 不过滤会在根会话正常完成后仍弹出隐藏子会话的假断点（显式按 sessionId 查不受限）。
+                boolean skipInternal = sidFilter == null
+                        && TLAiAgentParamString.isInternalSessionId(metaSid);
+                java.util.Map<String, Object> pr = skipInternal ? null : findOpenPendingRound(f);
+                if (pr != null && sidFilter == null
+                        && TLAiAgentParamString.isInternalSessionId(
+                                String.valueOf(pr.getOrDefault("sessionId", "")))) {
+                    pr = null;
+                }
                 if (pr != null && (bestPendingFile == null || f.lastModified() > bestPendingFile.lastModified())) {
                     bestPendingFile = f;
                     bestPendingRound = pr;
                 }
-                TLMsg meta = readLastLineMeta(f);
-                if (meta == null) continue;
+                if (meta == null || skipInternal) continue;
                 String st = meta.getStringParam("state", "");
                 if (SESSION_STATE_CHECKPOINT.equals(st) || SESSION_STATE_PENDING_APPROVAL.equals(st)) {
                     if (best == null || f.lastModified() > best.lastModified()) {
