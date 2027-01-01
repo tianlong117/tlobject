@@ -231,6 +231,17 @@ public class TLSessionManager extends TLBaseSessionManager {
     @Override
     @SuppressWarnings("unchecked")
     protected java.util.Map<String, Object> findIncompleteMeta(String userId, String sessionId) {
+        return findIncompleteMeta(userId, sessionId, null);
+    }
+
+    /**
+     * 带排除集合的未完成断点查找（全局探测：跳过正在本进程运行的会话——运行中轮次的
+     * checkpoint 快照不是意外中断断点）。显式 sessionId 查询不受 exclude 影响。
+     */
+    @Override
+    @SuppressWarnings("unchecked")
+    protected java.util.Map<String, Object> findIncompleteMeta(String userId, String sessionId,
+                                                               java.util.Set<String> excludeSessionIds) {
         try {
             java.io.File dir = new java.io.File(getSessionStorePath(userId));
             if (!dir.exists() || !dir.isDirectory()) return null;
@@ -241,6 +252,7 @@ public class TLSessionManager extends TLBaseSessionManager {
             // 匹配该 sessionId 的全部 Agent 前缀文件（历史可能有多文件），而不是任意取一个
             String sidFilter = (sessionId != null && !sessionId.isEmpty())
                     ? sanitizePathSegment(sessionId) : null;
+            boolean applyExclude = sidFilter == null && excludeSessionIds != null && !excludeSessionIds.isEmpty();
 
             // 两类候选同时扫描：
             //  a) 开态待批轮（pending_approval 黏住语义）：文件内按 roundId last-wins 后仍为 pending_approval 的最大 roundSeq——
@@ -269,13 +281,19 @@ public class TLSessionManager extends TLBaseSessionManager {
                                 String.valueOf(pr.getOrDefault("sessionId", "")))) {
                     pr = null;
                 }
+                // 全局探测排除正在运行的会话（调用方确认 running 后传入；显式查询不受限）
+                if (pr != null && applyExclude
+                        && excludeSessionIds.contains(String.valueOf(pr.getOrDefault("sessionId", "")))) {
+                    pr = null;
+                }
                 if (pr != null && (bestPendingFile == null || f.lastModified() > bestPendingFile.lastModified())) {
                     bestPendingFile = f;
                     bestPendingRound = pr;
                 }
                 if (meta == null || skipInternal) continue;
                 String st = meta.getStringParam("state", "");
-                if (SESSION_STATE_CHECKPOINT.equals(st) || SESSION_STATE_PENDING_APPROVAL.equals(st)) {
+                boolean excluded = applyExclude && excludeSessionIds.contains(metaSid);
+                if (!excluded && (SESSION_STATE_CHECKPOINT.equals(st) || SESSION_STATE_PENDING_APPROVAL.equals(st))) {
                     if (best == null || f.lastModified() > best.lastModified()) {
                         best = f;
                         bestMeta = meta;

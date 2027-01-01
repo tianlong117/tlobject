@@ -126,6 +126,12 @@ public class TLAgentServiceResumeProbeSelfTest implements TLParamString {
             return probeRuns;
         }
 
+        /** 本测试不模拟运行中会话（运行中跳过断点的用例见 RunningSessionNotCheckpointSelfTest）。 */
+        @Override
+        protected boolean isSessionRunning(TLMsg msg, String sessionId) {
+            return false;
+        }
+
         @Override
         protected boolean abortWorkflowRun(String userId, String workflowName, String threadId) {
             aborted.add(threadId);

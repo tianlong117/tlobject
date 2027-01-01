@@ -1709,11 +1709,33 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
 
     /** 恢复断点会话 → SessionManager */
     private TLMsg doResume(Object fromWho, TLMsg msg) {
-        TLMsg incompleteResult = putSafe(targetSessionManager(msg), createMsg()
-                .setAction("findIncomplete")
-                .setParam("userId", msg.getStringParam("userId", null))
-                // 会话级定位：webui 批准后的自动续跑按目标会话恢复（空串 = 不限定，保持旧行为）
-                .setParam("sessionId", msg.getStringParam("sessionId", "")));
+        String userId = msg.getStringParam("userId", null);
+        // 会话级定位：webui 批准后的自动续跑按目标会话恢复（空串 = 不限定，保持旧行为）
+        String wantSessionId = msg.getStringParam("sessionId", "");
+        boolean explicitSession = wantSessionId != null && !wantSessionId.isEmpty();
+        // 正在本进程运行的会话不是断点：运行中的轮次在存储里同样是 checkpoint 快照，
+        // 但重新登录后由「继续会话」自动接入实时流（attach）继续观看——不能当"意外中断断点"
+        // 弹「断点续传」（2027-01-02 真机：任务运行中退出登录再登录被提示恢复）。
+        // 全局探测把 running 候选逐个加入 exclude，继续找下一个真正的断点。
+        java.util.Set<String> excluded = new java.util.LinkedHashSet<>();
+        TLMsg incompleteResult = null;
+        for (int attempt = 0; attempt < 16; attempt++) {
+            TLMsg query = createMsg()
+                    .setAction("findIncomplete")
+                    .setParam("userId", userId)
+                    .setParam("sessionId", wantSessionId == null ? "" : wantSessionId);
+            if (!excluded.isEmpty())
+                query.setParam("excludeSessionIds", new java.util.ArrayList<>(excluded));
+            incompleteResult = putSafe(targetSessionManager(msg), query);
+            if (incompleteResult == null || !incompleteResult.parseBoolean(RESULT, false)) {
+                return fail("没有可恢复的断点会话");
+            }
+            String candSid = incompleteResult.getStringParam("sessionId", "");
+            if (candSid.isEmpty() || !isSessionRunning(msg, candSid)) break;
+            if (explicitSession) return fail("会话正在运行中，无需断点恢复");
+            if (!excluded.add(candSid)) return fail("没有可恢复的断点会话");   // 排除无效（防御死循环）
+            incompleteResult = null;
+        }
         if (incompleteResult == null || !incompleteResult.parseBoolean(RESULT, false)) {
             return fail("没有可恢复的断点会话");
         }
@@ -1738,6 +1760,29 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             if (wfRuns != null && !wfRuns.isEmpty()) data.put("workflowRuns", wfRuns);
         }
         return ok("找到断点会话", data);
+    }
+
+    /**
+     * 会话是否正在本进程运行（测试覆盖缝）。查询失败按"未在运行"处理（fail-open）：
+     * 不能因运行态查询故障把真正的断点藏掉——最坏多弹一次恢复提示，真 resume 时仍有
+     * 会话锁忙守卫兜底。agent 模块缺失（IGNOREMODULEISNULL=false 标记）视为无法运行。
+     */
+    protected boolean isSessionRunning(TLMsg msg, String sessionId) {
+        if (sessionId == null || sessionId.isEmpty()) return false;
+        String agent = targetAgent(msg);
+        if (agent == null || agent.isEmpty()) return false;
+        try {
+            TLMsg state = putSafe(agent, createMsg().setAction("getSessionRunState")
+                    .setParam(AI_P_SESSIONID, sessionId));
+            if (state == null) return false;
+            if (state.containsParam(IGNOREMODULEISNULL)
+                    && !state.parseBoolean(IGNOREMODULEISNULL, true)) return false;
+            if (!state.parseBoolean(RESULT, false)) return false;
+            return state.getIntParam("running", 0) > 0 || state.parseBoolean("hasChatThread", false);
+        } catch (Exception e) {
+            putLog("doResume: 查询会话运行态失败 " + sessionId + ": " + e, LogLevel.WARN);
+            return false;
+        }
     }
 
     /** 探测本轮可联动恢复的工作流 run（测试覆盖缝）：只返回"作为工具调用"的 run。 */
@@ -2911,6 +2956,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("sessionId", sessionId);
         data.put("running", result.getParam("running"));
+        data.put("hasChatThread", result.parseBoolean("hasChatThread", false));
         data.put("hasCancelFlag", result.parseBoolean("hasCancelFlag", false));
         data.put("hasTokenUsage", result.parseBoolean("hasTokenUsage", false));
         data.put("hasRoundLock", result.parseBoolean("hasRoundLock", false));

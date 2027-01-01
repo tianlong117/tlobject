@@ -271,6 +271,17 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
     @Override
     @SuppressWarnings("unchecked")
     protected java.util.Map<String, Object> findIncompleteMeta(String userId, String sessionId) {
+        return findIncompleteMeta(userId, sessionId, null);
+    }
+
+    /**
+     * 带排除集合的未完成断点查找（全局探测：跳过正在本进程运行的会话）。
+     * 显式 sessionId 查询不受 exclude 影响。
+     */
+    @Override
+    @SuppressWarnings("unchecked")
+    protected java.util.Map<String, Object> findIncompleteMeta(String userId, String sessionId,
+                                                               java.util.Set<String> excludeSessionIds) {
         try {
             // 1) 开态待批轮优先（轮次明细表直接查 state）——其后新轮次写入不得隐藏断点
             if (roundsTable == null) roundsTable = TLDatabase.getTable("aiSessionRounds", this);
@@ -287,6 +298,7 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
                     // 其失败/待批由父轮转成 tool 结果并收口，不是用户可恢复的断点（显式 sessionId 查询不受限）
                     sql += " and session_id not like ?";
                     p.put("excludeInternalPrefix", INTERNAL_SESSION_PREFIX + "%");
+                    sql += appendNotInExclude(p, excludeSessionIds);
                 }
                 sql += " order by created_at desc limit 1";
                 TLMsg pr = putMsg(roundsTable, createMsg().setAction(DB_QUERY)
@@ -322,6 +334,7 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
             } else {
                 sql += " and session_id not like ?";
                 p.put("excludeInternalPrefix", INTERNAL_SESSION_PREFIX + "%");
+                sql += appendNotInExclude(p, excludeSessionIds);
             }
             sql += " order by last_active desc limit 1";
             TLMsg result = putMsg(sessTable, createMsg().setAction(DB_QUERY)
@@ -331,6 +344,24 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
             if (rows == null || rows.isEmpty()) return null;
             return metaFromSessRow(rows.get(0));
         } catch (Exception e) { return null; }
+    }
+
+    /**
+     * 追加全局探测的会话排除条件（正在运行的会话不是断点）。参数按 LinkedHashMap 插入顺序
+     * 绑定占位符（与上面 user_id/state/excludeInternalPrefix 同口径），必须紧跟在对应 SQL 段后追加。
+     */
+    private static String appendNotInExclude(LinkedHashMap<String, Object> p,
+                                             java.util.Set<String> excludeSessionIds) {
+        if (excludeSessionIds == null || excludeSessionIds.isEmpty()) return "";
+        StringBuilder ph = new StringBuilder();
+        int i = 0;
+        for (String ex : excludeSessionIds) {
+            if (ex == null || ex.isEmpty()) continue;
+            ph.append(ph.length() == 0 ? "?" : ",?");
+            p.put("excludeSid_" + (i++), ex);
+        }
+        if (ph.length() == 0) return "";
+        return " and session_id not in (" + ph + ")";
     }
 
     // ======================== findLatestMeta（查 ai_sessions） ========================

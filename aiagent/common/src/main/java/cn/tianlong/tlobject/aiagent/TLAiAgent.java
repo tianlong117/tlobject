@@ -3959,6 +3959,8 @@ public class TLAiAgent extends TLBaseModule
         java.util.concurrent.atomic.AtomicBoolean flag = cancelFlags.get(runSid);
         return createMsg().setParam(RESULT, true)
                 .setParam("running", getSessionRunCount(runSid))
+                // 活跃 chat 线程（runCount 之外的独立判据：chatStream 提交前登记的窗口）
+                .setParam("hasChatThread", hasActiveChatThread(runSid))
                 .setParam("hasCancelFlag", flag != null)
                 // 取消标志的"值"：每轮 doChat 会把值复位为 false 但保留 map 条目，
                 // 只看 hasCancelFlag（containsKey）会把正常新一轮误判成"仍在停止"。

@@ -75,6 +75,18 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
      */
     protected abstract java.util.Map<String, Object> findIncompleteMeta(String userId, String sessionId);
 
+    /**
+     * 带排除集合的未完成断点查找（全局探测用：跳过正在本进程运行的会话）。
+     * 运行中的轮次在存储里同样是 checkpoint 快照，但它是"进行中"而非"意外中断断点"——
+     * 登录后由「继续会话」接入实时流继续观看，不该弹断点恢复框（2027-01-02 真机：任务运行中
+     * 退出登录再登录弹「断点续传」）。默认忽略 exclude（保持旧实现/测试替身兼容）；
+     * DB/文件实现覆盖为真正排除，支持调用方循环拿下一个候选。
+     */
+    protected java.util.Map<String, Object> findIncompleteMeta(String userId, String sessionId,
+                                                               java.util.Set<String> excludeSessionIds) {
+        return findIncompleteMeta(userId, sessionId);
+    }
+
     /** 删除指定会话的所有数据；返回是否删除成功（false → 上层不得报"已删除"） */
     protected abstract boolean deleteSessionData(String sessionId, String userId);
 
@@ -387,7 +399,11 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         // 断点后用户可能又聊过其他会话，最近会话是 completed 也应能找到断点）
         String userId = msg.getStringParam("userId", null);
         String sessionId = msg.getStringParam("sessionId", null);
-        java.util.Map<String, Object> meta = findIncompleteMeta(userId, sessionId);
+        // 全局探测可由调用方传 excludeSessionIds 排除已确认正在运行的会话（调用方循环驱动）
+        java.util.Set<String> exclude = parseExcludeSessionIds(msg.getParam("excludeSessionIds"));
+        java.util.Map<String, Object> meta = exclude.isEmpty()
+                ? findIncompleteMeta(userId, sessionId)
+                : findIncompleteMeta(userId, sessionId, exclude);
         // 纵深防御：全局断点探测（未指定 sessionId）不返回内部派生业务会话（biz:*）——
         // 子 Agent 的断点不是用户可恢复的断点；显式按 sessionId 查仍可定位（排障/内部路径）
         if (meta != null && (sessionId == null || sessionId.isEmpty())
@@ -409,15 +425,19 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
                     meta.put(AI_P_APPROVAL_ID, String.valueOf(aid));
             }
         }
-        // roundId：会话断点恢复联动按 (userId, roundId) 找回本轮中断的工作流 run。
-        // findIncompleteMeta 的两种来源不一定带 roundId（DB 汇总表兜底没有），
-        // 缺时从开态轮补取（只在探测路径发生，代价可接受）。
+        // roundId / iteration：会话断点恢复联动按 (userId, roundId) 找回本轮中断的工作流 run；
+        // 断点提示显示轮次号。findIncompleteMeta 的两种来源不一定带这两个字段（DB 汇总表兜底
+        // 两样都没有），缺时从开态轮补取（只在探测路径发生，代价可接受）。
         String roundId = String.valueOf(meta.getOrDefault("roundId", ""));
+        long iteration = asLong(meta.get("roundSeq"));
         String metaSid = String.valueOf(meta.getOrDefault("sessionId", ""));
-        if (roundId.isEmpty() && !metaSid.isEmpty()) {
+        if ((roundId.isEmpty() || iteration <= 0) && !metaSid.isEmpty()) {
             java.util.Map<String, Object> open =
                     findOpenRoundByState(loadRoundData(metaSid, userId), state);
-            if (open != null) roundId = String.valueOf(open.getOrDefault("roundId", ""));
+            if (open != null) {
+                if (roundId.isEmpty()) roundId = String.valueOf(open.getOrDefault("roundId", ""));
+                if (iteration <= 0) iteration = asLong(open.get("roundSeq"));
+            }
         }
         return createMsg()
                 .setParam(RESULT, true)
@@ -425,10 +445,29 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
                 .setParam("agentName", meta.getOrDefault("agentName", ""))
                 .setParam("userMessage", meta.getOrDefault("userMessage", ""))
                 .setParam("savedAt", meta.getOrDefault("savedAt", 0L))
-                .setParam("iteration", meta.getOrDefault("roundSeq", 0))
+                .setParam("iteration", iteration)
                 .setParam("state", state)
                 .setParam("roundId", roundId)
                 .setParam(AI_P_APPROVAL_ID, meta.getOrDefault(AI_P_APPROVAL_ID, ""));
+    }
+
+    /** 解析 excludeSessionIds 消息参数：集合/数组/逗号分隔字符串，统一为 LinkedHashSet。 */
+    private static java.util.Set<String> parseExcludeSessionIds(Object raw) {
+        java.util.Set<String> out = new java.util.LinkedHashSet<>();
+        if (raw == null) return out;
+        if (raw instanceof java.util.Collection) {
+            for (Object o : (java.util.Collection<?>) raw)
+                if (o != null && !String.valueOf(o).isEmpty()) out.add(String.valueOf(o));
+        } else if (raw instanceof Object[]) {
+            for (Object o : (Object[]) raw)
+                if (o != null && !String.valueOf(o).isEmpty()) out.add(String.valueOf(o));
+        } else {
+            for (String s : String.valueOf(raw).split(",")) {
+                String t = s == null ? "" : s.trim();
+                if (!t.isEmpty()) out.add(t);
+            }
+        }
+        return out;
     }
 
     /**
