@@ -1,6 +1,7 @@
 package cn.tianlong.tlobject.aiagent.skill.builtin;
 
 import cn.tianlong.tlobject.aiagent.TLAgentResult;
+import cn.tianlong.tlobject.aiagent.TLAgentReport;
 import cn.tianlong.tlobject.aiagent.TLBaseSkill;
 import cn.tianlong.tlobject.aiagent.TLConversationHistory;
 import cn.tianlong.tlobject.base.IObject;
@@ -485,6 +486,16 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         if (!ctx.sysUserId.isEmpty()) wfMsg.setSystemParam("userId", ctx.sysUserId);
         if (!ctx.sysRoundId.isEmpty()) wfMsg.setSystemParam(AI_P_ROUNDID, ctx.sysRoundId);
         if (!ctx.sysAgentName.isEmpty()) wfMsg.setSystemParam(AI_P_AGENTNAME, ctx.sysAgentName);
+        // 过程汇报路由（TLAgentReport）：节点 worker 的过程汇报回传给调用方 agent（逐级上传到会话 agent）
+        if (!ctx.reportTo.isEmpty()) {
+            wfMsg.setSystemParam(TLAgentReport.P_REPORT_TO, ctx.reportTo);
+            String callerPath = !ctx.reportPath.isEmpty() ? ctx.reportPath : ctx.sysAgentName;
+            if (!callerPath.isEmpty())
+                wfMsg.setSystemParam(TLAgentReport.P_REPORT_PATH, callerPath);
+            wfMsg.setSystemParam(TLAgentReport.P_REPORT_DEPTH, String.valueOf(ctx.reportDepth));
+        }
+        // 拆解完成的任务说明：汇报给会话 agent/界面（模型过程说明之外的结构化计划概述）
+        publishPlanReport(plan, ctx);
         // 计划/分组进度与嵌套关联：工作流 publisher 读取 input 的 plan 系统参数并写入 workflowProgress
         wfMsg.setSystemParam(AI_P_PLAN_ID, plan.planId);
         wfMsg.setSystemParam(AI_P_PLAN_REVISION, String.valueOf(plan.revision));
@@ -1059,6 +1070,10 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         c.sysUserId = asStr(msg.getSystemParam("userId", ""), "");
         c.sysRoundId = asStr(msg.getSystemParam(AI_P_ROUNDID, ""), "");
         c.sysAgentName = asStr(msg.getSystemParam(AI_P_AGENTNAME, ""), "");
+        // 过程汇报路由（TLAgentReport）：本技能被哪个 agent 调用/调用方路径与深度（节点汇报回传用）
+        c.reportTo = asStr(msg.getSystemParam(TLAgentReport.P_REPORT_TO, ""), "");
+        c.reportPath = asStr(msg.getSystemParam(TLAgentReport.P_REPORT_PATH, ""), "");
+        c.reportDepth = intParam(asStr(msg.getSystemParam(TLAgentReport.P_REPORT_DEPTH, ""), ""), 0);
         // 嵌套计划关联（父 dynamic 节点调用本技能时由工作流节点消息注入的系统参数；顶层为空）
         c.parentPlanId = asStr(msg.getSystemParam(AI_P_PARENT_PLAN_ID, ""), "").trim();
         c.parentTaskId = asStr(msg.getSystemParam(AI_P_PARENT_TASK_ID, ""), "").trim();
@@ -1528,6 +1543,51 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         }
     }
 
+    /**
+     * 拆解完成后的任务说明 → 过程汇报（TLAgentReport.KIND_PLAN）发给调用方 agent，逐级上传到
+     * 会话 agent/界面（仅深度 0 的顶层计划上聊天流；嵌套计划只进会话工作态）。
+     * 异常全吞：汇报是旁路，不影响任务执行。
+     */
+    private void publishPlanReport(PlanState plan, Ctx ctx) {
+        try {
+            if (plan == null || ctx == null || ctx.reportTo.isEmpty()) return;
+            IObject target = TLAgentReport.resolveEndpoint(ctx.reportTo);
+            if (target == null) return;
+            String brief = buildPlanBrief(plan);
+            if (brief.isEmpty()) return;
+            String callerPath = !ctx.reportPath.isEmpty() ? ctx.reportPath
+                    : (!ctx.sysAgentName.isEmpty() ? ctx.sysAgentName : "dynamic_agent");
+            TLMsg report = TLAgentReport.build(TLAgentReport.KIND_PLAN, brief,
+                    ctx.sysAgentName.isEmpty() ? "dynamic_agent" : ctx.sysAgentName,
+                    callerPath + "/dynamic_agent", ctx.reportDepth + 1,
+                    plan.depth == 0, ctx.sysSid, ctx.sysRoot, ctx.sysRoundId, ctx.sysUserId);
+            putMsg(target, report);
+        } catch (Throwable t) {
+            try { putLog("dynamic plan report failed: " + t, LogLevel.DEBUG); } catch (Throwable ignored) { }
+        }
+    }
+
+    /** 计划概述文本（给用户看的任务说明）：N 项 + 叶子标题清单 + 并行/依赖执行方式。 */
+    private String buildPlanBrief(PlanState plan) {
+        List<TaskState> leaves = leavesOf(plan);
+        if (leaves.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder("任务已拆分为 ").append(leaves.size()).append(" 项：");
+        int shown = 0;
+        for (TaskState t : leaves) {
+            if (shown >= 12) { sb.append("…"); break; }
+            if (shown > 0) sb.append("；");
+            String title = displayTitle(t);
+            sb.append(t.id).append(" ").append(title == null ? "" : title);
+            shown++;
+        }
+        boolean hasDeps = false;
+        for (TaskState t : leaves) {
+            if (t.deps != null && !t.deps.isEmpty()) { hasDeps = true; break; }
+        }
+        sb.append(hasDeps ? "。将按依赖关系并行执行，完成后汇总结果。" : "。将并行执行，完成后汇总结果。");
+        return truncate(sb.toString(), 600);
+    }
+
     private static Map<String, Object> buildPlanPayload(PlanState plan, Map<String, String> labels) {
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("planId", plan.planId == null ? "" : plan.planId);
@@ -1906,6 +1966,8 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         String sessionId = "", rootSessionId = "", userId = "";
         int depth = 0;
         String parentPlanId = "", parentTaskId = "";
+        String reportTo = "", reportPath = "";
+        int reportDepth = 0;
     }
 
     private static final class AgentType {

@@ -130,6 +130,29 @@ public class TLAiAgent extends TLBaseModule
     /** 是否把工具进度状态发布到 msgBus（UI 订阅）；默认关闭，主 agent 配 true，子 agent 不配 */
     protected boolean toolProgressToBus = false;
 
+    /** 过程汇报（TLAgentReport）：过程说明上聊天流的最大深度。0=只会话 agent 自己；1=再加直接委托的业务 agent（如 master）；更深层只进会话工作态/计划面板 */
+    protected int reportSpeakMaxDepth = 1;
+
+    /** 一轮汇报路由登记：rootSessionId|roundId → 路由（子 agent 汇报的中继转发/根判定用） */
+    private final Map<String, TLAgentReport.Route> reportRoutes = new ConcurrentHashMap<>();
+    /** 活跃流式轮次：会话 id → 输出 sink（会话 agent 把子 agent 的过程汇报转成 narration 帧推给界面） */
+    private final Map<String, ActiveStream> activeStreams = new ConcurrentHashMap<>();
+    /** 会话工作态：rootSessionId → 最近的过程汇报（有界；"会话 agent 知道在做什么"） */
+    private final Map<String, java.util.Deque<TLMsg>> sessionReports = new ConcurrentHashMap<>();
+    private static final int SESSION_REPORTS_MAX = 100;
+
+    private static final class ActiveStream {
+        final StreamSink sink;
+        final String roundId;
+        final String owner;
+
+        ActiveStream(StreamSink sink, String roundId, String owner) {
+            this.sink = sink;
+            this.roundId = roundId == null ? "" : roundId;
+            this.owner = owner == null ? "" : owner;
+        }
+    }
+
     /** 是否走意图缓存（TLIntentCacheProvider）。带审批门禁工具的 agent 配置 intentCache=false，
      *  防止被拒/危险操作的轮次被学习并在重复请求时命中缓存 */
     protected boolean intentCacheEnabled = true;
@@ -564,6 +587,12 @@ public class TLAiAgent extends TLBaseModule
         TLMsg terminalResult;
         boolean terminalAsFinal;
 
+        // 过程汇报路由（TLAgentReport）：newContext 按入口消息 systemArgs 计算后写入
+        String reportTo = "";
+        String agentPath = "";
+        int reportDepth = 0;
+        String selfEndpoint = "";
+
         boolean cancelled() {
             return cancelled != null && cancelled.get();
         }
@@ -832,6 +861,12 @@ public class TLAiAgent extends TLBaseModule
                 autoRecallMemory = TLDataUtils.parseBoolean(params.get("autoRecallMemory"), false);
             if (params.get("toolProgressToBus") != null)
                 toolProgressToBus = "true".equals(params.get("toolProgressToBus"));
+            if (params.get("reportSpeakMaxDepth") != null) {
+                try {
+                    int v = Integer.parseInt(params.get("reportSpeakMaxDepth").trim());
+                    if (v >= 0) reportSpeakMaxDepth = v;
+                } catch (NumberFormatException ignored) {}
+            }
             if (params.get("intentCache") != null)
                 intentCacheEnabled = "true".equals(params.get("intentCache"));
             if (params.get("defaultTemperature") != null) {
@@ -1736,6 +1771,13 @@ public class TLAiAgent extends TLBaseModule
             case TOOL_PROGRESS:
                 returnMsg = handleToolProgress(fromWho, msg);
                 break;
+            case TLAgentReport.ACTION:
+                // 子 agent（或技能/工作流）上报的过程汇报：中间层转发上级，会话 agent 推界面/记工作态
+                returnMsg = handleAgentReport(fromWho, msg);
+                break;
+            case "getAgentReports":
+                returnMsg = getAgentReports(msg);
+                break;
             default:
                 returnMsg = null;
         }
@@ -1836,6 +1878,11 @@ public class TLAiAgent extends TLBaseModule
         TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, AI_P_DYNAMIC_DEPTH);
         TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, AI_P_PARENT_PLAN_ID);
         TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, AI_P_PARENT_TASK_ID);
+        // 过程汇报路由：调用方端点/路径/深度透传——子 agent 据此把过程汇报 putMsg 回调用方
+        // （调用方端点由 ChatTurn.executeTasks 写在工具执行消息 systemArgs 上）
+        TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, TLAgentReport.P_REPORT_TO);
+        TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, TLAgentReport.P_REPORT_PATH);
+        TLMsgUtils.copySystemParamIfNotEmpty(msg, chatMsg, TLAgentReport.P_REPORT_DEPTH);
         // 嵌套审批恢复：对话 Agent 恢复其 pending 工具调用（本 Agent 的 SKILL_EXECUTE）时，
         // 执行器带 approvalDecision=approved。本 Agent 自己的会话里可能存着待批断点
         // （pending_approval）——加载自身会话断点并走标准 pending_approval 恢复路径。
@@ -1982,6 +2029,14 @@ public class TLAiAgent extends TLBaseModule
         ChatRunContext ctx = new ChatRunContext(fromWho, msg, sessionId, rootSid, roundId,
                 sink, preBegan);
         ctx.noHistory = noHistory;
+        // 过程汇报路由：父端点/路径/深度由调用方经入口消息 systemArgs 注入（executeAsTool / 工作流节点）；
+        // 缺省=根（会话 agent），自己的端点登记进弱引用注册表，供子 agent 直接 putMsg 回来。
+        TLAgentReport.Route route = TLAgentReport.routeFor(name, msg);
+        ctx.reportTo = route.reportTo;
+        ctx.agentPath = route.agentPath;
+        ctx.reportDepth = route.depth;
+        ctx.selfEndpoint = name + "#" + sessionId + "#" + roundId + "#" + System.nanoTime();
+        TLAgentReport.registerEndpoint(ctx.selfEndpoint, this);
         return ctx;
     }
 
@@ -2919,6 +2974,17 @@ public class TLAiAgent extends TLBaseModule
 
     /** 生命周期收尾：只清理本上下文真正建立过的资源。 */
     private void cleanupChatRun(ChatRunContext ctx) {
+        // 过程汇报：注销本轮端点；按端点匹配清理路由/活跃流（忙拒绝/重入层不能删在跑轮次的）
+        TLAgentReport.unregisterEndpoint(ctx.selfEndpoint);
+        if (!ctx.rootSid.isEmpty() && !ctx.roundId.isEmpty()) {
+            String rk = reportRouteKey(ctx.rootSid, ctx.roundId);
+            TLAgentReport.Route cur = reportRoutes.get(rk);
+            if (cur != null && ctx.selfEndpoint.equals(cur.endpoint)) reportRoutes.remove(rk, cur);
+        }
+        ActiveStream curStream = activeStreams.get(ctx.sessionId);
+        if (curStream != null && ctx.selfEndpoint.equals(curStream.owner)) {
+            activeStreams.remove(ctx.sessionId, curStream);
+        }
         if (ctx.lockAcquired) {
             // 只删仍属于本线程的锁：重入层（lockAcquired=false）不会走到这里，外层锁得以保留
             chatThreads.compute(ctx.sessionId,
@@ -2998,6 +3064,14 @@ public class TLAiAgent extends TLBaseModule
                     streamError(ctx, ctx.terminalResult.getStringParam(AI_P_RESPONSE, "Agent error"));
                 return ensureFailureEnvelope(ctx.terminalResult, ctx);
             }
+            // 真正开始执行本轮才登记汇报路由 / 流式输出 sink：并发忙拒绝的上下文不能覆盖在跑轮次的路由/流
+            if (!ctx.rootSid.isEmpty() && !ctx.roundId.isEmpty()) {
+                reportRoutes.put(reportRouteKey(ctx.rootSid, ctx.roundId),
+                        new TLAgentReport.Route(ctx.reportTo, ctx.agentPath, ctx.reportDepth, ctx.selfEndpoint));
+            }
+            if (sink != null && !sink.isNull()) {
+                activeStreams.put(ctx.sessionId, new ActiveStream(sink, ctx.roundId, ctx.selfEndpoint));
+            }
             final ChatRunContext runCtx = ctx;
             TurnPlan plan;
             if (msg != null && msg.containsParam(AI_P_LLMINPUT)) {
@@ -3028,6 +3102,11 @@ public class TLAiAgent extends TLBaseModule
             seed.todoStaleSkipTools = todoStaleSkipTools;
             seed.autoContinueOnLength = autoContinueOnLength;
             seed.continueOnLengthMax = continueOnLengthMax;
+            // 过程汇报路由（TLAgentReport）：ChatTurn 发自家过程汇报/向下透传给子 agent 用
+            seed.reportTo = ctx.reportTo;
+            seed.reportPath = ctx.agentPath;
+            seed.reportDepth = ctx.reportDepth;
+            seed.selfReportEndpoint = ctx.selfEndpoint;
             TurnRoles roles = new TurnRoles(ctx);
             TurnDeps turnDeps = new TurnDeps(getFactory(), this, llmProvider,
                     toolManager, toolExecutor, roles, roles, roles,
@@ -3602,6 +3681,8 @@ public class TLAiAgent extends TLBaseModule
      * 默认丢弃（子 agent 不配 toolProgressToBus 就不外发）。
      */
     protected TLMsg handleToolProgress(Object fromWho, TLMsg msg) {
+        // 子 agent：把工具活动汇报给上级 agent（逐级上传 → 会话 agent 工作态/界面）
+        emitOwnToolReport(msg);
         if (!toolProgressToBus) return null;
         try {
             Object bus = getModuleInFactory("msgBus");
@@ -3630,6 +3711,134 @@ public class TLAiAgent extends TLBaseModule
             try { putLog("toolProgress publish failed: " + t, LogLevel.DEBUG); } catch (Throwable ignored) {}
         }
         return null;
+    }
+
+    // ======================== 过程汇报（TLAgentReport：逐级上传到会话 agent / 界面） ========================
+
+    /** 汇报路由 key：rootSessionId|roundId（一轮内全链一致）。 */
+    private static String reportRouteKey(String rootSid, String roundId) {
+        return (rootSid == null ? "" : rootSid) + "|" + (roundId == null ? "" : roundId);
+    }
+
+    private static String cleanSysStr(Object v) {
+        if (v == null) return "";
+        String s = String.valueOf(v).trim();
+        return "null".equals(s) ? "" : s;
+    }
+
+    /**
+     * 子 agent 的一步工具活动 → 汇报给上级 agent（kind=tool）。根 agent（会话 agent）不发：
+     * 它的工具进度走既有 toolProgressToBus / 计划面板。异常全吞，不影响工具执行。
+     */
+    private void emitOwnToolReport(TLMsg msg) {
+        try {
+            if (msg == null || name == null || name.isEmpty()) return;
+            String sid = cleanSysStr(msg.getSystemParam(AI_P_SESSIONID, ""));
+            String rootSid = cleanSysStr(msg.getSystemParam("rootSessionId", ""));
+            if (rootSid.isEmpty()) rootSid = sid;
+            String roundId = cleanSysStr(msg.getStringParam("roundId", ""));
+            TLAgentReport.Route route = reportRoutes.get(reportRouteKey(rootSid, roundId));
+            if (route == null || route.reportTo.isEmpty()) return;
+            IObject target = TLAgentReport.resolveEndpoint(route.reportTo);
+            if (target == null || target == this) return;
+            String tool = cleanSysStr(msg.getStringParam("toolDisplayName", ""));
+            if (tool.isEmpty()) {
+                tool = cleanSysStr(msg.getStringParam("toolName", ""));
+                if (tool.isEmpty()) tool = "工具";
+            }
+            String status = cleanSysStr(msg.getStringParam("status", ""));
+            long dur = msg.getLongParam("durationMs", 0L);
+            String text = TOOL_STATUS_STARTING.equals(status) || status.isEmpty()
+                    ? "正在调用 " + tool
+                    : tool + " " + statusTextOf(status) + (dur > 0 ? "（" + dur + "ms）" : "");
+            TLMsg report = TLAgentReport.build(TLAgentReport.KIND_TOOL, text, name,
+                    route.agentPath, route.depth, false,
+                    sid, rootSid, roundId, cleanSysStr(msg.getSystemParam("userId", "")));
+            putMsg(target, report);
+        } catch (Throwable t) {
+            try { putLog("agent tool report failed: " + t, LogLevel.DEBUG); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static String statusTextOf(String status) {
+        if (TOOL_STATUS_DONE.equals(status)) return "完成";
+        if (TOOL_STATUS_ERROR.equals(status)) return "失败";
+        if (TOOL_STATUS_TIMEOUT.equals(status)) return "超时";
+        if (TOOL_STATUS_ABORTED.equals(status)) return "已中断";
+        if (TOOL_STATUS_SKIPPED.equals(status)) return "跳过";
+        if (TOOL_STATUS_REJECTED.equals(status)) return "被拒绝";
+        if (TOOL_STATUS_PENDING.equals(status)) return "待批准";
+        if (TOOL_STATUS_CLARIFIED.equals(status)) return "待澄清";
+        return status;
+    }
+
+    /**
+     * 过程汇报处理（agentReport 动作）：
+     * 有上级（本轮路由 reportTo 非空）→ 原样转发给上级 agent 的输入接口（加 hop，防环）；
+     * 会话 agent（根）→ 记入会话工作态，并按策略把过程说明转成当前轮次的 narration 帧推给界面。
+     * 全程非阻塞、异常全吞，绝不进入 LLM/工具循环。
+     */
+    protected TLMsg handleAgentReport(Object fromWho, TLMsg msg) {
+        try {
+            if (msg == null) return null;
+            if (msg.getIntParam(TLAgentReport.F_HOP, 0) > TLAgentReport.MAX_HOP) return null;
+            String sid = cleanSysStr(msg.getSystemParam(AI_P_SESSIONID, ""));
+            String rootSid = cleanSysStr(msg.getSystemParam("rootSessionId", ""));
+            if (rootSid.isEmpty()) rootSid = sid;
+            String roundId = cleanSysStr(msg.getSystemParam(AI_P_ROUNDID, ""));
+            TLAgentReport.Route route = reportRoutes.get(reportRouteKey(rootSid, roundId));
+            if (route != null && !route.reportTo.isEmpty()) {
+                IObject parent = TLAgentReport.resolveEndpoint(route.reportTo);
+                if (parent == null || parent == this) return null;
+                putMsg(parent, TLAgentReport.relayCopy(msg));
+                return null;
+            }
+            ActiveStream as = activeStreams.get(rootSid);
+            if (route == null && as == null) return null; // 未知归属且非活跃会话：静默丢弃
+            recordSessionReport(rootSid, msg);
+            if (as != null && TLAgentReport.isSpeakable(msg, reportSpeakMaxDepth)) {
+                String text = msg.getStringParam(TLAgentReport.F_TEXT, "");
+                if (text != null && !text.trim().isEmpty()) {
+                    as.sink.onNarration(text, false, 0);
+                }
+            }
+        } catch (Throwable t) {
+            try { putLog("agent report handle failed: " + t, LogLevel.DEBUG); } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    /** 记一条过程汇报进会话工作态（有界，按 rootSessionId 归集；会话 agent / 外部查询用）。 */
+    private void recordSessionReport(String rootSid, TLMsg msg) {
+        if (rootSid == null || rootSid.isEmpty()) return;
+        java.util.Deque<TLMsg> q = sessionReports.computeIfAbsent(rootSid,
+                k -> new java.util.concurrent.ConcurrentLinkedDeque<>());
+        TLMsg copy = new TLMsg();
+        copy.setAction(TLAgentReport.ACTION);
+        copy.addArgs(msg.getArgs());
+        copy.addSystemArgs(msg.getSystemArgs());
+        q.addLast(copy);
+        while (q.size() > SESSION_REPORTS_MAX) q.pollFirst();
+    }
+
+    /** 查询会话工作态（getAgentReports 动作）：参数 sessionId / systemArgs sessionId。 */
+    protected TLMsg getAgentReports(TLMsg msg) {
+        String sid = msg != null ? cleanSysStr(msg.getStringParam(AI_P_SESSIONID, "")) : "";
+        if (sid.isEmpty() && msg != null) sid = cleanSysStr(msg.getSystemParam(AI_P_SESSIONID, ""));
+        java.util.Deque<TLMsg> q = sid.isEmpty() ? null : sessionReports.get(sid);
+        java.util.List<Map<String, Object>> out = new ArrayList<>();
+        if (q != null) {
+            for (TLMsg r : q) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("kind", r.getStringParam(TLAgentReport.F_KIND, ""));
+                m.put("text", r.getStringParam(TLAgentReport.F_TEXT, ""));
+                m.put("agent", r.getStringParam(TLAgentReport.F_AGENT, ""));
+                m.put("agentPath", r.getStringParam(TLAgentReport.F_AGENT_PATH, ""));
+                m.put("depth", r.getIntParam(TLAgentReport.F_DEPTH, 0));
+                out.add(m);
+            }
+        }
+        return createMsg().setParam(RESULT, true).setParam("reports", out);
     }
 
     /**

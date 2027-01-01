@@ -955,6 +955,12 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 .setSystemParam("userId", seed.userId)
                 .setSystemParam(AI_P_ROUNDID, seed.roundId)
                 .setSystemParam(AI_P_AGENTNAME, seed.agentName);
+        // 过程汇报路由（TLAgentReport）：子 agent 调用（agent 工具/技能/工作流）据此把汇报回传给本 agent
+        if (seed.selfReportEndpoint != null && !seed.selfReportEndpoint.isEmpty()) {
+            execMsg.setSystemParam(TLAgentReport.P_REPORT_TO, seed.selfReportEndpoint);
+            execMsg.setSystemParam(TLAgentReport.P_REPORT_PATH, seed.reportPath);
+            execMsg.setSystemParam(TLAgentReport.P_REPORT_DEPTH, String.valueOf(seed.reportDepth));
+        }
         // 副作用幂等作用域（workflow 节点/Agent 组派发时注入在入口消息上）：透传到工具执行消息
         Object idemScope = seed.msg != null ? seed.msg.getSystemParam(AI_P_IDEMPOTENCY_SCOPE, null) : null;
         if (idemScope != null && !String.valueOf(idemScope).trim().isEmpty()) {
@@ -1579,15 +1585,39 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
     /**
      * 工具轮过程解说：模型写了正文就用模型的，没写按工具名 + 白名单参数合成。
      * 不写额外 metadata——toolCalls 已随 assistant 消息持久化，回放按同规则重算。
+     *
+     * <p>有流式 sink（人类入口/会话 agent）走原 onNarration；无 sink 的子 agent（master /
+     * 工作流节点等）把过程说明作为 {@link TLAgentReport} 汇报沿调用链逐级上传到会话 agent，
+     * 由会话 agent 推到界面——阻塞期间也能看到"正在做什么"。</p>
      */
     private void emitNarration(TLMsg llmResponse, List<TLToolCall> toolCalls) {
-        if (seed.sink == null || seed.sink.isNull()) return;
         String content = llmResponse != null ? llmResponse.getStringParam(AI_P_RESPONSE, "") : "";
         String narration = content == null ? "" : content.trim();
         if (narration.isEmpty()) narration = TLProcessNarration.forToolCalls(toolCalls);
         if (narration.isEmpty()) return;
         narration = TLProcessNarration.clip(narration, TLProcessNarration.MAX_NARRATION_CHARS);
-        seed.sink.onNarration(narration, isStreaming(), iteration);
+        if (seed.sink != null && !seed.sink.isNull()) {
+            seed.sink.onNarration(narration, isStreaming(), iteration);
+            return;
+        }
+        emitAgentReport(TLAgentReport.KIND_NARRATION, narration, false);
+    }
+
+    /** 发一份过程汇报给上级 agent（seed.reportTo 为父端点 id；空=根，无上级，不发）。异常全吞。 */
+    private void emitAgentReport(String kind, String text, boolean speak) {
+        try {
+            if (seed == null || text == null || text.trim().isEmpty()) return;
+            String to = seed.reportTo;
+            if (to == null || to.isEmpty() || to.equals(seed.selfReportEndpoint)) return;
+            cn.tianlong.tlobject.base.IObject target = TLAgentReport.resolveEndpoint(to);
+            if (target == null || target == this) return;
+            TLMsg report = TLAgentReport.build(kind, text, seed.agentName, seed.reportPath,
+                    seed.reportDepth, speak, seed.sessionId, seed.rootSessionId,
+                    seed.roundId, seed.userId);
+            putMsg(target, report);
+        } catch (Throwable t) {
+            try { putLog("agent report emit failed: " + t, LogLevel.DEBUG); } catch (Throwable ignored) {}
+        }
     }
 
     private boolean isCancelled() {

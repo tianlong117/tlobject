@@ -21,6 +21,9 @@
         <autoContinueOnLength value="true"/>
         <continueOnLengthMax value="1"/>
         <noHistory value="true"/>
+        <!-- 节点工具进度发布到 msgBus：WebUI 动态计划面板按 nodeSessionId 把节点工具步骤
+             归到对应子任务卡片（进行中：正在调用 xxx）；过程汇报（TLAgentReport）另走逐级上传 -->
+        <toolProgressToBus value="true"/>
         <borrowPublicTools value="true"/>
         <intentCache value="false"/>
         <defaultSkillPackageName value="cn.tianlong.tlobject.aiagent.skill.builtin"/>

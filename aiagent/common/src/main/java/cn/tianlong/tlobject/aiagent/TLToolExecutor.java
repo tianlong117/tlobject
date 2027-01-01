@@ -106,6 +106,9 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
     /** 递归动态编排上下文系统参数：消息→工具执行消息透传（depth 守卫 / 嵌套计划父链接）。 */
     private static final String[] DYNAMIC_CTX_SYS_KEYS = {
             AI_P_DYNAMIC_DEPTH, AI_P_PARENT_PLAN_ID, AI_P_PARENT_TASK_ID};
+    /** 过程汇报路由（TLAgentReport）：调用方端点/路径/深度透传到工具执行消息（技能/子 agent 回传汇报用）。 */
+    private static final String[] REPORT_CTX_SYS_KEYS = {
+            TLAgentReport.P_REPORT_TO, TLAgentReport.P_REPORT_PATH, TLAgentReport.P_REPORT_DEPTH};
 
     // ======================== 数据结构 ========================
 
@@ -676,6 +679,10 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         // 递归动态编排上下文（嵌套深度/父计划链接）：透传到 _toolExecInternal 再透传到工具执行消息
         Map<String, Object> dynCtxSys = new HashMap<>();
         for (String k : DYNAMIC_CTX_SYS_KEYS) {
+            Object v = msg.getSystemParam(k, null);
+            if (v != null) dynCtxSys.put(k, v);
+        }
+        for (String k : REPORT_CTX_SYS_KEYS) {
             Object v = msg.getSystemParam(k, null);
             if (v != null) dynCtxSys.put(k, v);
         }
@@ -1583,6 +1590,10 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             if (execIdemScope != null) execMsg.setSystemParam(AI_P_IDEMPOTENCY_SCOPE, execIdemScope);
             // 递归动态编排上下文：嵌套深度/父计划链接透传给技能（dynamic_agent 递归分解守卫与计划归属）
             for (String k : DYNAMIC_CTX_SYS_KEYS) {
+                Object v = msg.getSystemParam(k, null);
+                if (v != null) execMsg.setSystemParam(k, v);
+            }
+            for (String k : REPORT_CTX_SYS_KEYS) {
                 Object v = msg.getSystemParam(k, null);
                 if (v != null) execMsg.setSystemParam(k, v);
             }

@@ -2,6 +2,7 @@ package cn.tianlong.tlobject.aiagent.workflow;
 
 import cn.tianlong.tlobject.aiagent.IAgentCapable;
 import cn.tianlong.tlobject.aiagent.IUserDataPurgeable;
+import cn.tianlong.tlobject.aiagent.TLAgentReport;
 import cn.tianlong.tlobject.aiagent.TLAgentResult;
 import cn.tianlong.tlobject.aiagent.TLAiAgentParamString;
 import cn.tianlong.tlobject.aiagent.TLResultContract;
@@ -1141,7 +1142,9 @@ public class TLAgentWorkflow extends TLBaseModule
             input.setSystemParam("rootSessionId", input.getSystemParam(AI_P_SESSIONID, ""));
         // 动态编排：递归深度 + 计划/分组进度元数据（dynamic_agent 层级/嵌套计划，publisher 读 input）
         String[] extraSys = {AI_P_DYNAMIC_DEPTH, AI_P_PLAN_ID, AI_P_PLAN_REVISION,
-                AI_P_PLAN_DEPTH, AI_P_PARENT_PLAN_ID, AI_P_PARENT_TASK_ID};
+                AI_P_PLAN_DEPTH, AI_P_PARENT_PLAN_ID, AI_P_PARENT_TASK_ID,
+                // 过程汇报路由（TLAgentReport）：节点 worker 据此把过程汇报回传给调用方 agent
+                TLAgentReport.P_REPORT_TO, TLAgentReport.P_REPORT_PATH, TLAgentReport.P_REPORT_DEPTH};
         for (String k : extraSys) {
             if (msg.containsSystemParam(k))
                 input.setSystemParam(k, msg.getSystemParam(k, ""));
@@ -2463,6 +2466,12 @@ public class TLAgentWorkflow extends TLBaseModule
             Object planIdObj = nodeInput.getSystemParam(AI_P_PLAN_ID, null);
             if (planIdObj != null && !String.valueOf(planIdObj).trim().isEmpty())
                 msg.setSystemParam(AI_P_PARENT_PLAN_ID, String.valueOf(planIdObj).trim());
+            // 过程汇报路由：节点 agent 的过程汇报回传给调用方 agent（逐级上传到会话 agent）
+            for (String k : new String[]{TLAgentReport.P_REPORT_TO,
+                    TLAgentReport.P_REPORT_PATH, TLAgentReport.P_REPORT_DEPTH}) {
+                Object v = nodeInput.getSystemParam(k, null);
+                if (v != null && !String.valueOf(v).isEmpty()) msg.setSystemParam(k, v);
+            }
         }
         if (node.getParams() != null) {
             String uiTaskId = node.getParams().get("_ui.taskId");

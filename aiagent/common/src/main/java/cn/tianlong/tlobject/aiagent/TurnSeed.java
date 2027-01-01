@@ -57,6 +57,13 @@ final class TurnSeed {
     boolean autoContinueOnLength = false;
     int continueOnLengthMax = 1;
 
+    // 过程汇报路由（TLAgentReport）：由 TLAiAgent.runChat 按本轮入口消息计算后写入（可变字段兼容旧测试）。
+    // reportTo=父级汇报端点 id（空=会话根）；reportPath=本 agent 完整路径；selfReportEndpoint=本 agent 本轮端点（缺省不下发）。
+    String reportTo = "";
+    String reportPath = "";
+    String selfReportEndpoint = "";
+    int reportDepth = 0;
+
     TurnSeed(TLMsg msg,
              String sessionId, String rootSessionId, String roundId, String userId, String agentName,
              String userMessage, TurnPlan plan,
