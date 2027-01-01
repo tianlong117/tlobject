@@ -71,7 +71,7 @@ public class TLFileOperationSkill extends TLBaseSkill {
         if (skillName == null || skillName.isEmpty())
             skillName = "file_operation";
         if (skillDescription == null || skillDescription.isEmpty())
-            skillDescription = "Read, write and edit files on the local filesystem. Operations: read (pass offset/limit to read a RANGE of a large file, output has line numbers; the 'N| ' prefix is display-only - do not copy it into old_string), write, edit (exact old_string->new_string replace; add context if not unique; set replace_all; prefer edit over write for existing files - never rewrite a whole file for a small change), list, exists, delete, search (regex content search, optional glob filter, default skips .git/node_modules/target dirs), glob (find files by pattern like **/*.py). Set backup=true on write/edit to keep a <file>.bak. After changing code, run it to verify.";
+            skillDescription = "Read, write and edit files on the local filesystem. Operations: read (pass offset/limit to read a RANGE of a large file, output has line numbers; the 'N| ' prefix is display-only - do not copy it into old_string), write, edit (exact old_string->new_string replace; add context if not unique; set replace_all; prefer edit over write for existing files - never rewrite a whole file for a small change), list, exists, delete, search (regex content search, optional glob filter, default skips .git/node_modules/target dirs), glob (find files by pattern like **/*.py). search/glob accept an optional path (directory) as the scan root; if path is given results are absolute paths (default root is the user workspace). Set backup=true on write/edit to keep a <file>.bak. After changing code, run it to verify.";
 
         if (params != null) {
             if (params.get("allowedRootPath") != null)
@@ -125,8 +125,8 @@ public class TLFileOperationSkill extends TLBaseSkill {
     /** path 参数描述：随 workspaceMode 变化（schema 只首建，setModuleParams 可重入，每次刷新） */
     private String pathDescription() {
         return workspaceMode
-                ? "File or directory path (relative to the current user workspace)"
-                : "File or directory path (relative to allowed root)";
+                ? "File or directory path (relative to the current user workspace); for search/glob: optional directory to scan (default = workspace root)"
+                : "File or directory path (relative to allowed root); for search/glob: optional directory to scan (default = allowed root)";
     }
 
     /** path 参数属性（保留 required；描述按当前 workspaceMode 刷新） */
@@ -171,7 +171,8 @@ public class TLFileOperationSkill extends TLBaseSkill {
         String content = contentRaw == null ? "" : String.valueOf(contentRaw);   // 显式 null→""，防 getBytes NPE 把 JVM 内部文案泄给 LLM
 
         String op = operation.toLowerCase();
-        boolean rootScoped = op.equals("search") || op.equals("glob");   // 全库导航：遍历根（workspaceMode 时为用户 workspace），不需要 path
+        boolean rootScoped = op.equals("search") || op.equals("glob");   // 导航类：path 可选——给了就以 path 为搜索根，不给则遍历 allowedRoot（workspaceMode 时为用户 workspace）
+        boolean explicitSearchRoot = rootScoped && !path.trim().isEmpty();
         if (path.isEmpty() && !rootScoped) {
             return createMsg().setParam(RESULT, false)
                     .setParam(AI_P_SKILLOUTPUT, "Error: path is required");
@@ -205,16 +206,29 @@ public class TLFileOperationSkill extends TLBaseSkill {
             }
             Path realAllowedRoot = TLUserWorkspace.realPath(allowedRoot);
 
+            // search/glob：显式给了 path 时以它作为搜索根（解析/越界判定与 read/list 同口径：workspaceMode 下
+            // 相对路径按 workspace 解析、绝对路径原样使用；越界仍由执行器路径守卫→审批）；
+            // 未给 path 保持旧行为（从 allowedRoot / 用户 workspace 根扫描）。命中路径在显式指定根时输出
+            // 绝对路径，避免模型再猜相对前缀（旧实现忽略 path，worker 只能逐层 list，迭代步数被耗尽）。
+            Path searchRoot = realAllowedRoot;
+            if (explicitSearchRoot) {
+                if (resolvedPath == null || !Files.exists(resolvedPath))
+                    return err("Path not found: " + resolvedPath);
+                if (!Files.isDirectory(resolvedPath))
+                    return err("Path is not a directory: " + resolvedPath);
+                searchRoot = resolvedPath;
+            }
+
             switch (op) {
                 case "search":
-                    return doSearch(realAllowedRoot,
+                    return doSearch(searchRoot,
                             asString(input.getOrDefault("pattern", ""), ""),
                             asString(input.getOrDefault("glob", "*"), "*"),
-                            toInt(input.get("max_results"), 50));
+                            toInt(input.get("max_results"), 50), explicitSearchRoot);
                 case "glob":
-                    return doGlob(realAllowedRoot,
+                    return doGlob(searchRoot,
                             asString(input.getOrDefault("pattern", ""), ""),
-                            toInt(input.get("max_results"), 200));
+                            toInt(input.get("max_results"), 200), explicitSearchRoot);
                 case "read": {
                     // 区分"没传"与"传了但非法"——非法值显式报错，不静默回落整文件读
                     Integer off = parseIntParam(input.get("offset"));
@@ -504,9 +518,17 @@ public class TLFileOperationSkill extends TLBaseSkill {
         }
     }
 
-    // ---- search / glob：代码库导航（走根——workspaceMode 时为用户 workspace；不按单文件 path 参数）----
+    // ---- search / glob：代码库导航。根 = 显式 path（若传）或 allowedRoot/用户 workspace ----
+    // absoluteOut=true（显式指定了 path）时输出绝对路径：模型可直接拿去 read/edit，不用猜相对前缀。
 
-    private TLMsg doSearch(Path rootDir, String pattern, String globFilter, int maxResults) {
+    private static String outputPath(Path rootDir, Path p, boolean absoluteOut) {
+        String s = absoluteOut
+                ? p.toAbsolutePath().normalize().toString()
+                : rootDir.relativize(p).toString();
+        return s.replace('\\', '/');
+    }
+
+    private TLMsg doSearch(Path rootDir, String pattern, String globFilter, int maxResults, boolean absoluteOut) {
         try {
             if (pattern.isEmpty()) return err("pattern is required for search");
             Path realRoot = TLUserWorkspace.realPath(rootDir);
@@ -553,7 +575,7 @@ public class TLFileOperationSkill extends TLBaseSkill {
                             if (matched) {
                                 String line = lineText.trim();
                                 if (line.length() > 120) line = line.substring(0, 120) + "…";
-                                sb.append(rootDir.relativize(p).toString().replace('\\', '/'))
+                                sb.append(outputPath(rootDir, p, absoluteOut))
                                   .append(':').append(i + 1).append(": ").append(line).append('\n');
                                 if (++hits >= maxResults) {
                                     sb.append("…(已达上限 ").append(maxResults).append(" 条；缩小 pattern/glob 或调大 max_results)");
@@ -576,11 +598,12 @@ public class TLFileOperationSkill extends TLBaseSkill {
         }
     }
 
-    private TLMsg doGlob(Path rootDir, String pattern, int maxResults) {
+    private TLMsg doGlob(Path rootDir, String pattern, int maxResults, boolean absoluteOut) {
         try {
             if (pattern.isEmpty()) return err("pattern is required for glob");
             PathMatcher pm = FileSystems.getDefault().getPathMatcher("glob:" + pattern);
             List<String> excludes = excludeSet();
+            Path realRoot = TLUserWorkspace.realPath(rootDir);
             StringBuilder sb = new StringBuilder();
             int n = 0;
             boolean budgetHit = false;
@@ -591,10 +614,13 @@ public class TLFileOperationSkill extends TLBaseSkill {
                     Path p = it.next();
                     if (!Files.isRegularFile(p)) continue;
                     if (p.getFileName().toString().endsWith(".bak")) continue;
+                    // 根内 symlink 指向根外：跳过（与 doSearch 同口径，避免列出根外文件）
+                    try { if (!TLUserWorkspace.realPath(p).startsWith(realRoot)) continue; }
+                    catch (Exception e) { continue; }
                     for (Path seg : rootDir.relativize(p))
                         if (excludes.contains(seg.toString())) continue outer;
                     if (!pm.matches(p) && !pm.matches(p.getFileName())) continue;   // **/*.py 与 *.py 都可用
-                    String rel = rootDir.relativize(p).toString().replace('\\', '/');
+                    String rel = outputPath(rootDir, p, absoluteOut);
                     if (sb.length() + rel.length() + 1 > MAX_RANGE_OUTPUT_CHARS) { budgetHit = true; break; }
                     sb.append(rel).append('\n');
                     if (++n >= maxResults) { sb.append("…(已达上限 ").append(maxResults).append(" 条)"); break; }

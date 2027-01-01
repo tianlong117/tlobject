@@ -131,6 +131,11 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         public long timeoutMs = 0;
         /** 预设输出（非 null 时 ToolExecutor 直接返回，不执行。用于 error/clarification 等已处理的 tool） */
         public String precomputedOutput;
+        /** request_clarification 内建工具：按 clarified 控制态收口（TurnOutcome.Clarified → input-required 信封，
+         *  把问题交回调用方/用户；不是失败，也不走 submit_result 门禁） */
+        public boolean clarify;
+        /** 澄清问题原文（clarify=true 时填——控制态 stateExtra/信封 question 用它） */
+        public String clarifyQuestion;
         /** 通用执行提示：工具管理器要求本任务执行前强制审批（ruleId 隔离授权，description 展示） */
         public boolean requiresApproval;
         public String approvalRuleId;
@@ -1284,6 +1289,17 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             // 预计算任务（澄清/非法调用/参数不完整/未知函数/校验失败）不执行任何模块，
             // 也不应过审批门禁——否则"全部工具需审批"的兜底规则会要求用户批准一次澄清请求。
             if (task.precomputedOutput != null) {
+                if (task.clarify) {
+                    // request_clarification：clarified 控制态（input-required 终态）。
+                    // 不能当普通工具结果回喂——模型会继续循环/反复提问；required 模式还会被
+                    // submit_result 门禁判 submit_result_missing 失败（2027-01-01 真机）。
+                    ToolResult cr = new ToolResult(task.toolCallId, task.precomputedOutput);
+                    cr.state = "clarified";
+                    cr.stateExtra = task.clarifyQuestion != null && !task.clarifyQuestion.isEmpty()
+                            ? task.clarifyQuestion : task.precomputedOutput;
+                    finishTask(state, task, idx, cr, TOOL_STATUS_CLARIFIED, 0L, "");
+                    return null;
+                }
                 finishTask(state, task, idx,
                         new ToolResult(task.toolCallId, task.precomputedOutput),
                         TOOL_STATUS_SKIPPED, 0L, "未执行（预校验）");
@@ -1924,8 +1940,12 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         if (TLAgentResult.STATUS_INPUT_REQUIRED.equals(status)) {
             tr.state = "clarified";
             Object q = data != null ? data.get("question") : null;
-            tr.stateExtra = q != null && !String.valueOf(q).isEmpty() ? String.valueOf(q)
+            String question = q != null && !String.valueOf(q).isEmpty() ? String.valueOf(q)
                     : TLAgentResult.str(env.get(TLAgentResult.F_SUMMARY));
+            tr.stateExtra = question;
+            // 父级的澄清收口会把 tr.output 当终答展示（ChatTurn execClarified 的 finalResponse）：
+            // 用可读的问题文本，不把 LLM-view JSON 甩给用户（信封仍完整保存在 tr.envelope）。
+            if (question != null && !question.isEmpty()) tr.output = question;
             finishTask(state, task, idx, tr, TOOL_STATUS_CLARIFIED, elapsed, "");
             return;
         }

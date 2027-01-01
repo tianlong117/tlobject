@@ -1362,7 +1362,10 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
                 continue;
             }
 
-            // request_clarification 内建工具：预计算输出，ToolExecutor 直接返回
+            // request_clarification 内建工具：预计算输出，ToolExecutor 直接返回。
+            // clarify=true：按 clarified 控制态收口（TurnOutcome.Clarified → input-required 信封），
+            // 问题交回调用方/用户——required 模式（如 master）不会因"提问后没调 submit_result"被判失败，
+            // 调用方（dialogAgent）也不会把问题当普通工具结果继续空转。
             if (AGENT_REQUESTCLARITY.equals(functionName)) {
                 String question = "";
                 if (tc.getArguments() instanceof Map) {
@@ -1373,6 +1376,8 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
                 TLToolExecutor.ToolTask clarifyTask = new TLToolExecutor.ToolTask(
                         tc.getId(), null, AGENT_REQUESTCLARITY, new LinkedHashMap<>());
                 clarifyTask.precomputedOutput = "⚠️ 需要确认: " + question;
+                clarifyTask.clarify = true;
+                clarifyTask.clarifyQuestion = question;
                 clarifyTask.functionName = AGENT_REQUESTCLARITY;   // 追踪锚点可辨认
                 tasks.add(clarifyTask);
                 continue;

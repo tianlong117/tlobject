@@ -18,7 +18,7 @@
         <defaultMaxTokens value="8192"/>
         <!-- maxToolCallIterations: 单轮 LLM tool-call 循环上限。默认 10 对"写脚本→跑→看报错→改→再跑"
              这类核验任务偏紧，与 fileAgent 对齐为 30；需要完整调试循环的任务仍优先 codingAgent（40）。 -->
-        <maxToolCallIterations value="30"/>
+        <maxToolCallIterations value="50"/>
         <!-- HITL 审批由共享执行器全局启用（toolExecutor_config.xml），规则按工具名匹配 -->
         <!-- 不走意图缓存：带审批门禁的工具操作不得被学习/命中缓存 -->
         <intentCache value="false"/>

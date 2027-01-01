@@ -137,6 +137,7 @@ public class TLDynamicAgentSkillSelfTest extends TLDynamicAgentSkill {
         schemaDepthBounded();
         v1PlanMigrationAndValidation();
         fromTodoMode();
+        nodeMaxIterationsAttr();
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
@@ -1074,6 +1075,30 @@ public class TLDynamicAgentSkillSelfTest extends TLDynamicAgentSkill {
     }
 
     // ======================== 工具 ========================
+
+    /** 每节点迭代预算覆盖 nodeMaxToolCallIterations：>0 写进节点 attrs（runAgentNode 透传 → TLAiAgent 按请求覆盖）；默认不写。 */
+    private static void nodeMaxIterationsAttr() throws Exception {
+        section("每节点迭代预算覆盖 nodeMaxToolCallIterations");
+        Path dir = Files.createTempDirectory("dynagent-nodeiter");
+        TLDynamicAgentSkillSelfTest s = newSkillWith(dir, "nodeMaxToolCallIterations", "50");
+        s.llmScript.add(threeTasksJson());
+        TLMsg r = call(s, "biz:webchat_u1_iter", "webchat_u1_iter", "u1", taskInput("检查 foo.java 代码"));
+        check("覆盖：RESULT=true", r.parseBoolean(RESULT, false));
+        Map<String, Map<String, String>> nodes = wfNodes(s.workflowRequests.get(0));
+        boolean all50 = !nodes.isEmpty();
+        for (Map<String, String> attrs : nodes.values())
+            if (!"50".equals(attrs.get("maxToolCallIterations"))) all50 = false;
+        check("覆盖：节点 attrs maxToolCallIterations=50", all50);
+
+        TLDynamicAgentSkillSelfTest s2 = newSkill(dir);
+        s2.llmScript.add(threeTasksJson());
+        call(s2, "biz:webchat_u1_iter2", "webchat_u1_iter2", "u1", taskInput("检查 foo.java 代码"));
+        Map<String, Map<String, String>> nodes2 = wfNodes(s2.workflowRequests.get(0));
+        boolean none = !nodes2.isEmpty();
+        for (Map<String, String> attrs : nodes2.values())
+            if (attrs.get("maxToolCallIterations") != null) none = false;
+        check("默认：不写 maxToolCallIterations（沿用目标 agent 配置）", none);
+    }
 
     private static TLDynamicAgentSkillSelfTest newSkill(Path dir) {
         return newSkillWith(dir);

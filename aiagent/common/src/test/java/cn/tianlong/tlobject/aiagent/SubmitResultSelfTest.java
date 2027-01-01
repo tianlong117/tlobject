@@ -34,6 +34,7 @@ public class SubmitResultSelfTest implements TLAiAgentParamString {
         testRequiredMissingReminderThenSubmit();
         testOptionalPlainCompletes();
         testDirectAnswerSkipsSubmitGate();
+        testClarificationSkipsSubmitGate();
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
     }
@@ -282,6 +283,48 @@ public class SubmitResultSelfTest implements TLAiAgentParamString {
                 committer, new ChatTurnMixedBatchSelfTest.FakeObserver(), attachments,
                 new ToolResultAppender(attachments), null,
                 new ChatTurnMixedBatchSelfTest.FakeSteering(List.of()), ctl);
+    }
+
+    /**
+     * request_clarification 的 clarified 控制态：required 模式（master）直接以 Clarified 收口
+     * （信封 input-required，问题交回调用方/用户），不能被 submit_result 门禁判成
+     * submit_result_missing，也不进入提醒续跑（2027-01-01 真机修复）。
+     */
+    static void testClarificationSkipsSubmitGate() {
+        List<TLMsg> requests = new ArrayList<>();
+        Map<String, Object> q = new LinkedHashMap<>();
+        q.put("question", "要继续吗？");
+        ChatTurnMixedBatchSelfTest.QueueProvider provider = new ChatTurnMixedBatchSelfTest.QueueProvider(
+                requests, toolCallMsg("call_clarify", "request_clarification", q),
+                plainMsg("如果走到这里说明门禁没拦（不应发生）"));
+        ChatTurnMixedBatchSelfTest.FakeCommitter committer = new ChatTurnMixedBatchSelfTest.FakeCommitter();
+        TLBaseModule clarifyExec = new TLBaseModule("clarifyExec") {
+            @Override protected TLBaseModule init() { return this; }
+            @Override protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
+                return createMsg().setParam(RESULT, true).setParam("results", new ArrayList<>())
+                        .setParam("clarified", true)
+                        .setParam("finalResponse", "⚠️ 需要确认: 要继续吗？")
+                        .setParam("clarificationQuestion", "要继续吗？");
+            }
+        };
+        new ChatTurn("turn:test:clarifyTerminal",
+                ChatTurnMixedBatchSelfTest.seed(List.of(), "hi", StreamSink.NullStreamSink.INSTANCE),
+                deps(provider, committer, clarifyExec, controller(true, 2))).run();
+        check("澄清：终态 Clarified（不是 Failed/submit_result_missing）",
+                committer.lastOutcome instanceof TurnOutcome.Clarified);
+        check("澄清：问题原文保留", committer.lastOutcome instanceof TurnOutcome.Clarified c
+                && "要继续吗？".equals(c.question()));
+        check("澄清：终答文本含确认提示", committer.lastOutcome != null
+                && committer.lastOutcome.response().contains("需要确认"));
+        check("澄清：不进入 submit_result 提醒续跑（只 1 次 LLM 请求）", requests.size() == 1);
+    }
+
+    static TLMsg toolCallMsg(String callId, String fn, Map<String, Object> args) {
+        TLToolCall tc = new TLToolCall(callId, fn, args);
+        List<TLToolCall> calls = new ArrayList<>();
+        calls.add(tc);
+        return new TLMsg().setParam(RESULT, true).setParam("hasToolCalls", true)
+                .setParam(AI_P_TOOLCALLS, calls);
     }
 
     static TLMsg submitCallMsg(String callId, Map<String, Object> args) {

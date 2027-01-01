@@ -90,6 +90,8 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
     /** 嵌套调用（depth>=1）创建的 dynamic workflow 并发上限（顶层仍用 dynamicWorkflow_config 的 maxParallel） */
     private int nestedMaxParallel = 4;
     private int nodeTimeoutMs = 600000;
+    /** 每节点迭代预算（>0 时以节点 attrs `maxToolCallIterations` 覆盖目标 agent 配置；0=不覆盖沿用目标配置） */
+    private int nodeMaxToolCallIterations = 0;
     private int decomposeMaxTokens = 2048;
     private String decomposeModel = "";
     private String agentCatalog = "";
@@ -143,6 +145,8 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             if (nestedMaxParallel > 8) nestedMaxParallel = 8;
             nodeTimeoutMs = intParam(params.get("nodeTimeoutMs"), nodeTimeoutMs);
             if (nodeTimeoutMs < 0) nodeTimeoutMs = 0;
+            nodeMaxToolCallIterations = intParam(params.get("nodeMaxToolCallIterations"), nodeMaxToolCallIterations);
+            if (nodeMaxToolCallIterations < 0) nodeMaxToolCallIterations = 0;
             decomposeMaxTokens = intParam(params.get("decomposeMaxTokens"), decomposeMaxTokens);
             if (decomposeMaxTokens < 256) decomposeMaxTokens = 256;
             if (params.get("decomposeModel") != null) decomposeModel = params.get("decomposeModel").trim();
@@ -219,6 +223,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         desc.append("4b) 完成判据写可直接确认的简单条件（文件已写入/包含指定小节/给出结论）；不要写需要精确统计或写脚本核验的约束（如精确字数 150~250、无 emoji、逐字节校验），除非用户明确要求——执行代理没有通用代码执行能力，反复核对会耗尽迭代上限；");
         desc.append("5) 没有依赖的并行执行；只有真正需要另一个任务结果时才在 deps 写它（叶子 id，或分组项 id = 依赖该组全部叶子），不能成环；");
         desc.append("6) instruction 简短可直接执行：写明输入/输出文件精确路径；不要额外加「清点目录/生成中间清单/写校验报告」步骤（除非用户明确要求），不要自行加码用户没要求的编码/BOM/字节级/备份改名约束；下游可直接读源文件，不要求先生成中间清单文件；");
+        desc.append("6b) 保持 tasks 参数精简：每条 instruction 控制在约 150 字以内，通用要求只写在 task 字段一次（或先写进工作区说明文件、各 instruction 引用该文件路径），不要把同一段通用要求复制进每个叶子 instruction——整份 tasks 过长会超出单次输出上限被截断，导致整次 dynamic_agent 调用失败；");
         desc.append("7) 只操作任务给出的目录/文件或用户工作区相关路径，不要搜索上级目录/整个工作区；");
         desc.append("8) agent 从可用执行代理中选择（叶子不填默认 ").append(defaultAlias).append("）：").append(aliases).append("；");
         desc.append("9) 简单任务不必事事分派——能一项直接做完就给 1 项叶子。");
@@ -448,6 +453,9 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             // 每个节点独立会话（workflow 派生 {wf}_{node}:{sid}）；noHistory 防同一节点跨运行累积历史
             attrs.put("noHistory", "true");
             if (nodeTimeoutMs > 0) attrs.put("timeout", String.valueOf(nodeTimeoutMs));
+            // 每节点迭代预算覆盖（>0 生效；TLAiAgent 按消息参数 maxToolCallIterations 覆盖自有配置）
+            if (nodeMaxToolCallIterations > 0)
+                attrs.put(AI_P_MAXTOOLCALLITERATIONS, String.valueOf(nodeMaxToolCallIterations));
             // 分工/进度可视化元数据（_ui. 前缀：TLAgentWorkflow.runAgentNode 过滤、不传给 worker）
             putUiMeta(attrs, plan, t, runnable, at);
             nodes.put(nid, attrs);
