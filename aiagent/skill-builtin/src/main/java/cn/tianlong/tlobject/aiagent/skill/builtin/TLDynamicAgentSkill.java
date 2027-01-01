@@ -33,6 +33,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 动态任务编排技能（函数名由配置 {@code skillName="dynamic_agent"} 生效）。
@@ -92,6 +94,10 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
     private int nodeTimeoutMs = 600000;
     /** 每节点迭代预算（>0 时以节点 attrs `maxToolCallIterations` 覆盖目标 agent 配置；0=不覆盖沿用目标配置） */
     private int nodeMaxToolCallIterations = 0;
+    /** 单叶规模校验：instruction 中显式标注的源码行数合计上限（0=不校验；默认 3000 行） */
+    private int maxLeafLines = 3000;
+    /** 单叶规模校验：instruction 中提及的文件数/条目上限（0=不校验；默认 16 个） */
+    private int maxLeafFiles = 16;
     private int decomposeMaxTokens = 2048;
     private String decomposeModel = "";
     private String agentCatalog = "";
@@ -147,6 +153,11 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             if (nodeTimeoutMs < 0) nodeTimeoutMs = 0;
             nodeMaxToolCallIterations = intParam(params.get("nodeMaxToolCallIterations"), nodeMaxToolCallIterations);
             if (nodeMaxToolCallIterations < 0) nodeMaxToolCallIterations = 0;
+            // 单叶任务规模校验（防拆得太粗：大模块整包塞给一个叶子，撞 token/步数上限必失败）
+            maxLeafLines = intParam(params.get("maxLeafLines"), maxLeafLines);
+            if (maxLeafLines < 0) maxLeafLines = 0;
+            maxLeafFiles = intParam(params.get("maxLeafFiles"), maxLeafFiles);
+            if (maxLeafFiles < 0) maxLeafFiles = 0;
             decomposeMaxTokens = intParam(params.get("decomposeMaxTokens"), decomposeMaxTokens);
             if (decomposeMaxTokens < 256) decomposeMaxTokens = 256;
             if (params.get("decomposeModel") != null) decomposeModel = params.get("decomposeModel").trim();
@@ -192,6 +203,12 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             resumeProp.put("description", "true=继续当前会话未完成的动态任务计划（无需带 task/tasks）");
             parameterSchema.put("resume", resumeProp);
 
+            Map<String, Object> retryFailedProp = new LinkedHashMap<>();
+            retryFailedProp.put("type", "boolean");
+            retryFailedProp.put("description", "与 resume=true 一起使用：把上次失败（及因上游失败被跳过的）任务重置为待执行并重跑；"
+                    + "已完成的任务保留不重跑（用于失败重试，避免整批重新派发）");
+            parameterSchema.put("retryFailed", retryFailedProp);
+
             Map<String, Object> fromTodoProp = new LinkedHashMap<>();
             fromTodoProp.put("type", "boolean");
             fromTodoProp.put("description", "true=直接按当前会话未完成的 todo 清单执行（task/tasks 为空且清单存在时生效；"
@@ -227,6 +244,11 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         desc.append("7) 只操作任务给出的目录/文件或用户工作区相关路径，不要搜索上级目录/整个工作区；");
         desc.append("8) agent 从可用执行代理中选择（叶子不填默认 ").append(defaultAlias).append("）：").append(aliases).append("；");
         desc.append("9) 简单任务不必事事分派——能一项直接做完就给 1 项叶子。");
+        desc.append("10) 单叶规模硬上限：单个叶子任务源码总量 ≤ 约 ").append(maxLeafLines).append(" 行、≤ ")
+                .append(maxLeafFiles).append(" 个文件（按 instruction 里标注的文件/行数估算，超限会被工具拒绝并要求重拆、不落盘不执行）；"
+                        + "单个 >1500 行的大文件必须按行段拆成多个叶子任务（instruction 写明行段，如「第 1-2800 行」「第 2801-5590 行」）；"
+                        + "instruction 里要求执行代理先用 search/grep 定位，再按 offset/limit 精读关键段（禁止整文件逐段通读、禁止重复读已读过的内容）；");
+        desc.append("11) 产出多份分报告的任务（审计/调研/多文件分析等）：增加一个汇总叶子任务（deps 指向全部报告叶子），要求读取各分报告文件去重合并成最终报告，并对关键结论做跨文件交叉核对（调用链/接口契约/双实现对称性等）；");
 
         Map<String, Object> tasksProp = new LinkedHashMap<>();
         tasksProp.put("type", "array");
@@ -295,6 +317,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                 if (msg.containsParam("tasks")) input.put("tasks", msg.getParam("tasks"));
                 if (msg.containsParam("subtasks")) input.put("subtasks", msg.getParam("subtasks"));
                 if (msg.containsParam("resume")) input.put("resume", msg.getParam("resume"));
+                if (msg.containsParam("retryFailed")) input.put("retryFailed", msg.getParam("retryFailed"));
                 if (msg.containsParam("fromTodo")) input.put("fromTodo", msg.getParam("fromTodo"));
             }
             // 递归分解深度上限（worker 配了 dynamic_agent 可继续分解；深度沿系统参数链透传，超限才拒绝）
@@ -309,7 +332,10 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             }
             String task = asStr(input.get("task"), "").trim();
             boolean resume = parseBool(input.get("resume"), false);
+            boolean retryFailed = parseBool(input.get("retryFailed"), false);
             boolean fromTodo = parseBool(input.get("fromTodo"), false);
+            if (retryFailed && !resume)
+                return fail("retryFailed 需与 resume=true 一起使用（resume=true, retryFailed=true）：把上次失败/跳过的任务重置为待执行并重跑，已完成任务保留不重跑");
             Object rawTasks = input.get("tasks");
             if (rawTasks == null || (rawTasks instanceof String && ((String) rawTasks).trim().isEmpty()))
                 rawTasks = input.get("subtasks");
@@ -345,6 +371,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                 }
                 plan = newPlan(goal, po.tasks, ctx);
                 resumed = false;
+                archiveExistingPlan(jsonFile, mdFile);
                 savePlan(plan, jsonFile, mdFile, ctx);
             } else if (fromTodo) {
                 // 可选：直接按当前会话未完成 todo 清单执行（清单单一来源，免二次拆解）
@@ -356,6 +383,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                             + "（可调大 maxTasks 或先缩减清单）");
                 plan = newPlan(task.isEmpty() ? "执行当前 todo 清单" : task, todoTasks, ctx);
                 resumed = false;
+                archiveExistingPlan(jsonFile, mdFile);
                 savePlan(plan, jsonFile, mdFile, ctx);
             } else if (task.isEmpty()) {
                 PlanState existing = loadPlan(jsonFile);
@@ -372,11 +400,13 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                 plan = newPlan(task, d.tasks, ctx);
                 resumed = false;
                 // 先落一份计划（run 前的状态快照）
+                archiveExistingPlan(jsonFile, mdFile);
                 savePlan(plan, jsonFile, mdFile, ctx);
             }
 
             if (resumed) {
                 resetInterrupted(plan);
+                if (retryFailed) resetFailedForRetry(plan);
                 if (!hasPending(plan)) {
                     plan.status = derivePlanStatus(plan);
                     savePlan(plan, jsonFile, mdFile, ctx);
@@ -577,6 +607,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                     t.error = truncate(envIssue, 2000);
                     t.result = truncate(extractNodeOutput(out), 4000);
                     t.finishedAt = endTs;
+                    annotatePartialOutput(t);
                 } else {
                     t.status = "done";
                     t.result = truncate(extractNodeOutput(out), 4000);
@@ -589,6 +620,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                 t.error = !detail.isEmpty() ? truncate(detail, 2000) : ("节点执行失败（" + st + "）");
                 t.result = "";
                 t.finishedAt = endTs;
+                annotatePartialOutput(t);
             } else if ("SKIPPED".equals(st)) {
                 t.status = "skipped";
                 t.error = "未执行（上游任务失败或条件跳过）";
@@ -754,6 +786,9 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             sb.append("12. 代理选择：").append(String.join("；", hints)).append("（仅限上面可用列表）。\n");
         sb.append("13. 不要自行加码：用户没要求的编码/BOM/字节级/备份改名/校验报告等额外约束不要写进 instruction；按用户要求产出文件或结论即可，保持任务简单。\n");
         sb.append("14. 完成判据写可直接确认的简单条件（文件已写入且包含要求小节/给出结论）；不要写需要精确统计或写脚本核验的约束（如精确字数、无 emoji、逐字节校验），除非用户明确要求——执行代理没有通用代码执行能力，反复核对会耗尽迭代上限。\n");
+        sb.append("15. 单叶规模硬上限：单个叶子任务源码总量 ≤ 约 ").append(maxLeafLines).append(" 行、≤ ").append(maxLeafFiles)
+                .append(" 个文件；单文件 >1500 行按行段拆成多个叶子任务（instruction 写明行段，如「第 1-2800 行」「第 2801-5590 行」）；instruction 里要求执行代理先用 search/grep 定位，再按 offset/limit 精读关键段（禁止整文件逐段通读、禁止重复读已读过的内容）。超限会被校验拒绝。\n");
+        sb.append("16. 需要产出多份分报告的任务（审计/调研/多文件分析等）：增加一个汇总叶子任务（deps 指向全部报告叶子），要求读取各分报告文件去重合并成最终报告，并对关键结论做跨文件交叉核对（调用链/接口契约/双实现对称性等）。\n");
         return sb.toString();
     }
 
@@ -808,7 +843,102 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             return ParseOutcome.error("子任务数量 " + leaves + " 超过上限 " + maxTasks);
         String depErr = normalizeAndValidateDependencies(tasks);
         if (depErr != null) return ParseOutcome.error(depErr);
+        String scopeErr = validateLeafScopes(tasks, parentIds);
+        if (scopeErr != null) return ParseOutcome.error(scopeErr);
         return ParseOutcome.ok(tasks);
+    }
+
+    // ======== 叶子规模校验（拆得太粗 → 撞 token/步数上限必失败，提前拒绝让主控重拆） ========
+
+    private static final Pattern RE_LINE_RANGE =
+            Pattern.compile("第\\s*(\\d{1,6})\\s*[-–—~至到]\\s*(\\d{1,6})\\s*行");
+    private static final Pattern RE_PAREN_LINES =
+            Pattern.compile("[（(]\\s*(\\d{2,6})\\s*行?\\s*[)）]");
+    private static final Pattern RE_SPACE_LINES =
+            Pattern.compile("[A-Za-z_][\\w./-]*\\s+(\\d{2,6})\\s*行");
+    private static final Pattern RE_SPACE_LIST =
+            Pattern.compile("[A-Za-z_][\\w./-]*\\s+(\\d{2,6})(?=\\s*[、，,])");
+    private static final Pattern RE_CODE_FILE =
+            Pattern.compile("[A-Za-z][\\w-]*\\.(?:java|py|js|ts|tsx|jsx|xml|json|sh|yml|yaml|c|cc|cpp|h|hpp|go|rs|rb|php|cs|kt|scala|sql)");
+    private static final Pattern RE_FILE_ENTRY =
+            Pattern.compile("([A-Za-z_][\\w.-]*)\\s*(?:[（(]\\s*\\d{2,6}\\s*行?\\s*[)）]|\\s+\\d{2,6}\\s*(?:行|[、，,]))");
+    private static final Pattern RE_JAVA_DOT = Pattern.compile("\\.java\\b");
+
+    private String validateLeafScopes(List<TaskState> tasks, Set<String> parentIds) {
+        if (maxLeafLines <= 0 && maxLeafFiles <= 0) return null;
+        List<String> bad = new ArrayList<>();
+        for (TaskState t : tasks) {
+            if (t == null || parentIds.contains(t.id)) continue;   // 容器不执行，不校验
+            if (t.instruction == null || t.instruction.isEmpty()) continue;
+            int[] sc = estimateLeafScope(t.instruction);
+            int lines = sc[0], files = sc[1];
+            boolean overLines = maxLeafLines > 0 && lines > maxLeafLines;
+            boolean overFiles = maxLeafFiles > 0 && files > maxLeafFiles;
+            if (!overLines && !overFiles) continue;
+            StringBuilder why = new StringBuilder("任务 ").append(t.id).append(" 范围过大（");
+            if (overLines) why.append("估计约 ").append(lines).append(" 行 > 上限 ").append(maxLeafLines).append(" 行");
+            if (overFiles) {
+                if (overLines) why.append("，");
+                why.append("提及 ").append(files).append(" 个文件 > 上限 ").append(maxLeafFiles).append(" 个");
+            }
+            why.append("）");
+            bad.add(why.toString());
+        }
+        if (bad.isEmpty()) return null;
+        return "叶子任务范围超限（" + String.join("；", bad) + "）：请拆分为更小的叶子任务（单叶 ≤ "
+                + (maxLeafLines > 0 ? maxLeafLines + " 行" : "不限行数")
+                + (maxLeafFiles > 0 ? "、≤ " + maxLeafFiles + " 个文件" : "")
+                + "；大文件按行段拆并在 instruction 写明行段）后重新提交；本次未落盘未执行";
+    }
+
+    /**
+     * 从 instruction 文本粗略估计叶子任务范围：{行数, 文件数}。
+     * 只对「显式写出的规模证据」计数（如「TLAiAgent.java（5590 行）前半：第 1-2800 行」「TLXxx 478、」），
+     * 没有行数/文件清单的普通任务估计为 0（不误伤）。
+     */
+    static int[] estimateLeafScope(String instruction) {
+        if (instruction == null || instruction.isEmpty()) return new int[]{0, 0};
+        int rangeSum = 0;
+        Matcher mr = RE_LINE_RANGE.matcher(instruction);
+        while (mr.find()) {
+            try {
+                int a = Integer.parseInt(mr.group(1));
+                int b = Integer.parseInt(mr.group(2));
+                if (b >= a) rangeSum += b - a + 1;
+            } catch (Exception ignored) { }
+        }
+        int otherSum = sumMatchedInts(RE_PAREN_LINES, instruction)
+                + sumMatchedInts(RE_SPACE_LINES, instruction)
+                + sumMatchedInts(RE_SPACE_LIST, instruction);
+        int javaMentions = 0;
+        Matcher jm = RE_JAVA_DOT.matcher(instruction);
+        while (jm.find()) javaMentions++;
+        // 单文件按行段切出的任务（如「TLAiAgent.java（5590 行）前半：第 1-2800 行」）：以行段长度为准，
+        // 不能把括号里的整文件总行数再加进来（否则把合理对半拆的任务误判超限）。
+        int lines;
+        if (rangeSum > 0 && javaMentions <= 1) lines = rangeSum;
+        else if (rangeSum > 0) lines = Math.max(rangeSum, otherSum);
+        else lines = otherSum;
+
+        Set<String> names = new HashSet<>();
+        Matcher fm = RE_CODE_FILE.matcher(instruction);
+        while (fm.find()) names.add(fm.group());
+        Set<String> entries = new HashSet<>();
+        Matcher em = RE_FILE_ENTRY.matcher(instruction);
+        while (em.find()) entries.add(em.group(1));
+        int files = Math.max(names.size(), entries.size());
+        return new int[]{lines, files};
+    }
+
+    private static int sumMatchedInts(Pattern p, String s) {
+        int sum = 0;
+        Matcher m = p.matcher(s);
+        while (m.find()) {
+            try {
+                sum += Integer.parseInt(m.group(1));
+            } catch (Exception ignored) { }
+        }
+        return sum;
     }
 
     private String parseTreeNodes(List<?> list, String parentId, int level,
@@ -1103,6 +1233,29 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         return c;
     }
 
+    /**
+     * 新计划写入前把同会话旧计划备份为 {sessionId}.{oldPlanId}.json/.md（每会话一份计划，
+     * 新 task 直接覆盖会丢掉旧计划/失败任务线索；归档后仍可查到历史计划与结果）。
+     */
+    private void archiveExistingPlan(Path jsonFile, Path mdFile) {
+        PlanState old = loadPlan(jsonFile);
+        if (old == null || old.planId == null || old.planId.isEmpty()) return;
+        String safePlanId = TLTodoSkill.sanitizeId(old.planId, "plan");
+        String jsonName = jsonFile.getFileName().toString();
+        String mdName = mdFile.getFileName().toString();
+        Path aj = jsonFile.resolveSibling((jsonName.endsWith(".json")
+                ? jsonName.substring(0, jsonName.length() - 5) : jsonName) + "." + safePlanId + ".json");
+        Path am = mdFile.resolveSibling((mdName.endsWith(".md")
+                ? mdName.substring(0, mdName.length() - 3) : mdName) + "." + safePlanId + ".md");
+        try {
+            if (!Files.exists(aj)) Files.copy(jsonFile, aj);
+            if (Files.exists(mdFile) && !Files.exists(am)) Files.copy(mdFile, am);
+            putLog("dynamic plan archived before overwrite: " + aj.getFileName(), LogLevel.INFO);
+        } catch (Exception e) {
+            putLog("dynamic plan archive failed: " + e, LogLevel.WARN);
+        }
+    }
+
     private void savePlan(PlanState plan, Path jsonFile, Path mdFile, Ctx ctx) throws IOException {
         plan.updatedAt = System.currentTimeMillis();
         atomicWrite(jsonFile, GSON.toJson(plan));
@@ -1303,6 +1456,107 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             refreshDerived(plan);
             plan.revision++;
         }
+    }
+
+    /** resume+retryFailed：把上次失败（及因上游失败被跳过的）叶子重置为待执行并清掉旧错误/结果；
+     *  已完成（done）的叶子保留不重跑。随后 executePlan 只把 pending 叶子组图执行。 */
+    private static void resetFailedForRetry(PlanState plan) {
+        boolean changed = false;
+        for (TaskState t : leavesOf(plan)) {
+            if ("failed".equals(t.status) || "skipped".equals(t.status)) {
+                t.status = "pending";
+                t.error = "";
+                t.result = "";
+                t.startedAt = 0L;
+                t.finishedAt = 0L;
+                appendResumeHintIfPartial(t);
+                changed = true;
+            }
+        }
+        if (changed) {
+            refreshDerived(plan);
+            plan.revision++;
+        }
+    }
+
+    // ======== 部分产出识别（失败但有非空报告文件 → 回写路径；重试时续写而非从零重读） ========
+
+    private static final Pattern RE_DECLARED_OUTPUT = Pattern.compile(
+            "(?:报告写入|报告输出|报告路径|报告文件|写入到|写入|保存到|保存至|输出到|输出至|写到|save to|write to)"
+                    + "\\s*[:：]?\\s*"
+                    + "([A-Za-z]:[\\\\/][^\\s，。；;（(）)\"']+\\.[A-Za-z0-9]{1,6}"
+                    + "|[^\\s，。；;（(）)\"']+\\.[A-Za-z0-9]{1,6})",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern RE_ABS_OUTPUT = Pattern.compile(
+            "[A-Za-z]:[\\\\/][^\\s\"'<>|?*（），。；;、]+\\.(?:md|txt|json|docx|xlsx|html?|csv)",
+            Pattern.CASE_INSENSITIVE);
+
+    /** 从 instruction 提取目标产出文件路径（「报告写入 X」「保存到 X」等；无则回落绝对路径）。 */
+    static String extractOutputPath(String instruction) {
+        if (instruction == null || instruction.isEmpty()) return "";
+        String p = "";
+        Matcher m = RE_DECLARED_OUTPUT.matcher(instruction);
+        while (m.find()) {
+            String c = m.group(1);
+            if (c == null) continue;
+            c = c.trim();
+            if (!c.isEmpty()) {
+                p = c;
+                break;
+            }
+        }
+        if (p.isEmpty()) {
+            Matcher am = RE_ABS_OUTPUT.matcher(instruction);
+            if (am.find()) p = am.group().trim();
+        }
+        while (!p.isEmpty()) {
+            char last = p.charAt(p.length() - 1);
+            if (last == '.' || last == ',' || last == '、' || last == '；' || last == ';' || last == ':') {
+                p = p.substring(0, p.length() - 1);
+            } else {
+                break;
+            }
+        }
+        return p;
+    }
+
+    /** 失败但目标报告文件已存在且非空：把路径/大小回写到 error/result（明确部分产出可被汇总/续写利用）。 */
+    private void annotatePartialOutput(TaskState t) {
+        if (t == null) return;
+        String path = extractOutputPath(t.instruction);
+        if (path.isEmpty()) return;
+        try {
+            Path p = Paths.get(path);
+            if (!Files.isRegularFile(p)) return;
+            long sz = Files.size(p);
+            if (sz <= 0) return;
+            String abs = p.toAbsolutePath().toString();
+            String note = "（已有部分报告文件：" + abs + "，" + sz + " 字节，可续写补全或供汇总参考）";
+            if (t.error == null) t.error = "";
+            if (!t.error.contains("已有部分报告文件"))
+                t.error = truncate(t.error + note, 2000);
+            if (t.result == null) t.result = "";
+            if (!t.result.contains("[部分产出]")) {
+                String resNote = "[部分产出] " + abs + "（" + sz + " 字节）";
+                t.result = truncate(t.result.isEmpty() ? resNote : resNote + "\n" + t.result, 4000);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    /** retryFailed 重试前：目标报告文件已存在且有内容时追加续写提示（避免从零重读已覆盖部分）。 */
+    private static void appendResumeHintIfPartial(TaskState t) {
+        if (t == null || t.instruction == null || t.instruction.contains("【续写提示】")) return;
+        String path = extractOutputPath(t.instruction);
+        if (path.isEmpty()) return;
+        try {
+            Path p = Paths.get(path);
+            if (!Files.isRegularFile(p)) return;
+            long sz = Files.size(p);
+            if (sz <= 0) return;
+            t.instruction = t.instruction + "\n\n【续写提示】上次执行失败/中断时已存在部分产出文件："
+                    + p.toAbsolutePath() + "（" + sz + " 字节）。请先用 file_operation read 查看该文件，"
+                    + "在其基础上补全未完成部分（不要重复已完成内容、不要从头重读已覆盖的文件），完成后写入同一文件。";
+        } catch (Exception ignored) { }
     }
 
     private static void propagateDependencyFailures(PlanState plan) {
@@ -1660,6 +1914,12 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         int unfinished = pending + running;
         if (unfinished > 0) {
             sb.append("\n还有 ").append(unfinished).append(" 项任务未完成，可调用 dynamic_agent(resume=true) 继续执行。");
+        }
+        if (failed > 0) {
+            sb.append("\n有 ").append(failed).append(" 项任务失败")
+                    .append(skipped > 0 ? "（另 " + skipped + " 项因上游失败跳过）" : "")
+                    .append("，可调用 dynamic_agent(resume=true, retryFailed=true) 只重试失败任务"
+                            + "（已完成任务保留不重跑；已有部分报告文件会自动按续写处理）。");
         }
         return truncate(sb.toString(), maxTotalChars);
     }

@@ -35,6 +35,7 @@ public class SubmitResultSelfTest implements TLAiAgentParamString {
         testOptionalPlainCompletes();
         testDirectAnswerSkipsSubmitGate();
         testClarificationSkipsSubmitGate();
+        testSubmitAllowedWhenBudgetExhausted();
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
     }
@@ -317,6 +318,32 @@ public class SubmitResultSelfTest implements TLAiAgentParamString {
         check("澄清：终答文本含确认提示", committer.lastOutcome != null
                 && committer.lastOutcome.response().contains("需要确认"));
         check("澄清：不进入 submit_result 提醒续跑（只 1 次 LLM 请求）", requests.size() == 1);
+    }
+
+    /** token 预算耗尽后模型调 submit_result：应放行收尾提交（不被预算门禁截断成 Truncated）。 */
+    static void testSubmitAllowedWhenBudgetExhausted() {
+        List<TLMsg> requests = new ArrayList<>();
+        TLMsg first = ChatTurnMixedBatchSelfTest.toolCallResponse("fn_exec");
+        first.setParam(AI_P_PROMPTTOKENS, 1200);
+        first.setParam(AI_P_COMPLETIONTOKENS, 100);
+        first.setParam(AI_P_TOTALTOKENS, 1300);
+        Map<String, Object> good = new LinkedHashMap<>();
+        good.put("summary", "预算耗尽后提交");
+        ChatTurnMixedBatchSelfTest.QueueProvider provider = new ChatTurnMixedBatchSelfTest.QueueProvider(
+                requests, first, submitCallMsg("call_2", good));
+        ChatTurnMixedBatchSelfTest.FakeCommitter committer = new ChatTurnMixedBatchSelfTest.FakeCommitter();
+        CountingExecutor executor = new CountingExecutor();
+        TurnSeed seed = ChatTurnMixedBatchSelfTest.seed(List.of(), "hi", StreamSink.NullStreamSink.INSTANCE);
+        seed.maxTurnTokens = 1000;
+        new ChatTurn("turn:test:submitBudgetExhausted", seed,
+                deps(provider, committer, executor, controller(true, 2))).run();
+        check("预算耗尽 + submit_result：终态 Completed",
+                committer.lastOutcome instanceof TurnOutcome.Completed);
+        check("预算耗尽 + submit_result：payload 已提交",
+                committer.lastRecord.submitPayload != null
+                        && "预算耗尽后提交".equals(committer.lastRecord.submitPayload.get("summary")));
+        check("预算耗尽 + submit_result：只执行了预算内那批工具（1 次）+ 2 次 LLM 请求",
+                executor.calls == 1 && requests.size() == 2);
     }
 
     static TLMsg toolCallMsg(String callId, String fn, Map<String, Object> args) {

@@ -46,8 +46,10 @@ public class TLFileOperationSkill extends TLBaseSkill {
     private int maxRangedReadSize = 16 * 1024 * 1024; // 16MB
     /** 区间读单行输出截断阈值（字符数） */
     private static final int MAX_LINE_CHARS = 4000;
-    /** 区间读输出总长预算（字符数）——超出即截断并给续读提示 */
-    private static final int MAX_RANGE_OUTPUT_CHARS = 20000;
+    /** 区间读/glob 列表输出总长预算（字符数，默认 20000）——超出即截断并给续读提示。
+     *  可用技能参数 maxRangeOutputChars 调大（需与 aiContext.toolResultCharLimit 同档放大才生效，
+     *  否则写历史时仍会被 toolResultCharLimit 截断）。 */
+    private int maxRangeOutputChars = 20000;
     /** search/glob 默认排除的目录（逗号分隔；可用 params 的 excludeDirs 覆盖） */
     private static final String DEFAULT_EXCLUDE_DIRS = ".git,node_modules,target,.idea,.vscode,data";
     /** 病态正则逐行消化后的提示（整次搜索只要发生过跳过就附一次） */
@@ -85,6 +87,12 @@ public class TLFileOperationSkill extends TLBaseSkill {
             if (params.get("maxRangedReadSize") != null) {
                 try { maxRangedReadSize = Integer.parseInt(params.get("maxRangedReadSize")); }
                 catch (NumberFormatException ignored) {}
+            }
+            if (params.get("maxRangeOutputChars") != null) {
+                try {
+                    int v = Integer.parseInt(params.get("maxRangeOutputChars").trim());
+                    if (v > 0) maxRangeOutputChars = v;
+                } catch (NumberFormatException ignored) {}
             }
         }
 
@@ -307,7 +315,7 @@ public class TLFileOperationSkill extends TLBaseSkill {
                 if (line.length() > MAX_LINE_CHARS)
                     line = line.substring(0, MAX_LINE_CHARS) + "…(行内容截断)";
                 String entry = String.format(Locale.ROOT, "%5d| %s\n", i, line);
-                if (sb.length() + entry.length() > MAX_RANGE_OUTPUT_CHARS) break;  // 输出预算，单行 entry ≤ ~4016 必然放得下
+                if (sb.length() + entry.length() > maxRangeOutputChars) break;  // 输出预算，单行 entry ≤ ~4016 必然放得下
                 sb.append(entry);
                 shownTo = i;
             }
@@ -621,7 +629,7 @@ public class TLFileOperationSkill extends TLBaseSkill {
                         if (excludes.contains(seg.toString())) continue outer;
                     if (!pm.matches(p) && !pm.matches(p.getFileName())) continue;   // **/*.py 与 *.py 都可用
                     String rel = outputPath(rootDir, p, absoluteOut);
-                    if (sb.length() + rel.length() + 1 > MAX_RANGE_OUTPUT_CHARS) { budgetHit = true; break; }
+                    if (sb.length() + rel.length() + 1 > maxRangeOutputChars) { budgetHit = true; break; }
                     sb.append(rel).append('\n');
                     if (++n >= maxResults) { sb.append("…(已达上限 ").append(maxResults).append(" 条)"); break; }
                 }

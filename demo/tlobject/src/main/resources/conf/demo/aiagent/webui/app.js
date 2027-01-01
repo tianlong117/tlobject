@@ -1289,6 +1289,7 @@ function applyPlanWorkflowProgress(evt) {
       v.planNodeSessions = v.planNodeSessions || {};
       v.planNodeSessions[evt.nodeSessionId] = { planId: evt.planId, taskId: evt.taskId };
     }
+    syncTodoBarFromPlanProgress(v, panel);
   }
   renderPlanPanel(panel);
 }
@@ -2201,6 +2202,65 @@ function renderTodoBar() {
   if (!v.todoExpanded) { items.classList.add('hidden'); items.innerHTML = ''; return; }
   items.classList.remove('hidden');
   items.innerHTML = plan ? todoPlanItemsHtml(plan.items) : todoItemsHtml(t.text);
+}
+/** 动态计划运行中：todoEvent 只在计划开始/结束落盘时推送，运行中 plan 快照仍是全 pending；
+ *  用分工卡片由 workflowProgress 实时维护的 panel.leafState 回填底部任务清单条（仅匹配当前根计划；
+ *  嵌套子计划不覆盖根 todoBar），完成后端最终 todoEvent 会覆盖为权威状态。 */
+function syncTodoBarFromPlanProgress(v, panel) {
+  if (!v || !panel || !panel.plan) return;
+  const t = v.todo;
+  if (!t || !t.plan || !Array.isArray(t.plan.items)) return;
+  if (t.plan.planId !== panel.planId) return;
+  const lsMap = panel.leafState || {};
+  let changed = false;
+  const applyLeaves = (items) => (items || []).forEach(it => {
+    if (!it) return;
+    if (it.kind === 'group') { applyLeaves(it.children); return; }
+    const ls = lsMap[it.id];
+    if (ls && ls.status && ls.status !== it.status) {
+      it.status = ls.status;
+      changed = true;
+    }
+  });
+  applyLeaves(t.plan.items);
+  const rollGroups = (items) => (items || []).forEach(it => {
+    if (!it || it.kind !== 'group') return;
+    rollGroups(it.children);
+    const leaves = collectPlanLeavesFromTree(it.children || []);
+    let done = 0, run = 0, fail = 0, pend = 0;
+    leaves.forEach(x => {
+      const st = x.status || 'pending';
+      if (st === 'done') done++;
+      else if (st === 'running') run++;
+      else if (st === 'failed' || st === 'skipped') fail++;
+      else pend++;
+    });
+    const nextStatus = (pend === 0 && run === 0)
+        ? (fail > 0 ? 'failed' : 'done') : (run > 0 ? 'running' : 'pending');
+    const prevCnt = it.counts || {};
+    if (it.status !== nextStatus || prevCnt.done !== done || prevCnt.total !== leaves.length) {
+      it.status = nextStatus;
+      it.counts = { done: done, total: leaves.length };
+      changed = true;
+    }
+  });
+  rollGroups(t.plan.items);
+  if (!changed) return;
+  const leaves = collectPlanLeavesFromTree(t.plan.items);
+  let done = 0, run = 0, fail = 0, pend = 0;
+  leaves.forEach(it => {
+    const st = it.status || 'pending';
+    if (st === 'done') done++;
+    else if (st === 'running') run++;
+    else if (st === 'failed' || st === 'skipped') fail++;
+    else pend++;
+  });
+  t.completedCount = done;
+  t.inProgressCount = run;
+  t.pendingCount = pend;
+  t.failedCount = fail;
+  const cur = state.sessionId ? (state.sessions && state.sessions[state.sessionId]) : null;
+  if (cur === v) renderTodoBar();
 }
 /** 落一条 todo 事件到其所属会话视图；命中当前显示会话才立即重渲染（非当前会话切过去时由
  *  switchSessionView 渲染；viewOf 对未知 sid 会建空视图——与 kicked 事件同一既有约定） */

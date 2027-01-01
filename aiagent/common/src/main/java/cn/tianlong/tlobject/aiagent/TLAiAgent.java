@@ -70,6 +70,14 @@ public class TLAiAgent extends TLBaseModule
     /** 最大tool-call迭代次数 */
     protected int maxToolCallIterations = 10;
 
+    /** 单轮累计 token 预算（prompt+completion，含本轮多次 LLM 调用；0=不限）。
+     *  用至 80% 注入收尾提醒；用尽后若模型仍要调工具则直接截断收尾（防单个任务烧掉数百万 tokens）。 */
+    protected long maxTurnTokens = 0;
+
+    /** 单轮累计「工具调用参数 JSON 非法/畸形」上限（0=不限）：达到后本轮以 NoProgress 提前收尾
+     *  （worker 长上下文下模型输出劣化出现 DSML 残片等非法参数时，避免反复白耗步数）。 */
+    protected int invalidArgsMax = 5;
+
     /** Skill包名前缀（用于类名解析） */
     protected String defaultSkillPackageName;
 
@@ -829,6 +837,18 @@ public class TLAiAgent extends TLBaseModule
                                 + maxToolCallIterations + " (got " + v + ")", LogLevel.WARN);
                 } catch (NumberFormatException ignored) {
                 }
+            }
+            if (params.get("maxTurnTokens") != null) {
+                try {
+                    long v = Long.parseLong(params.get("maxTurnTokens").trim());
+                    if (v >= 0) maxTurnTokens = v;
+                } catch (NumberFormatException ignored) {}
+            }
+            if (params.get("invalidArgsMax") != null) {
+                try {
+                    int v = Integer.parseInt(params.get("invalidArgsMax").trim());
+                    if (v >= 0) invalidArgsMax = v;
+                } catch (NumberFormatException ignored) {}
             }
             defaultSkillPackageName = getParamNonEmpty("defaultSkillPackageName", defaultSkillPackageName);
             defaultMemoryPackageName = getParamNonEmpty("defaultMemoryPackageName", defaultMemoryPackageName);
@@ -3102,6 +3122,8 @@ public class TLAiAgent extends TLBaseModule
             seed.todoStaleSkipTools = todoStaleSkipTools;
             seed.autoContinueOnLength = autoContinueOnLength;
             seed.continueOnLengthMax = continueOnLengthMax;
+            seed.maxTurnTokens = maxTurnTokens;
+            seed.invalidArgsMax = invalidArgsMax;
             // 过程汇报路由（TLAgentReport）：ChatTurn 发自家过程汇报/向下透传给子 agent 用
             seed.reportTo = ctx.reportTo;
             seed.reportPath = ctx.agentPath;

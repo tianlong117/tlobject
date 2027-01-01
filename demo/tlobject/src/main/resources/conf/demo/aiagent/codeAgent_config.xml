@@ -19,10 +19,18 @@
         <!-- maxToolCallIterations: 单轮 LLM tool-call 循环上限。默认 10 对"写脚本→跑→看报错→改→再跑"
              这类核验任务偏紧，与 fileAgent 对齐为 30；需要完整调试循环的任务仍优先 codingAgent（40）。 -->
         <maxToolCallIterations value="50"/>
+        <!-- 上下文窗口放大（默认 40 条滑动窗口会让长任务丢掉前面读过的内容/缓存失效）；
+             工具结果入史限长与 file_operation 读输出预算同档放大到 40000 -->
+        <contextViewSize value="400"/>
+        <maxTurnTokens value="3000000"/>
         <!-- HITL 审批由共享执行器全局启用（toolExecutor_config.xml），规则按工具名匹配 -->
         <!-- 不走意图缓存：带审批门禁的工具操作不得被学习/命中缓存 -->
         <intentCache value="false"/>
     </params>
+
+    <modulesParams>
+        <module name="aiContext" toolResultCharLimit="40000"/>
+    </modulesParams>
 
     <!-- 借主控 Provider（aiagent_master:openAiProvider）；如需独立 key/模型再解注释，
          并把 defaultLlmProvider 改回 openAiProvider

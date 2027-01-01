@@ -89,6 +89,14 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
     private boolean schemaFailureGateEnabled = true;
     private int schemaFailureWarnThreshold = 2;
     private int schemaFailureMax = 3;
+    /** 单轮 token 预算状态（seed.maxTurnTokens>0 时生效）：80% 提醒 / 用尽后停工具 */
+    private boolean budgetNearNotified;
+    private boolean budgetOverNotified;
+    private boolean budgetExhausted;
+    /** 预算耗尽后是否已放行一次「最终报告写入」（file_operation write/edit）；用完后再调工具即截断 */
+    private boolean budgetWriteGraceUsed;
+    /** 本轮累计「工具调用参数 JSON 非法/畸形」次数（seed.invalidArgsMax 上限，防白耗步数） */
+    private int invalidArgsCount;
     /** 本轮结构化文件变更归集（后端权威判定，前端只消费结构化字段） */
     private final TLTurnFileTracker fileTracker = new TLTurnFileTracker();
     private final Map<String, Integer> schemaFailureCounts = new HashMap<>();
@@ -178,6 +186,42 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             }
             iteration++;
 
+            // 迭代预算将尽（最后 2 次 LLM 调用前）：瞬态提醒模型先落盘已有发现再收尾，
+            // 避免跑满上限只留一句"已达最大迭代次数"而文件未写。
+            if (maxIterations >= 4 && iteration >= maxIterations - 1) {
+                transientSystems.removeIf(h -> h != null && h.getContent() != null
+                        && h.getContent().contains("[步数预算收尾]"));
+                transientSystems.add(new TLConversationHistory(TLConversationHistory.Role.system,
+                        "[步数预算收尾] 本轮工具调用即将达到上限（含本次还可调用 "
+                                + (maxIterations - iteration + 1) + " 次模型）。请立刻停止新的探索："
+                                + "若任务要求产出文件/报告，先用 write 把已确认的结论写入目标文件（哪怕不完整），"
+                                + "再用简洁文本汇总已完成发现、未覆盖部分与原因。"));
+            }
+            // 单轮 token 预算（可选，seed.maxTurnTokens>0）：80% 提醒收尾；用尽后模型仍要调工具则直接截断
+            if (seed.maxTurnTokens > 0) {
+                long usedTokens = turnTokens[2] > 0 ? turnTokens[2] : turnTokens[0] + turnTokens[1];
+                if (usedTokens >= seed.maxTurnTokens) {
+                    budgetExhausted = true;
+                    if (!budgetOverNotified) {
+                        budgetOverNotified = true;
+                        transientSystems.removeIf(h -> h != null && h.getContent() != null
+                                && h.getContent().contains("[token 预算耗尽]"));
+                        transientSystems.add(new TLConversationHistory(TLConversationHistory.Role.system,
+                                "[token 预算耗尽] 本轮累计已用约 " + usedTokens + " tokens（预算 "
+                                        + seed.maxTurnTokens + "）。禁止再调用其他工具：若报告文件尚未写入/未更新，"
+                                        + "仅允许再用一次 file_operation 的 write/edit 把当前已确认内容写入目标报告文件；"
+                                        + "之后直接输出最终结论（不要编造未读内容）。"));
+                    }
+                } else if (usedTokens >= seed.maxTurnTokens * 4 / 5 && !budgetNearNotified) {
+                    budgetNearNotified = true;
+                    transientSystems.removeIf(h -> h != null && h.getContent() != null
+                            && h.getContent().contains("[token 预算提醒]"));
+                    transientSystems.add(new TLConversationHistory(TLConversationHistory.Role.system,
+                            "[token 预算提醒] 本轮已用约 " + usedTokens + " tokens（预算的 80%）。请收尾："
+                                    + "先把已确认结论写入目标报告文件（若要求），不要再开始新的大文件阅读或重复调用。"));
+                }
+            }
+
             // 安全点 1：上一次工具批次已完整落史，下一次 LLM 请求前。checkpoint 只为持久化
             // 本安全点新到的插话/上一步新增但未落盘的消息；无条件写会让 iter2+ 顶部把工具
             // 批次后刚写的整轮原样再写一遍（同 roundId last-wins，纯浪费）。
@@ -262,6 +306,25 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             @SuppressWarnings("unchecked")
             List<TLToolCall> toolCalls =
                     (List<TLToolCall>) llmResponse.getListParam(AI_P_TOOLCALLS, null);
+
+            // token 预算已用尽但模型仍要调用工具：默认截断收尾；例外放行两类「收尾调用」——
+            // ① submit_result（内置结果提交，不执行工具，让模型把已写好的结果交回）；
+            // ② 一次最终报告写入（file_operation write/edit），避免耗尽即死、连草稿都来不及落盘。
+            if (budgetExhausted && hasToolCalls && toolCalls != null && !toolCalls.isEmpty()) {
+                if (isSubmitResultOnly(toolCalls)) {
+                    // 放行到下方 submit_result 处理块（会以 Completed/Failed 收尾，不执行工具）
+                } else if (!budgetWriteGraceUsed && allReportWriteCalls(toolCalls)) {
+                    budgetWriteGraceUsed = true;
+                    putLog("[turn:" + seed.roundId + "] token budget exhausted -> allow one final report write",
+                            LogLevel.INFO);
+                } else {
+                    putLog("[turn:" + seed.roundId + "] token budget exhausted -> stop before tool execution",
+                            LogLevel.WARN);
+                    return finish(new TurnOutcome.Truncated(
+                            "（已达单轮 token 预算 " + seed.maxTurnTokens + "，超过后仍尝试调用工具，已停止）",
+                            iteration, tokens()));
+                }
+            }
 
             if (!hasToolCalls || toolCalls == null || toolCalls.isEmpty()) {
                 String turnFinish = llmResponse.getStringParam(AI_P_FINISH_REASON, "");
@@ -513,6 +576,27 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 finalAssistantIdx = history.size() - 1;
                 return finish(new TurnOutcome.Completed(fail, iteration, tokens(),
                         reasoningOut(), finalAssistantIdx));
+            }
+
+            // 畸形工具调用预算：模型输出格式劣化（参数 JSON 被截断/混入 DSML 残片等）时反复回喂错误
+            // 只会白耗步数——按「连续」计数达上限直接 NoProgress 收尾；中间有正常批次即清零
+            //（改累计会误杀长任务里偶发分散的畸形调用）。
+            int invalidArgsNow = 0;
+            for (TLToolExecutor.ToolTask t : tasks) {
+                if (t != null && t.invalidArgs) invalidArgsNow++;
+            }
+            if (invalidArgsNow > 0) {
+                invalidArgsCount += invalidArgsNow;
+                if (seed.invalidArgsMax > 0 && invalidArgsCount >= seed.invalidArgsMax) {
+                    appendToolResults(tasks, resultsOf(execResult));
+                    String stopMsg = "（工具调用参数非法连续 " + invalidArgsCount
+                            + " 次（JSON 不完整/格式损坏），已提前停止本轮；请重试或换一种工具调用方式）";
+                    putLog("[turn:" + seed.roundId + "] invalid tool args stop at "
+                            + invalidArgsCount + "/" + seed.invalidArgsMax, LogLevel.WARN);
+                    return finish(new TurnOutcome.NoProgress(stopMsg, iteration, tokens()));
+                }
+            } else if (invalidArgsCount > 0) {
+                invalidArgsCount = 0;
             }
 
             // 参数失败预算：同一工具连续 schema 不合法（模型换非法参数也能绕开收敛签名时兜底）
@@ -1311,6 +1395,36 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             if (def != null && isFileDeliverableTool(def.getName())) return true;
         }
         return false;
+    }
+
+    /** 预算耗尽时是否放行：唯一调用是内置 submit_result（收尾提交，不执行工具）。 */
+    private boolean isSubmitResultOnly(List<TLToolCall> calls) {
+        if (deps.submitResult == null || !deps.submitResult.enabled) return false;
+        if (calls == null || calls.size() != 1 || calls.get(0) == null) return false;
+        return SubmitResultController.FUNCTION_NAME.equals(calls.get(0).getFunctionName());
+    }
+
+    /** 预算耗尽时是否放行：本批调用全部是「最终报告写入」（file_operation write/edit）。 */
+    private static boolean allReportWriteCalls(List<TLToolCall> calls) {
+        if (calls == null || calls.isEmpty()) return false;
+        for (TLToolCall tc : calls) {
+            if (!isReportWriteCall(tc)) return false;
+        }
+        return true;
+    }
+
+    private static boolean isReportWriteCall(TLToolCall tc) {
+        if (tc == null || tc.isArgumentsInvalid()) return false;
+        String fn = tc.getFunctionName();
+        if (fn == null || !"file_operation".equalsIgnoreCase(fn)) return false;
+        Map<String, Object> args = tc.getArguments();
+        if (args == null) return false;
+        Object op = args.get("operation");
+        if (op == null) return false;
+        String opStr = String.valueOf(op).trim().toLowerCase();
+        if (!"write".equals(opStr) && !"edit".equals(opStr)) return false;
+        Object path = args.get("path");
+        return path != null && !String.valueOf(path).trim().isEmpty();
     }
 
     private long[] lastUsage = new long[3];

@@ -1358,6 +1358,7 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
                         + "本次未执行 " + (functionName != null ? functionName : "unknown_function")
                         + "。请重新生成完整、合法的参数后重试；输出过长请分批处理（如先把长文本写入文件再执行）。";
                 badArgsTask.functionName = functionName != null ? functionName : "invalid_arguments";
+                badArgsTask.invalidArgs = true;
                 tasks.add(badArgsTask);
                 continue;
             }

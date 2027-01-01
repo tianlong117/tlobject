@@ -162,6 +162,28 @@ public class FileSearchPathSelfTest extends TLFileOperationSkill {
             } finally {
                 if (oldProp2 != null) System.setProperty(TLUserWorkspace.P_WORKSPACE_ROOT, oldProp2);
             }
+
+            // 8) maxRangeOutputChars 可配：默认 20000 截断；配 40000 一次可读满 500 行
+            StringBuilder bigSb = new StringBuilder();
+            String pad = "x".repeat(70);
+            for (int i = 1; i <= 700; i++) bigSb.append(i).append(' ').append(pad).append('\n');
+            write(wsUser.resolve("big_lines.txt"), bigSb.toString());
+            TLMsg rb1 = call(s, "operation", "read", "path", "big_lines.txt", "limit", 500);
+            String ob1 = out(rb1);
+            check("8a 默认 20000 预算：区间读输出被截断并给续读 offset",
+                    isOk(rb1) && ob1.length() <= 20200 && ob1.contains("继续读用 offset=")
+                            && !ob1.contains("第 1-500 行"), "len=" + ob1.length());
+            FileSearchPathSelfTest s40 = new FileSearchPathSelfTest();
+            s40.skillName = "file_operation";
+            s40.params = new HashMap<>();
+            s40.params.put("workspaceMode", "true");
+            s40.params.put("maxRangeOutputChars", "60000");
+            s40.setModuleParams();
+            TLMsg rb2 = call(s40, "operation", "read", "path", "big_lines.txt", "limit", 500);
+            String ob2 = out(rb2);
+            check("8b maxRangeOutputChars=60000：一次读满 500 行",
+                    isOk(rb2) && ob2.contains("第 1-500 行，共 700 行") && ob2.length() > 30000,
+                    "len=" + ob2.length());
         } finally {
             if (oldProp != null) System.setProperty(TLUserWorkspace.P_WORKSPACE_ROOT, oldProp);
             else System.clearProperty(TLUserWorkspace.P_WORKSPACE_ROOT);

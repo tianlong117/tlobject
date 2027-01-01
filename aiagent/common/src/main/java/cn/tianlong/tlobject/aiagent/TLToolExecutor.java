@@ -131,6 +131,8 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         public long timeoutMs = 0;
         /** 预设输出（非 null 时 ToolExecutor 直接返回，不执行。用于 error/clarification 等已处理的 tool） */
         public String precomputedOutput;
+        /** 工具调用参数 JSON 非法/畸形（解析失败/被截断/混入异常标记）：用于 ChatTurn 累计早停（防白耗步数） */
+        public boolean invalidArgs;
         /** request_clarification 内建工具：按 clarified 控制态收口（TurnOutcome.Clarified → input-required 信封，
          *  把问题交回调用方/用户；不是失败，也不走 submit_result 门禁） */
         public boolean clarify;

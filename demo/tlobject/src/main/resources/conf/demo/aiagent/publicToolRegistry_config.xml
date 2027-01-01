@@ -14,7 +14,8 @@
                displayName="文件读写"
                summary="读取、写入、编辑、检索本地文件（含正则搜索与 glob）"
                workspaceMode="true"
-               timeout="0"/>
+               timeout="0"
+               maxRangeOutputChars="40000"/>
 
         <!-- 浏览器。当前为③真实浏览器接管模式（临时用于人工登录测试）：
              agent 通过 CDP 接管本机 Chrome/Edge（专用 profile data/browser_agent_profile，

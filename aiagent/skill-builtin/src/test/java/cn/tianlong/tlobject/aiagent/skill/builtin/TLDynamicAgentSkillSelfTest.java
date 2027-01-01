@@ -138,6 +138,10 @@ public class TLDynamicAgentSkillSelfTest extends TLDynamicAgentSkill {
         v1PlanMigrationAndValidation();
         fromTodoMode();
         nodeMaxIterationsAttr();
+        retryFailedReset();
+        leafScopeValidation();
+        planArchiveOnOverwrite();
+        partialOutputAndRetryHint();
 
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
@@ -1098,6 +1102,207 @@ public class TLDynamicAgentSkillSelfTest extends TLDynamicAgentSkill {
         for (Map<String, String> attrs : nodes2.values())
             if (attrs.get("maxToolCallIterations") != null) none = false;
         check("默认：不写 maxToolCallIterations（沿用目标 agent 配置）", none);
+    }
+
+    /** resume+retryFailed：只把失败（及因依赖失败被跳过的）任务重置为待执行重跑，done 保留不重跑。 */
+    private static void retryFailedReset() throws Exception {
+        section("resume+retryFailed：失败/跳过任务重跑、done 保留不重跑");
+        Path dir = Files.createTempDirectory("dynagent-retryfailed");
+        TLDynamicAgentSkillSelfTest s = newSkill(dir);
+        s.llmScript.add(twoTasksJson());
+        s.workflowHandler = wf -> {
+            Map<String, Map<String, String>> nodes = wfNodes(wf);
+            String k1 = keyOf(nodes, "t1"), k2 = keyOf(nodes, "t2");
+            Map<String, String> st = new LinkedHashMap<>();
+            st.put(k1, "DONE");
+            st.put(k2, "FAILED:fail");
+            Map<String, TLMsg> outs = new LinkedHashMap<>();
+            outs.put(k1, new TLMsg().setParam("aiResponse", "t1-ok"));
+            outs.put(k2, new TLMsg().setParam("aiResponse", "t2-fail"));
+            return new TLMsg().setParam(RESULT, false).setParam("nodeStatus", st).setParam("nodeOutputs", outs);
+        };
+        TLMsg r1 = call(s, "webchat_u1_retry", "webchat_u1_retry", "u1", taskInput("读 a.txt 并总结"));
+        check("首轮：t1 done / t2 failed", r1.getStringParam(AI_P_SKILLOUTPUT, "").contains("完成 1")
+                && "done".equals(taskStatus(readPlan(dir, "u1", "webchat_u1_retry"), "t1"))
+                && "failed".equals(taskStatus(readPlan(dir, "u1", "webchat_u1_retry"), "t2")));
+
+        // resume 不带 retryFailed：没有 pending → 不调工作流（失败任务不重试）
+        Map<String, Object> plain = new LinkedHashMap<>();
+        plain.put("resume", true);
+        TLMsg rp = call(s, "webchat_u1_retry", "webchat_u1_retry", "u1", plain);
+        check("resume 不带 retryFailed：无待执行不重跑",
+                rp.getStringParam(AI_P_SKILLOUTPUT, "").contains("没有待执行的任务")
+                        && s.workflowRequests.size() == 1);
+
+        // resume+retryFailed：t2 重置 pending 重跑，t1(done) 不重跑
+        s.workflowHandler = null;
+        Map<String, Object> in = new LinkedHashMap<>();
+        in.put("resume", true);
+        in.put("retryFailed", true);
+        TLMsg r2 = call(s, "webchat_u1_retry", "webchat_u1_retry", "u1", in);
+        check("retryFailed：RESULT=true", r2.parseBoolean(RESULT, false));
+        check("retryFailed：第二次调工作流", s.workflowRequests.size() == 2);
+        Map<String, Map<String, String>> nodes2 = wfNodes(s.workflowRequests.get(1));
+        check("retryFailed：只重跑 t2（t1 已完成不再建节点）",
+                nodes2.size() == 1 && keyOf(nodes2, "t2") != null && keyOf(nodes2, "t1") == null);
+        JsonObject pj = readPlan(dir, "u1", "webchat_u1_retry");
+        check("retryFailed：t1/t2 均 done、计划 done", "done".equals(taskStatus(pj, "t1"))
+                && "done".equals(taskStatus(pj, "t2")) && "done".equals(pj.get("status").getAsString()));
+
+        // retryFailed 不带 resume：明确失败、不执行
+        TLDynamicAgentSkillSelfTest s2 = newSkill(dir);
+        Map<String, Object> bad = new LinkedHashMap<>();
+        bad.put("retryFailed", true);
+        TLMsg rb = call(s2, "webchat_u1_retry2", "webchat_u1_retry2", "u1", bad);
+        check("retryFailed 不带 resume：明确失败且不调工作流",
+                !rb.parseBoolean(RESULT, true)
+                        && rb.getStringParam(AI_P_SKILLOUTPUT, "").contains("resume=true")
+                        && s2.workflowRequests.isEmpty());
+    }
+
+    /** 单叶规模校验：instruction 标注行数/文件数超上限 → 拒绝且不落盘不执行；行段切分/关闭校验正常。 */
+    private static void leafScopeValidation() throws Exception {
+        section("单叶规模校验（行数/文件数超上限 → 拒绝并要求重拆；行段切分不误伤）");
+        Path dir1 = Files.createTempDirectory("dynagent-scope-1");
+        TLDynamicAgentSkillSelfTest s1 = newSkill(dir1);
+        Map<String, Object> in1 = new LinkedHashMap<>();
+        in1.put("task", "审计");
+        in1.put("tasks", Arrays.asList(
+                taskMap("t1", "审计 A.java（4206 行）只读不改，报告写入 report.md", null, "worker")));
+        TLMsg r1 = call(s1, "webchat_u1_scope1", "webchat_u1_scope1", "u1", in1);
+        String out1 = r1.getStringParam(AI_P_SKILLOUTPUT, "");
+        check("超行数上限：RESULT=false 且指明范围超限/行数",
+                !r1.parseBoolean(RESULT, true) && out1.contains("范围超限")
+                        && out1.contains("4206") && out1.contains("3000"));
+        check("超行数上限：不调 LLM/工作流、不落盘",
+                s1.llmRequests.isEmpty() && s1.workflowRequests.isEmpty()
+                        && !Files.exists(dir1.resolve("u1").resolve("tasks").resolve("webchat_u1_scope1.json")));
+
+        Path dir2 = Files.createTempDirectory("dynagent-scope-2");
+        TLDynamicAgentSkillSelfTest s2 = newSkill(dir2);
+        StringBuilder many = new StringBuilder("审计以下文件：");
+        for (int i = 1; i <= 17; i++) many.append("TLFile").append(i).append(" 50、");
+        Map<String, Object> in2 = new LinkedHashMap<>();
+        in2.put("task", "审计");
+        in2.put("tasks", Arrays.asList(taskMap("t1", many.toString(), null, "worker")));
+        TLMsg r2 = call(s2, "webchat_u1_scope2", "webchat_u1_scope2", "u1", in2);
+        String out2 = r2.getStringParam(AI_P_SKILLOUTPUT, "");
+        check("超文件数上限：17 个文件条目（行数未超）→ 拒绝并指明文件数",
+                !r2.parseBoolean(RESULT, true) && out2.contains("范围超限")
+                        && out2.contains("17 个文件") && out2.contains("16 个"));
+
+        Path dir3 = Files.createTempDirectory("dynagent-scope-3");
+        TLDynamicAgentSkillSelfTest s3 = newSkill(dir3);
+        Map<String, Object> in3 = new LinkedHashMap<>();
+        in3.put("task", "审计");
+        in3.put("tasks", Arrays.asList(
+                taskMap("t1", "审计 TLAiAgent.java（5590 行）前半：第 1-2800 行。只读不改。报告写入 D:/tmp/a.md", null, "worker")));
+        TLMsg r3 = call(s3, "webchat_u1_scope3", "webchat_u1_scope3", "u1", in3);
+        check("行段切分不误伤：前半第 1-2800 行（2800≤3000）通过并执行",
+                r3.parseBoolean(RESULT, false) && s3.workflowRequests.size() == 1
+                        && s3.llmRequests.isEmpty());
+
+        Path dir4 = Files.createTempDirectory("dynagent-scope-4");
+        TLDynamicAgentSkillSelfTest s4 = newSkillWith(dir4, "maxLeafLines", "0", "maxLeafFiles", "0");
+        Map<String, Object> in4 = new LinkedHashMap<>();
+        in4.put("task", "审计");
+        in4.put("tasks", Arrays.asList(
+                taskMap("t1", "审计 A.java（4206 行）只读不改", null, "worker")));
+        TLMsg r4 = call(s4, "webchat_u1_scope4", "webchat_u1_scope4", "u1", in4);
+        check("maxLeafLines=0/maxLeafFiles=0 关闭校验：4206 行通过", r4.parseBoolean(RESULT, false));
+
+        Path dir5 = Files.createTempDirectory("dynagent-scope-5");
+        TLDynamicAgentSkillSelfTest s5 = newSkillWith(dir5, "maxLeafLines", "500");
+        Map<String, Object> in5 = new LinkedHashMap<>();
+        in5.put("task", "审计");
+        in5.put("tasks", Arrays.asList(taskMap("t1", "审计 B.java（600 行）", null, "worker")));
+        TLMsg r5 = call(s5, "webchat_u1_scope5", "webchat_u1_scope5", "u1", in5);
+        check("maxLeafLines 参数可调：500 时 600 行被拒",
+                !r5.parseBoolean(RESULT, true)
+                        && r5.getStringParam(AI_P_SKILLOUTPUT, "").contains("范围超限"));
+    }
+
+    /** 同会话新建计划覆盖旧计划前归档（{sid}.{oldPlanId}.json/.md）。 */
+    private static void planArchiveOnOverwrite() throws Exception {
+        section("计划覆盖保护：新 task 覆盖旧计划前归档旧计划文件");
+        Path dir = Files.createTempDirectory("dynagent-archive");
+        TLDynamicAgentSkillSelfTest s = newSkill(dir);
+        Map<String, Object> in1 = new LinkedHashMap<>();
+        in1.put("task", "第一次");
+        in1.put("tasks", Arrays.asList(taskMap("t1", "做一", null, "worker")));
+        TLMsg r1 = call(s, "webchat_u1_arch", "webchat_u1_arch", "u1", in1);
+        check("第一次计划执行成功", r1.parseBoolean(RESULT, false));
+        String planId1 = readPlan(dir, "u1", "webchat_u1_arch").get("planId").getAsString();
+        Map<String, Object> in2 = new LinkedHashMap<>();
+        in2.put("task", "第二次");
+        in2.put("tasks", Arrays.asList(taskMap("t1", "做二", null, "worker")));
+        TLMsg r2 = call(s, "webchat_u1_arch", "webchat_u1_arch", "u1", in2);
+        check("第二次计划执行成功", r2.parseBoolean(RESULT, false));
+        JsonObject cur = readPlan(dir, "u1", "webchat_u1_arch");
+        String planId2 = cur.get("planId").getAsString();
+        Path aj = dir.resolve("u1").resolve("tasks").resolve("webchat_u1_arch." + planId1 + ".json");
+        Path am = dir.resolve("u1").resolve("tasks").resolve("webchat_u1_arch." + planId1 + ".md");
+        check("新计划覆盖后旧计划已归档（新 planId 不同 + 旧 json/md 存在）",
+                !planId1.equals(planId2) && Files.exists(aj) && Files.exists(am));
+        JsonObject old = JsonParser.parseString(
+                new String(Files.readAllBytes(aj), StandardCharsets.UTF_8)).getAsJsonObject();
+        check("归档内容是旧计划（goal=第一次、planId 一致）",
+                "第一次".equals(old.get("goal").getAsString())
+                        && planId1.equals(old.get("planId").getAsString()));
+    }
+
+    /** 失败但已有部分报告 → 回写路径/大小；retryFailed 重跑时自动附加续写提示。 */
+    private static void partialOutputAndRetryHint() throws Exception {
+        section("部分产出回写 + retryFailed 自动续写提示");
+        Path dir = Files.createTempDirectory("dynagent-partial");
+        Path report = dir.resolve("partial_report.md");
+        Files.write(report, "# 部分报告\n已确认发现\n".getBytes(StandardCharsets.UTF_8));
+        String reportPath = report.toAbsolutePath().toString().replace('\\', '/');
+        TLDynamicAgentSkillSelfTest s = newSkill(dir);
+        s.workflowHandler = wf -> {
+            Map<String, Map<String, String>> nodes = wfNodes(wf);
+            String k1 = keyOf(nodes, "t1");
+            Map<String, String> st = new LinkedHashMap<>();
+            st.put(k1, "DONE");
+            Map<String, TLMsg> outs = new LinkedHashMap<>();
+            TLMsg out = new TLMsg().setParam("aiResponse", "（已达最大迭代次数 80，可能未完成）");
+            Map<String, Object> env = new LinkedHashMap<>();
+            env.put("status", "partial");
+            Map<String, Object> err = new LinkedHashMap<>();
+            err.put("code", "max_iterations");
+            err.put("message", "（已达最大迭代次数 80，可能未完成）");
+            env.put("error", err);
+            out.setParam("agentResult", env);
+            outs.put(k1, out);
+            return new TLMsg().setParam(RESULT, false).setParam("nodeStatus", st).setParam("nodeOutputs", outs);
+        };
+        Map<String, Object> in = new LinkedHashMap<>();
+        in.put("task", "审计并写报告");
+        in.put("tasks", Arrays.asList(
+                taskMap("t1", "审计 A.java（100 行），报告写入 " + reportPath, null, "worker")));
+        TLMsg r1 = call(s, "webchat_u1_partial", "webchat_u1_partial", "u1", in);
+        JsonObject pj = readPlan(dir, "u1", "webchat_u1_partial");
+        String err1 = taskString(pj, "t1", "error");
+        String res1 = taskString(pj, "t1", "result");
+        check("失败任务仍有部分报告：error 标注部分报告路径/大小",
+                "failed".equals(taskStatus(pj, "t1")) && err1.contains("已有部分报告文件")
+                        && err1.contains("partial_report.md") && err1.contains("字节"));
+        check("部分产出写入 result（[部分产出] + 路径）",
+                res1.contains("[部分产出]") && res1.contains("partial_report.md"));
+        check("输出文本含 retryFailed 重试提示",
+                r1.getStringParam(AI_P_SKILLOUTPUT, "").contains("retryFailed=true"));
+
+        s.workflowHandler = null;
+        Map<String, Object> in2 = new LinkedHashMap<>();
+        in2.put("resume", true);
+        in2.put("retryFailed", true);
+        TLMsg r2 = call(s, "webchat_u1_partial", "webchat_u1_partial", "u1", in2);
+        check("retryFailed：RESULT=true", r2.parseBoolean(RESULT, false));
+        Map<String, Map<String, String>> nodes2 = wfNodes(s.workflowRequests.get(1));
+        String task2 = nodes2.get(keyOf(nodes2, "t1")).get("task");
+        check("retryFailed：重试任务 task 自动附加【续写提示】与已有报告路径",
+                task2.contains("【续写提示】") && task2.contains("partial_report.md")
+                        && task2.contains("file_operation read"));
     }
 
     private static TLDynamicAgentSkillSelfTest newSkill(Path dir) {
