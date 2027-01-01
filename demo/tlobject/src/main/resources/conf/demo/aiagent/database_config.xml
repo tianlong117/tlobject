@@ -544,6 +544,44 @@
   PRIMARY KEY (`thread_id`, `seq`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"/>
 
+        <!-- ===== 工具副作用幂等存储（TLToolExecutor idempotencyEnabled=true 且
+             idempotencyStore=db 时使用；默认 memory 进程内 LRU 不需要此表） =====
+             key_hash=sha256(scope|function|seq|args) 为主键；status=RUNNING/DONE/FAILED(失败墓碑)；
+             token=执行代次（旧代次迟到回调不覆盖新执行）；payload=重放用的结构化结果 JSON -->
+        <table name="aiToolIdempotency" dbtable="ai_tool_idempotency" dbserver="sqliteServer" statup="true"
+               ifCreate="create"
+               createSql="CREATE TABLE IF NOT EXISTS ai_tool_idempotency (
+  key_hash TEXT PRIMARY KEY,
+  idem_key TEXT DEFAULT '',
+  tool_name TEXT DEFAULT '',
+  status TEXT NOT NULL,
+  token TEXT NOT NULL,
+  ttl_ms INTEGER NOT NULL,
+  expire_at INTEGER NOT NULL,
+  output TEXT,
+  payload TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);"/>
+
+        <table name="aiToolIdempotency_mysql" dbtable="ai_tool_idempotency" dbserver="dbserver1" statup="false"
+               ifCreate="create"
+               createSql="CREATE TABLE `ai_tool_idempotency` (
+  `key_hash` varchar(64) NOT NULL,
+  `idem_key` text,
+  `tool_name` varchar(128) DEFAULT '',
+  `status` varchar(16) NOT NULL,
+  `token` varchar(64) NOT NULL,
+  `ttl_ms` bigint NOT NULL,
+  `expire_at` bigint NOT NULL,
+  `output` mediumtext,
+  `payload` longtext,
+  `created_at` bigint NOT NULL,
+  `updated_at` bigint NOT NULL,
+  PRIMARY KEY (`key_hash`),
+  KEY `idx_idem_expire` (`expire_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"/>
+
     </tables>
     <!--
         为简化某些查询操作，定义了视图表模块（不是数据库的视图）。使用时直接赋值参数即可。

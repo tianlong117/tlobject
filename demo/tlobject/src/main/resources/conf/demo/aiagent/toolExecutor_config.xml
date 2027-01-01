@@ -35,12 +35,20 @@
              scriptExecution/codeExecution/desktop/MCP/agent 工具）已带默认声明。
              稳定后可切 enforce。 -->
         <toolPolicyMode value="warn"/>
-        <!-- 工具副作用幂等（2026-12-28，默认 false 灰度）：开启后仅对注入了幂等作用域的调用
-             （workflow 节点/Agent 组派发，值如 wf:<threadId>:<nodeId>）生效——写类工具重跑时
-             同 scope+function+args 直接重放上次成功结果（避免重复副作用）。普通聊天轮不注入 scope。
+        <!-- 工具副作用幂等（2026-12-28，默认 false 灰度；2027-01-01 支持落库）：开启后仅对注入了
+             幂等作用域的调用（workflow 节点/Agent 组派发，值如 wf:<threadId>:<nodeId>）生效——
+             写类工具重跑时同 scope+function+args 直接重放上次成功结果（避免重复副作用）。
+             普通聊天轮不注入 scope。
+             idempotencyStore: memory（默认，进程内 LRU，重启即失）| db（数据库表
+               ai_tool_idempotency，见 database_config.xml；跨进程重启/多实例共享重放缓存；
+               database 模块未启动/表未声明/DB 故障 → WARN 回落内存或 fail-open 放行，不阻断工具）。
+             idempotencyTable: db 模式的表配置名（默认 aiToolIdempotency）。
+             idempotencyMaxEntries: memory=LRU 上限；db=表行数上限（超限淘汰最旧 DONE，不动 RUNNING）。
         <idempotencyEnabled value="true"/>
         <idempotencyTtlMs value="86400000"/>
         <idempotencyMaxEntries value="2000"/>
+        <idempotencyStore value="memory"/>
+        <idempotencyTable value="aiToolIdempotency"/>
         -->
         <!-- 工具输出客观校验：规则见 outputValidator_config.xml；不配置 = 不校验 -->
         <outputValidator value="outputValidator"/>

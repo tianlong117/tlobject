@@ -1,11 +1,13 @@
 package cn.tianlong.tlobject.aiagent;
 
 import cn.tianlong.tlobject.aiagent.approval.TLApprovalRequest;
+import cn.tianlong.tlobject.aiagent.policy.TLDatabaseIdempotencyStore;
 import cn.tianlong.tlobject.aiagent.policy.TLMemoryIdempotencyStore;
 import cn.tianlong.tlobject.aiagent.policy.TLSsrfPolicy;
 import cn.tianlong.tlobject.aiagent.policy.TLToolIdempotencyStore;
 import cn.tianlong.tlobject.aiagent.policy.ToolPolicySpec;
 import cn.tianlong.tlobject.base.*;
+import cn.tianlong.tlobject.db.TLDatabase;
 import cn.tianlong.tlobject.modules.LogLevel;
 import cn.tianlong.tlobject.utils.TLMsgUtils;
 
@@ -69,12 +71,18 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             "outputpath", "dir", "directory", "folder", "url", "uri", "endpoint",
             "host", "command", "cmd", "script", "targetpath", "savepath");
 
-    // ======================== 副作用幂等（2026-12-28） ========================
+    // ======================== 副作用幂等（2026-12-28；2027-01-01 可落库） ========================
     /** 是否启用工具副作用幂等（默认关）。开启后仅对注入了 idempotencyScope 的调用生效
      *  （workflow 节点 / Agent 组重跑重放）；普通聊天轮不注入 scope → 不启用。 */
     private boolean idempotencyEnabled = false;
     private long idempotencyTtlMs = 24L * 3600 * 1000;
-    private TLToolIdempotencyStore idempotencyStore = new TLMemoryIdempotencyStore();
+    /** 幂等存储类型：memory（默认，进程内 LRU）| db（数据库表 ai_tool_idempotency，跨重启/多实例共享） */
+    private String idempotencyStoreType = "memory";
+    /** db 模式下使用的数据库表配置名（database_config.xml 的 <table name=...>） */
+    private String idempotencyTableName = TLDatabaseIdempotencyStore.TABLE_DEFAULT;
+    private int idempotencyMaxEntries = 2000;
+    /** 生效的幂等存储（懒初始化：db 模式首次使用时解析数据库表；不可用回落内存） */
+    private volatile TLToolIdempotencyStore idempotencyStore;
 
     // ======================== 健康度/熔断 ========================
     /** 是否启用跨轮工具健康度（默认关闭，行为与现状完全一致） */
@@ -294,8 +302,19 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             if (params.get("idempotencyMaxEntries") != null) {
                 try {
                     int n = Integer.parseInt(params.get("idempotencyMaxEntries"));
-                    if (n > 0) idempotencyStore = new TLMemoryIdempotencyStore(n);
+                    if (n > 0) idempotencyMaxEntries = n;
                 } catch (NumberFormatException ignored) {}
+            }
+            if (params.get("idempotencyStore") != null) {
+                String mode = params.get("idempotencyStore").trim().toLowerCase(Locale.ROOT);
+                if ("db".equals(mode)) idempotencyStoreType = "db";
+                else if ("memory".equals(mode) || mode.isEmpty()) idempotencyStoreType = "memory";
+                else putLog("invalid idempotencyStore: " + params.get("idempotencyStore")
+                        + "（可用 memory|db，保持 memory）", LogLevel.WARN);
+            }
+            if (params.get("idempotencyTable") != null) {
+                String t = params.get("idempotencyTable").trim();
+                if (!t.isEmpty()) idempotencyTableName = t;
             }
             if (params.get("healthEnabled") != null)
                 healthEnabled = Boolean.parseBoolean(params.get("healthEnabled"));
@@ -328,6 +347,53 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
 
     @Override
     protected TLBaseModule init() { return this; }
+
+    /**
+     * 生效的幂等存储（懒初始化）。
+     *
+     * <p>默认内存实现（进程内 LRU）；{@code idempotencyStore=db} 时解析数据库表
+     * （默认 {@code aiToolIdempotency}，需已在 database_config.xml 声明 DDL）装配
+     * {@link TLDatabaseIdempotencyStore}——幂等结果跨进程重启/多实例共享。
+     * database 模块未启动、表未声明或初始化失败 → WARN 回落内存实现（不阻断工具执行）。</p>
+     */
+    private TLToolIdempotencyStore getIdempotencyStore() {
+        TLToolIdempotencyStore s = idempotencyStore;
+        if (s != null) return s;
+        synchronized (this) {
+            if (idempotencyStore != null) return idempotencyStore;
+            TLToolIdempotencyStore created = null;
+            if ("db".equals(idempotencyStoreType)) {
+                try {
+                    // 先确认 database 模块已存在：putMsg 到不存在模块会触发模块缺失错误
+                    // （框架默认 shutdown(-1)），幂等存储是可选增强，不能因此拖垮应用
+                    Object db = getExistintModule(DEFAULTDATABASE);
+                    if (db == null) {
+                        putLog("idempotencyStore=db: database 模块未启动，回落内存幂等存储", LogLevel.WARN);
+                    } else {
+                        String dbtable = TLDatabase.getTableDbName(idempotencyTableName, this);
+                        if (dbtable == null || dbtable.trim().isEmpty()) {
+                            putLog("idempotencyStore=db: 表 " + idempotencyTableName
+                                    + " 未在 database_config.xml 声明，回落内存幂等存储", LogLevel.WARN);
+                        } else {
+                            IObject table = TLDatabase.getTable(idempotencyTableName, this);
+                            if (table == null) {
+                                putLog("idempotencyStore=db: 无法获取表 " + idempotencyTableName
+                                        + "，回落内存幂等存储", LogLevel.WARN);
+                            } else {
+                                created = new TLDatabaseIdempotencyStore(this, table,
+                                        ToolResult.class, idempotencyMaxEntries);
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    putLog("idempotencyStore=db 初始化失败: " + t + "，回落内存幂等存储", LogLevel.WARN);
+                }
+            }
+            if (created == null) created = new TLMemoryIdempotencyStore(idempotencyMaxEntries);
+            idempotencyStore = created;
+            return created;
+        }
+    }
 
     /** 未声明策略的工具：参数键里命中的敏感键（用于 warn 告警与 enforce 默认审批）。
      *  支持 camelCase/snake_case（统一归一化匹配），并递归扫描嵌套 Map/List/Object[]
@@ -943,17 +1009,19 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
     /** 幂等收口：仅真正成功（status=DONE 且非 HITL 暂停等控制态）记 DONE 供重放；其余 fail 释放占位。
      *  store 侧按执行代次 token 校验：旧执行迟到回调不会覆盖新执行的状态。 */
     private void recordIdempotency(ToolTask task, String status, ToolResult result) {
-        if (task == null || task.idempotencyKey == null || idempotencyStore == null) return;
+        if (task == null || task.idempotencyKey == null || !idempotencyEnabled) return;
         String token = task.idempotencyToken;
         if (token == null) return;
+        TLToolIdempotencyStore store = getIdempotencyStore();
+        if (store == null) return;
         boolean cacheable = TOOL_STATUS_DONE.equals(status) && result != null
                 && (result.pausedNode == null || result.pausedNode.isEmpty())
                 && (result.state == null || "final".equals(result.state));
         if (cacheable) {
-            idempotencyStore.complete(task.idempotencyKey, token,
+            store.complete(task.idempotencyKey, token,
                     snapshotToolResult(result), result.output == null ? "" : result.output);
         } else {
-            idempotencyStore.fail(task.idempotencyKey, token);
+            store.fail(task.idempotencyKey, token);
         }
     }
 
@@ -1445,8 +1513,9 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             if (idempotencyEnabled) {
                 String idemKey = computeIdempotencyKey(task, msg);
                 if (idemKey != null) {
+                    TLToolIdempotencyStore idemStore = getIdempotencyStore();
                     TLToolIdempotencyStore.BeginResult ib =
-                            idempotencyStore.begin(idemKey, approvalToolName, idempotencyTtlMs);
+                            idemStore.begin(idemKey, approvalToolName, idempotencyTtlMs);
                     if (ib.status == TLToolIdempotencyStore.BeginStatus.REPLAY) {
                         putLog("<<< [Function] " + approvalToolName
                                 + " 幂等重放（相同调用已成功执行过，返回缓存结果）", LogLevel.INFO);
