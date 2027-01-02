@@ -230,7 +230,8 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                     + "fromTodo=true=直接按当前会话未完成的 todo 清单执行（可选）。"
                     + "多子任务/带依赖的较大计划会自动以后台异步方式派发：调用立即返回『已异步派发』及 handle，"
                     + "子任务在后台继续执行并通过【异步任务进展/完成/失败】事件通知——收到终态事件后再汇总结果，"
-                    + "不要重复调用或轮询；也可显式传 async=true/false 强制本次异步/同步（嵌套调用始终同步）；"
+                    + "不要重复调用或轮询；通常不传 async 由工具按规模自动决定（不要自行传 async=false 跳过异步），"
+                    + "也可显式传 async=true/false 强制本次异步/同步（嵌套调用始终同步）；"
                     + "cancelAsync=true 取消当前会话正在后台执行的计划。";
         }
         if (parameterSchema == null || parameterSchema.isEmpty()) {
@@ -262,8 +263,9 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
 
             Map<String, Object> asyncProp = new LinkedHashMap<>();
             asyncProp.put("type", "boolean");
-            asyncProp.put("description", "可选：true=强制本次后台异步派发（立即返回 handle，完成后通过异步事件通知）；"
-                    + "false=强制同步等待结果。不填按规模自动（少量子任务同步；叶子较多/带依赖/层级计划的较大任务异步）");
+            asyncProp.put("description", "通常不要填写（留空由工具按规模自动决定：多子任务/带依赖的较大计划自动后台异步派发，完成后事件通知）。"
+                    + "仅在用户明确要求「同步等待结果」时才传 false（强制同步阻塞）；用户明确要求立即返回/后台执行时可传 true（强制异步，立即返回 handle）。"
+                    + "不要自行传 async=false 来跳过异步派发");
             parameterSchema.put("async", asyncProp);
 
             Map<String, Object> cancelAsyncProp = new LinkedHashMap<>();
