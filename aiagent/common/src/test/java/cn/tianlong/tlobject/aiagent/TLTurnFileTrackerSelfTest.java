@@ -35,6 +35,7 @@ public class TLTurnFileTrackerSelfTest implements TLAiAgentParamString {
             testPosixPathExtraction();
             testViewImageAndNoise();
             testAnswerMentionPreference();
+            testAnswerMentionFullPathAndOrder();
             testSubagentStructuredPassThrough();
             testLegacyEnrichDeleteTurn();
             testLegacyEnrichWriteTurn();
@@ -224,6 +225,31 @@ public class TLTurnFileTrackerSelfTest implements TLAiAgentParamString {
                         .equals(TLTurnFileTracker.normKey(absB)));
         TLTurnFileTracker.Report fallback = t.report("已完成", "alice");
         check("16 未点名回退全部候选（2 个）", fallback.files.size() == 2);
+    }
+
+    /** 2027-01-02 真机复现：终答用完整路径（D:/.../new.md）提及新文件、裸名提及旧文件时，
+     *  修复前只命中旧文件（下载框提示下载的是老版本报告，带日期的新报告被漏掉）。 */
+    static void testAnswerMentionFullPathAndOrder() throws Exception {
+        Path oldF = ws.resolve("aiagent_common_代码审计报告.md");
+        Path newF = ws.resolve("aiagent_common_代码审计报告_20270101.md");
+        String absOld = oldF.toAbsolutePath().toString();
+        String absNew = newF.toAbsolutePath().toString();
+        String fullNew = absNew.replace("\\", "/");
+        TLTurnFileTracker t = new TLTurnFileTracker();
+        TLToolExecutor.ToolResult r = ok("sa2", "done");
+        r.files = List.of(absOld, absNew);
+        t.recordBatch(List.of(task("sa2", "dynamic_agent", Map.of("task", "x"))), List.of(r), "alice");
+        String answer = "**最终报告**：`" + fullNew + "`（1035 行）\n"
+                + "旧版报告 `aiagent_common_代码审计报告.md` 保留未覆盖。";
+        TLTurnFileTracker.Report rep = t.report(answer, "alice");
+        check("23 终答带完整路径提及的新文件被命中（basename 归一化 + 按提及序排前）",
+                rep.files.size() == 2
+                        && TLTurnFileTracker.normKey(rep.files.get(0)).equals(TLTurnFileTracker.normKey(absNew)));
+        String answerOnlyNew = "**最终报告**：`" + absNew + "`（Windows 反斜杠路径）";
+        TLTurnFileTracker.Report rep2 = t.report(answerOnlyNew, "alice");
+        check("24 仅带路径提及新文件 → 只留新文件（旧文件不误入）",
+                rep2.files.size() == 1
+                        && TLTurnFileTracker.normKey(rep2.files.get(0)).equals(TLTurnFileTracker.normKey(absNew)));
     }
 
     static void testSubagentStructuredPassThrough() {

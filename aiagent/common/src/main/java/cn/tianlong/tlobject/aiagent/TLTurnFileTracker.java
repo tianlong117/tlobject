@@ -486,21 +486,46 @@ final class TLTurnFileTracker implements TLAiAgentParamString {
         }
 
         Set<String> mentioned = new HashSet<>();
+        Map<String, Integer> mentionOrder = new HashMap<>();
         if (finalAnswer != null && !finalAnswer.isEmpty()) {
             Matcher m = MENTION_NAME_RE.matcher(finalAnswer);
-            while (m.find()) mentioned.add(m.group(1).toLowerCase(Locale.ROOT));
+            while (m.find()) {
+                // 终答里的文件名常带完整路径（D:/.../x.md）或 markdown 强调符：统一取 basename 再比对。
+                // 否则"带路径的提及"匹配不上候选的 basename → 真正交付的新文件被漏掉，只命中其它裸名旧文件
+                String raw = m.group(1);
+                int slash = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
+                if (slash >= 0) raw = raw.substring(slash + 1);
+                raw = raw.replaceAll("^[*_`]+", "").replaceAll("[*_`]+$", "");
+                if (raw.isEmpty()) continue;
+                String lower = raw.toLowerCase(Locale.ROOT);
+                mentioned.add(lower);
+                mentionOrder.putIfAbsent(lower, mentionOrder.size());
+            }
         }
         List<String> out = new ArrayList<>();
         if (!mentioned.isEmpty()) {
+            List<String> matched = new ArrayList<>();
             for (String p : candidates.values()) {
                 String base = p;
                 int slash = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
                 if (slash >= 0) base = p.substring(slash + 1);
-                if (mentioned.contains(base.toLowerCase(Locale.ROOT))) out.add(p);
+                if (mentioned.contains(base.toLowerCase(Locale.ROOT))) matched.add(p);
             }
+            // 按终答提及先后排序（主交付物通常先被点名，下载框排前；同序保持候选原序）
+            matched.sort((a, b) -> Integer.compare(mentionIndex(a, mentionOrder),
+                    mentionIndex(b, mentionOrder)));
+            out.addAll(matched);
         }
         if (out.isEmpty()) out.addAll(candidates.values());
         return new Report(out, deletedList);
+    }
+
+    private static int mentionIndex(String path, Map<String, Integer> order) {
+        String base = path;
+        int slash = Math.max(base.lastIndexOf('/'), base.lastIndexOf('\\'));
+        if (slash >= 0) base = base.substring(slash + 1);
+        Integer idx = order.get(base.toLowerCase(Locale.ROOT));
+        return idx == null ? Integer.MAX_VALUE : idx;
     }
 
     // ======================== 旧历史兼容（服务端补齐结构化字段） ========================
