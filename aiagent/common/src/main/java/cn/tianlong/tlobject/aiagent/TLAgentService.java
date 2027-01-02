@@ -27,6 +27,8 @@ import cn.tianlong.tlobject.aiagent.workflow.TLWorkflowRunSupport;
  *
  * 配置参数 (XML params):
  *   agentModule — 默认目标 Agent 家族名，默认 "aiagent"
+ *   taskAgent   — 定时/后台任务技能（schedule_task）所属 Agent 家族名，空=沿用 agentModule
+ *                 （对话 Agent 架构下配 aiagent_master；后台任务 parentSessionId 用 biz:&lt;人类会话&gt;）
  *
  * @author tianlong
  * @date 2026/7/31
@@ -40,6 +42,12 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
      * 需指向使用 userToolManager 的业务总控（如 aiagent_master）。
      */
     private String publicToolCatalogAgent = "";
+    /**
+     * 定时/后台任务技能（schedule_task）所属 Agent 家族名（配置参数 taskAgent；空=沿用 agentModule）。
+     * 对话 Agent 架构下 agentModule=dialogAgent（人类入口，不含 schedule_task 技能），
+     * 该技能由业务总控 aiagent_master 持有（ownerAgent=aiagent_master），/tasks 与 webui 后台执行须路由到它。
+     */
+    private String taskAgent = "";
 
     /** 审批模块名：默认 "approvalGate"，可由 params.approvalModule 覆盖 */
     private String approvalModule = "approvalGate";
@@ -136,6 +144,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             controlCenterName = getParamNonEmpty(CONTROLCENTER_NAME);
             agentModule = getParamNonEmpty("agentModule", agentModule);
             publicToolCatalogAgent = getParamNonEmpty("publicToolCatalogAgent", publicToolCatalogAgent);
+            taskAgent = getParamNonEmpty("taskAgent", taskAgent);
             sessionManagerName = getParamNonEmpty("sessionManager", sessionManagerName);
             approvalModule = getParamNonEmpty("approvalModule", approvalModule);
             userToolServiceName = getParamNonEmpty("userToolService", userToolServiceName);
@@ -391,6 +400,39 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     private TLMsg putMsgToRegistry(TLMsg msg) {
         if (controlCenterName == null) return null;
         return putMsg(controlCenterName, msg);
+    }
+
+    /** 配置的定时/后台任务技能所属 Agent（taskAgent 为空则沿用 agentModule——旧部署兼容）。 */
+    private String configuredTaskAgent() {
+        return (taskAgent == null || taskAgent.isEmpty()) ? agentModule : taskAgent;
+    }
+
+    /**
+     * 查找 schedule_task 技能实例：优先 configuredTaskAgent()，未命中且与 agentModule 不同时
+     * 回退 agentModule。返回 {agentName, skillInstance}；未找到返回 null。
+     */
+    private Object[] findTaskSkill() {
+        String primary = configuredTaskAgent();
+        Object[] hit = lookupTaskSkill(primary);
+        if (hit != null) return hit;
+        if (primary != null && !primary.equals(agentModule)) {
+            Object[] alt = lookupTaskSkill(agentModule);
+            if (alt != null) return alt;
+        }
+        return null;
+    }
+
+    private Object[] lookupTaskSkill(String agent) {
+        if (agent == null || agent.isEmpty()) return null;
+        try {
+            TLMsg getMsg = createMsg().setAction(REGISTRY_GET)
+                    .setParam(REGISTRY_P_KEY, agent + ":schedule_task");
+            getMsg.setSystemParam(IGNOREMODULEISNULL, true);
+            TLMsg got = putMsgToRegistry(getMsg);
+            Object skill = got == null ? null : got.getParam(INSTANCE);
+            if (skill instanceof IObject) return new Object[]{agent, skill};
+        } catch (Throwable ignored) { }
+        return null;
     }
 
     /** 按家族名从 registry 查找模块 */
@@ -1541,17 +1583,16 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 return fail("/tasks " + sub + " 需要 task_id（先 /tasks 查看列表）");
         }
 
-        // 注册表按家族名取技能实例（技能注册时以自身家族名为键）
-        TLMsg getMsg = createMsg().setAction(REGISTRY_GET)
-                .setParam(REGISTRY_P_KEY, agentModule + ":schedule_task");
-        getMsg.setSystemParam(IGNOREMODULEISNULL, true);
-        TLMsg got = putMsgToRegistry(getMsg);
-        Object skill = got == null ? null : got.getParam(INSTANCE);
-        if (!(skill instanceof IObject))
-            return fail("未找到定时任务技能 " + agentModule + ":schedule_task（请确认 " + agentModule + " 已配置该技能）");
+        // 注册表按家族名取技能实例（技能注册时以自身家族名为键）：
+        // 对话 Agent 架构下技能挂在业务总控（taskAgent，如 aiagent_master）而非人类入口 dialogAgent
+        Object[] found = findTaskSkill();
+        if (found == null)
+            return fail("未找到定时任务技能 " + configuredTaskAgent() + ":schedule_task（请确认配置 taskAgent 指向的 Agent 已配置该技能）");
+        String taskAgentName = (String) found[0];
+        Object skill = found[1];
 
         TLMsg fwd = createMsg()
-                .setDestination(agentModule)   // 必须显式设 destination：putMsg(TLMsg) 无 destination 会查 toWho 再回退发给自己
+                .setDestination(taskAgentName) // 必须显式设 destination：putMsg(TLMsg) 无 destination 会查 toWho 再回退发给自己
                 .setAction("tasksCmd")                      // 技能动作名，原样保留到技能
                 .setParam("op", sub)
                 .setParam("task_id", msg.getStringParam("task_id", ""))
@@ -1562,8 +1603,8 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         // 保证任务归属校验始终按可信身份收敛
         String tasksUid = resolveUid(msg);
         if (!tasksUid.isEmpty()) fwd.setSystemParam(AI_P_USERID, tasksUid);
-        TLMsg r = putMsg(agentModule, fwd);
-        if (r == null) return fail("agent 模块无响应: " + agentModule);
+        TLMsg r = putMsg(taskAgentName, fwd);
+        if (r == null) return fail("agent 模块无响应: " + taskAgentName);
         String message = r.getStringParam("message", "");
         String error = r.getStringParam("error", null);
         Object data = r.getParam("data");
@@ -1577,14 +1618,12 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
      * rootSessionId 走 systemArgs（技能侧只从 systemArgs 读）。
      */
     private TLMsg doCreateBackgroundTask(Object fromWho, TLMsg msg) {
-        // 注册表按家族名取技能实例（技能注册时以自身家族名为键）
-        TLMsg getMsg = createMsg().setAction(REGISTRY_GET)
-                .setParam(REGISTRY_P_KEY, agentModule + ":schedule_task");
-        getMsg.setSystemParam(IGNOREMODULEISNULL, true);
-        TLMsg got = putMsgToRegistry(getMsg);
-        Object skill = got == null ? null : got.getParam(INSTANCE);
-        if (!(skill instanceof IObject))
-            return fail("未找到任务技能 " + agentModule + ":schedule_task");
+        // 注册表按家族名取技能实例：对话 Agent 架构下技能挂在业务总控（taskAgent，如 aiagent_master）
+        Object[] found = findTaskSkill();
+        if (found == null)
+            return fail("未找到任务技能 " + configuredTaskAgent() + ":schedule_task");
+        String taskAgentName = (String) found[0];
+        Object skill = found[1];
 
         // webui handleCommand 把 params 全塞 args；但 UID/SID 也可能只落在 systemArgs 区（如控制台/框架内部调用）
         String sid = msg.getStringParam(AI_P_SESSIONID, null);
@@ -1605,22 +1644,33 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 && (uid.isEmpty() || !sid.startsWith("webchat_" + uid + "_"))) {
             return fail("会话不属于当前用户");
         }
+        // 任务执行/注入目标会话：人类入口 Agent（dialogAgent）把业务委托给 taskAgent（aiagent_master，
+        // sessionScope=isolated）时，业务侧真实会话是派生会话 biz:<人类会话>——后台任务须以它作
+        // parentSessionId（承接上下文/结果注入都落业务会话），人类根会话另走 rootSessionId 供 UI 映射。
+        // taskAgent==agentModule（旧部署：agentModule 本身就是业务总控）时不加前缀。
+        String rootSid = msg.getStringParam("rootSessionId", null);
+        if (rootSid == null || rootSid.isEmpty()) rootSid = sid;
+        String skillSid = sid;
+        if (!taskAgentName.equals(agentModule) && sid != null && !sid.isEmpty()
+                && !TLAiAgentParamString.isInternalSessionId(sid)) {
+            skillSid = INTERNAL_SESSION_PREFIX + sid;
+        }
+        if (rootSid != null && TLAiAgentParamString.isInternalSessionId(rootSid))
+            rootSid = rootSid.substring(INTERNAL_SESSION_PREFIX.length());
 
         TLMsg fwd = createMsg()
-                .setDestination(agentModule)   // 必须显式设 destination：putMsg(TLMsg) 无 destination 会查 toWho 再回退发给自己
+                .setDestination(taskAgentName) // 必须显式设 destination：putMsg(TLMsg) 无 destination 会查 toWho 再回退发给自己
                 .setAction("tasksCmd")
                 .setParam("op", "createBackground")
                 .setParam("prompt", msg.getStringParam("prompt", ""))
                 .setParam("name", msg.getStringParam("name", ""))
                 .setParam(AI_P_USERID, uid)
-                .setParam(AI_P_SESSIONID, sid);
+                .setParam(AI_P_SESSIONID, skillSid);
         fwd.setSystemParam(AI_P_TARGETINSTANCE, skill);   // 通用投递：agent 按实例引用直投
-        // 根会话链：优先取消息显式值，缺省回落到发起会话（技能侧读不到时才自兜底——空串会挡住它的回落）
-        String rootSid = msg.getStringParam("rootSessionId", null);
-        if (rootSid == null || rootSid.isEmpty()) rootSid = sid;
-        if (!rootSid.isEmpty()) fwd.setSystemParam("rootSessionId", rootSid);
-        TLMsg r = putMsg(agentModule, fwd);
-        if (r == null) return fail("agent 模块无响应: " + agentModule);
+        // 根会话链：人类根会话（缺省回落到发起会话）——供任务事件映射回人类会话/卡片恢复
+        if (rootSid != null && !rootSid.isEmpty()) fwd.setSystemParam("rootSessionId", rootSid);
+        TLMsg r = putMsg(taskAgentName, fwd);
+        if (r == null) return fail("agent 模块无响应: " + taskAgentName);
         String error = r.getStringParam("error", null);
         return error != null ? fail(error) : ok(r.getStringParam("message", ""));
     }
