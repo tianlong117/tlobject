@@ -455,7 +455,8 @@ public class TLClaudeProvider extends TLLlmProvider {
                 httpResult.getIntParam(AI_P_HTTPSTATUS, 0),
                 getEffectiveModel(msg),
                 System.currentTimeMillis() - traceStart,
-                msg.getStringParam(AI_P_ROUNDID, "")
+                msg.getStringParam(AI_P_ROUNDID, ""),
+                msg.getStringParam("userId", msg.getStringParam(AI_P_USERID, null))
         );
 
         if (!httpResult.parseBoolean(RESULT, false)) {

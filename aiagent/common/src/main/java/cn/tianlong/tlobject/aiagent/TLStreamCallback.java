@@ -18,6 +18,10 @@ import java.util.concurrent.TimeUnit;
  *   2. 流式请求中指定: resultFor="streamCallback", resultAction="onStreamChunk"
  *   3. 等待完成: putMsg("streamCallback", {action:"waitForStream", timeout:60})
  *
+ * <p><b>并发边界（H-60）</b>：流式缓冲/latch/完成标志都是模块实例级状态（无 session 维度），
+ * 一个实例同一时刻只能服务一条流（单流独占）——多会话并行时请为每条流使用独立实例
+ * （生产路径用 StreamHandle/ForwardStreamSink，不走本类）。resetStream 会换代并唤醒旧代等待者。</p>
+ *
  * 创建日期：2026/7/4
  * 作者:tianlong
  */

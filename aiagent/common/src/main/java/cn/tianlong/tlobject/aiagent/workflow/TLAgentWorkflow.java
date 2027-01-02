@@ -1647,17 +1647,19 @@ public class TLAgentWorkflow extends TLBaseModule
         }
 
         // 图以快照为权威；哈希只做完整性校验（防 DB 篡改/截断）
+        // H-46：先校验 graphHash 再 decode——被篡改的快照不得进入解码（解码会按自定义 reducer
+        // 类名反射实例化）
+        if (run.graphHash != null
+                && !run.graphHash.equals(TLWorkflowGraphCodec.hashJson(run.graphSnapshot))) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "checkpoint 损坏（graph hash 不一致），拒绝恢复");
+        }
         TLWorkflowGraphCodec.Graph graph;
         try {
             graph = TLWorkflowGraphCodec.decode(run.graphSnapshot);
         } catch (IllegalArgumentException e) {
             return createMsg().setParam(RESULT, false)
                     .setParam("error", "checkpoint 损坏: " + e.getMessage());
-        }
-        if (run.graphHash != null
-                && !run.graphHash.equals(TLWorkflowGraphCodec.hashJson(run.graphSnapshot))) {
-            return createMsg().setParam(RESULT, false)
-                    .setParam("error", "checkpoint 损坏（graph hash 不一致），拒绝恢复");
         }
         if (!configuredNodes.isEmpty()) {
             String current = TLWorkflowGraphCodec.hash(configuredNodes, configuredEdges);
@@ -2049,6 +2051,12 @@ public class TLAgentWorkflow extends TLBaseModule
         if (snapshot == null) {
             return createMsg().setParam(RESULT, false)
                     .setParam("error", "no snapshot for threadId=" + threadId);
+        }
+        // H-46：同 resume——先校验哈希再 decode
+        if (run.graphHash != null
+                && !run.graphHash.equals(TLWorkflowGraphCodec.hashJson(run.graphSnapshot))) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "checkpoint 损坏（graph hash 不一致），拒绝恢复");
         }
         TLWorkflowGraphCodec.Graph graph;
         try {

@@ -1026,6 +1026,10 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             return createMsg().setParam(RESULT, false)
                     .setParam(AI_P_CANCELLED, true)
                     .setParam(AI_P_RESPONSE, TurnOutcome.ABORTED_TEXT);
+        } finally {
+            // H-58：请求结束即按"当前句柄仍是我"清理登记（CAS 语义，不误清后来的新句柄）——
+            // 旧实现全模块零调用 clear，句柄滞留到会话级清理，hasStreamHandle 长期为 true
+            deps.streams.clear(seed.sessionId, handle);
         }
     }
 

@@ -1,6 +1,5 @@
 package cn.tianlong.tlobject.aiagent.approval;
 
-import cn.tianlong.tlobject.aiagent.IAgentCapable;
 import cn.tianlong.tlobject.aiagent.TLAiAgentParamString;
 import cn.tianlong.tlobject.aiagent.TLAgentMonitor;
 import cn.tianlong.tlobject.base.IObject;
@@ -50,7 +49,7 @@ import java.util.concurrent.*;
  * 创建日期：2026/7/25
  * 作者：tianlong
  */
-public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamString, IAgentCapable {
+public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamString {
 
     // ======================== 规则相关 ========================
 

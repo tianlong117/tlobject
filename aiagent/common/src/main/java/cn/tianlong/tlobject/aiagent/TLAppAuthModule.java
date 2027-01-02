@@ -95,12 +95,39 @@ public class TLAppAuthModule extends TLBaseModule {
         while (it.hasNext()) {
             TLToolExecutor.ToolTask task = it.next();
             // 内建工具（无目标模块）跳过授权
-            if (task.module == null || task.moduleName == null || task.moduleName.isEmpty())
-                continue;
+            if (task.module == null) continue;
             // 工具管理器已自行完成授权的任务跳过按模块名的通用授权（通用任务提示，无个性化语义）
             if (task.authExempt) {
                 putLog("authForBatch: PASS authExempt task=" + task.functionName
                         + " module=" + task.moduleName + " userId=" + userId, LogLevel.DEBUG, "appAuth");
+                continue;
+            }
+            // H-47：授权键以执行对象实际模块名为准——task.moduleName 为空而其 module 非空时旧实现
+            // 直接跳过鉴权（绕过）；两者不一致时按实际执行模块鉴权并 WARN
+            String authModuleName = task.moduleName;
+            if (task.module instanceof TLBaseModule) {
+                TLBaseModule bm = (TLBaseModule) task.module;
+                String actualName = bm.getName();
+                String fam = bm.getFamilyName();
+                String resolved = (actualName != null && !actualName.isEmpty()) ? actualName
+                        : (fam != null && !fam.isEmpty() ? fam : "");
+                boolean matchesActual = authModuleName != null
+                        && (authModuleName.equals(actualName) || authModuleName.equals(fam));
+                if (!matchesActual) {
+                    if (authModuleName != null && !authModuleName.isEmpty()) {
+                        putLog("authForBatch: task.moduleName(" + authModuleName
+                                + ") 与执行模块实际名(" + resolved + ") 不一致，按实际模块名鉴权",
+                                LogLevel.WARN, "appAuth");
+                    }
+                    if (!resolved.isEmpty()) authModuleName = resolved;
+                }
+            }
+            if (authModuleName == null || authModuleName.isEmpty()) {
+                // 有执行模块却拿不到模块名：不能当内建跳过（fail-closed）
+                putLog("authForBatch: DENIED task.module 非空但无法确定鉴权模块名: "
+                        + task.functionName, LogLevel.WARN, "appAuth");
+                deniedList.add(deniedEntry(task.toolCallId, "unknown_module", "无法确定鉴权模块名"));
+                it.remove();
                 continue;
             }
 
@@ -109,7 +136,7 @@ public class TLAppAuthModule extends TLBaseModule {
             if (userInfo == null) {
                 if (failClosedOnError) {
                     putLog("authForBatch: DENIED (fail-closed) cannot resolve user info for "
-                            + userId + ", module=" + task.moduleName, LogLevel.WARN, "appAuth");
+                            + userId + ", module=" + authModuleName, LogLevel.WARN, "appAuth");
                     deniedList.add(deniedEntry(task.toolCallId, "auth_unavailable", "无法解析用户信息"));
                     it.remove();
                 } else {
@@ -125,7 +152,7 @@ public class TLAppAuthModule extends TLBaseModule {
                 checkAction = checkAction.substring("_msgId_:".length());
             TLMsg authMsg = createMsg()
                     .setAction("authForModule")
-                    .setParam("checkModule", task.moduleName)
+                    .setParam("checkModule", authModuleName)
                     .setParam("checkAction", checkAction)
                     .setParam("userid", userInfo.getParam("userid"))
                     .setParam("role", userInfo.getParam("role"))
@@ -141,24 +168,32 @@ public class TLAppAuthModule extends TLBaseModule {
                 putLog("authForBatch: auth module call failed: " + e, LogLevel.WARN, "appAuth");
             }
             // 注意：TLAuthModule 放行时返回 null（约定 donextMsg!=false 即通过）；null 不是不可用。
-            // 不可用只由两类证据判定：抛异常，或框架返回的 missing-module 标记 IGNOREMODULEISNULL=false。
+            // 不可用证据：抛异常、框架 missing-module 标记 IGNOREMODULEISNULL=false、或非 null 返回
+            // 且 donextMsg 既非明确 false 也非明确 true 的未知形态（H-47：不再默认当放行）。
+            Object donext = authResult == null ? null : authResult.getSystemParam("donextMsg");
+            boolean explicitDeny = authResult != null
+                    && (Boolean.FALSE.equals(donext) || "false".equalsIgnoreCase(String.valueOf(donext)));
+            boolean explicitAllow = donext != null && !explicitDeny
+                    && (Boolean.TRUE.equals(donext) || "true".equalsIgnoreCase(String.valueOf(donext)));
+            boolean unknownShape = authResult != null && !explicitDeny && !explicitAllow;
             boolean authUnavailable = authCallFailed
-                    || (authResult != null && Boolean.FALSE.equals(authResult.getParam(IGNOREMODULEISNULL)));
+                    || (authResult != null && Boolean.FALSE.equals(authResult.getParam(IGNOREMODULEISNULL)))
+                    || unknownShape;
 
             // 3. 拒绝 / 授权模块不可用 → 移除
             if (authUnavailable) {
                 if (failClosedOnError) {
-                    putLog("authForBatch: DENIED (fail-closed) auth module unavailable: "
-                            + authModule + ", module=" + task.moduleName, LogLevel.WARN, "appAuth");
+                    putLog("authForBatch: DENIED (fail-closed) auth module unavailable"
+                            + (unknownShape ? " (unknown response shape)" : "")
+                            + ": " + authModule + ", module=" + authModuleName, LogLevel.WARN, "appAuth");
                     deniedList.add(deniedEntry(task.toolCallId, "auth_unavailable", "授权模块不可用"));
                     it.remove();
                 } else {
                     putLog("authForBatch: auth module unavailable (" + authModule
                             + "), skip auth (fail-open)", LogLevel.WARN, "appAuth");
                 }
-            } else if (authResult != null
-                    && Boolean.FALSE.equals(authResult.getSystemParam("donextMsg"))) {
-                putLog("authForBatch: DENIED module=" + task.moduleName + " action=" + task.action
+            } else if (explicitDeny) {
+                putLog("authForBatch: DENIED module=" + authModuleName + " action=" + task.action
                         + " userId=" + userId
                         + " reason=" + authResult.getParam("denyType") + "/" + authResult.getParam("denyValue"),
                         LogLevel.WARN, "appAuth");
@@ -167,7 +202,7 @@ public class TLAppAuthModule extends TLBaseModule {
                         (String) authResult.getParam("denyValue")));
                 it.remove();
             } else {
-                putLog("authForBatch: PASS module=" + task.moduleName + " action=" + task.action
+                putLog("authForBatch: PASS module=" + authModuleName + " action=" + task.action
                         + " userId=" + userId, LogLevel.DEBUG, "appAuth");
             }
         }

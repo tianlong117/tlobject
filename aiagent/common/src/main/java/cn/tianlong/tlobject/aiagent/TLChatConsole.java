@@ -1338,12 +1338,14 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
 
         switch (cmd) {
             case "stop":
-                // /stop → stopChat
-                msg.setAction("stopChat").setParam(AI_P_SESSIONID, sessionId);
+                // /stop → stopChat（带控制台登录身份：service 侧属主校验 fail-closed 需要）
+                msg.setAction("stopChat").setParam(AI_P_SESSIONID, sessionId)
+                        .setParam("userId", userId);
                 break;
 
             case "clear":
-                msg.setAction("clear").setParam(AI_P_SESSIONID, sessionId);
+                msg.setAction("clear").setParam(AI_P_SESSIONID, sessionId)
+                        .setParam("userId", userId);
                 break;
 
             case "toolparam":
@@ -1512,7 +1514,8 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
 
             case "session":
                 if (parts.length > 1) {
-                    msg.setAction("session").setParam(AI_P_SESSIONID, parts[1]);
+                    msg.setAction("session").setParam(AI_P_SESSIONID, parts[1])
+                            .setParam("userId", userId);
                 } else {
                     System.out.println("用法: /session <id>");
                     return null;
@@ -1537,7 +1540,8 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                     System.out.println("用法: /runstate <会话ID>（别名 /rs；查 running 与 map 残留）");
                     return null;
                 }
-                msg.setAction("sessionRuntime").setParam(AI_P_SESSIONID, parts[1]);
+                msg.setAction("sessionRuntime").setParam(AI_P_SESSIONID, parts[1])
+                        .setParam("userId", userId);
                 break;
 
             case "agents":
@@ -1681,9 +1685,11 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
                     return startTraceReplay(idx);
                 }
                 if (parts.length > 1 && "llm".equalsIgnoreCase(parts[1])) {
-                    msg.setAction("traceLlm").setParam(AI_P_SESSIONID, sessionId);
+                    msg.setAction("traceLlm").setParam(AI_P_SESSIONID, sessionId)
+                            .setParam("userId", userId);
                 } else {
-                    msg.setAction("trace").setParam(AI_P_SESSIONID, sessionId);
+                    msg.setAction("trace").setParam(AI_P_SESSIONID, sessionId)
+                            .setParam("userId", userId);
                 }
                 break;
 
@@ -2883,7 +2889,8 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
     /** 停止对话 */
     private void stopChat() {
         putSafe(serviceModule, createMsg().setAction("stopChat")
-                .setParam(AI_P_SESSIONID, sessionId));
+                .setParam(AI_P_SESSIONID, sessionId)
+                .setParam("userId", userId));
     }
 
     // ======================== 结果渲染 ========================
@@ -3046,7 +3053,8 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
             System.out.println("    (⏹ 已结束: " + (error.length() > 80 ? error.substring(0, 80) + "..." : error) + ")");
         } else {
             TLMsg usage = putSafe(serviceModule, createMsg().setAction("getTokenUsage")
-                    .setParam(AI_P_SESSIONID, sessionId));
+                    .setParam(AI_P_SESSIONID, sessionId)
+                    .setParam("userId", userId));
             int accTotal = 0;
             if (usage != null && usage.parseBoolean("success", false)) {
                 @SuppressWarnings("unchecked")
@@ -3067,7 +3075,8 @@ public class TLChatConsole extends TLBaseModule implements TLAiAgentParamString 
             }
 
             TLMsg cacheStats = putSafe(serviceModule, createMsg().setAction("getCacheStats")
-                    .setParam(AI_P_SESSIONID, sessionId));
+                    .setParam(AI_P_SESSIONID, sessionId)
+                    .setParam("userId", userId));
             StringBuilder cacheInfo = new StringBuilder();
             if (cacheStats != null && cacheStats.parseBoolean("success", false)) {
                 @SuppressWarnings("unchecked")

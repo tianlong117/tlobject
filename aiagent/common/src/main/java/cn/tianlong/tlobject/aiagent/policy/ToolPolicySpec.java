@@ -113,7 +113,12 @@ public final class ToolPolicySpec {
         String risk2 = riskStr != null ? riskStr : risk;
         String domain2 = domainStr != null ? domainStr : domain;
         boolean req2 = reqStr != null ? "true".equalsIgnoreCase(reqStr) : requiresApproval;
-        return new ToolPolicySpec(paths, nets, risk2, domain2, req2, true);
+        // H-53：仅 requiresApproval 出现不构成"已声明策略"（与 fromParams 同口径）——
+        // 旧实现无条件 classified=true，会跳过 enforce 的「未声明 + 敏感参数默认审批」门禁。
+        boolean declaredByParams = pathStr != null || netStr != null
+                || riskStr != null || domainStr != null;
+        boolean classified2 = classified || declaredByParams;
+        return new ToolPolicySpec(paths, nets, risk2, domain2, req2, classified2);
     }
 
     /** 参数键列表解析：逗号/分号分隔，去空白与空项，去重保序 */

@@ -359,10 +359,29 @@ public final class TLSsrfPolicy {
 
     /**
      * 解析主机名并检查解析结果是否落在始终拒绝段（云元数据/链路本地/保留段，任何配置都不放行）。
-     * 不做私网策略判定（宽松/严格由各工具自己决定）；解析失败返回 null（交给工具自身报错）。
-     * 供 browser 等不能只查字面 IP 的入口使用（防域名解析到内网/元数据）。
+     * 等价于 {@code checkUrlResolved(url, true)}（宽松模式：只拒始终拒绝段，放行私网/回环）。
+     * 解析失败返回 null（交给工具自身报错）。供 browser 等不能只查字面 IP 的入口使用。
      */
     public static String checkUrlResolved(String url) {
+        return checkUrlResolved(url, true, null);
+    }
+
+    /**
+     * 带模式的重载（H-39）：{@code allowPrivateNetwork=false}（严格模式）时字面 IP 与 DNS
+     * 解析结果都走 {@link #isBlocked}（连私网/回环一并拒绝）——旧实现字面 IP 直接 return null，
+     * 严格调用方会放行 127.0.0.1/10.0.0.5 这类字面 IP。
+     */
+    public static String checkUrlResolved(String url, boolean allowPrivateNetwork) {
+        return checkUrlResolved(url, allowPrivateNetwork, null);
+    }
+
+    /**
+     * 带模式与解析结果输出的重载（H-40：DNS rebinding 防护用）。{@code resolvedOut} 非空时
+     * 把已通过校验的解析地址写入（字面 IP 时为该 IP），供能固定 IP 的连接器复用
+     * （host→IP 固定，避免校验后二次解析被 DNS rebinding 换到内网）。
+     */
+    public static String checkUrlResolved(String url, boolean allowPrivateNetwork,
+                                          java.util.List<InetAddress> resolvedOut) {
         String litErr = checkUrlLiteral(url);
         if (litErr != null) return litErr;
         if (url == null || url.trim().isEmpty()) return null;
@@ -373,15 +392,25 @@ public final class TLSsrfPolicy {
         String normHost = normalizeHost(sh[1]);
         if (normHost == null || normHost.isEmpty()) return null;   // 非法 host 已由 checkUrlLiteral 拒绝
         String bare = stripBrackets(normHost);
-        if (parseIpLiteral(bare) != null) return null;   // 字面 IP 已由 checkUrlLiteral 判定
+        InetAddress lit = parseIpLiteral(bare);
+        if (lit != null) {
+            // H-39：字面 IP 也要按模式判定（旧实现直接 return null，严格模式私网/回环字面 IP 被放行）
+            if (isBlocked(lit, allowPrivateNetwork))
+                return "不允许访问该地址: " + host;
+            if (resolvedOut != null) resolvedOut.add(lit);
+            return null;
+        }
         if (bare.indexOf(':') >= 0) return null;         // 非法 IPv6 已由 checkUrlLiteral 拒绝
         try {
             InetAddress[] addrs = InetAddress.getAllByName(bare);
             if (addrs != null) {
                 for (InetAddress a : addrs) {
-                    if (a != null && isAlwaysBlocked(a))
-                        return "不允许访问该地址（域名解析到云元数据/链路本地/保留段）: " + host
+                    if (a == null) continue;
+                    if (isBlocked(a, allowPrivateNetwork))
+                        return "不允许访问该地址（域名解析到云元数据/链路本地/保留段"
+                                + (allowPrivateNetwork ? "" : "/私有/回环") + "）: " + host
                                 + " -> " + a.getHostAddress();
+                    if (resolvedOut != null) resolvedOut.add(a);
                 }
             }
         } catch (UnknownHostException ignored) {

@@ -973,16 +973,27 @@ public class TLAgentMonitor extends TLBaseModule implements TLAiAgentParamString
     }
 
     private int countTokenRows(String sql, LinkedHashMap<String, Object> params) {
-        TLMsg q = putMsg(tokenStatsTable, createMsg().setAction(DB_QUERY)
-                .setParam(DB_P_SQL, sql).setParam(DB_P_PARAMS, params));
-        Map<String, Object> row = firstRowOf(q);
-        return row == null ? 0 : (int) toLong(row.get("cnt"));
+        try {
+            TLMsg q = putMsg(tokenStatsTable, createMsg().setAction(DB_QUERY)
+                    .setParam(DB_P_SQL, sql).setParam(DB_P_PARAMS, params));
+            Map<String, Object> row = firstRowOf(q);
+            return row == null ? 0 : (int) toLong(row.get("cnt"));
+        } catch (Exception e) {
+            putLog("countTokenRows failed: " + e, LogLevel.WARN, "purge");
+            return 0;
+        }
     }
 
+    /** M3-49：删除成功判定 fail-closed（旧实现 null/缺字段都按成功） */
     private boolean deleteTokenRows(String sql, LinkedHashMap<String, Object> params) {
-        TLMsg r = putMsg(tokenStatsTable, createMsg().setAction(DB_DELETE)
-                .setParam(DB_P_SQL, sql).setParam(DB_P_PARAMS, params));
-        return r == null || r.parseBoolean(RESULT, true);
+        try {
+            TLMsg r = putMsg(tokenStatsTable, createMsg().setAction(DB_DELETE)
+                    .setParam(DB_P_SQL, sql).setParam(DB_P_PARAMS, params));
+            return r != null && r.parseBoolean(RESULT, false);
+        } catch (Exception e) {
+            putLog("deleteTokenRows failed: " + e, LogLevel.WARN, "purge");
+            return false;
+        }
     }
 
     private static String tokenPlaceholders(java.util.List<String> ids, LinkedHashMap<String, Object> params) {

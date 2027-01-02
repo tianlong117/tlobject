@@ -61,6 +61,16 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
     /** 存储一轮会话数据 */
     protected abstract void storeRound(java.util.Map<String, Object> roundData);
 
+    /**
+     * 带成功判定的存储（H-30）：写失败返回 false——doSessionUpdated/chatFinished/chatAborted/
+     * chatStopped 据此返回 RESULT=false 而不是在无返回值的 storeRound 后无条件 RESULT=true 假成功。
+     * 默认调 storeRound 并视为成功；具体后端（文件/DB）覆盖为真实结果判定。
+     */
+    protected boolean storeRoundChecked(java.util.Map<String, Object> roundData) {
+        storeRound(roundData);
+        return true;
+    }
+
     /** 加载指定会话的所有轮次原始数据，返回 List<Map>（每条包含 roundId, roundSeq, messages 等） */
     protected abstract java.util.List<java.util.Map<String, Object>> loadRoundData(String sessionId, String userId);
 
@@ -159,8 +169,9 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         TLMsg deny = denyIfNotOwner(msg.getStringParam("sessionId", ""),
                 msg.getStringParam("userId", null));
         if (deny != null) return deny;
-        storeRound(buildRoundData(msg, msg.containsParam("pendingToolCall")
-                ? SESSION_STATE_PENDING_APPROVAL : SESSION_STATE_CHECKPOINT));
+        if (!storeRoundChecked(buildRoundData(msg, msg.containsParam("pendingToolCall")
+                ? SESSION_STATE_PENDING_APPROVAL : SESSION_STATE_CHECKPOINT)))
+            return createMsg().setParam(RESULT, false).setParam("error", "storeRound failed");
         return createMsg().setParam(RESULT, true);
     }
 
@@ -170,7 +181,8 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         TLMsg deny = denyIfNotOwner(msg.getStringParam("sessionId", ""),
                 msg.getStringParam("userId", null));
         if (deny != null) return deny;
-        storeRound(buildRoundData(msg, SESSION_STATE_COMPLETED));
+        if (!storeRoundChecked(buildRoundData(msg, SESSION_STATE_COMPLETED)))
+            return createMsg().setParam(RESULT, false).setParam("error", "storeRound failed");
         // 新一轮正常收尾：上一轮遗留的 stopped 断点已被消费/失效，顺手关闭（安全网）
         closeStoppedRounds(loadRoundData(msg.getStringParam("sessionId", ""),
                 msg.getStringParam("userId", null)), null);
@@ -185,7 +197,8 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         if (deny != null) return deny;
         // 非人为中断（级联停止/异常收口）：存为 completed，不留断点。
         // 用户主动停止走 chatStopped（stopped 状态，供下一轮"继续"使用）。
-        storeRound(buildRoundData(msg, SESSION_STATE_COMPLETED));
+        if (!storeRoundChecked(buildRoundData(msg, SESSION_STATE_COMPLETED)))
+            return createMsg().setParam(RESULT, false).setParam("error", "storeRound failed");
         return createMsg().setParam(RESULT, true);
     }
 
@@ -204,7 +217,8 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         if (deny != null) return deny;
         closeStoppedRounds(loadRoundData(sessionId, userId),
                 msg.getStringParam("roundId", ""));
-        storeRound(buildRoundData(msg, SESSION_STATE_STOPPED));
+        if (!storeRoundChecked(buildRoundData(msg, SESSION_STATE_STOPPED)))
+            return createMsg().setParam(RESULT, false).setParam("error", "storeRound failed");
         return createMsg().setParam(RESULT, true);
     }
 
@@ -1023,6 +1037,12 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
      * 按 roundSeq 排序，拼接所有 messages 为完整 history。
      */
     @SuppressWarnings("unchecked")
+    /** roundId 归一化（H-31）：缺失/null/非字符串统一转 String，不裸强转、不产生 null key */
+    private static String roundIdOf(java.util.Map<String, Object> r) {
+        Object v = r == null ? null : r.get("roundId");
+        return v == null ? "" : String.valueOf(v);
+    }
+
     protected TLMsg assembleSession(String sessionId, String userId) {
         if (sessionId == null || sessionId.isEmpty()) return null;
         java.util.List<java.util.Map<String, Object>> rounds = loadRoundData(sessionId, userId);
@@ -1031,8 +1051,10 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         // roundId → 最后一条
         java.util.LinkedHashMap<String, java.util.Map<String, Object>> roundMap = new java.util.LinkedHashMap<>();
         for (java.util.Map<String, Object> r : rounds) {
-            String rid = (String) r.getOrDefault("roundId", "");
-            roundMap.put(rid, r);
+            if (r == null) continue;
+            // H-31：不裸强转 (String)——roundId 缺失/为 null/为 Number 时旧实现 CCE 或落 null key；
+            // 统一归一化为字符串（缺失 = 空串）
+            roundMap.put(roundIdOf(r), r);
         }
         if (roundMap.isEmpty()) return null;
 
@@ -1057,7 +1079,7 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         List<TLConversationHistory> history = new ArrayList<>();
         java.util.Map<String, List<TLConversationHistory>> roundBlocks = new java.util.HashMap<>();
         for (java.util.Map<String, Object> r : sorted) {
-            String blockRoundId = String.valueOf(r.getOrDefault("roundId", ""));
+            String blockRoundId = roundIdOf(r);
             int blockStart = history.size();
             Object msgs = r.get("messages");
             // 恢复时把本轮 userMessage 补回数组头：存量轮次的 messages 数组从 assistant 开始
@@ -1131,8 +1153,7 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
             result.setParam(AI_P_APPROVAL_ID, stateRound.get(AI_P_APPROVAL_ID));
         // 恢复入口（TLAgentService resume）把它作为本轮落盘前缀转给 agent，
         // 保证恢复轮按同 roundId 重写时原轮消息不丢
-        List<TLConversationHistory> stateBlock =
-                roundBlocks.get(String.valueOf(stateRound.getOrDefault("roundId", "")));
+        List<TLConversationHistory> stateBlock = roundBlocks.get(roundIdOf(stateRound));
         if (stateBlock != null) result.setParam("stateRoundMessages", stateBlock);
 
         return result;

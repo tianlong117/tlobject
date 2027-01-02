@@ -271,6 +271,10 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
      */
     public void initFromConfig() {
         if (owner == null || !(mconfig instanceof myConfig)) return;
+        // H-67：functions 变更 + toolDefs 失效必须在写锁内原子完成（与 registerFunction/热加载同契约）；
+        // 旧实现三处 functions.put 裸写且不 invalidateToolDefs → 二次 init 后 cachedToolDefs 保持旧快照
+        functionsLock.writeLock().lock();
+        try {
         myConfig config = (myConfig) mconfig;
         HashMap<String, HashMap<String, String>> skillConfigs = config.getSkills();
         HashMap<String, HashMap<String, String>> agentConfigs = config.getAgents();
@@ -383,6 +387,10 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
                 catch (NumberFormatException ignored) {}
                 functions.put(msgId, fe);
             }
+        }
+            invalidateToolDefs();   // H-67：二次 initFromConfig 后 cachedToolDefs 必须失效
+        } finally {
+            functionsLock.writeLock().unlock();
         }
     }
 
@@ -828,16 +836,29 @@ public class TLToolManager extends TLBaseModule implements TLAiAgentParamString 
                 //  - INSTANCE 注入的实例由调用方创建（无 modulesClass 配置），不归本管理器所有。
                 HashMap<String, String> cfg = modulesClass != null ? modulesClass.get(moduleName) : null;
                 boolean ownedInstance = cfg != null && !"true".equals(cfg.get("factoryShared"));
-                // modules 的 key 不统一：配置路径按模块名（getMyModule），INSTANCE 注入路径按函数名
-                modules.remove(moduleName);
-                if (!moduleName.equals(fnKey)) modules.remove(fnKey);
-                if (modulesClass != null) modulesClass.remove(moduleName);
-                if (modulesParams != null) modulesParams.remove(moduleName);
-                if (ownedInstance && removedFn.module instanceof TLBaseModule) {
-                    try {
-                        putMsg((TLBaseModule) removedFn.module, createMsg().setAction(MODULE_DESTROY));
-                    } catch (Exception e) {
-                        putLog("retire old " + type + " failed: " + e, LogLevel.WARN);
+                // H-66：modules* 配置/实例不按 type 区分——同名模块可能仍被其它 type 的条目引用
+                // （functions 里还有指向该模块的 FunctionEntry）；只有无人引用时才清理与销毁
+                boolean stillReferenced = false;
+                for (FunctionEntry other : functions.values()) {
+                    if (other == null || other.module == null) continue;
+                    if (other.module == removedFn.module) { stillReferenced = true; break; }
+                    if (other.module instanceof TLBaseModule) {
+                        String on = ((TLBaseModule) other.module).getName();
+                        if (moduleName.equals(on) || fnKey.equals(on)) { stillReferenced = true; break; }
+                    }
+                }
+                if (!stillReferenced) {
+                    // modules 的 key 不统一：配置路径按模块名（getMyModule），INSTANCE 注入路径按函数名
+                    modules.remove(moduleName);
+                    if (!moduleName.equals(fnKey)) modules.remove(fnKey);
+                    if (modulesClass != null) modulesClass.remove(moduleName);
+                    if (modulesParams != null) modulesParams.remove(moduleName);
+                    if (ownedInstance && removedFn.module instanceof TLBaseModule) {
+                        try {
+                            putMsg((TLBaseModule) removedFn.module, createMsg().setAction(MODULE_DESTROY));
+                        } catch (Exception e) {
+                            putLog("retire old " + type + " failed: " + e, LogLevel.WARN);
+                        }
                     }
                 }
                 invalidateToolDefs();

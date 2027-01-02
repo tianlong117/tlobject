@@ -52,6 +52,10 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
     protected long traceFileMaxBytes = 20L * 1024 * 1024;
     /** 每个 session 的调用计数器，用于给 trace 编号 */
     private final Map<String, AtomicInteger> callCounters = new ConcurrentHashMap<>();
+    /** sessionId → userId：trace 归属（M3-57：getTraces/clearTraces 归属校验；进程内记录） */
+    private final Map<String, String> traceSessionOwners = new ConcurrentHashMap<>();
+    /** getTraces 无 sessionId 批量读取时的总字节上限（防全量读入内存 OOM） */
+    private static final int TRACE_BULK_READ_MAX_BYTES = 4 * 1024 * 1024;
 
     // ======================== Prompt Caching ========================
     /** 启用 prompt caching（默认 true）。
@@ -678,7 +682,16 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
     protected void traceLlmCall(String sessionId, String senderName, String requestBody,
                                  String responseBody, int httpStatus, String model, long durationMs,
                                  String roundId) {
+        traceLlmCall(sessionId, senderName, requestBody, responseBody, httpStatus, model,
+                durationMs, roundId, null);
+    }
+
+    protected void traceLlmCall(String sessionId, String senderName, String requestBody,
+                                 String responseBody, int httpStatus, String model, long durationMs,
+                                 String roundId, String userId) {
         if (!debugMode) return;
+        if (userId != null && !userId.isEmpty() && sessionId != null && !sessionId.isEmpty())
+            traceSessionOwners.put(sessionId, userId);
         // sessionId 是用户可控值：统一走 TLPathSafety（去分隔符 + "."/".." 回落）
         String safeSession = TLPathSafety.safeSegment(sessionId, "default");
 
@@ -729,10 +742,33 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
     }
 
     /**
+     * trace 归属校验（M3-57）：带调用方身份（args userId 或 systemArgs userId）的请求
+     * 必须指定 sessionId 且与记录的会话属主一致（无记录也拒绝 fail-closed）；
+     * 无身份的本地/内部调用保持原行为（兼容调试工具）。
+     */
+    private String traceOwnerDenied(TLMsg msg, String sessionId) {
+        String caller = msg.getStringParam("userId", msg.getStringParam(AI_P_USERID, null));
+        if (caller == null || caller.isEmpty()) {
+            Object sp = msg.getSystemParam("userId", null);
+            if (sp != null) caller = String.valueOf(sp);
+        }
+        if (caller == null || caller.isEmpty()) return null;
+        if (sessionId == null || sessionId.isEmpty())
+            return "缺少 sessionId（带身份调用不允许批量读取/清空全部 trace）";
+        String owner = traceSessionOwners.get(sessionId);
+        if (owner == null) return "无法确认 trace 归属: " + sessionId;
+        if (!owner.equals(caller)) return "无权访问该会话的 trace: " + sessionId;
+        return null;
+    }
+
+    /**
      * 读取指定 session 的 trace 文件内容
      */
     private TLMsg getTraces(TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, null);
+        String denied = traceOwnerDenied(msg, sessionId);
+        if (denied != null)
+            return createMsg().setParam(RESULT, false).setParam("error", denied);
         try {
             if (sessionId != null && !sessionId.isEmpty()) {
                 // 读取单个 session
@@ -746,17 +782,24 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
                 return createMsg().setParam(RESULT, true).setParam("traceContent", content)
                         .setParam("sessionId", sessionId);
             } else {
-                // 列出所有 session 的 trace 文件
+                // 列出所有 session 的 trace 文件（总量上限：防全量读入内存 OOM）
                 File dir = new File(traceDir);
                 StringBuilder all = new StringBuilder();
                 if (dir.exists() && dir.isDirectory()) {
                     File[] files = dir.listFiles((d, name) ->
                             name.startsWith(getName() + "_") && name.endsWith(".trace"));
                     if (files != null) {
+                        boolean truncated = false;
                         for (File f : files) {
+                            if (all.length() >= TRACE_BULK_READ_MAX_BYTES) {
+                                truncated = true;
+                                break;
+                            }
                             all.append("=== ").append(f.getName()).append(" ===\n");
                             all.append(readFileToString(f)).append("\n");
                         }
+                        if (truncated) all.append("\n...(trace 总量超过 ")
+                                .append(TRACE_BULK_READ_MAX_BYTES).append(" 字节，已截断)");
                     }
                 }
                 if (all.length() == 0) all.append("(no trace files)");
@@ -773,6 +816,9 @@ public abstract class TLLlmProvider extends TLBaseModule implements TLAiAgentPar
      */
     private TLMsg clearTraces(TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, null);
+        String denied = traceOwnerDenied(msg, sessionId);
+        if (denied != null)
+            return createMsg().setParam(RESULT, false).setParam("error", denied);
         try {
             if (sessionId != null && !sessionId.isEmpty()) {
                 String safeSession = TLPathSafety.safeSegment(sessionId, "default");

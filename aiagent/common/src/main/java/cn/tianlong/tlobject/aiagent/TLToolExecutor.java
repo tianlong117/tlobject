@@ -2198,7 +2198,10 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
      * 取消指定 session 的所有进行中工具执行。
      */
     private TLMsg cancelSession(Object fromWho, TLMsg msg) {
-        String sid = msg.getStringParam(AI_P_SESSIONID, "default");
+        // H-65：与 TODOOLEXECUTE（executeTools）同口径取 sessionId（systemArgs 优先，args 兜底）——
+        // 上游以 systemParam 传 sessionId 时旧实现恒匹配 "default"，会话取消全部失效
+        String sid = TLMsgUtils.getSystemParamNonEmpty(msg, AI_P_SESSIONID, null);
+        if (sid == null || sid.isEmpty()) sid = msg.getStringParam(AI_P_SESSIONID, "default");
         int cancelled = 0;
         // 用副本迭代，避免在遍历中 remove 的并发问题
         List<String> toRemove = new ArrayList<>();

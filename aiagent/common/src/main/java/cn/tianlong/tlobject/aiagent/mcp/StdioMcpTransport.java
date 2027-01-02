@@ -51,6 +51,8 @@ public class StdioMcpTransport implements McpTransport, TLAiAgentParamString {
     private volatile BufferedReader reader;
     /** 连接状态字段/流的短临界区锁（只保护字段摘除与安装，不包裹阻塞读） */
     private final Object stateLock = new Object();
+    /** 请求-响应串行锁（H-41：send 用独立锁而不是 this——阻塞读不再挡住 connect/disconnect） */
+    private final Object sendLock = new Object();
     private Thread stderrThread;
     /** stderr 线程写、send 的异常路径读：必须用线程安全的 StringBuffer */
     private final StringBuffer stderrBuffer = new StringBuffer();
@@ -124,34 +126,43 @@ public class StdioMcpTransport implements McpTransport, TLAiAgentParamString {
         Process p = pb.start();
         LIVE_PROCESSES.add(p);
 
-        // stdin → writer (向子进程写入)
-        BufferedWriter w = new BufferedWriter(new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8));
-        // stdout → reader (从子进程读取)
-        BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
+        try {
+            // stdin → writer (向子进程写入)
+            BufferedWriter w = new BufferedWriter(new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8));
+            // stdout → reader (从子进程读取)
+            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
 
-        // 单独线程消费 stderr，避免进程阻塞。收集输出用于错误诊断。
-        // 捕获局部 process：disconnect 会把字段置 null，线程若读字段会 NPE
-        final Process stderrProcess = p;
-        stderrBuffer.setLength(0);
-        stderrThread = new Thread(() -> {
-            try (BufferedReader errReader = new BufferedReader(
-                    new InputStreamReader(stderrProcess.getErrorStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = errReader.readLine()) != null) {
-                    appendStderrTail(stderrBuffer, line);
-                    // 用 WARN 级别确保可见
-                    log("[MCP stderr] " + line, LogLevel.WARN);
-                }
-            } catch (IOException ignored) {}
-        }, "mcp-stderr");
-        stderrThread.setDaemon(true);
-        stderrThread.start();
+            // 单独线程消费 stderr，避免进程阻塞。收集输出用于错误诊断。
+            // 捕获局部 process：disconnect 会把字段置 null，线程若读字段会 NPE
+            final Process stderrProcess = p;
+            stderrBuffer.setLength(0);
+            stderrThread = new Thread(() -> {
+                try (BufferedReader errReader = new BufferedReader(
+                        new InputStreamReader(stderrProcess.getErrorStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = errReader.readLine()) != null) {
+                        appendStderrTail(stderrBuffer, line);
+                        // 用 WARN 级别确保可见
+                        log("[MCP stderr] " + line, LogLevel.WARN);
+                    }
+                } catch (IOException ignored) {}
+            }, "mcp-stderr");
+            stderrThread.setDaemon(true);
+            stderrThread.start();
 
-        synchronized (stateLock) {
-            process = p;
-            writer = w;
-            reader = r;
-            connected = true;
+            synchronized (stateLock) {
+                process = p;
+                writer = w;
+                reader = r;
+                connected = true;
+            }
+        } catch (Throwable t) {
+            // H-43：start 之后、字段安装之前的异常必须清理已启动子进程（旧实现孤儿进程 + LIVE_PROCESSES 残留）
+            LIVE_PROCESSES.remove(p);
+            try { p.descendants().forEach(ProcessHandle::destroyForcibly); } catch (Exception ignored) { }
+            try { p.destroyForcibly(); } catch (Exception ignored) { }
+            if (t instanceof Exception) throw (Exception) t;
+            throw new RuntimeException("MCP stdio start failed", t);
         }
 
         // MCP 初始化握手
@@ -180,7 +191,15 @@ public class StdioMcpTransport implements McpTransport, TLAiAgentParamString {
     }
 
     @Override
-    public synchronized String send(String jsonRpcRequest) throws Exception {
+    public String send(String jsonRpcRequest) throws Exception {
+        // H-41：阻塞读只持 sendLock（请求-响应串行），不再 synchronize(this)——长读/超时路径
+        // 不会挡住 connect（synchronized(this)）与 disconnect（stateLock）
+        synchronized (sendLock) {
+            return sendLocked(jsonRpcRequest);
+        }
+    }
+
+    private String sendLocked(String jsonRpcRequest) throws Exception {
         Process p = process;
         if (!connected || p == null || writer == null || reader == null) {
             throw new IOException("Transport not connected");
@@ -288,10 +307,27 @@ public class StdioMcpTransport implements McpTransport, TLAiAgentParamString {
                 // 父进程先死还会让后代失去父子关系枚举不到
                 try { p.descendants().forEach(ProcessHandle::destroyForcibly); } catch (Exception ignored) { }
                 p.destroy();
+                boolean exited = false;
                 try {
-                    if (!p.waitFor(5, TimeUnit.SECONDS)) p.destroyForcibly();
+                    exited = p.waitFor(5, TimeUnit.SECONDS);
                 } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                if (!exited) {
                     p.destroyForcibly();
+                    try {
+                        exited = p.waitFor(2, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                if (!exited) {
+                    // H-42：等不到进程退出时不再 close 流——close 可能与另一线程阻塞 readLine 互等卡死；
+                    // 留给下次 connect 覆盖或 JVM 退出清理
+                    log("MCP process did not exit after destroy; skip closing streams to avoid blocking",
+                            LogLevel.WARN);
+                    log("MCP stdio transport disconnected", LogLevel.DEBUG);
+                    return;
                 }
             }
         }

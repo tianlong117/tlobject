@@ -936,25 +936,24 @@ public class TLUserToolService extends TLBaseModule
     private String validateRemoteUrl(String url) {
         if (url == null || url.trim().isEmpty()) return "远程 MCP 需要 url";
         try {
+            // 统一走 TLSsrfPolicy（字面 IP/数字混淆/非 http(s)/云元数据）；字面 IP 与 DNS 结果
+            // 都按 allowPrivateMcpHosts 做宽松/严格判定（与 checkUrlLiteral/checkUrlResolved 同口径）
+            String litErr = cn.tianlong.tlobject.aiagent.policy.TLSsrfPolicy.checkUrlLiteral(url);
+            if (litErr != null) return litErr;
             URI u = new URI(url.trim());
-            String scheme = u.getScheme();
-            if (scheme == null || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)))
-                return "只允许 http/https URL";
             String host = u.getHost();
             if (host == null || host.trim().isEmpty()) return "URL 缺少主机名";
             if (u.getUserInfo() != null) return "URL 不允许携带凭据信息";
             String h = host.toLowerCase(Locale.ROOT);
-            if (h.equals("metadata.google.internal") || h.equals("169.254.169.254")
-                    || h.equals("169.254.170.2") || h.equals("100.100.100.200") || h.equals("localhost"))
-                return "不允许访问该地址: " + host;
-            InetAddress[] addrs = InetAddress.getAllByName(host);
-            for (InetAddress addr : addrs) {
-                if (cn.tianlong.tlobject.aiagent.policy.TLSsrfPolicy.isAlwaysBlocked(addr))
-                    return "不允许访问该地址（云元数据/链路本地）: " + host;
-                if (!allowPrivateMcpHosts && (addr.isAnyLocalAddress() || addr.isLoopbackAddress()
-                        || addr.isSiteLocalAddress() || addr.isMulticastAddress()
-                        || cn.tianlong.tlobject.aiagent.policy.TLSsrfPolicy.isPrivateOrLoopback(addr)))
-                    return "默认禁止访问本机/私网地址: " + host + "（管理员可用 allowPrivateMcpHosts 开启）";
+            if ((h.equals("localhost") || h.endsWith(".localhost")) && !allowPrivateMcpHosts)
+                return "默认禁止访问本机/私网地址: " + host + "（管理员可用 allowPrivateMcpHosts 开启）";
+            String resolvedErr = cn.tianlong.tlobject.aiagent.policy.TLSsrfPolicy
+                    .checkUrlResolved(url, allowPrivateMcpHosts);
+            if (resolvedErr != null) {
+                if (!allowPrivateMcpHosts)
+                    return "默认禁止访问本机/私网地址: " + resolvedErr
+                            + "（管理员可用 allowPrivateMcpHosts 开启）";
+                return resolvedErr;
             }
         } catch (Exception e) {
             return "URL 不合法: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
@@ -1126,6 +1125,13 @@ public class TLUserToolService extends TLBaseModule
 
     /** 管理员审核（skillUploadRequiresReview 开启时）：status=active|rejected。 */
     private TLMsg handleReviewAsset(TLMsg msg) {
+        // H-22：审核是管理员动作——必须启用 + 调用方带 operatorId（身份由 agentService
+        // 在管理员校验后注入，客户端伪造的 operatorId 已被覆盖）
+        TLMsg err = requireEnabled();
+        if (err != null) return err;
+        String operatorId = msg.getStringParam("operatorId", "");
+        if (operatorId == null || operatorId.trim().isEmpty())
+            return fail("缺少 operatorId（审核需要调用方身份）");
         String assetId = msg.getStringParam("assetId", "");
         String status = msg.getStringParam("status", "").trim().toLowerCase(Locale.ROOT);
         if (assetId.isEmpty()) return fail("缺少 assetId");
@@ -1134,7 +1140,8 @@ public class TLUserToolService extends TLBaseModule
         TLPersonalAsset asset = storageGetAsset(assetId);
         if (asset == null) return fail("资产不存在");
         if ("rejected".equals(status)) {
-            storageDeleteAsset(assetId);
+            // M3-01：删除失败不再谎报 deleted
+            if (!storageDeleteAsset(assetId)) return fail("删除失败（资产表不可用）");
             if (KIND_SKILL.equals(asset.kind) && asset.functionName != null)
                 TLPersonalSkillPackage.deleteRecursively(userSkillDir(asset.userId, asset.functionName));
             if (KIND_MCP.equals(asset.kind)) closeMcpHolders(asset.userId, assetId);
@@ -1144,6 +1151,8 @@ public class TLUserToolService extends TLBaseModule
         asset.version = asset.version + 1;
         asset.updatedAt = System.currentTimeMillis();
         if (!storageSaveAsset(asset)) return fail("保存失败");
+        // M3-02：审核通过 version+1 使在用 adapter 失效——旧 MCP 实例显式关闭，不等空闲 TTL
+        if (KIND_MCP.equals(asset.kind)) closeMcpHolders(asset.userId, assetId);
         return ok().setParam("asset", asset.toPublicMap());
     }
 

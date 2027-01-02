@@ -68,6 +68,9 @@ public class TLGroupCheckpointer implements GroupCheckpointStore, TLParamString 
                 case "COMPLETED":
                 case "FAILED":
                 case "EXPIRED":
+                case "ABORTED":
+                    // H-63：ABORTED 也是终态（RESUMABLE 集合不含它）——旧实现落 default 提示
+                    // "use groupResume"，照提示恢复必然失败
                     return BeginResult.fail("group run '" + rec.threadId
                             + "' is terminal (" + st + ")");
                 default:
@@ -190,16 +193,13 @@ public class TLGroupCheckpointer implements GroupCheckpointStore, TLParamString 
     @Override
     public synchronized void finishRun(String threadId, String status, String finalOutput) {
         if (threadId == null || status == null) return;
-        lastSeq.remove(threadId);   // 终态收口：清内存游标
-        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
-        p.put("status", status);
-        p.put("final_output", finalOutput == null ? "" : finalOutput);
-        p.put("updated_at", System.currentTimeMillis());
-        p.put("thread_id", threadId);
-        caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
-                .setParam(DB_P_SQL, "update [table] set status=?,final_output=?,updated_at=?"
-                        + " where thread_id=?")
-                .setParam(DB_P_PARAMS, p));
+        // H-64：走 CAS（仅 RUNNING 可迁终态）+ 影响行数校验——旧实现无条件 UPDATE 且丢弃 ok()：
+        // 已落库终态/正确输出会被后来的空/旧输出覆写，写失败也毫无感知
+        if (!casStatus(threadId, status, finalOutput, "RUNNING")) {
+            caller.putLog("finishRun: CAS 未命中（run 不存在或已是终态），保留已有终态/输出: "
+                    + threadId + " -> " + status,
+                    cn.tianlong.tlobject.modules.LogLevel.WARN);
+        }
     }
 
     /**

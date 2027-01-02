@@ -13,6 +13,14 @@ public final class TLTodoReminder {
 
     private TLTodoReminder() { }
 
+    /**
+     * 未完成清单行匹配（H-56）：兼容 Markdown 常见列表写法——`-`/`*`/`+` 无序列表与 `1.`/`1)`
+     * 编号列表，`[ ]`（空白）与 `[~]`（进行中）视为未完成；`[x]`/`[X]`/`[✗]` 为已完成。
+     * 旧实现硬编码 `- [ ]`/`- [~]` 前缀，todo 工具改写法（* / 编号 / 缩进子项）即静默返回 null → 清单门失效。
+     */
+    private static final java.util.regex.Pattern UNFINISHED_LINE = java.util.regex.Pattern.compile(
+            "^\\s*(?:[-*+]|\\d+[.)])\\s+\\[([ ~])\\](?:\\s.*|$)");
+
     /** 文本里状态为 pending/in_progress 的清单行；没有返回 null。最多 20 行，超出标注截断。 */
     public static String unfinishedItems(String todoText) {
         if (todoText == null || todoText.isEmpty()) return null;
@@ -20,7 +28,7 @@ public final class TLTodoReminder {
         int n = 0;
         for (String line : todoText.split("\\R")) {
             String t = line.trim();
-            if (!(t.startsWith("- [ ]") || t.startsWith("- [~]"))) continue;
+            if (t.isEmpty() || !UNFINISHED_LINE.matcher(t).matches()) continue;
             if (n >= 20) {
                 sb.append("- …（清单过长，已截断）\n");
                 break;

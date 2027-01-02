@@ -121,14 +121,17 @@ public final class TLProcessNarration implements TLAiAgentParamString {
         return s.substring(0, MAX_ARG_CHARS) + "…";
     }
 
-    /** 归一化并裁剪旁白：压缩连续空行，超长按码点截断补省略号。 */
+    /** 归一化并裁剪旁白：压缩连续空行，超长按码点截断补省略号（H-50：代理对不腰斩、总码点数不超 max）。 */
     public static String clip(String text, int max) {
         if (text == null) return "";
         String s = text.replace("\r\n", "\n").replace('\r', '\n').trim();
         s = s.replaceAll("\n{3,}", "\n\n");
-        if (max <= 0 || s.length() <= max) return s;
-        int end = max;
-        if (Character.isHighSurrogate(s.charAt(end - 1))) end--;
+        if (max <= 0) return s;
+        int cp = s.codePointCount(0, s.length());
+        if (cp <= max) return s;
+        if (max == 1) return "…";
+        // 按码点截断并预留 1 个码点给省略号：不会切出孤立代理对，结果码点数 ≤ max
+        int end = s.offsetByCodePoints(0, max - 1);
         return s.substring(0, end).trim() + "…";
     }
 

@@ -224,10 +224,12 @@ public final class TLWorkflowGraphCodec {
     private static TLStateReducer loadCustomReducer(String className) {
         if (className == null || className.indexOf('.') <= 0) return null;
         try {
-            Class<?> cls = Class.forName(className, true, TLWorkflowGraphCodec.class.getClassLoader());
+            // H-46：initialize=false——先确认类型再实例化（旧实现对任意类名直接 Class.forName(true)
+            // 触发静态初始化）；静态初始化/构造中的任何异常一律按加载失败处理（decode 报错）
+            Class<?> cls = Class.forName(className, false, TLWorkflowGraphCodec.class.getClassLoader());
             if (!TLStateReducer.class.isAssignableFrom(cls)) return null;
             return (TLStateReducer) cls.getDeclaredConstructor().newInstance();
-        } catch (ReflectiveOperationException | LinkageError e) {
+        } catch (Throwable e) {
             return null;
         }
     }

@@ -50,6 +50,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     /** 用户个性化工具服务模块名（默认 userToolService；不存在时个人接口返回未启用） */
     private String userToolServiceName = "userToolService";
 
+    /** 用户模块名（可选，管理员判定用：isAdmin 动作；未配置时带身份的管理员动作一律拒绝 fail-closed） */
+    private String userModuleName = "";
+
     /** MCP 市场注册表 */
     private final TLMcpRegistry mcpRegistry = new TLMcpRegistry(this);
 
@@ -136,6 +139,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             sessionManagerName = getParamNonEmpty("sessionManager", sessionManagerName);
             approvalModule = getParamNonEmpty("approvalModule", approvalModule);
             userToolServiceName = getParamNonEmpty("userToolService", userToolServiceName);
+            userModuleName = getParamNonEmpty("userModule", userModuleName);
         }
     }
 
@@ -261,7 +265,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             case "personalToolImportSkill":  return doPersonalSkill(msg, true);
             case "personalToolDelete":       return doPersonalForward(msg, "deleteAsset", "已删除");
             case "personalToolToggle":       return doPersonalForward(msg, "setPublicToolEnabled", "已保存");
-            case "personalToolReview":       return doPersonalForward(msg, "reviewAsset", "已处理");
+            case "personalToolReview":       return doPersonalReview(msg);
 
             default: return null;
         }
@@ -433,7 +437,8 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     private TLMsg doChat(Object fromWho, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, "default");
         String userMessage = msg.getStringParam(AI_P_USERMESSAGE, "");
-        String userId = msg.getStringParam("userId", "console_user");
+        String userId = resolveUid(msg);
+        if (userId.isEmpty()) userId = "console_user";
         boolean resume = msg.parseBoolean("resume", false);
 
         // 会话属主校验：自定义 sessionId 可能指向他人已存在的会话（写路径同按属主守卫）。
@@ -533,7 +538,8 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     private TLMsg doChatStream(Object fromWho, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, "default");
         String userMessage = msg.getStringParam(AI_P_USERMESSAGE, "");
-        String userId = msg.getStringParam("userId", "console_user");
+        String userId = resolveUid(msg);
+        if (userId.isEmpty()) userId = "console_user";
         String streamTarget = msg.getStringParam("streamTarget", null);
         String streamAction = msg.getStringParam("streamAction", STREAM_ONCHUNK);
         boolean resume = msg.parseBoolean("resume", false);
@@ -604,7 +610,8 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     /** 停止对话 */
     private TLMsg doStopChat(Object fromWho, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, "default");
-        String userId = msg.getStringParam("userId", null);
+        // 身份取可信通道（旧实现默认 null → denyForeignSession 空身份放行，可停任意会话）
+        String userId = resolveUid(msg);
         // 属主校验：/api/command 直转 stopChat 不能绕过 webui 层校验去打断他人会话
         TLMsg denyOwner = denyForeignSession(msg, sessionId, userId);
         if (denyOwner != null) return denyOwner;
@@ -623,7 +630,8 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     private TLMsg doSteerChat(Object fromWho, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, "default");
         String text = msg.getStringParam("steerText", "");
-        String userId = msg.getStringParam("userId", "console_user");
+        String userId = resolveUid(msg);
+        if (userId.isEmpty()) userId = "console_user";
         String loginId = msg.getStringParam("loginId", "");
         // 属主校验：/api/command 直转 steerChat 不能向他人会话注入插话
         TLMsg denyOwner = denyForeignSession(msg, sessionId, userId);
@@ -1024,16 +1032,29 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     private TLMsg doAudit(TLMsg msg) {
         if (controlCenterName == null) return fail("控制中心未配置");
         int limit = msg.getIntParam("limit", 50);
-        TLMsg result = putToControlCenter(controlCenterName, createMsg()
-                .setAction("auditList").setParam("limit", limit));
+        TLMsg result;
+        try {
+            result = putToControlCenter(controlCenterName, createMsg()
+                    .setAction("auditList").setParam("limit", limit));
+        } catch (Exception e) {
+            putLog("audit: 控制中心调用异常: " + e, LogLevel.WARN);
+            return fail("审计查询失败: " + e.getMessage());
+        }
         if (result == null) return fail("控制中心未返回结果");
         Object recordsObj = result.getParam(RESULT);
         if (!(recordsObj instanceof java.util.List)) return fail("审计结果格式错误");
         java.util.List<?> records = (java.util.List<?>) recordsObj;
-        StringBuilder sb = new StringBuilder("审计记录（" + records.size() + " 条）:");
+        // H-12：带身份的请求只能看自己的审计记录（webui 命令通道必带登录身份）；
+        // 管理员或无身份的本地/控制台调用保持全量可见
+        String uid = resolveUid(msg);
+        boolean filterOwn = !uid.isEmpty() && !isAdminCaller(msg);
+        java.util.List<Object> visible = new java.util.ArrayList<>();
+        StringBuilder sb = new StringBuilder();
         for (Object o : records) {
             if (!(o instanceof java.util.Map)) continue;
             java.util.Map<?, ?> m = (java.util.Map<?, ?>) o;
+            if (filterOwn && !uid.equals(String.valueOf(m.get("userId")))) continue;
+            visible.add(o);
             sb.append("\n").append(m.get("time"))
                     .append(" user=").append(m.get("userId"))
                     .append(" ").append(m.get("action"))
@@ -1042,7 +1063,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                     .append(" success=").append(m.get("success"))
                     .append(" ").append(m.get("result"));
         }
-        return ok(sb.toString(), records);
+        return ok("审计记录（" + visible.size() + " 条）:" + sb, visible);
     }
 
     /** 解析重载目标：registry 精确家族名 → 工厂已存在实例；不隐式创建 */
@@ -1537,6 +1558,10 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 .setParam(AI_P_USERID, msg.getStringParam(AI_P_USERID, ""))
                 .setParam(AI_P_SESSIONID, msg.getStringParam(AI_P_SESSIONID, ""));
         fwd.setSystemParam(AI_P_TARGETINSTANCE, skill);   // 通用投递：agent 按实例引用直投
+        // 身份双通道（H-14）：systemArgs userId 优先级高于任务 input（技能 execute 只信 systemArgs），
+        // 保证任务归属校验始终按可信身份收敛
+        String tasksUid = resolveUid(msg);
+        if (!tasksUid.isEmpty()) fwd.setSystemParam(AI_P_USERID, tasksUid);
         TLMsg r = putMsg(agentModule, fwd);
         if (r == null) return fail("agent 模块无响应: " + agentModule);
         String message = r.getStringParam("message", "");
@@ -1668,7 +1693,11 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     /** 继续历史会话 → SessionManager */
     private TLMsg doContinueSession(Object fromWho, TLMsg msg) {
         String targetId = msg.getStringParam(AI_P_SESSIONID, null);
-        String userId = msg.getStringParam("userId", null);
+        String userId = resolveUid(msg);
+        // 属主校验先于任何副作用（2027-01-01 审计 H-04：旧实现零校验，传任意 sessionId
+        // 即可读到他人完整 history 并灌入 Agent context）
+        TLMsg denyOwner = denyForeignSession(msg, targetId, userId);
+        if (denyOwner != null) return denyOwner;
 
         TLMsg result = putSafe(targetSessionManager(msg), createMsg()
                 .setAction("continueSession")
@@ -1709,10 +1738,18 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
 
     /** 恢复断点会话 → SessionManager */
     private TLMsg doResume(Object fromWho, TLMsg msg) {
-        String userId = msg.getStringParam("userId", null);
+        String userId = resolveUid(msg);
         // 会话级定位：webui 批准后的自动续跑按目标会话恢复（空串 = 不限定，保持旧行为）
         String wantSessionId = msg.getStringParam("sessionId", "");
         boolean explicitSession = wantSessionId != null && !wantSessionId.isEmpty();
+        // 归属校验（2027-01-01 审计 H-05）：显式 sessionId 先验证会话属主；全局探测必须有 userId，
+        // 空 userId 会被 SessionManager 当成"不过滤"命中任意用户的断点
+        if (explicitSession) {
+            TLMsg denyOwner = denyForeignSession(msg, wantSessionId, userId);
+            if (denyOwner != null) return denyOwner;
+        } else if (userId == null || userId.isEmpty()) {
+            return fail("缺少用户身份，无法探测断点会话");
+        }
         // 正在本进程运行的会话不是断点：运行中的轮次在存储里同样是 checkpoint 快照，
         // 但重新登录后由「继续会话」自动接入实时流（attach）继续观看——不能当"意外中断断点"
         // 弹「断点续传」（2027-01-02 真机：任务运行中退出登录再登录被提示恢复）。
@@ -1756,7 +1793,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         data.put("roundId", roundId);
         if (!roundId.isEmpty()) {
             java.util.List<java.util.Map<String, Object>> wfRuns =
-                    probeWorkflowRuns(msg.getStringParam("userId", ""), roundId);
+                    probeWorkflowRuns(userId, roundId);
             if (wfRuns != null && !wfRuns.isEmpty()) data.put("workflowRuns", wfRuns);
         }
         return ok("找到断点会话", data);
@@ -1843,17 +1880,29 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         TLMsg r = putSafe(targetSessionManager(msg), createMsg()
                 .setAction("sessionOwner")
                 .setParam(AI_P_SESSIONID, sessionId));
-        return r != null ? r : fail("sessionManager 无响应");
+        if (r == null) return fail("sessionManager 无响应");
+        // M-45：外部命令通道带 systemArgs 身份时只允许查自己会话（防 sessionId→owner 枚举 oracle）；
+        // webui claimSession 的内部查询不带 systemArgs userId，保持原样返回 owner 供内部校验
+        Object sp = msg.getSystemParam(AI_P_USERID, null);
+        String caller = sp == null ? "" : String.valueOf(sp);
+        if (!caller.isEmpty() && !"null".equals(caller) && r.parseBoolean("found", false)) {
+            String owner = r.getStringParam("owner", "");
+            if (!caller.equals(owner)) return fail("无权查看该会话");
+        }
+        return r;
     }
 
     /**
-     * 会话属主校验（chat/chatStream 入口）：显式 sessionId 若已存在且属于他人、无有效属主
-     * 或属主查询故障 → 拒绝；不存在（新会话）/本人/无 userId 内部调用/会话管理器不支持属主
-     * 查询（文件版按用户目录天然隔离）→ 放行。
+     * 会话属主校验（chat/chatStream/stop/steer/会话管理入口）：显式 sessionId 若已存在且属于他人、
+     * 无有效属主或属主查询故障 → 拒绝；不存在（新会话）/本人/会话管理器不支持属主查询
+     * （文件版按用户目录天然隔离）→ 放行。
+     * 空 userId 视为身份缺失一律拒绝（fail-closed，2027-01-01 审计 H-02）；会话管理器无响应
+     * （putSafe null）同样按查询故障拒绝（H-03，旧实现 fail-open）。
      */
     private TLMsg denyForeignSession(TLMsg msg, String sessionId, String userId) {
-        if (sessionId == null || sessionId.isEmpty() || userId == null || userId.isEmpty())
-            return null;
+        if (sessionId == null || sessionId.isEmpty()) return null;
+        if (userId == null || userId.isEmpty())
+            return fail("缺少用户身份，拒绝访问该会话: " + sessionId);
         String sm = targetSessionManager(msg);
         if (sm == null || sm.isEmpty()) return null;
         TLMsg q;
@@ -1864,7 +1913,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             putLog("会话归属校验失败: " + sessionId + " " + e, LogLevel.WARN);
             return fail("会话归属校验失败，请稍后重试");
         }
-        if (q == null) return null;
+        if (q == null) return fail("会话归属校验失败，请稍后重试");
         if (Boolean.FALSE.equals(q.getParam(IGNOREMODULEISNULL))) return null;   // 未配置会话管理器
         if (q.parseBoolean("error", false))
             return fail("会话归属校验失败，请稍后重试");
@@ -1899,7 +1948,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     private TLMsg doDeleteSession(Object fromWho, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, null);
         if (sessionId == null || sessionId.isEmpty()) return fail("sessionId 参数必填");
-        String userId = msg.getStringParam("userId", null);
+        String userId = resolveUid(msg);
         // 属主校验必须在任何副作用之前：旧实现先清 agent 内存上下文、再由 sessionManager
         // 做存在性/归属校验——跨用户传 sessionId 时删除虽被拒，内存上下文已被清掉
         TLMsg denyOwner = denyForeignSession(msg, sessionId, userId);
@@ -1979,14 +2028,20 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     private TLMsg doRenameSession(Object fromWho, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, null);
         if (sessionId == null || sessionId.isEmpty()) return fail("sessionId 参数必填");
+        String userId = resolveUid(msg);
+        // 属主校验（2027-01-01 审计 M-02）：不能改他人会话的标题
+        TLMsg denyOwner = denyForeignSession(msg, sessionId, userId);
+        if (denyOwner != null) return denyOwner;
         String title = msg.getStringParam("title", "");
         title = title == null ? "" : title.trim();
         if (title.isEmpty()) return fail("title 参数必填");
-        if (title.length() > 50) title = title.substring(0, 50);
+        // 按码点截断（M-41）：substring(0,50) 按 UTF-16 码元会腰斩代理对
+        if (title.codePointCount(0, title.length()) > 50)
+            title = title.substring(0, title.offsetByCodePoints(0, 50));
         TLMsg result = putSafe(targetSessionManager(msg), createMsg()
                 .setAction("setSessionTitle")
                 .setParam("sessionId", sessionId)
-                .setParam("userId", msg.getStringParam("userId", null))
+                .setParam("userId", userId)
                 .setParam("title", title)
                 .setParam("onlyIfEmpty", false));
         if (result == null) return fail("sessionManager 无响应");
@@ -2002,11 +2057,15 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     private TLMsg doPinSession(Object fromWho, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, null);
         if (sessionId == null || sessionId.isEmpty()) return fail("sessionId 参数必填");
+        String userId = resolveUid(msg);
+        // 属主校验（M-02）：不能置顶/取消置顶他人会话
+        TLMsg denyOwner = denyForeignSession(msg, sessionId, userId);
+        if (denyOwner != null) return denyOwner;
         boolean pinned = msg.getBooleanParam("pinned", true);
         TLMsg result = putSafe(targetSessionManager(msg), createMsg()
                 .setAction("setSessionPinned")
                 .setParam("sessionId", sessionId)
-                .setParam("userId", msg.getStringParam("userId", null))
+                .setParam("userId", userId)
                 .setParam("pinned", pinned));
         if (result == null) return fail("sessionManager 无响应");
         if (!result.parseBoolean(RESULT, false)) return fail(result.getStringParam("error", "置顶失败"));
@@ -2017,12 +2076,17 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     /** 清除会话上下文 */
     private TLMsg doClearContext(Object fromWho, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, "default");
-        String userId = msg.getStringParam("userId", null);
+        String userId = resolveUid(msg);
         // 属主校验（与其他会话写路径同口径）：不能清他人的内存上下文
         TLMsg denyOwner = denyForeignSession(msg, sessionId, userId);
         if (denyOwner != null) return denyOwner;
-        putSafe(targetAgent(msg), createMsg().setAction(AGENT_CLEARCONTEXT)
+        TLMsg r = putSafe(targetAgent(msg), createMsg().setAction(AGENT_CLEARCONTEXT)
                 .setParam(AI_P_SESSIONID, sessionId));
+        // M-14：不再无条件成功——Agent 无响应/模块缺失/返回失败如实报错
+        if (r == null) return fail("Agent 无响应，上下文未清除");
+        if (isMissingModuleMarker(r)) return fail("Agent 未注册，上下文未清除");
+        if (r.containsParam(RESULT) && !r.parseBoolean(RESULT, false))
+            return fail(r.getStringParam("error", "清除上下文失败"));
         return ok("上下文已清除");
     }
 
@@ -2030,12 +2094,16 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     private TLMsg doSwitchSession(Object fromWho, TLMsg msg) {
         String newSessionId = msg.getStringParam(AI_P_SESSIONID, null);
         if (newSessionId == null || newSessionId.isEmpty()) return fail("sessionId 参数必填");
+        String uid = resolveUid(msg);
+        // 属主校验（M-03）：切他人会话直接拒绝；存在性探测按调用方 uid 收敛
+        TLMsg denyOwner = denyForeignSession(msg, newSessionId, uid);
+        if (denyOwner != null) return denyOwner;
         // 存在性提示：查 SessionManager 会话元数据（轻量），防止误切到已存在会话造成混写
         boolean exists = false;
         try {
             TLMsg list = putSafe(targetSessionManager(msg), createMsg()
                     .setAction("listSessions")
-                    .setParam("userId", msg.getStringParam("userId", null)));
+                    .setParam("userId", uid.isEmpty() ? null : uid));
             if (list != null && list.parseBoolean(RESULT, false)) {
                 java.util.List<?> sessions = list.getListParam("sessions", java.util.List.of());
                 for (Object s : sessions) {
@@ -2046,7 +2114,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                     }
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            putLog("switchSession 会话存在性查询失败: " + e, LogLevel.WARN);
+        }
         String hint = exists
                 ? "会话已切换: " + newSessionId
                     + "（该会话已有历史记录，但 /session 不加载历史；如需接着聊请用 /continue "
@@ -2160,6 +2230,13 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         }
         String ownErr = checkSessionOwnership(msg, sessionId);
         if (ownErr != null) return fail(ownErr);
+        // M-01：只传 approvalId 时 sessionId 为空、属主校验形同虚设——必须有调用方身份，
+        // 真实归属由 gate 的 rejectIfActorMismatch 复核
+        if (sessionId.isEmpty()) {
+            String caller = resolveUid(msg);
+            if (caller == null || caller.isEmpty())
+                return fail("缺少用户身份，无法放弃审批");
+        }
 
         List<String> ids = new ArrayList<>();
         java.util.LinkedHashSet<String> derivedSessions = new java.util.LinkedHashSet<>();
@@ -2264,20 +2341,52 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         return out;
     }
 
-    /** 会话 ID：args 优先，systemArgs 兜底（同 doCreateBackgroundTask 的通道约定） */
+    /**
+     * 会话 ID：身份字段只信 systemArgs（防 args 伪造），systemArgs 缺/空时回落 args
+     * （兼容控制台与内部调用：它们只把身份放 args）。
+     */
     private String resolveSid(TLMsg msg) {
-        String sid = msg.getStringParam(AI_P_SESSIONID, null);
-        if (sid != null && !sid.isEmpty()) return sid;
         Object sp = msg.getSystemParam(AI_P_SESSIONID, null);
-        return sp == null ? "" : String.valueOf(sp);
+        String sid = sp == null ? "" : String.valueOf(sp);
+        if (!sid.isEmpty() && !"null".equals(sid)) return sid;
+        String a = msg.getStringParam(AI_P_SESSIONID, null);
+        return a == null || "null".equals(a) ? "" : a;
     }
 
-    /** 调用方 uid：args 优先、systemArgs 兜底（与既有 webchat_ 归属校验同源） */
+    /**
+     * 调用方 uid：systemArgs 优先（webui 命令通道由登录态无条件覆盖进 systemArgs，客户端
+     * params 无入口），缺/空时回落 args（控制台/内部调用通道约定）。与 setApprovalActor 同口径。
+     */
     private String resolveUid(TLMsg msg) {
-        String uid = msg.getStringParam(AI_P_USERID, null);
-        if (uid != null && !uid.isEmpty()) return uid;
         Object up = msg.getSystemParam(AI_P_USERID, null);
-        return up == null ? "" : String.valueOf(up);
+        String uid = up == null ? "" : String.valueOf(up);
+        if (!uid.isEmpty() && !"null".equals(uid)) return uid;
+        String a = msg.getStringParam(AI_P_USERID, null);
+        return a == null || "null".equals(a) ? "" : a;
+    }
+
+    /**
+     * 调用方是否管理员（用户模块 isAdmin 动作；用于管理员级动作的服务层权限门，与 webui
+     * GLOBAL_ADMIN_ACTIONS 的登录态判定双重防护）。
+     * <ul>
+     *   <li>身份取 {@link #resolveUid}（systemArgs 优先）；uid 为空 = 本地/控制台内部调用
+     *       （webui 命令通道登录用户必带 systemArgs userId）→ 视为可信；</li>
+     *   <li>uid 非空：userModule 未配置 / 模块缺失 / 查询失败 / admin=false 一律 false（fail-closed）。</li>
+     * </ul>
+     */
+    protected boolean isAdminCaller(TLMsg msg) {
+        String uid = resolveUid(msg);
+        if (uid == null || uid.isEmpty()) return true;
+        if (userModuleName == null || userModuleName.isEmpty()) return false;
+        try {
+            TLMsg q = putSafe(userModuleName, createMsg().setAction("isAdmin").setParam("userId", uid));
+            if (q == null) return false;
+            if (q.containsParam(IGNOREMODULEISNULL) && !q.parseBoolean(IGNOREMODULEISNULL, true)) return false;
+            return q.parseBoolean("admin", false);
+        } catch (Exception e) {
+            putLog("isAdmin 查询失败: " + e, LogLevel.WARN);
+            return false;
+        }
     }
 
     /** 审批授权管理消息带调用方身份（systemArgs 优先；审批模块据此按 userId 归属过滤/撤销授权，2026-12-31 审计 M11） */
@@ -2366,6 +2475,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 return ok(rows.isEmpty() ? "当前无授权" : "授权 " + rows.size() + " 条", rows);
             }
             case "revoke": {
+                // H-21：与 clear 对齐强制 sid 非空（空 sid 时 checkSessionOwnership 直接通过，
+                // 授权落点不可控）
+                if (sid.isEmpty()) return fail("revoke 需要 sessionId");
                 String deny = checkSessionOwnership(msg, sid);
                 if (deny != null) return fail(deny);
                 f = createMsg().setAction(APPROVAL_REVOKE).setParam("sessionId", sid).setParam("all", all);
@@ -2381,6 +2493,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             }
             case "grant": {
                 if (ruleId.isEmpty()) return fail("grant 需要 ruleId（如 /permissions grant file_operation:delete）");
+                if (sid.isEmpty()) return fail("grant 需要 sessionId");   // H-21：与 clear 对齐
                 String deny = checkSessionOwnership(msg, sid);
                 if (deny != null) return fail(deny);
                 f = createMsg().setAction(APPROVAL_GRANT).setParam("sessionId", sid).setParam("ruleId", ruleId);
@@ -2475,6 +2588,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     // ======================== 评测 ========================
 
     private TLMsg doEval(Object fromWho, TLMsg msg) {
+        // M-32：评测是管理员/诊断动作（可触发全量评测与写用例文件）；webui 普通登录用户被拒，
+        // 本地/控制台无身份调用放行
+        if (!isAdminCaller(msg)) return fail("需要管理员权限");
         String subAction = msg.getStringParam("subAction", msg.getStringParam("action2", null));
         if (subAction == null) {
             return fail("缺少参数: subAction (suite/list/quick/run/cascade/gen)");
@@ -2563,6 +2679,8 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
 
     /** /test 命令：无参=全部，list=列出用例，<用例名>=单个场景。转发给 agentTestModule */
     private TLMsg doTest(Object fromWho, TLMsg msg) {
+        // 单元测试入口同属管理员/诊断动作（M-32 同族）
+        if (!isAdminCaller(msg)) return fail("需要管理员权限");
         String caseName = msg.getStringParam("caseName", null);
 
         // /test list → 列出可用用例
@@ -2633,6 +2751,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
      */
     private TLMsg queryTrace(Object fromWho, TLMsg msg) {
         String rootSid = msg.getStringParam(AI_P_SESSIONID, "default");
+        // H-13：trace 查询补会话归属校验（可读任意会话 payload 的越权面）
+        TLMsg denyOwner = denyForeignSession(msg, rootSid, resolveUid(msg));
+        if (denyOwner != null) return denyOwner;
         TLMsg result = putSafe(M_AGENTMONITOR, createMsg().setAction("getLatestTrace")
                 .setParam("rootSessionId", rootSid));
         if (result == null) return fail("agentMonitor 未注册");
@@ -2651,9 +2772,13 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     @SuppressWarnings("unchecked")
     private TLMsg doTraceReplay(Object fromWho, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, "default");
-        String userId = msg.getStringParam("userId", "console_user");
+        String userId = resolveUid(msg);
+        if (userId.isEmpty()) userId = "console_user";
         int index = msg.getIntParam("index", 0);
         if (index < 1) return fail("环节序号从 1 开始（/trace 表格的 # 列）");
+        // H-13：重放会读取他人会话轮次消息并驱动 agent，必须先校验会话归属
+        TLMsg denyOwner = denyForeignSession(msg, sessionId, userId);
+        if (denyOwner != null) return denyOwner;
 
         // 1. 取最新一轮环节表
         String rootSid = sessionId;
@@ -2874,9 +2999,13 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     @SuppressWarnings("unchecked")
     private TLMsg doStatsAgent(Object fromWho, TLMsg msg) {
         String sid = msg.getStringParam(AI_P_SESSIONID, "default");
+        // 身份取可信通道 + 会话归属校验（H-09：旧实现 userId 取 args 且空串不过滤 → 可读他人会话明细）
+        String uid = resolveUid(msg);
+        TLMsg denyOwner = denyForeignSession(msg, sid, uid);
+        if (denyOwner != null) return denyOwner;
         TLMsg r = putSafe(M_AGENTMONITOR, createMsg().setAction(MONITOR_GETLASTROUNDAGENTUSAGE)
                 .setParam(AI_P_ROOTSESSIONID, sid)
-                .setParam(AI_P_USERID, msg.getStringParam(AI_P_USERID, "")));
+                .setParam(AI_P_USERID, uid));
         List<String> lines = new ArrayList<>();
         if (r == null || !r.parseBoolean("found", false)) {
             lines.add("当前会话暂无轮次统计（尚无产生 LLM 调用的轮次）");
@@ -2932,6 +3061,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
 
     private TLMsg doGetTokenUsage(Object fromWho, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, "default");
+        // M-31：会话级查询补归属校验
+        TLMsg denyOwner = denyForeignSession(msg, sessionId, resolveUid(msg));
+        if (denyOwner != null) return denyOwner;
         TLMsg result = putSafe(targetAgent(msg), createMsg().setAction(AGENT_GETTOKENUSAGE)
                 .setParam(AI_P_SESSIONID, sessionId));
         if (result == null) return fail("Agent 无响应");
@@ -2950,6 +3082,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     private TLMsg doSessionRuntime(Object fromWho, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, null);
         if (sessionId == null || sessionId.isEmpty()) return fail("sessionId 参数必填");
+        // M-31：运行态查询补归属校验
+        TLMsg denyOwner = denyForeignSession(msg, sessionId, resolveUid(msg));
+        if (denyOwner != null) return denyOwner;
         TLMsg result = putSafe(targetAgent(msg), createMsg().setAction("getSessionRunState")
                 .setParam(AI_P_SESSIONID, sessionId));
         if (result == null) return fail("Agent 无响应");
@@ -2980,6 +3115,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
 
     private TLMsg doGetCacheStats(Object fromWho, TLMsg msg) {
         String sessionId = msg.getStringParam(AI_P_SESSIONID, "default");
+        // M-31：会话级查询补归属校验
+        TLMsg denyOwner = denyForeignSession(msg, sessionId, resolveUid(msg));
+        if (denyOwner != null) return denyOwner;
         TLMsg result = putSafe(targetAgent(msg), createMsg().setAction("getPromptCacheStats")
                 .setParam(AI_P_SESSIONID, sessionId));
         if (result == null || !result.parseBoolean(RESULT, false)) return fail("无法获取缓存统计");
@@ -3054,6 +3192,8 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     }
 
     private TLMsg doPersonalSetEnabled(TLMsg msg) {
+        // 全局开关写操作：管理员动作（webui GLOBAL_ADMIN_ACTIONS + 本层双重防护）
+        if (!isAdminCaller(msg)) return fail("需要管理员权限");
         Map<String, Object> p = new LinkedHashMap<>();
         p.put("operatorId", resolveUid(msg));
         if (msg.containsParam("enabled")) p.put("enabled", msg.getParam("enabled"));
@@ -3144,6 +3284,8 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         if (uid == null || uid.isEmpty()) return fail("未登录");
         String targetUserId = uid;
         if (adminImport) {
+            // H-08：管理员代导入必须校验管理员身份（旧实现普通用户传 targetUserId 即可向他人注入 Skill）
+            if (!isAdminCaller(msg)) return fail("需要管理员权限");
             targetUserId = msg.getStringParam("targetUserId", "").trim();
             if (targetUserId.isEmpty()) return fail("缺少 targetUserId（要导入到的用户）");
         }
@@ -3155,6 +3297,24 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         if (names != null) p.put("publicToolNames", names);
         return wrapUserToolResult(putToUserTool("saveSkillZip", p),
                 adminImport ? "已为用户导入 Skill" : "个人 Skill 已保存");
+    }
+
+    /** 管理员审核个人资产（H-22）：服务层校验管理员身份并注入可信 operatorId。 */
+    private TLMsg doPersonalReview(TLMsg msg) {
+        if (!isAdminCaller(msg)) return fail("需要管理员权限");
+        String uid = resolveUid(msg);
+        Map<String, Object> p = new LinkedHashMap<>();
+        Map<String, Object> src = msg.getArgs();
+        if (src != null) {
+            for (Map.Entry<String, Object> e : src.entrySet()) {
+                if (e.getKey() != null) p.put(e.getKey(), e.getValue());
+            }
+        }
+        if (uid != null && !uid.isEmpty()) {
+            p.put("userId", uid);
+            p.put("operatorId", uid);   // 覆盖客户端可伪造的 operatorId
+        }
+        return wrapUserToolResult(putToUserTool("reviewAsset", p), "已处理");
     }
 
     private TLMsg doPersonalForward(TLMsg msg, String serviceAction, String okMessage) {
@@ -3175,6 +3335,9 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
 
     /** 设置目标 agent 的参数（如推理模式），通过框架 MODULE_SETPARAM 消息 */
     private TLMsg doSetParam(Object fromWho, TLMsg msg) {
+        // 权限门（H-10）：运行时改参是管理员动作（webui GLOBAL_ADMIN_ACTIONS + 本层双重防护；
+        // 本地/控制台无身份调用放行）
+        if (!isAdminCaller(msg)) return fail("需要管理员权限");
         String param = msg.getStringParam("param", null);
         String value = msg.getStringParam("value", null);
         if (param == null) return fail("缺少 param 参数");
@@ -3199,7 +3362,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             result = putToControlCenter(controlCenterName, createMsg()
                     .setAction(config ? "configView" : "paramsView")
                     .setParam("name", name)
-                    .setParam("userId", msg.getStringParam("userId", "")));
+                    .setParam("userId", resolveUid(msg)));
         } catch (Throwable t) {
             putLog((config ? "configView" : "paramsView") + ": " + name + " 异常: " + t,
                     LogLevel.ERROR);
@@ -3277,10 +3440,13 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 .format(new Date(((Number) v).longValue()));
     }
 
-    /** /param <工具名|家族名> — 直接查模块的参数 */
+    /** /toolparam <工具名|家族名> — 查注册表模块的运行参数（管理员/诊断动作，敏感键脱敏） */
     private TLMsg doParam(Object fromWho, TLMsg msg) {
         String toolName = msg.getStringParam("toolName", "");
         if (toolName.isEmpty()) return fail("用法: /param <工具名或家族名>");
+        // 权限门（H-11）：模块参数枚举是管理员/诊断动作——webui 普通登录用户不能再经
+        // /api/command 无管控旁路读取任意模块参数；本地/控制台无身份调用放行
+        if (!isAdminCaller(msg)) return fail("需要管理员权限");
         // 1) 按家族名从注册表查（aiagent_master:priceTeam 这类）
         TLMsg regResult = putMsgToRegistry(
                 createMsg().setAction(REGISTRY_GET).setParam(REGISTRY_P_KEY, toolName));
@@ -3289,7 +3455,25 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
             return fail("模块未找到或非标准模块: " + toolName);
         TLMsg result = putMsg((IObject) module, createMsg().setAction(MODULE_GETPARAM));
         if (result == null) return fail("模块无响应: " + toolName);
-        return ok(toolName + " 的参数", result.getArgs());
+        // 敏感键脱敏（与 /params 查看同口径：dbpass/apiKey/token/secret 等一律打码）
+        Map<String, Object> raw = result.getArgs();
+        Map<String, Object> masked = new LinkedHashMap<>();
+        if (raw != null) {
+            for (Map.Entry<String, Object> e : raw.entrySet()) {
+                String k = e.getKey();
+                masked.put(k, isSensitiveParamKey(k) ? "***" : e.getValue());
+            }
+        }
+        return ok(toolName + " 的参数", masked);
+    }
+
+    /** 参数查看敏感键判定（与 TLControlCenter.isSensitiveParamKey 同口径）。 */
+    private static boolean isSensitiveParamKey(String key) {
+        String k = key == null ? "" : key.toLowerCase();
+        return k.contains("password") || k.contains("passwd") || k.contains("dbpass")
+                || k.contains("apikey") || k.contains("api_key") || k.contains("accesskey")
+                || k.contains("secret") || k.contains("token") || k.contains("credential")
+                || k.contains("privatekey") || k.contains("keystore");
     }
 
     // ======================== MCP 市场 ========================

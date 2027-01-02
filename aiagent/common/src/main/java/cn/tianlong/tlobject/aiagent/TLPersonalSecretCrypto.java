@@ -39,7 +39,10 @@ final class TLPersonalSecretCrypto {
             System.arraycopy(ct, 0, out, iv.length, ct.length);
             return PREFIX + Base64.getEncoder().encodeToString(out);
         } catch (Exception e) {
-            return plain;
+            // H-44：fail-closed——加密失败绝不回落明文（storageSaveAsset 捕获后返回 false，
+            // 不再把凭据明文静默写入 secret 列）
+            throw new IllegalStateException("凭据加密失败: "
+                    + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()), e);
         }
     }
 
@@ -75,7 +78,20 @@ final class TLPersonalSecretCrypto {
                 keyBytes = new byte[32];
                 RANDOM.nextBytes(keyBytes);
                 if (keyFile.getParent() != null) Files.createDirectories(keyFile.getParent());
-                Files.write(keyFile, keyBytes);
+                // H-61：CREATE_NEW 防多 JVM 并发首启互相覆盖（已存在则读回先落盘者的 key）；
+                // POSIX 权限收紧到 rw-------（Windows 不支持时忽略）；密钥与密文同机可读风险持续存在，
+                // 部署侧应限制数据根访问权限
+                try {
+                    Files.write(keyFile, keyBytes,
+                            java.nio.file.StandardOpenOption.CREATE_NEW,
+                            java.nio.file.StandardOpenOption.WRITE);
+                    try {
+                        Files.setPosixFilePermissions(keyFile,
+                                java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+                    } catch (Exception ignored) { /* Windows 无 POSIX 权限 */ }
+                } catch (java.nio.file.FileAlreadyExistsException exists) {
+                    keyBytes = Files.readAllBytes(keyFile);   // 并发首启：用先落盘者的 key
+                }
             }
             if (keyBytes.length != 32) throw new IllegalStateException("bad secret key length");
             SecretKey key = new SecretKeySpec(keyBytes, "AES");

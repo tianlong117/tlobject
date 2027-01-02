@@ -235,7 +235,7 @@ public class TLWorkflowExprParser {
     private Shape parseExpr() {
         Shape left = parseOr();
         skipWs();
-        while (tryConsume("->")) {
+        while (tryConsumeWs("->")) {
             Shape right = parseOr();
             link(left.exit, right.entries);
             left = new Shape(left.entries, right.exit);
@@ -249,7 +249,7 @@ public class TLWorkflowExprParser {
         Shape left = parseAnd();
         int afterLeft = agentIds.size();
         skipWs();
-        while (tryConsume("||")) {
+        while (tryConsumeWs("||")) {
             Shape right = parseAnd();
             int afterRight = agentIds.size();
             // 左右子树内 AGENT 全部 skip-on-failure，保证路由一定收到判定
@@ -274,7 +274,7 @@ public class TLWorkflowExprParser {
     private Shape parseAnd() {
         Shape left = parseAtom();
         skipWs();
-        while (tryConsume("&&")) {
+        while (tryConsumeWs("&&")) {
             Shape right = parseAtom();
             Shape sink = addJoin(null);
             addEdge(left.exit, sink.exit, null);
@@ -403,6 +403,15 @@ public class TLWorkflowExprParser {
             return true;
         }
         return false;
+    }
+
+    /**
+     * H-26：跳过空白后尝试消费 tok。多段链（a -> b -> c / a || b || c / a && b && c）在后续
+     * 迭代开始处常带空白；旧实现循环条件直接 tryConsume 不跳空白 → 第二段起必然失败/残留 token。
+     */
+    private boolean tryConsumeWs(String tok) {
+        skipWs();
+        return tryConsume(tok);
     }
 
     private boolean peekKeyword(String kw) {

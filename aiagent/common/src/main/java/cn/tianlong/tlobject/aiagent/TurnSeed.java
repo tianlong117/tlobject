@@ -44,6 +44,7 @@ final class TurnSeed {
     // 运行时出口
     final StreamSink sink;
     final CancelSignal cancel;
+    /** 历史设计占位（H-51：从未被构造/读取；审批 decision 已折算进 TLToolCall.arguments） */
     final ApprovalResume approvalResume;
 
     // 清单门（mid-loop stale todo gate，借鉴龙小智 todo-gate）：默认关闭——TLAiAgent 按配置设置；

@@ -206,14 +206,12 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
 
     public synchronized void finishRun(String threadId, String status, String message) {
         if (threadId == null || status == null) return;
-        lastSeq.remove(threadId);   // 终态收口：清内存游标（否则 map 长期运行缓慢增长）
-        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
-        p.put("status", status);
-        p.put("updated_at", System.currentTimeMillis());
-        p.put("thread_id", threadId);
-        caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
-                .setParam(DB_P_SQL, "update [table] set status=?,updated_at=? where thread_id=?")
-                .setParam(DB_P_PARAMS, p));
+        // M2-22：CAS（仅 RUNNING 可迁终态）+ 影响行数校验——旧实现无条件 UPDATE 且忽略 ok()：
+        // 会覆写他进程终态，并无条件清 lastSeq（后续 appendSnapshot seq 重算可能与已有主键冲突）
+        if (!casStatus(threadId, status, message, "RUNNING")) {
+            caller.putLog("finishRun: CAS 未命中（run 不存在或已是终态），保留已有状态: "
+                    + threadId + " -> " + status, cn.tianlong.tlobject.modules.LogLevel.WARN);
+        }
     }
 
     public synchronized boolean abort(String threadId) {

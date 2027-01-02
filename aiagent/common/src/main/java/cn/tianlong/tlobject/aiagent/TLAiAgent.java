@@ -3843,10 +3843,14 @@ public class TLAiAgent extends TLBaseModule
         while (q.size() > SESSION_REPORTS_MAX) q.pollFirst();
     }
 
-    /** 查询会话工作态（getAgentReports 动作）：参数 sessionId / systemArgs sessionId。 */
+    /** 查询会话工作态（getAgentReports 动作）：参数 sessionId / systemArgs sessionId（身份只信 systemArgs）。 */
     protected TLMsg getAgentReports(TLMsg msg) {
-        String sid = msg != null ? cleanSysStr(msg.getStringParam(AI_P_SESSIONID, "")) : "";
-        if (sid.isEmpty() && msg != null) sid = cleanSysStr(msg.getSystemParam(AI_P_SESSIONID, ""));
+        // H-17：与 resolveSessionId 同口径（systemArgs 优先）；带调用方身份时做会话归属校验
+        String sid = msg == null ? "" : resolveSessionId(msg, "");
+        if (msg != null && !sid.isEmpty()) {
+            TLMsg deny = denyReportAccess(msg, sid);
+            if (deny != null) return deny;
+        }
         java.util.Deque<TLMsg> q = sid.isEmpty() ? null : sessionReports.get(sid);
         java.util.List<Map<String, Object>> out = new ArrayList<>();
         if (q != null) {
@@ -3861,6 +3865,32 @@ public class TLAiAgent extends TLBaseModule
             }
         }
         return createMsg().setParam(RESULT, true).setParam("reports", out);
+    }
+
+    /**
+     * getAgentReports 归属校验（H-17）：带调用方身份（systemArgs userId 优先，args 兜底）时
+     * 查 sessionManager 属主——已登记属主且不匹配则拒绝；无身份（内部/测试）或属主未知放行。
+     */
+    private TLMsg denyReportAccess(TLMsg msg, String sid) {
+        Object su = msg.getSystemParam("userId", null);
+        String caller = su != null ? String.valueOf(su) : msg.getStringParam("userId", "");
+        if (caller == null || caller.isEmpty() || "null".equals(caller)) return null;
+        if (sessionManagerName == null || sessionManagerName.isEmpty()) return null;
+        try {
+            TLMsg q = createMsg().setAction("sessionOwner").setParam(AI_P_SESSIONID, sid);
+            q.setSystemParam(IGNOREMODULEISNULL, true);
+            TLMsg r = putMsg(sessionManagerName, q);
+            if (r == null) return null;
+            if (Boolean.FALSE.equals(r.getParam(IGNOREMODULEISNULL))) return null;
+            if (!r.parseBoolean(RESULT, false)) return null;
+            if (r.parseBoolean("found", false)) {
+                String owner = r.getStringParam("owner", "");
+                if (!owner.isEmpty() && !owner.equals(caller))
+                    return createMsg().setParam(RESULT, false)
+                            .setParam("error", "无权访问该会话: " + sid);
+            }
+        } catch (Exception ignored) { }
+        return null;
     }
 
     /**
@@ -3996,6 +4026,8 @@ public class TLAiAgent extends TLBaseModule
                 if (pendingTaskInjections.remove(sessionId) != null) cleared = true;
                 if (pendingSteering.remove(sessionId) != null) cleared = true;
                 if (streamHandles.remove(sessionId) != null) cleared = true;
+                // H-16：过程汇报队列同样属于运行态/用户数据——旧实现两处清理都漏了它
+                if (sessionReports.remove(sessionId) != null) cleared = true;
                 if (sessionRunCounts.remove(sessionId) != null) cleared = true;
                 // 锁条目在持锁且确认空闲、且没有其他使用者/等待者时才摘除（acquire 先登记 users）：
                 // 已在旧锁上等待的线程继续使用旧锁，新线程不会拿到另一把新锁。
@@ -4087,6 +4119,8 @@ public class TLAiAgent extends TLBaseModule
                         if (pendingTaskInjections.remove(sid) != null) any = true;
                         if (pendingSteering.remove(sid) != null) any = true;
                         if (streamHandles.remove(sid) != null) any = true;
+                        // H-16：过程汇报队列（含 agent 路径/工具文案）彻底删除时一并清
+                        if (sessionReports.remove(sid) != null) any = true;
                         Thread th = chatThreads.get(sid);
                         if (th != null && !th.isAlive()) {
                             chatThreads.remove(sid);
@@ -4803,8 +4837,11 @@ public class TLAiAgent extends TLBaseModule
 
     /** 从 fullHistory 中截取本轮增量消息（从 startIdx 开始到末尾） */
     private List<TLConversationHistory> deltaMessages(List<TLConversationHistory> fullHistory, int startIdx) {
-        if (startIdx >= fullHistory.size()) return new ArrayList<>();
-        return new ArrayList<>(fullHistory.subList(startIdx, fullHistory.size()));
+        if (fullHistory == null) return new ArrayList<>();
+        // H-18：startIdx<0（异常/未初始化）直接 subList 会抛 IOOBE 打断收尾——夹到 0
+        int from = Math.max(0, startIdx);
+        if (from >= fullHistory.size()) return new ArrayList<>();
+        return new ArrayList<>(fullHistory.subList(from, fullHistory.size()));
     }
 
     /**
@@ -5135,17 +5172,43 @@ public class TLAiAgent extends TLBaseModule
             int maxI = -1;
             long maxLen = -1;
             for (int i = 0; i < list.size(); i++) {
-                if (list.get(i).getRole() == TLConversationHistory.Role.system) continue;
-                String c = list.get(i).getContent();
-                long l = c == null ? 0 : c.length();
+                TLConversationHistory h = list.get(i);
+                if (h.getRole() == TLConversationHistory.Role.system) continue;
+                long l = h.getContent() == null ? 0 : h.getContent().length();
+                // H-19：tool_calls 的 arguments 也计入长度（旧实现只看 content：大参数工具消息
+                // 占满预算却裁不掉 → 预算裁剪静默失效）
+                if (h.getToolCalls() != null) {
+                    for (TLToolCall tc : h.getToolCalls()) {
+                        if (tc.getArguments() != null)
+                            l += String.valueOf(tc.getArguments()).length();
+                    }
+                }
                 if (l > maxLen) { maxLen = l; maxI = i; }
             }
             if (maxI < 0 || maxLen <= 0) break;
             TLConversationHistory h = list.get(maxI);
+            boolean trimmed = false;
+            // H-19：先截 tool_calls arguments（超长参数替换为截断标记，避免占满预算且裁不动）
+            if (h.getToolCalls() != null) {
+                for (TLToolCall tc : h.getToolCalls()) {
+                    Map<String, Object> a = tc.getArguments();
+                    if (a == null || a.isEmpty()) continue;
+                    String s = String.valueOf(a);
+                    if (s.length() > 400) {
+                        Map<String, Object> small = new LinkedHashMap<>();
+                        small.put("_truncated", s.substring(0, 200) + "…(参数过长，发送时已截断)");
+                        tc.setArguments(small);
+                        trimmed = true;
+                    }
+                }
+            }
             String content = h.getContent();
-            if (content == null || content.length() <= 400) break;
-            int keep = Math.max(200, (int) (content.length() * 0.8));
-            h.setContent(content.substring(0, keep) + "\n…(内容过长，发送时已截断)");
+            if (content != null && content.length() > 400) {
+                int keep = Math.max(200, (int) (content.length() * 0.8));
+                h.setContent(content.substring(0, keep) + "\n…(内容过长，发送时已截断)");
+                trimmed = true;
+            }
+            if (!trimmed) break;   // 没有可截的（如纯短文本+空参数）→ 退出防死循环
         }
     }
 

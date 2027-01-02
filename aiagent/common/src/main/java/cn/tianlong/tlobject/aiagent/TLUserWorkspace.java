@@ -111,6 +111,17 @@ public final class TLUserWorkspace implements TLAiAgentParamString {
         return Paths.get(raw).toAbsolutePath().normalize();
     }
 
+    /** 覆盖数据根的系统属性（H-27：与各模块 dataRoot/dataBasePath 配置对齐；默认 "data" 按 CWD 解析） */
+    public static final String P_DATA_ROOT = "tlobject.dataRoot";
+
+    /** 数据根目录：默认 data；不再散落硬编码 Paths.get("data")（改数据根的部署由系统属性统一指定） */
+    public static Path dataRoot() {
+        String raw = System.getProperty(P_DATA_ROOT);
+        if (raw != null) raw = raw.trim();
+        if (raw == null || raw.isEmpty()) raw = "data";
+        return Paths.get(raw).toAbsolutePath().normalize();
+    }
+
     public static Path userRoot(String userId) {
         return baseRoot().resolve(TLPathSafety.safeSegment(userId, "default")).normalize();
     }
@@ -164,7 +175,7 @@ public final class TLUserWorkspace implements TLAiAgentParamString {
         String seg = TLPathSafety.safeSegment(userId, "default");
         Path p;
         try { p = Paths.get(raw); } catch (InvalidPathException e) { return null; }
-        Path dataUser = Paths.get("data").toAbsolutePath().normalize().resolve(seg);
+        Path dataUser = dataRoot().resolve(seg);
         if (!p.isAbsolute()) {
             Path inWorkspace = userRoot(seg).resolve(raw).normalize().toAbsolutePath();
             if (Files.isRegularFile(inWorkspace)) return inWorkspace;
@@ -247,7 +258,7 @@ public final class TLUserWorkspace implements TLAiAgentParamString {
         Path abs = realOrNull(p);
         if (abs == null) return false;
         String seg = TLPathSafety.safeSegment(userId, "default");
-        Path data = realOrNull(Paths.get("data").toAbsolutePath().normalize());
+        Path data = realOrNull(dataRoot());
         if (data == null) return false;
         Path own = realOrNull(data.resolve(seg));
         Path docs = realOrNull(data.resolve("documents").resolve(seg));
@@ -280,7 +291,7 @@ public final class TLUserWorkspace implements TLAiAgentParamString {
                     && (rel.getNameCount() >= 2 || Files.isDirectory(abs))) return true;
         }
 
-        Path data = realOrNull(Paths.get("data").toAbsolutePath().normalize());
+        Path data = realOrNull(dataRoot());
         if (data == null) return true;
         if (isInside(abs, data) && !abs.equals(data)) {
             Path rel = data.relativize(abs);

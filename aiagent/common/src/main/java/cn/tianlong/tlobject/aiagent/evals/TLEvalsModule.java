@@ -145,34 +145,98 @@ public class TLEvalsModule extends TLBaseModule implements TLAiAgentParamString 
 
     // ======================== 动作实现 ========================
 
+    /**
+     * 把用例路径限制在用例基目录内（H-23）：拒绝绝对路径（含盘符/UNC）、CLASSPATH/ 前缀与
+     * ../ 越界；返回解析后的 File（不存在/越界返回 null）。内部可信调用（systemArgs
+     * trustedInternal=true，如 TLEvalCaseGenerator 传绝对路径）跳过此校验。
+     */
+    private File resolveCaseFileInBase(String caseFile) {
+        if (caseFile == null) return null;
+        String s = caseFile.trim();
+        if (s.isEmpty() || s.startsWith(CLASSPATH + "/")) return null;
+        if (new File(s).isAbsolute() || s.startsWith("/") || s.startsWith("\\")
+                || s.matches("^[A-Za-z]:.*")) return null;
+        try {
+            File base = resolveCaseDir(getClass(), evalCaseDir).getCanonicalFile();
+            File cand = new File(base, s).getCanonicalFile();
+            if (!isInsideBase(base, cand)) return null;
+            return cand.isFile() ? cand : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static boolean isInsideBase(File baseCanon, File candCanon) {
+        String bp = baseCanon.getPath();
+        String cp = candCanon.getPath();
+        return cp.equals(bp) || cp.startsWith(bp + File.separator);
+    }
+
+    /**
+     * 校验 suiteDir（H-24）：只允许用例基目录内的相对子路径（或空=默认目录）；
+     * 绝对路径/../ 越界一律拒绝并返回 null。内部可信调用跳过。
+     */
+    private File resolveSuiteDirInBase(String suiteDir, boolean trusted) {
+        if (trusted) return new File(suiteDir);
+        try {
+            File base = resolveCaseDir(getClass(), evalCaseDir).getCanonicalFile();
+            if (suiteDir == null || suiteDir.trim().isEmpty()) return base;
+            String s = suiteDir.trim();
+            if (new File(s).isAbsolute() || s.startsWith("/") || s.startsWith("\\")
+                    || s.matches("^[A-Za-z]:.*")) return null;
+            File cand = new File(base, s).getCanonicalFile();
+            if (!isInsideBase(base, cand)) return null;
+            return cand;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     protected TLMsg runEval(Object fromWho, TLMsg msg) {
         String caseFile = msg.getStringParam("caseFile", "");
         if (caseFile.isEmpty()) {
             return createMsg().setParam(RESULT, false).setParam("error", "caseFile 参数必填");
         }
+        boolean trusted = "true".equalsIgnoreCase(String.valueOf(
+                msg.getSystemParam("trustedInternal", "")));
 
         try {
             List<TLEvalCase> cases = null;
+            String showName = caseFile;   // M3-09：错误文案保留原始入参，不就地改写
 
-            // 1. 先尝试文件系统
-            File file = new File(caseFile);
-            if (!file.exists()) file = new File(evalCaseDir, caseFile);
-            if (file.exists()) {
-                cases = loadCasesFromFile(file);
+            // 1. 文件系统（H-23：非可信调用只允许用例目录内的相对路径；非法路径直接拒绝）
+            if (trusted) {
+                File file = new File(caseFile);
+                if (!file.exists()) file = new File(evalCaseDir, caseFile);
+                if (file.exists()) cases = loadCasesFromFile(file);
+            } else {
+                String s = caseFile.trim();
+                boolean cpPrefixed = s.startsWith(CLASSPATH + "/");
+                boolean illegal = !cpPrefixed && (new File(s).isAbsolute() || s.startsWith("/")
+                        || s.startsWith("\\") || s.matches("^[A-Za-z]:.*")
+                        || s.equals("..") || s.startsWith("../") || s.contains("/../")
+                        || s.contains("\\..") || s.endsWith("/.."));
+                if (illegal) {
+                    return createMsg().setParam(RESULT, false)
+                            .setParam("error", "caseFile 非法（只允许用例目录内的相对路径）: " + caseFile);
+                }
+                File file = cpPrefixed ? null : resolveCaseFileInBase(s);
+                if (file != null && file.exists()) cases = loadCasesFromFile(file);
             }
 
             // 2. 回退到 classpath
             if (cases == null || cases.isEmpty()) {
                 try {
-                    if (caseFile.startsWith("CLASSPATH/")) caseFile = caseFile.substring(10);
-                    String cpPath = evalCaseDir + caseFile;
+                    String cpName = caseFile;
+                    if (cpName.startsWith("CLASSPATH/")) cpName = cpName.substring(10);
+                    String cpPath = evalCaseDir + cpName;
                     if (cpPath.startsWith("CLASSPATH/")) cpPath = cpPath.substring(10);
                     cases = loadCasesFromResource(cpPath);
                 } catch (Exception ignored) {}
             }
 
             if (cases == null || cases.isEmpty()) {
-                return createMsg().setParam(RESULT, false).setParam("error", "未能加载用例: " + caseFile);
+                return createMsg().setParam(RESULT, false).setParam("error", "未能加载用例: " + showName);
             }
             List<TLEvalRunResult> results = new ArrayList<>();
             for (TLEvalCase c : cases) results.add(runSingleCase(c));
@@ -192,9 +256,17 @@ public class TLEvalsModule extends TLBaseModule implements TLAiAgentParamString 
 
     protected TLMsg runEvalSuite(Object fromWho, TLMsg msg) {
         String suiteDir = msg.getStringParam("suiteDir", evalCaseDir);
+        boolean trusted = "true".equalsIgnoreCase(String.valueOf(
+                msg.getSystemParam("trustedInternal", "")));
+        // H-24：suiteDir 限制在用例基目录内（绝对路径/../ 越界拒绝），防任意目录遍历
+        File suiteRoot = resolveSuiteDirInBase(suiteDir, trusted);
+        if (suiteRoot == null) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "suiteDir 非法（只允许用例目录内的相对路径）: " + suiteDir);
+        }
 
         try {
-            List<TLEvalCase> allCases = scanCaseFiles(new File(suiteDir));
+            List<TLEvalCase> allCases = scanCaseFiles(suiteRoot);
             if (allCases.isEmpty()) {
                 return createMsg().setParam(RESULT, false).setParam("error", "目录中没有用例: " + suiteDir);
             }

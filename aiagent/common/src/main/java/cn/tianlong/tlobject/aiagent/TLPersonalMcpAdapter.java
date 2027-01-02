@@ -67,7 +67,9 @@ public class TLPersonalMcpAdapter extends TLBaseModule implements TLAiAgentParam
         String action = msg == null ? null : msg.getAction();
         if (action == null) return null;
         if (userToolManager != null && (AGENT_GETTOOLDEFS.equals(action)
-                || MCP_CALLTOOL.equals(action))) {
+                || MCP_CALLTOOL.equals(action)
+                || MCP_LISTTOOLS.equals(action) || MCP_REFRESHTOOLS.equals(action))) {
+            // H-54：守卫扩到所有触碰 mcpAgent 的 action（旧实现漏掉 LISTTOOLS/REFRESHTOOLS 可绕过校验）
             String gateErr = userToolManager.validatePersonalCall(userId, assetId,
                     assetVersion, TLUserToolService.KIND_MCP);
             if (gateErr != null) {
@@ -78,7 +80,9 @@ public class TLPersonalMcpAdapter extends TLBaseModule implements TLAiAgentParam
         }
         try {
             if (AGENT_GETTOOLDEFS.equals(action)) {
-                return putMsg(mcpAgent, createMsg().setAction(AGENT_GETTOOLDEFS));
+                // H-55：透传原消息（保留 systemParams：userId/sessionId/rootSessionId/roundId）；
+                // 旧实现新建消息丢失全部系统参数
+                return putMsg(mcpAgent, msg);
             }
             if (MCP_CALLTOOL.equals(action)) {
                 // ToolExecutor 已把 nativeName 放在 AI_P_TOOLNAME、参数放在 AI_P_TOOLARGUMENTS，

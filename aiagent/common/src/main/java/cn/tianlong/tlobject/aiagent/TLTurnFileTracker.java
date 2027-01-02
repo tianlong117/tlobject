@@ -246,19 +246,53 @@ final class TLTurnFileTracker implements TLAiAgentParamString {
                     + "docx?|xlsx?|pptx?|md|txt|csv|json|zip|rar|7z))",
             Pattern.CASE_INSENSITIVE);
 
+    private static final Pattern PRODUCED_LINE_RE = Pattern.compile(
+            "(?:生成|写入|保存|创建|输出|已生成|已写入|已保存|已创建|created|wrote|written|saved|generated|written to)",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+
+    /**
+     * H-38：按"路径就近的动词"判定删除/产出，不再整行粒度——旧实现一行里出现任一删除词，
+     * 该行所有路径都被标成删除（"已删除 old.txt，生成 new.txt" 会把新产物静默丢掉）。
+     */
     private void parseOutputLines(String text, String uid) {
         if (text == null || text.isEmpty()) return;
-        for (String line : text.split("\\r?\\n")) {
-            List<String> paths = extractOutputPaths(line);
-            if (paths.isEmpty()) continue;
-            boolean delLine = DELETED_LINE_RE.matcher(line).find();
-            for (String raw : paths) {
+        for (String line : text.split("\r?\n")) {
+            List<int[]> spans = new ArrayList<>();
+            Matcher pm = OUTPUT_PATH_RE.matcher(line);
+            while (pm.find()) {
+                if (pm.group(1) != null && !pm.group(1).isEmpty())
+                    spans.add(new int[]{pm.start(1), pm.end(1)});
+            }
+            if (spans.isEmpty()) continue;
+            List<int[]> delSpans = keywordSpans(line, DELETED_LINE_RE);
+            List<int[]> prodSpans = keywordSpans(line, PRODUCED_LINE_RE);
+            for (int[] sp : spans) {
+                String raw = line.substring(sp[0], sp[1]);
                 String resolved = resolveOutputPath(raw, uid);
                 if (resolved == null) continue;
-                if (delLine) addDeleted(resolved);
+                int dDel = minDistance(sp, delSpans);
+                int dProd = minDistance(sp, prodSpans);
+                boolean del = dDel != Integer.MAX_VALUE && (dProd == Integer.MAX_VALUE || dDel <= dProd);
+                if (del) addDeleted(resolved);
                 else addProduced(resolved);
             }
         }
+    }
+
+    private static List<int[]> keywordSpans(String line, Pattern p) {
+        List<int[]> out = new ArrayList<>();
+        Matcher m = p.matcher(line);
+        while (m.find()) out.add(new int[]{m.start(), m.end()});
+        return out;
+    }
+
+    private static int minDistance(int[] span, List<int[]> kw) {
+        int best = Integer.MAX_VALUE;
+        for (int[] k : kw) {
+            int d = span[0] >= k[1] ? span[0] - k[1] : (k[0] >= span[1] ? k[0] - span[1] : 0);
+            if (d < best) best = d;
+        }
+        return best;
     }
 
     private static List<String> extractOutputPaths(String line) {
@@ -427,7 +461,18 @@ final class TLTurnFileTracker implements TLAiAgentParamString {
 
     Report report(String finalAnswer, String userId) {
         String uid = usableUid(userId);
-        List<String> deletedList = new ArrayList<>(deleted.values());
+        // H-37：deletedFiles 与 produced 同口径做边界/噪音过滤（旧实现直接返回 collected 全部值，
+        // 越界路径或临时噪音会外泄到前端/LLM）
+        List<String> deletedList = new ArrayList<>();
+        for (Map.Entry<String, String> e : deleted.entrySet()) {
+            String path = e.getValue();
+            if (path == null || path.isEmpty()) continue;
+            try {
+                if (!isInsideWorkspace(Paths.get(path), uid)) continue;
+            } catch (Exception ex) { continue; }
+            if (isNoise(path)) continue;
+            deletedList.add(path);
+        }
 
         LinkedHashMap<String, String> candidates = new LinkedHashMap<>();
         for (Map.Entry<String, String> e : produced.entrySet()) {

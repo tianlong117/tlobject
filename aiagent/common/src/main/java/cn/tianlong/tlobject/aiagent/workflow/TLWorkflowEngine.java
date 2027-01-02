@@ -797,7 +797,9 @@ public class TLWorkflowEngine implements TLParamString {
      * 声明合并策略没有任何效果（不影响运行，但会误导配置者）。见 TLAgentWorkflow 加载告警。
      */
     public static final Set<String> RESERVED_MERGE_FIELDS =
-            Collections.singleton("upstreamResponses");
+            // H-48：合并节点自身的协议字段不进业务合并（upstream/结果/错误由引擎/节点显式处理）
+            Collections.unmodifiableSet(new java.util.LinkedHashSet<>(
+                    java.util.Arrays.asList("upstreamResponses", "upstream", RESULT, "error")));
 
     /** 审批节点直接上游中，merge 节点声明过的业务字段名（供审批模块生成依据）。 */
     private List<String> mergeFieldNamesOf(String nodeId) {

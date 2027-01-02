@@ -190,6 +190,8 @@ public class TLEvalCaseGenerator extends TLBaseModule implements TLAiAgentParamS
         // ⑥ 只跑这一批（runEval 收绝对路径，不影响目录里原有的用例）
         TLMsg runMsg = createMsg().setAction("runEval").setParam("caseFile", outFile.getAbsolutePath());
         runMsg.setSystemParam(IGNOREMODULEISNULL, true);
+        // 内部可信调用（H-23：外部消息禁止绝对路径/越界，生成器落盘后的绝对路径经 systemArgs 标记放行）
+        runMsg.setSystemParam("trustedInternal", true);
         TLMsg runResult = putMsg("evals", runMsg);
 
         TLMsg out = createMsg().setParam(RESULT, true)

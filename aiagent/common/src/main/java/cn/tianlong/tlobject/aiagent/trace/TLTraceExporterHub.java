@@ -55,15 +55,21 @@ public class TLTraceExporterHub {
         mode = mode.trim().toLowerCase(java.util.Locale.ROOT);
         if (mode.isEmpty() || "off".equals(mode)) return null;
         TLTraceExporter exporter;
-        if ("jsonl".equals(mode)) {
-            exporter = new FileJsonlTraceExporter(params.get("traceExportFile"), warn);
-        } else if ("otlp".equals(mode)) {
-            long timeoutMs = 3000L;
-            try { timeoutMs = Long.parseLong(params.getOrDefault("traceExportTimeoutMs", "3000")); }
-            catch (NumberFormatException ignored) { }
-            exporter = new OtlpHttpTraceExporter(params.get("otlpEndpoint"),
-                    params.get("otlpHeaders"), params.get("traceExportServiceName"), timeoutMs, warn);
-        } else {
+        // H-45/H-57：exporter 构造失败（非法 endpoint/路径）降级为禁用 + warn，绝不打断 monitor 启动
+        try {
+            if ("jsonl".equals(mode)) {
+                exporter = new FileJsonlTraceExporter(params.get("traceExportFile"), warn);
+            } else if ("otlp".equals(mode)) {
+                long timeoutMs = 3000L;
+                try { timeoutMs = Long.parseLong(params.getOrDefault("traceExportTimeoutMs", "3000")); }
+                catch (NumberFormatException ignored) { }
+                exporter = new OtlpHttpTraceExporter(params.get("otlpEndpoint"),
+                        params.get("otlpHeaders"), params.get("traceExportServiceName"), timeoutMs, warn);
+            } else {
+                return null;
+            }
+        } catch (Exception e) {
+            if (warn != null) warn.accept("trace exporter 创建失败，已禁用: " + e.getMessage());
             return null;
         }
         int qsize = 2048;

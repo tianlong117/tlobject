@@ -230,7 +230,32 @@ public class TLIntentCacheProvider extends TLLlmProvider {
     @Override
     protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
         if (LLM_CLEARCACHE.equals(msg.getAction())) return clearCache();
+        if (delegateProvider != null && isDelegateOnlyAction(msg.getAction())) {
+            // H-28：装饰器不持有实际 Provider 的配置/追踪/嵌入/自检——这些动作必须转发给 delegate。
+            // 旧实现由父类 TLLlmProvider 在装饰器自身上处理（改的是装饰器自己的字段）→
+            // 在线改配置不生效、trace 读不到、embedding/checkProvider 用空 key 失败
+            return putMsg(delegateProvider, msg);
+        }
         return super.checkMsgAction(fromWho, msg);
+    }
+
+    /** 只应由 delegate 处理的 provider 动作（H-28；LLM_COMPLETION/流式/取消/清缓存由装饰器自理） */
+    private static boolean isDelegateOnlyAction(String action) {
+        if (action == null) return false;
+        switch (action) {
+            case LLM_SETPROVIDERPARAMS:
+            case LLM_GETDEFAULTMODEL:
+            case LLM_DEBUG_ON:
+            case LLM_DEBUG_OFF:
+            case LLM_GETTRACES:
+            case LLM_CLEARTRACES:
+            case LLM_EMBEDDING:
+            case LLM_GETSESSIONCACHESTATS:
+            case LLM_CLEARSESSIONCACHESTATS:
+                return true;
+            default:
+                return AGENT_CHECKPROVIDER.equals(action);
+        }
     }
 
     private TLMsg clearCache() {
@@ -328,21 +353,27 @@ public class TLIntentCacheProvider extends TLLlmProvider {
                     && functionsStillValid(entry.template, msg)) {
                 List<TLToolCall> calls = fillArgsSlots(entry.template, nums,
                         entry.numericSlots, entry.slotNumIndexes);
-                // 先清扫中断残留；超过上限不再记录（phaseTwo 的 remove 会返回 null，走正常 forward）
-                sweepStaleInFlight();
-                if (inFlight.size() < MAX_IN_FLIGHT)
-                    inFlight.put(flightKey(msg, key), System.currentTimeMillis());
-                else
-                    putLog("[INTENT-CACHE] inFlight 达到上限 " + MAX_IN_FLIGHT
-                            + "，本次命中不再登记（phaseTwo 将走正常转发）", LogLevel.WARN);
-                putLog("[INTENT-CACHE] hit key=" + key + " → " + calls.size() + " tool call(s)", LogLevel.DEBUG);
-                return createMsg().setParam(RESULT, true)
-                        .setParam("hasToolCalls", true)
-                        .setParam(AI_P_TOOLCALLS, calls)
-                        .setParam(AI_P_RESPONSE, "")
-                        .setParam(AI_P_PROMPTTOKENS, 0)
-                        .setParam(AI_P_COMPLETIONTOKENS, 0)
-                        .setParam(AI_P_TOTALTOKENS, 0);
+                if (calls == null) {
+                    // H-29：槽位数据越界/缺失，不生成带字面量 "{num}" 的脏参数——按 miss 走正常转发
+                    putLog("[INTENT-CACHE] slot fill failed (out of range) — treat as miss key=" + key,
+                            LogLevel.WARN);
+                } else {
+                    // 先清扫中断残留；超过上限不再记录（phaseTwo 的 remove 会返回 null，走正常 forward）
+                    sweepStaleInFlight();
+                    if (inFlight.size() < MAX_IN_FLIGHT)
+                        inFlight.put(flightKey(msg, key), System.currentTimeMillis());
+                    else
+                        putLog("[INTENT-CACHE] inFlight 达到上限 " + MAX_IN_FLIGHT
+                                + "，本次命中不再登记（phaseTwo 将走正常转发）", LogLevel.WARN);
+                    putLog("[INTENT-CACHE] hit key=" + key + " → " + calls.size() + " tool call(s)", LogLevel.DEBUG);
+                    return createMsg().setParam(RESULT, true)
+                            .setParam("hasToolCalls", true)
+                            .setParam(AI_P_TOOLCALLS, calls)
+                            .setParam(AI_P_RESPONSE, "")
+                            .setParam(AI_P_PROMPTTOKENS, 0)
+                            .setParam(AI_P_COMPLETIONTOKENS, 0)
+                            .setParam(AI_P_TOTALTOKENS, 0);
+                }
             }
         }
 
@@ -561,8 +592,10 @@ public class TLIntentCacheProvider extends TLLlmProvider {
                         if (occ == 0 && NUM_SLOT.equals(s)) wholeNumeric = numeric;
                         int srcIdx = slotNumIndexes != null && globalSlot < slotNumIndexes.size()
                                 ? slotNumIndexes.get(globalSlot) : -1;
-                        sb.append(srcIdx >= 0 && srcIdx < nums.size()
-                                ? nums.get(srcIdx) : NUM_SLOT);
+                        // H-29：槽位下标越界/缺失 → 返回 null（整条命中作废按 miss 转发），
+                        // 绝不把字面量 "{num}" 当参数值写进工具调用（旧实现会把脏参数交给工具执行）
+                        if (srcIdx < 0 || srcIdx >= nums.size()) return null;
+                        sb.append(nums.get(srcIdx));
                         globalSlot++;
                         occ++;
                         pos = p + NUM_SLOT.length();

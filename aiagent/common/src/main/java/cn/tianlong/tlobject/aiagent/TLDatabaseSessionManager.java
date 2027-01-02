@@ -64,11 +64,25 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
     @Override
     @SuppressWarnings("unchecked")
     protected void storeRound(Map<String, Object> roundData) {
+        storeRoundChecked(roundData);
+    }
+
+    /**
+     * H-30/M3-23：返回真实写入结果——DB 错误通常以 RESULT=false 返回而不抛异常，
+     * 旧实现 checkStoreResult 只打 WARN，调用方无条件 RESULT=true（假成功）。
+     */
+    @Override
+    protected boolean storeRoundChecked(Map<String, Object> roundData) {
         // 惰性重试：init() 时数据库可能未就绪（多实例并发写 SQLite 时表模块初始化可能失败），
         // 每次保存前重试获取，就绪后自然恢复（否则会话汇总会静默丢失）
         if (roundsTable == null) roundsTable = TLDatabase.getTable("aiSessionRounds", this);
         ensureSessTable();   // 惰性获取 + title 列幂等迁移（老库不会自动加列）
-        if (!enableCheckpoint || roundsTable == null) return;
+        if (!enableCheckpoint) return true;
+        if (roundsTable == null) {
+            putLog("storeRound DB failed: roundsTable 不可用", LogLevel.WARN);
+            return false;
+        }
+        boolean ok = true;
         try {
             String sessionId = (String) roundData.getOrDefault("sessionId", "");
             String roundId   = (String) roundData.getOrDefault("roundId", "");
@@ -117,11 +131,11 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
                                 + (scopedUser ? " and user_id=?" : ""))
                         .setParam(DB_P_PARAMS, delP));
                 tx.add(insertRoundMsg);
-                checkStoreResult(putMsg(roundsTable, createMsg()
+                ok &= checkStoreResult(putMsg(roundsTable, createMsg()
                         .setAction(DB_STARTTRANSACTION).setParam(DB_P_MSGLIST, tx)),
                         "store round transaction");
             } else {
-                checkStoreResult(putMsg(roundsTable, insertRoundMsg), "insert round");
+                ok &= checkStoreResult(putMsg(roundsTable, insertRoundMsg), "insert round");
             }
 
             // 2) 会话汇总：UPDATE 已有 → 无命中则 INSERT（保留 created_at）
@@ -134,7 +148,7 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
                 upParams.put("last_active", System.currentTimeMillis());
                 upParams.put("__sid", sessionId);
                 if (scopedUser) upParams.put("__uid", roundUserId);
-                checkStoreResult(putMsg(sessTable, createMsg().setAction(DB_UPDATE)
+                ok &= checkStoreResult(putMsg(sessTable, createMsg().setAction(DB_UPDATE)
                         .setParam(DB_P_SQL, "update [table] set state=?,agent_name=?,"
                                 + "user_message=?,msg_count=?,last_active=? where session_id=?"
                                 + (scopedUser ? " and user_id=?" : ""))
@@ -150,7 +164,7 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
                 sessParams.put("msg_count", msgCount);
                 sessParams.put("last_active", System.currentTimeMillis());
                 sessParams.put("created_at", System.currentTimeMillis());
-                checkStoreResult(putMsg(sessTable, createMsg()
+                ok &= checkStoreResult(putMsg(sessTable, createMsg()
                         .setAction(DB_INSERT)   // 必须带 action，否则 TLTable 无法分发（历史 bug：新会话行从未由 storeRound 创建）
                         .setParam(DB_P_SQL, "insert or ignore into [table] "
                                 + "(session_id,user_id,agent_name,state,user_message,msg_count,last_active,created_at) "
@@ -159,15 +173,19 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
             }
         } catch (Exception e) {
             putLog("storeRound DB failed: " + e.toString(), LogLevel.WARN);
+            return false;
         }
+        return ok;
     }
 
-    /** storeRound 是 best-effort：DB 错误通常以 RESULT=false 返回而不抛异常，必须显式检查 */
-    private void checkStoreResult(TLMsg r, String op) {
+    /** storeRound 是 best-effort：DB 错误通常以 RESULT=false 返回而不抛异常，必须显式检查（返回是否成功） */
+    private boolean checkStoreResult(TLMsg r, String op) {
         if (r == null || !r.parseBoolean(RESULT, false)) {
             putLog("storeRound DB " + op + " failed: "
                     + (r == null ? "null" : r.getStringParam("error", "")), LogLevel.WARN);
+            return false;
         }
+        return true;
     }
 
     /**
@@ -635,6 +653,11 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
                     .setParam(DB_P_SQL, sql.toString())
                     .setParam(DB_P_PARAMS, p));
             boolean ok = r != null && r.parseBoolean(RESULT, false);
+            // M3-34：条件 UPDATE（onlyIfEmpty 并发）或会话消失时命中 0 行——不能假成功
+            if (ok) {
+                long affected = r.getLongParam(DB_R_RESULT, 1L);
+                if (affected == 0) return false;
+            }
             // 写失败可能是 title 列被外部删除/DB 回滚：复位迁移标记，下次重试探测（极罕见但不留死状态）
             if (!ok) titleColumnReady = false;
             return ok;
@@ -778,8 +801,9 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
         if (explicit instanceof Number) return ((Number) explicit).longValue();
         Long existing = queryExistingRoundSeq(sessionId, roundId);
         if (existing != null) return existing;
-        long base = roundSeqCounters.computeIfAbsent(sessionId, this::queryMaxRoundSeq);
-        return roundSeqCounters.merge(sessionId, 1L, Long::sum);
+        // H-32：computeIfAbsent + merge 两次原子操作合并为单次 compute（原子）；旧实现还有死变量 base
+        return roundSeqCounters.compute(sessionId,
+                (k, v) -> (v == null ? queryMaxRoundSeq(k) : v) + 1);
     }
 
     /** 同一 roundId 已存在的序号；没有返回 null。 */

@@ -29,8 +29,13 @@ public class OtlpHttpTraceExporter implements TLTraceExporter {
         String base = endpoint == null || endpoint.trim().isEmpty()
                 ? "http://localhost:4318" : endpoint.trim();
         if (base.endsWith("/")) base = base.substring(0, base.length() - 1);
-        this.tracesUrl = base.endsWith("/v1/traces") ? base : base + "/v1/traces";
-        this.headers = parseHeaders(headersSpec);
+        String url = base.endsWith("/v1/traces") ? base : base + "/v1/traces";
+        // H-45：endpoint 校验——只允许 http/https，拒绝云元数据/链路本地字面量等非法地址
+        String urlErr = cn.tianlong.tlobject.aiagent.policy.TLSsrfPolicy.checkUrlLiteral(url);
+        if (urlErr != null)
+            throw new IllegalArgumentException("otlpEndpoint 不合法: " + urlErr);
+        this.tracesUrl = url;
+        this.headers = parseHeaders(headersSpec, warn);
         this.serviceName = serviceName == null || serviceName.trim().isEmpty()
                 ? "tlobject-aiagent" : serviceName.trim();
         this.timeoutMs = timeoutMs > 0 ? timeoutMs : 3000L;
@@ -41,12 +46,36 @@ public class OtlpHttpTraceExporter implements TLTraceExporter {
     public String getTracesUrl() { return tracesUrl; }
 
     static Map<String, String> parseHeaders(String spec) {
+        return parseHeaders(spec, null);
+    }
+
+    /**
+     * 解析 otlpHeaders "k=v;k2=v2"（H-45）：头名必须是合法 token，禁用 Host / Content-Length /
+     * Content-Type 等协议头覆写，值禁止 CR/LF（防头注入）；非法项忽略并 warn。
+     */
+    static Map<String, String> parseHeaders(String spec, Consumer<String> warn) {
         Map<String, String> out = new LinkedHashMap<>();
         if (spec == null || spec.trim().isEmpty()) return out;
         for (String part : spec.split(";")) {
             int eq = part.indexOf('=');
             if (eq <= 0) continue;
-            out.put(part.substring(0, eq).trim(), part.substring(eq + 1).trim());
+            String k = part.substring(0, eq).trim();
+            String v = part.substring(eq + 1).trim();
+            String lk = k.toLowerCase(java.util.Locale.ROOT);
+            boolean badName = !k.matches("[A-Za-z0-9!#$%&'*+.^_`|~-]+");
+            boolean reserved = lk.equals("host") || lk.equals("content-length")
+                    || lk.equals("content-type") || lk.equals("connection")
+                    || lk.equals("transfer-encoding") || lk.equals("upgrade");
+            boolean badValue = false;
+            for (int i = 0; i < v.length(); i++) {
+                char c = v.charAt(i);
+                if (c == '\r' || c == '\n' || (c < 0x20 && c != '\t')) { badValue = true; break; }
+            }
+            if (badName || reserved || badValue) {
+                if (warn != null) warn.accept("otlpHeaders 忽略非法/受限请求头: " + k);
+                continue;
+            }
+            out.put(k, v);
         }
         return out;
     }

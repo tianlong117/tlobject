@@ -64,13 +64,24 @@ public class TLSessionManager extends TLBaseSessionManager {
     private final java.util.concurrent.ConcurrentHashMap<String, Object> fileLocks =
             new java.util.concurrent.ConcurrentHashMap<>();
 
+    /** 锁/计数缓存 key 的规范路径（H-35；异常回退绝对路径） */
+    private static String canonicalKey(java.io.File f) {
+        try { return f.getCanonicalPath(); } catch (Exception e) { return f.getAbsolutePath(); }
+    }
+
     private Object lockOf(String key) {
         return fileLocks.computeIfAbsent(key, k -> new Object());
     }
 
     @Override
     protected void storeRound(Map<String, Object> roundData) {
-        if (!enableCheckpoint) return;
+        storeRoundChecked(roundData);
+    }
+
+    /** H-30：返回真实写入结果（异常返回 false），供 doSessionUpdated/chatFinished 等失败作答 */
+    @Override
+    protected boolean storeRoundChecked(Map<String, Object> roundData) {
+        if (!enableCheckpoint) return true;
         try {
             String sessionId = (String) roundData.getOrDefault("sessionId", "");
             String userId = (String) roundData.getOrDefault("userId", "");
@@ -84,7 +95,8 @@ public class TLSessionManager extends TLBaseSessionManager {
             java.io.File file = existingFiles.isEmpty()
                     ? new java.io.File(dir, sessionFileName(agentName, sessionId))
                     : existingFiles.get(existingFiles.size() - 1);
-            String counterKey = file.getAbsolutePath();
+            // H-35：锁/计数缓存 key 用规范路径（同文件的不同写法/相对路径不会生成两把锁）
+            String counterKey = canonicalKey(file);
             // 首次见到该文件时才扫一次（进程重启后重新计数），之后走内存计数。
             // 读计数→写计数→追加落盘必须在同一把文件锁内：并发时两个线程会读到同一个
             // lineCount，都写 lineCount+1，产生重复 roundSeq（恢复时消息顺序错乱）。
@@ -142,8 +154,10 @@ public class TLSessionManager extends TLBaseSessionManager {
                 java.nio.file.Files.write(file.toPath(), (json + "\n").getBytes("UTF-8"),
                         java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
             }
+            return true;
         } catch (Exception e) {
             putLog("storeRound failed: " + e.toString(), cn.tianlong.tlobject.modules.LogLevel.WARN);
+            return false;
         }
     }
 
@@ -264,10 +278,8 @@ public class TLSessionManager extends TLBaseSessionManager {
             java.io.File best = null;
             TLMsg bestMeta = null;
             for (java.io.File f : files) {
-                if (sidFilter != null) {
-                    String fn = f.getName();
-                    if (!fn.endsWith("_" + sidFilter + ".json") && !fn.equals(sidFilter + ".json")) continue;
-                }
+                // G-04：后缀匹配有歧义——显式按 sessionId 查时用 isSessionFileFor 精确核对
+                if (sidFilter != null && !isSessionFileFor(f, sessionId)) continue;
                 TLMsg meta = readLastLineMeta(f);
                 String metaSid = meta == null ? "" : meta.getStringParam("sessionId", "");
                 // 全局断点探测（未指定 sessionId）忽略内部派生业务会话（biz:*，如 dialogAgent 的子 Agent
@@ -383,8 +395,8 @@ public class TLSessionManager extends TLBaseSessionManager {
                         // 同 sessionId 重建会话时不能沿用旧行数：计数残留会让 roundSeq 跳号，
                         // 且 map 永久持有已删文件路径（慢性泄漏）。fileLocks 不删——删除锁对象
                         // 会让正在持锁的线程失去互斥。
-                        roundSeqCounters.remove(file.getAbsolutePath());
-                        roundSeqByRoundId.remove(file.getAbsolutePath());
+                        roundSeqCounters.remove(canonicalKey(file));
+                        roundSeqByRoundId.remove(canonicalKey(file));
                     }
                 }
             }
@@ -431,7 +443,13 @@ public class TLSessionManager extends TLBaseSessionManager {
         if (files != null) {
             for (java.io.File f : files) {
                 if (!f.isFile()) continue;
-                if (f.getName().endsWith(".json")) sessions++;
+                String name = f.getName();
+                boolean sessionFile = name.endsWith(".json");
+                // M3-39：只删已知会话文件与 sidecar（.idx），不误删目录下其它运维/临时文件；
+                // 残留的未知文件使目录删不掉 → ok=false 如实反映
+                boolean sidecar = name.equals("_session_titles.idx") || name.equals("_session_pins.idx");
+                if (!sessionFile && !sidecar) continue;
+                if (sessionFile) sessions++;
                 if (!f.delete()) {
                     ok = false;
                     putLog("会话文件删除失败: " + f.getAbsolutePath(), LogLevel.WARN, "purge");
@@ -439,11 +457,12 @@ public class TLSessionManager extends TLBaseSessionManager {
             }
         }
         try {
-            if (dir.exists() && !dir.delete()) ok = false;   // 仅空目录；有子目录会失败并在失败里体现
+            if (dir.exists() && !dir.delete()) ok = false;   // 仅空目录；有子目录/残留文件会失败并在失败里体现
         } catch (Exception e) {
             ok = false;
         }
-        String abs = dir.getAbsolutePath();
+        // M3-38：清理缓存 key 用与写入同口径的规范路径（canonical），避免漏清
+        String abs = canonicalKey(dir);
         roundSeqCounters.keySet().removeIf(k -> k.startsWith(abs));
         roundSeqByRoundId.keySet().removeIf(k -> k.startsWith(abs));
         fileLocks.keySet().removeIf(k -> k.startsWith(abs));
@@ -641,11 +660,29 @@ public class TLSessionManager extends TLBaseSessionManager {
         java.io.File[] files = d.listFiles((dn, n) -> n.endsWith("_" + sid + ".json"));
         if (files != null) {
             java.util.Arrays.sort(files, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
-            for (java.io.File f : files) out.add(f);
+            for (java.io.File f : files) {
+                // G-04：后缀匹配有歧义（agent_A_B.json 同时匹配 sid=A_B 与 sid=B）——
+                // 必须再核对文件内 meta.sessionId 精确相等才认领
+                if (isSessionFileFor(f, sessionId)) out.add(f);
+            }
         }
         java.io.File legacy = new java.io.File(d, sid + ".json");
         if (legacy.exists() && !out.contains(legacy)) out.add(legacy);
         return out;
+    }
+
+    /** 文件是否属于指定 sessionId（G-04）：文件名后缀候选 + 文件内 meta.sessionId 精确相等 */
+    private boolean isSessionFileFor(java.io.File f, String rawSessionId) {
+        if (f == null) return false;
+        String sid = sanitizePathSegment(rawSessionId != null ? rawSessionId : "unknown");
+        String fn = f.getName();
+        boolean nameMatch = fn.equals(sid + ".json") || fn.endsWith("_" + sid + ".json");
+        if (!nameMatch) return false;
+        TLMsg meta = readLastLineMeta(f);
+        if (meta == null) return false;   // 空文件/损坏：无法确认归属，不认领
+        String metaSid = meta.getStringParam("sessionId", "");
+        if (metaSid == null || metaSid.isEmpty()) return true;   // 旧格式缺 sessionId：按文件名认
+        return metaSid.equals(rawSessionId);
     }
 
     private TLMsg readLastLineMeta(java.io.File file) {

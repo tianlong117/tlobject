@@ -178,7 +178,8 @@ public final class TLAgentResult implements TLAiAgentParamString {
             return STATUS_PARTIAL;
         if (outcome instanceof TurnOutcome.EarlyReturn e)
             return e.asFinal() ? STATUS_COMPLETED : STATUS_FAILED;
-        return STATUS_COMPLETED;
+        // M3-77：未知/未来新增的 outcome 兜底按失败（旧实现兜底 completed——失败方向不安全）
+        return STATUS_FAILED;
     }
 
     public static String errorCodeOfOutcome(TurnOutcome outcome) {
