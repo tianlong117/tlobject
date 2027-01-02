@@ -20,7 +20,8 @@
         <borrowPublicTools value="false"/>
         <!-- 工具调用只发生在调业务总控时，不需要长循环 -->
         <maxToolCallIterations value="8"/>
-        <defaultMaxTokens value="4096"/>
+        <!-- 2027-01-02：4096 → 8192（呈现层回复余量） -->
+        <defaultMaxTokens value="8192"/>
         <defaultTemperature value="0.5"/>
         <intentCache value="false"/>
         <!-- 把对话 Agent 调业务总控的进度事件推到 UI -->

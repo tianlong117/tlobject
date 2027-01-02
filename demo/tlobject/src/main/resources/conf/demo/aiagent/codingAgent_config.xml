@@ -12,7 +12,8 @@
         <defaultSkillPackageName value="cn.tianlong.tlobject.aiagent.skill.builtin"/>
         <defaultMemoryPackageName value="cn.tianlong.tlobject.aiagent.memory"/>
         <!-- 写代码用：正文装工具参数里，4096 会撞截断；8192 已验证 -->
-        <defaultMaxTokens value="8192"/>
+        <!-- 2027-01-02：DeepSeek 当前上下文 1M / 输出上限 384K，8192 上调到 32768 -->
+        <defaultMaxTokens value="32768"/>
         <!-- 编码循环长（读→改→跑→修），默认 10 不够 -->
         <maxToolCallIterations value="40"/>
         <intentCache value="false"/>

@@ -15,7 +15,8 @@
              4096 时一份 5000 字报告的正文塞不进单次输出（实测被截断 3 次共浪费 12K tokens 后重试）；
              8192 让常规报告基本一次成型。子 agent 调用不走主 agent 的 maxTokens（executeAsTool 不透传），此处生效
              注：8192 为已验证值（evalCaseGenerator casesMaxTokens 同值） -->
-        <defaultMaxTokens value="8192"/>
+        <!-- 2027-01-02：DeepSeek 当前上下文 1M / 输出上限 384K，8192 上调到 32768（写长文档更从容） -->
+        <defaultMaxTokens value="32768"/>
         <!-- 流程图/Word 多步任务容易撞 10 轮上限；fileAgent 实测第 10 轮才完成渲染。 -->
         <maxToolCallIterations value="30"/>
         <!-- 上下文窗口放大（默认 40 条滑动窗口会让长任务丢掉前面读过的内容/缓存失效）；

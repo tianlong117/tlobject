@@ -14,7 +14,9 @@
         <defaultLlmProvider value="aiagent_master:openAiProvider"/>
         <reasoningMode value="disabled"/>
         <defaultTemperature value="0.4"/>
-        <defaultMaxTokens value="6144"/>
+        <!-- 2027-01-02：6144 会截断长报告单次 write（finish_reason=length，实测 s4 撞顶重试）；
+             按当前 DeepSeek 上下文 1M / 单次输出上限 384K 上调到 32768，覆盖长报告/长文件一次写入 -->
+        <defaultMaxTokens value="32768"/>
         <!-- 80 步：单叶 ≤3000 行审计任务（search+精读+写报告）50 步偏紧；仍由 maxTurnTokens 兜底防失控 -->
         <maxToolCallIterations value="80"/>
         <!-- 上下文窗口：默认 40 条滑动窗口会把已读的大文件内容挤出视图 → 模型重读/缓存失效；

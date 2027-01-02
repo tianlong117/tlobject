@@ -15,7 +15,8 @@
         <!-- defaultMaxTokens: 单次 LLM 回复输出上限。生成脚本/大文件时正文装在代码参数里，
              4096 写长脚本会被截断（实测连撞 3 次 4096 后耗尽迭代）；8192 减半往返次数。
              子 agent 调用不走主 agent 的 maxTokens（executeAsTool 不透传），此处生效 -->
-        <defaultMaxTokens value="8192"/>
+        <!-- 2027-01-02：DeepSeek 当前上下文 1M / 输出上限 384K，8192 上调到 32768 -->
+        <defaultMaxTokens value="32768"/>
         <!-- maxToolCallIterations: 单轮 LLM tool-call 循环上限。默认 10 对"写脚本→跑→看报错→改→再跑"
              这类核验任务偏紧，与 fileAgent 对齐为 30；需要完整调试循环的任务仍优先 codingAgent（40）。 -->
         <maxToolCallIterations value="50"/>
