@@ -35,9 +35,9 @@ public class TLCaptchaSelfTest {
             String code = TLCaptcha.randomCode();
             if (sample == null) sample = code;
             codes.add(code);
-            allDigits = allDigits && code.matches("\\d{6}");
+            allDigits = allDigits && code.matches("\\d{4}");
         }
-        check("1 码为 6 位数字", allDigits);
+        check("1 码为 4 位数字", allDigits);
         check("2 码有随机性", codes.size() >= 2);
 
         byte[] png = TLCaptcha.renderPng(sample);
