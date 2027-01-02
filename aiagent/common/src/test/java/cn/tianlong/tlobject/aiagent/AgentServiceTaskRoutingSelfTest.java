@@ -7,6 +7,7 @@ import cn.tianlong.tlobject.modules.LogLevel;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -32,6 +33,19 @@ public class AgentServiceTaskRoutingSelfTest implements TLAiAgentParamString {
         @Override protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) { return null; }
     }
 
+    /** 假 Agent 实例（registry INSTANCE 占位；广播清理上下文时 instanceof TLAiAgent 命中） */
+    static final class FakeAgent extends TLAiAgent {
+        FakeAgent(String name) { super(name); }
+        @Override protected TLBaseModule init() { return this; }
+        @Override public void putLog(String content, LogLevel logLevel) { }
+        @Override public void putLog(String content, LogLevel logLevel, String tag) { }
+        @Override public void putLog(Exception e, LogLevel logLevel, String tag) { }
+        @Override public void putLog(TLMsg msg, LogLevel logLevel, String tag) { }
+        @Override protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
+            return createMsg().setParam(RESULT, true);
+        }
+    }
+
     static class TestService extends TLAgentService {
         final Map<String, Object> registry = new HashMap<>();
         final List<String[]> forwarded = new ArrayList<>();
@@ -43,12 +57,23 @@ public class AgentServiceTaskRoutingSelfTest implements TLAiAgentParamString {
             params = new HashMap<>();
             params.put("controlCenterName", "cc");
             params.put("agentModule", agentModule);
+            if ("dialogAgent".equals(agentModule))
+                params.put("publicToolCatalogAgent", "aiagent_master");   // 与 demo moduleFactory_chat_config 一致
             if (taskAgent != null) params.put("taskAgent", taskAgent);
             setModuleParams();
         }
 
         @Override public void putLog(String content, LogLevel logLevel) { }
         @Override public void putLog(String content, LogLevel logLevel, String tag) { }
+
+        /** IObject 投递（install/卸载/广播清理上下文等 putMsg(agent, msg) 路径）：记录目标模块名不真发 */
+        @Override public TLMsg putMsg(IObject toWho, TLMsg msg) {
+            String name = toWho == null ? "" : String.valueOf(toWho.getName());
+            forwarded.add(new String[]{name, msg.getAction(),
+                    msg.getStringParam("op", ""), msg.getStringParam(AI_P_SESSIONID, "")});
+            forwardedMsgs.add(msg);
+            return createMsg().setParam(RESULT, true).setParam("message", "ok");
+        }
 
         @Override public TLMsg putMsg(String moduleName, TLMsg msg) {
             if ("cc".equals(moduleName)) {
@@ -58,6 +83,16 @@ public class AgentServiceTaskRoutingSelfTest implements TLAiAgentParamString {
                     TLMsg r = createMsg().setParam(RESULT, skill != null);
                     if (skill != null) r.setParam(INSTANCE, skill);
                     return r;
+                }
+                if (REGISTRY_LIST.equals(msg.getAction())) {
+                    List<Map<String, Object>> items = new ArrayList<>();
+                    for (Map.Entry<String, Object> en : registry.entrySet()) {
+                        Map<String, Object> m = new HashMap<>();
+                        m.put(INSTANCE, en.getValue());
+                        m.put("familyName", en.getKey());
+                        items.add(m);
+                    }
+                    return createMsg().setParam(RESULT, items);
                 }
                 return createMsg().setParam(RESULT, true);
             }
@@ -71,15 +106,70 @@ public class AgentServiceTaskRoutingSelfTest implements TLAiAgentParamString {
             msg.setAction(action);
             return checkMsgAction(null, msg);
         }
+
+        int countForward(String moduleName, String action) {
+            int n = 0;
+            for (String[] f : forwarded)
+                if (moduleName.equals(f[0]) && action.equals(f[1])) n++;
+            return n;
+        }
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         testTasksRouteToTaskAgent();
         testCreateBackgroundRoutesAndWrapsSession();
         testLegacyNoTaskAgentUnwrapped();
         testFallbackToAgentModule();
+        testInstallDefaultTargetAndClearDerivedContext();
+        testDeleteDerivedSessionAction();
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
+    }
+
+    /** 对话 Agent 接入的另外两个影响面：
+     *  ① install/uninstall/MCP 等"业务工具面"默认目标应回业务总控（不是 dialogAgent）；
+     *  ② /clear 需同时清业务总控派生会话 biz:<sid> 的内存上下文并删其持久历史（防自动重载复活）。 */
+    static void testInstallDefaultTargetAndClearDerivedContext() {
+        TestService svc = new TestService();
+        FakeAgent master = new FakeAgent("aiagent_master");
+        FakeAgent dialog = new FakeAgent("dialogAgent");
+        svc.setup("dialogAgent", "aiagent_master");
+        svc.registry.put("aiagent_master", master);
+        svc.registry.put("dialogAgent", dialog);
+        svc.registry.put("aiagent_master:schedule_task", new DummySkill("schedule_task"));
+
+        // ① install 未显式 targetAgent → 默认业务总控（publicToolCatalogAgent=aiagent_master），到 dialogAgent 是错的目标
+        TLMsg r1 = svc.call("install", new TLMsg().setParam("type", "skill").setParam("name", "demo_skill"));
+        check("install 默认目标=业务总控 aiagent_master（不是 dialogAgent）",
+                r1 != null && r1.parseBoolean("success", false)
+                        && svc.countForward("aiagent_master", AGENT_HOTLOADSKILL) == 1
+                        && svc.countForward("dialogAgent", AGENT_HOTLOADSKILL) == 0);
+        // 显式 targetAgent 仍生效
+        TLMsg r2 = svc.call("install", new TLMsg().setParam("type", "skill")
+                .setParam("name", "demo_skill").setParam("targetAgent", "dialogAgent"));
+        check("install 显式 targetAgent=dialogAgent 仍按指定",
+                r2 != null && r2.parseBoolean("success", false)
+                        && svc.countForward("dialogAgent", AGENT_HOTLOADSKILL) == 1);
+
+        // ② /clear：清人类入口上下文 + 广播清派生会话 biz:<sid> 上下文 + 删派生会话持久历史
+        svc.forwarded.clear();
+        svc.forwardedMsgs.clear();
+        TLMsg rc = svc.call("clear", new TLMsg()
+                .setParam(AI_P_SESSIONID, "webchat_u1_123").setParam(AI_P_USERID, "u1"));
+        check("/clear：成功清人类入口上下文", rc != null && rc.parseBoolean("success", false)
+                && svc.countForward("dialogAgent", AGENT_CLEARCONTEXT) >= 1);
+        boolean clearedDerivedCtx = false;
+        for (String[] f : svc.forwarded)
+            if (AGENT_CLEARCONTEXT.equals(f[1]) && "biz:webchat_u1_123".equals(f[3])) clearedDerivedCtx = true;
+        check("/clear：广播清派生业务会话 biz:<sid> 的内存上下文", clearedDerivedCtx);
+        boolean deletedDerived = false;
+        for (int i = 0; i < svc.forwarded.size(); i++) {
+            String[] f = svc.forwarded.get(i);
+            if ("sessionManager".equals(f[0]) && "deleteDerivedSession".equals(f[1])
+                    && "webchat_u1_123".equals(f[3]))
+                deletedDerived = true;
+        }
+        check("/clear：删除派生会话持久历史（防空上下文重载旧历史）", deletedDerived);
     }
 
     static void testTasksRouteToTaskAgent() {
@@ -157,6 +247,54 @@ public class AgentServiceTaskRoutingSelfTest implements TLAiAgentParamString {
                 r != null && r.parseBoolean("success", false)
                         && svc.forwarded.size() == 1
                         && "dialogAgent".equals(svc.forwarded.get(0)[0]));
+    }
+
+    /** SessionManager deleteDerivedSession：删除 biz:&lt;sid&gt; 持久历史，拒绝内部 id 入参。 */
+    static void testDeleteDerivedSessionAction() throws Exception {
+        java.nio.file.Path tmp = java.nio.file.Files.createTempDirectory("derived-del-test");
+        try {
+            TLSessionManager mgr = new TLSessionManager("derivedDelTest");
+            java.lang.reflect.Field sf = TLSessionManager.class.getDeclaredField("sessionStorePath");
+            sf.setAccessible(true);
+            sf.set(mgr, tmp.toString() + java.io.File.separator);
+            java.lang.reflect.Field ef = TLBaseSessionManager.class.getDeclaredField("enableCheckpoint");
+            ef.setAccessible(true);
+            ef.set(mgr, true);
+
+            Map<String, Object> r = new LinkedHashMap<>();
+            r.put("sessionId", "biz:webchat_u1_1");
+            r.put("userId", "u1");
+            r.put("agentName", "aiagent_master");
+            r.put("roundId", "r1");
+            r.put("roundSeq", 1);
+            r.put("state", SESSION_STATE_CHECKPOINT);
+            r.put("userMessage", "hi");
+            r.put("messages", new ArrayList<>());
+            mgr.storeRound(r);
+            long before;
+            try (java.util.stream.Stream<java.nio.file.Path> w = java.nio.file.Files.walk(tmp)) {
+                before = w.filter(java.nio.file.Files::isRegularFile).count();
+            }
+            TLMsg bad = mgr.getMsg(null, new TLMsg().setAction("deleteDerivedSession")
+                    .setParam("sessionId", "biz:webchat_u1_1").setParam("userId", "u1"));
+            check("deleteDerivedSession 拒绝内部 biz: 入参",
+                    bad != null && !bad.parseBoolean(RESULT, true));
+            TLMsg ok = mgr.getMsg(null, new TLMsg().setAction("deleteDerivedSession")
+                    .setParam("sessionId", "webchat_u1_1").setParam("userId", "u1"));
+            long after;
+            try (java.util.stream.Stream<java.nio.file.Path> w = java.nio.file.Files.walk(tmp)) {
+                after = w.filter(java.nio.file.Files::isRegularFile).count();
+            }
+            check("deleteDerivedSession 删除 biz:<sid> 持久历史", before > 0 && after == 0
+                    && ok != null && ok.parseBoolean(RESULT, false)
+                    && "biz:webchat_u1_1".equals(ok.getStringParam("derivedSessionId", "")));
+        } finally {
+            try {
+                java.nio.file.Files.walk(tmp).sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { java.nio.file.Files.deleteIfExists(p); } catch (Exception ignored) { }
+                });
+            } catch (Exception ignored) { }
+        }
     }
 
     static void check(String name, boolean ok) {

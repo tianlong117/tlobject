@@ -133,6 +133,7 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
             case SESSION_READHISTORYROUND: return doReadHistoryRound(fromWho, msg);
             case "continueSession": return doContinueSession(fromWho, msg);
             case "deleteSession":   return doDeleteSession(fromWho, msg);
+            case "deleteDerivedSession": return doDeleteDerivedSession(fromWho, msg);
             case "listUserSessionIds": return doListUserSessionIds(msg);
             case "purgeUserSessions":  return doPurgeUserSessions(msg);
             case "setSessionTitle": return doSetSessionTitle(fromWho, msg);
@@ -996,6 +997,22 @@ public abstract class TLBaseSessionManager extends TLBaseModule implements TLAiA
         if (!deleted)
             return createMsg().setParam(RESULT, false).setParam("error", "删除会话数据失败: " + sessionId);
         return createMsg().setParam(RESULT, true);
+    }
+
+    /**
+     * 删除内部派生业务会话（biz:&lt;sid&gt;）的持久化历史：人类会话 /clear 时配合清业务总控上下文，
+     * 防止其空上下文自动 loadDerivedSessionHistory 把旧历史重新加载回来（无该会话数据视为成功）。
+     */
+    private TLMsg doDeleteDerivedSession(Object fromWho, TLMsg msg) {
+        String sessionId = msg.getStringParam("sessionId", "");
+        String userId = msg.getStringParam("userId", null);
+        if (sessionId == null || sessionId.isEmpty())
+            return createMsg().setParam(RESULT, false).setParam("error", "sessionId 必填");
+        if (TLAiAgentParamString.isInternalSessionId(sessionId))
+            return createMsg().setParam(RESULT, false).setParam("error", "只接受人类会话 sessionId");
+        boolean deleted = deleteSessionData(INTERNAL_SESSION_PREFIX + sessionId, userId);
+        return createMsg().setParam(RESULT, deleted)
+                .setParam("derivedSessionId", INTERNAL_SESSION_PREFIX + sessionId);
     }
 
     // ======================== 会话标题 ========================

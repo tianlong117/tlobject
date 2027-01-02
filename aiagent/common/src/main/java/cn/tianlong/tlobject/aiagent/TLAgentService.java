@@ -329,6 +329,20 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     }
 
     /**
+     * 工具/技能归属 Agent 默认目标（安装/卸载/MCP/设参等"业务工具面"动作）：
+     * 消息参数 targetAgent 显式指定优先；否则 publicToolCatalogAgent（业务总控，如 aiagent_master）；
+     * 再回落 agentModule。对话 Agent 架构下 dialogAgent 只是人类入口（borrowPublicTools=false，
+     * 只调业务总控），技能/MCP 默认应装到业务总控才可用（与 UI 占位提示"默认 aiagent_master"一致）。
+     */
+    private String defaultToolOwnerAgent(TLMsg msg) {
+        String explicit = msg == null ? null : msg.getStringParam("targetAgent", null);
+        if (explicit != null && !explicit.trim().isEmpty()) return explicit.trim();
+        if (publicToolCatalogAgent != null && !publicToolCatalogAgent.trim().isEmpty())
+            return publicToolCatalogAgent.trim();
+        return agentModule;
+    }
+
+    /**
      * 公共工具目录查询目标：消息参数 catalogAgent > 配置 publicToolCatalogAgent > 默认目标 Agent。
      * 与聊天目标解耦：dialogAgent 通用工具管理器不实现公共目录查询时仍能读公共工具目录。
      */
@@ -692,7 +706,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     private TLMsg doInstall(Object fromWho, TLMsg msg) {
         String type = resolveType(msg.getStringParam("type", null));
         String name = msg.getStringParam("name", null);
-        String target = targetAgent(msg);
+        String target = defaultToolOwnerAgent(msg);
 
         if (type == null || name == null) {
             return fail("缺少必要参数: type, name");
@@ -774,7 +788,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
     private TLMsg doUninstall(Object fromWho, TLMsg msg) {
         String type = resolveType(msg.getStringParam("type", null));
         String name = msg.getStringParam("name", null);
-        String target = targetAgent(msg);
+        String target = defaultToolOwnerAgent(msg);
 
         if (type == null || name == null) {
             return fail("缺少必要参数: type, name");
@@ -2038,6 +2052,11 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
                 // 2. 确认删除成功后再清 agent 内存上下文（旧实现先清上下文、删除失败时白清）
                 putSafe(targetAgent(msg), createMsg().setAction(AGENT_CLEARCONTEXT)
                         .setParam(AI_P_SESSIONID, sessionId));
+                // 2b. 对话 Agent 架构：业务总控的派生会话 biz:<sid> 内存上下文/运行态同步清掉
+                //     （持久化历史已由 sessionManager deleteSession 级联删除）
+                String derivedDeleted = INTERNAL_SESSION_PREFIX + sessionId;
+                clearAgentsContext(derivedDeleted);
+                clearAgentsSessionRuntime(derivedDeleted);
                 // 3. 广播所有 Agent 清理该会话的运行态 map。子 agent 与父共享 sid，各实例都留了一份
                 //    cancelFlags/sessionTokenUsage/...；只在“彻底删用户”清会让普通删会话长期残留
                 //    （会话数 × agent 数）。Agent 侧只清空闲会话，在跑返回 busy 不动。
@@ -2137,7 +2156,48 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         if (isMissingModuleMarker(r)) return fail("Agent 未注册，上下文未清除");
         if (r.containsParam(RESULT) && !r.parseBoolean(RESULT, false))
             return fail(r.getStringParam("error", "清除上下文失败"));
+        // 对话 Agent 架构：业务总控（aiagent_master）在隔离派生会话 biz:<sid> 中运行——
+        // ① 清其内存上下文（广播所有 Agent 的 biz:<sid>）；② 删派生会话持久历史，否则下一轮
+        //    loadDerivedSessionHistory 会把旧历史自动加载回来，/clear 形同虚设。
+        String derived = INTERNAL_SESSION_PREFIX + sessionId;
+        clearAgentsContext(derived);
+        try {
+            TLMsg dr = putSafe(targetSessionManager(msg), createMsg()
+                    .setAction("deleteDerivedSession")
+                    .setParam("sessionId", sessionId)
+                    .setParam("userId", userId));
+            if (dr != null && !dr.parseBoolean(RESULT, true))
+                putLog("clearContext: 清派生会话持久历史失败: " + dr.getStringParam("error", ""),
+                        LogLevel.WARN);
+        } catch (Exception e) {
+            putLog("clearContext: 清派生会话持久历史异常: " + e, LogLevel.WARN);
+        }
         return ok("上下文已清除");
+    }
+
+    /**
+     * 广播所有已注册 Agent 清除指定会话的内存上下文（如派生业务会话 biz:&lt;sid&gt;；
+     * 各 Agent 私有上下文模块按 sessionId 存，不广播会残留旧对话）。异常/无注册表静默跳过。
+     */
+    @SuppressWarnings("unchecked")
+    private void clearAgentsContext(String sessionId) {
+        TLMsg list = putMsgToRegistry(createMsg().setAction(REGISTRY_LIST));
+        Object raw = list == null ? null : list.getParam(RESULT);
+        if (!(raw instanceof java.util.List)) return;
+        for (Object o : (java.util.List<?>) raw) {
+            if (!(o instanceof Map)) continue;
+            Object inst = ((Map<String, Object>) o).get(INSTANCE);
+            if (!(inst instanceof TLAiAgent)) continue;
+            try {
+                TLMsg m = createMsg().setAction(AGENT_CLEARCONTEXT)
+                        .setParam(AI_P_SESSIONID, sessionId);
+                m.setWaitFlag(true);   // 同步清完再返回（/clear 后立即下一轮不能读到旧上下文）
+                putMsg((TLAiAgent) inst, m);
+            } catch (Exception e) {
+                putLog("clearContext broadcast failed: sessionId=" + sessionId + " " + e,
+                        LogLevel.WARN);
+            }
+        }
     }
 
     /** 切换会话（返回新 sessionId 给 UI 自己维护） */
@@ -3391,7 +3451,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         String param = msg.getStringParam("param", null);
         String value = msg.getStringParam("value", null);
         if (param == null) return fail("缺少 param 参数");
-        putSafe(targetAgent(msg), createMsg().setAction(MODULE_SETPARAM)
+        putSafe(defaultToolOwnerAgent(msg), createMsg().setAction(MODULE_SETPARAM)
                 .setParam(param, value));
         return ok(param + " = " + value);
     }
@@ -3613,8 +3673,8 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         }
         cfg.put("description", desc);
 
-        // Step 4: 委托给已有 installAgent()
-        String target = targetAgent(msg);
+        // Step 4: 委托给已有 installAgent()（默认业务总控，与 /install 同口径）
+        String target = defaultToolOwnerAgent(msg);
         TLBaseModule parent = findAgentInstance(target);
         if (parent == null) return fail("Agent 未找到: " + target);
 
@@ -3684,7 +3744,7 @@ public class TLAgentService extends TLBaseModule implements TLAiAgentParamString
         if (agentName.isEmpty()) {
             return fail("请指定要卸载的 MCP Agent 名称: /mcp remove <name>");
         }
-        String target = targetAgent(msg);
+        String target = defaultToolOwnerAgent(msg);
         return uninstallAgent(agentName, target);
     }
 
