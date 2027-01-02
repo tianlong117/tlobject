@@ -138,6 +138,13 @@ public class TLAgentWorkflow extends TLBaseModule
 
     /** 审批节点暂停原因 */
     public static final String PAUSE_APPROVAL_REQUIRED = "APPROVAL_REQUIRED";
+
+    /**
+     * 可选：本次运行额外的节点状态回调（编程式/技能调用，如 dynamic_agent 异步投递需要把节点
+     * 结束事件转成异步事件）。值为 {@link TLWorkflowEngine.NodeProgressListener} 实例，仅进程内
+     * 消息参数使用——不进入 checkpoint 序列化、不传给节点。
+     */
+    public static final String P_NODE_STATUS_HOOK = "_nodeStatusHook";
     /** 工具路径等待审批的上限，毫秒（配置 approvalWaitMs；0=有接收者时一直等） */
     protected long approvalWaitMs = 0L;
 
@@ -962,7 +969,8 @@ public class TLAgentWorkflow extends TLBaseModule
             return createMsg().setParam(RESULT, false)
                     .setParam("error", "工作流包含审批节点，需要 checkpointEnabled=true（否则审批无法恢复）");
         }
-        TLMsg ret = executeWorkflow(workflowNodes, workflowEdges, input, resolveThreadId(msg));
+        TLMsg ret = executeWorkflow(workflowNodes, workflowEdges, input, resolveThreadId(msg),
+                resolveNodeStatusHook(msg));
         if (ret != null && PAUSE_APPROVAL_REQUIRED.equals(ret.getStringParam("pauseReason", ""))) {
             if (toolWait) {
                 ret = awaitApprovalsForTool(ret, input);
@@ -1120,6 +1128,8 @@ public class TLAgentWorkflow extends TLBaseModule
         String userMessage = msg.getStringParam("userMessage", "");
         if (userMessage.isEmpty()) userMessage = msg.getStringParam(WORKFLOW_INPUT, "");
         input.addArgs(msg.getArgs());
+        // 节点状态回调只是本进程内部编程式钩子：绝不透传给节点/进 checkpoint
+        input.removeParam(P_NODE_STATUS_HOOK);
         if (!userMessage.isEmpty()) input.setParam("userMessage", userMessage);
         // 转发会话上下文（框架系统参数区），保持级联停止、用户数据隔离（与 executeAsTool 同款）
         if (msg.containsSystemParam(AI_P_SESSIONID))
@@ -1153,13 +1163,22 @@ public class TLAgentWorkflow extends TLBaseModule
         return input;
     }
 
+    /** 取本次运行的可选节点状态回调（消息参数 {@link #P_NODE_STATUS_HOOK}；非监听器实例忽略）。 */
+    private static TLWorkflowEngine.NodeProgressListener resolveNodeStatusHook(TLMsg msg) {
+        if (msg == null) return null;
+        Object h = msg.getParam(P_NODE_STATUS_HOOK);
+        return h instanceof TLWorkflowEngine.NodeProgressListener
+                ? (TLWorkflowEngine.NodeProgressListener) h : null;
+    }
+
     /**
      * 核心执行逻辑：验证 → 构建上下文 → 执行引擎 → 构建返回。
      * doWorkflow 和 doWorkflowMd 的公共部分。
      */
     private TLMsg executeWorkflow(Map<String, TLWorkflowNode> workflowNodes,
                                    List<TLWorkflowEdge> workflowEdges,
-                                   TLMsg input, String requestedThreadId) {
+                                   TLMsg input, String requestedThreadId,
+                                   TLWorkflowEngine.NodeProgressListener statusHook) {
         if (workflowNodes.isEmpty()) {
             return createMsg().setParam(RESULT, false)
                     .setParam("error", "No nodes configured for workflow [" + name + "]");
@@ -1206,14 +1225,26 @@ public class TLAgentWorkflow extends TLBaseModule
                     ? requestedThreadId
                     : "wf_" + name + "_" + userIdOf(input) + "_" + System.currentTimeMillis();
         }
-        if (progressToBus) {
+        if (progressToBus || statusHook != null) {
             // 每次运行一个 publisher：runId/input/节点表快照，并发工作流互不串。
             // checkpoint run 用 threadId 作 runId：审批/断点恢复（resumeInternal）沿用同一 runId，
             // 否则 WebUI 按 runId 分的进度面板收到恢复后 DONE 事件会落到另一个面板，
             // 原面板审批节点行永远停在 READY（2026-12-29 真机「确认评审 READY 不变绿」）。
             String progressRunId = (threadId != null && !threadId.isEmpty())
                     ? threadId : name + "_" + System.nanoTime();
-            engine.setProgressListener(new NodeProgressPublisher(input, workflowNodes, progressRunId));
+            final TLWorkflowEngine.NodeProgressListener busListener =
+                    progressToBus ? new NodeProgressPublisher(input, workflowNodes, progressRunId) : null;
+            final TLWorkflowEngine.NodeProgressListener extraHook = statusHook;
+            engine.setProgressListener((nodeId, status, durationMs, detail) -> {
+                if (busListener != null) busListener.onNodeStatus(nodeId, status, durationMs, detail);
+                if (extraHook != null) {
+                    try {
+                        extraHook.onNodeStatus(nodeId, status, durationMs, detail);
+                    } catch (Throwable ignored) {
+                        // 外部钩子是旁路：异常不影响工作流执行
+                    }
+                }
+            });
         }
         // 副作用幂等作用域：同一 run（threadId；无 checkpoint 时用匿名 run scope）内的节点重跑
         // 共用同一 scope，TLToolExecutor 据此对工具调用重放/防重（见 AI_P_IDEMPOTENCY_SCOPE）。

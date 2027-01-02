@@ -61,6 +61,8 @@ final class TurnSeed {
     // 单轮累计 token 预算（0=不限）与非法/畸形工具参数累计上限（0=不限）：TLAiAgent 按配置写入（可变字段兼容旧测试）
     long maxTurnTokens = 0;
     int invalidArgsMax = 5;
+    /** 异步工具等待上限（ms；0=一直等直到事件/取消）：超过后取消未完成 handle 并让模型基于已有结果收尾 */
+    long asyncWaitTimeoutMs = 0;
 
     // 过程汇报路由（TLAgentReport）：由 TLAiAgent.runChat 按本轮入口消息计算后写入（可变字段兼容旧测试）。
     // reportTo=父级汇报端点 id（空=会话根）；reportPath=本 agent 完整路径；selfReportEndpoint=本 agent 本轮端点（缺省不下发）。

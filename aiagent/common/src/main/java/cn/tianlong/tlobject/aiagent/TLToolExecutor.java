@@ -205,6 +205,10 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         public List<String> deletedFiles;
         /** agent 类型工具的标准结果信封（校验通过的原样信封；非 agent 工具为 null） */
         public Map<String, Object> envelope;
+        /** 异步工具句柄（技能/工具结果里带 asyncHandle 时透传；非空=后台仍在执行，ChatTurn 据此等待事件） */
+        public String asyncHandle;
+        /** 异步取消动作名（可选；为空时默认 cancelAsync），发到同一工具模块并带参数 asyncHandle */
+        public String asyncCancelAction;
 
         public ToolResult() {}
         public ToolResult(String toolCallId, String output) {
@@ -1041,6 +1045,7 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         if (store == null) return;
         boolean cacheable = TOOL_STATUS_DONE.equals(status) && result != null
                 && (result.pausedNode == null || result.pausedNode.isEmpty())
+                && (result.asyncHandle == null || result.asyncHandle.isEmpty())
                 && (result.state == null || "final".equals(result.state));
         if (cacheable) {
             store.complete(task.idempotencyKey, token,
@@ -1065,6 +1070,8 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
         c.files = r.files == null ? null : new ArrayList<>(r.files);
         c.deletedFiles = r.deletedFiles == null ? null : new ArrayList<>(r.deletedFiles);
         c.envelope = r.envelope;
+        c.asyncHandle = r.asyncHandle;
+        c.asyncCancelAction = r.asyncCancelAction;
         return c;
     }
 
@@ -1738,6 +1745,7 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                 putLog("<<< [Function] " + functionName + " 返回: FINAL(直出)", LogLevel.DEBUG);
                 ToolResult finalTr = new ToolResult(task.toolCallId, output, "final", null);
                 copyStructuredFileReport(result, finalTr);
+                copyAsyncFields(result, finalTr);
                 finishTask(state, task, idx, finalTr, TOOL_STATUS_DONE, elapsed, "");
                 return null;
             }
@@ -1746,6 +1754,7 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                     + (output.length() > 200 ? output.substring(0, 200) : output), LogLevel.DEBUG);
             ToolResult okResult = new ToolResult(task.toolCallId, output);
             copyStructuredFileReport(result, okResult);
+            copyAsyncFields(result, okResult);
             // 图级 HITL：工作流暂停等待人工批准——保留标记，Agent 本轮立即收口，禁止模型重试
             String pausedNode = result.getStringParam("pausedNode", null);
             if (pausedNode != null && !pausedNode.isEmpty()) {
@@ -2075,6 +2084,20 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             List<String> out = new ArrayList<>();
             for (Object o : (List<?>) d) if (o != null) out.add(String.valueOf(o));
             tr.deletedFiles = out;
+        }
+    }
+
+    /**
+     * 复制异步工具契约字段：技能结果里的 {@code asyncHandle}（非空=后台仍在执行）与可选
+     * {@code asyncCancelAction}（取消动作名，默认 cancelAsync）透传到 {@code ToolResult}。
+     */
+    private static void copyAsyncFields(TLMsg result, ToolResult tr) {
+        if (result == null || tr == null) return;
+        String h = result.getStringParam("asyncHandle", null);
+        if (h != null && !h.trim().isEmpty()) {
+            tr.asyncHandle = h.trim();
+            String ca = result.getStringParam("asyncCancelAction", null);
+            if (ca != null && !ca.trim().isEmpty()) tr.asyncCancelAction = ca.trim();
         }
     }
 

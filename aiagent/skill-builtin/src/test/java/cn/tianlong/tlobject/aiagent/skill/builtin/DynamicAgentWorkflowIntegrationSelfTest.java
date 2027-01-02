@@ -6,6 +6,8 @@ import cn.tianlong.tlobject.aiagent.TLFunctionDefinition;
 import cn.tianlong.tlobject.aiagent.TLMockProvider;
 import cn.tianlong.tlobject.aiagent.TLPersonalAsset;
 import cn.tianlong.tlobject.aiagent.TLUserToolService;
+import cn.tianlong.tlobject.aiagent.workflow.TLAgentWorkflow;
+import cn.tianlong.tlobject.aiagent.workflow.TLWorkflowEngine;
 import cn.tianlong.tlobject.base.TLBaseModule;
 import cn.tianlong.tlobject.base.TLMsg;
 import cn.tianlong.tlobject.base.TLObjectFactory;
@@ -466,6 +468,31 @@ public class DynamicAgentWorkflowIntegrationSelfTest implements TLAiAgentParamSt
             if (e.containsParam("nodeSessionId")) hasNodeSess = true;
         }
         check("非计划工作流事件不带 planId/nodeSessionId（兼容）", !hasPlan && !hasNodeSess);
+
+        // 节点状态回调钩子（_nodeStatusHook）：异步 asyncHandle 之外的编程式旁路
+        ProbeNode.reset();
+        List<String> hookEvents = new CopyOnWriteArrayList<>();
+        TLWorkflowEngine.NodeProgressListener hook = (nodeId, status, dur, detail) ->
+                hookEvents.add(nodeId + ":" + status);
+        Map<String, Map<String, String>> hooked = new LinkedHashMap<>();
+        Map<String, String> hn = new LinkedHashMap<>();
+        hn.put("module", "probeNode");
+        hn.put("task", "钩子节点任务");
+        hooked.put("hk1", hn);
+        TLMsg msg3 = wf.createMsg().setAction(WORKFLOW_EXECUTE).setParam("userMessage", "x")
+                .setParam("nodes", hooked).setParam("edges", new ArrayList<>())
+                .setParam(TLAgentWorkflow.P_NODE_STATUS_HOOK, hook)
+                .setSystemParam(AI_P_SESSIONID, "it_plan_sid3")
+                .setSystemParam("rootSessionId", "it_plan_sid3")
+                .setSystemParam("userId", "it_u");
+        TLMsg ret3 = factory.putMsg(wf, msg3);
+        TLMsg pm3 = ProbeNode.lastMsg;
+        check("节点状态钩子收到节点/工作流状态",
+                ret3 != null && ret3.parseBoolean(RESULT, false)
+                        && hookEvents.contains("hk1:DONE")
+                        && hookEvents.contains("_workflow:DONE"));
+        check("节点状态钩子参数不传给节点（不透传 _nodeStatusHook）",
+                pm3 != null && !pm3.containsParam(TLAgentWorkflow.P_NODE_STATUS_HOOK));
     }
 
     /** 记录收到的消息（验证 _ui.* 不传给 worker、depth/父链接 systemArgs 透传）。 */

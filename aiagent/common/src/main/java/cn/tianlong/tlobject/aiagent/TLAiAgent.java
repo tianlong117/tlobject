@@ -78,6 +78,10 @@ public class TLAiAgent extends TLBaseModule
      *  （worker 长上下文下模型输出劣化出现 DSML 残片等非法参数时，避免反复白耗步数）。 */
     protected int invalidArgsMax = 5;
 
+    /** 异步工具（返回 asyncHandle 的工具）等待上限（ms；0=一直等直到事件/取消）。
+     *  超过后本轮取消未完成的异步 handle 并把超时说明注入历史，让模型基于已有结果收尾。 */
+    protected long asyncWaitTimeoutMs = 30L * 60 * 1000;
+
     /** Skill包名前缀（用于类名解析） */
     protected String defaultSkillPackageName;
 
@@ -276,6 +280,15 @@ public class TLAiAgent extends TLBaseModule
     private static final int STEER_QUEUE_MAX = 20;
     private static final int STEER_TEXT_MAX = 8000;
     private final Map<String, List<SteerMessage>> pendingSteering = new ConcurrentHashMap<>();
+
+    /**
+     * 异步工具事件队列（{@link TLAgentEvent}）：后台工具/技能把进展/终态事件发到本 agent 实例，
+     * 按会话排队；本会话的运行中 ChatTurn 在安全点/等待循环取走并注入历史。
+     * 队列读写与等待唤醒统一由 {@link #agentEventLock} 保护。
+     */
+    private static final int AGENT_EVENT_QUEUE_MAX = 200;
+    private final Map<String, List<TLAgentEvent.Event>> pendingAgentEvents = new ConcurrentHashMap<>();
+    private final Object agentEventLock = new Object();
     /** 插话 steerId 唯一序号（防同毫秒重复） */
     private final java.util.concurrent.atomic.AtomicLong steerSeq =
             new java.util.concurrent.atomic.AtomicLong();
@@ -501,6 +514,82 @@ public class TLAiAgent extends TLBaseModule
     public int getSessionRunCount(String sessionId) {
         java.util.concurrent.atomic.AtomicInteger c = sessionRunCounts.get(sessionId);
         return c == null ? 0 : Math.max(0, c.get());
+    }
+
+    // ======================== 异步工具事件队列（TLAgentEvent） ========================
+
+    /**
+     * 接收异步工具事件（后台工具/技能发到本 agent 实例的 {@link TLAgentEvent#ACTION} 消息）。
+     * 入队并唤醒等待中的 ChatTurn；队列按会话上限 {@link #AGENT_EVENT_QUEUE_MAX}，超限丢最旧。
+     */
+    protected TLMsg handleAgentEvent(Object fromWho, TLMsg msg) {
+        try {
+            TLAgentEvent.Event evt = TLAgentEvent.parse(msg);
+            if (evt == null)
+                return createMsg().setParam(RESULT, false).setParam("error", "invalid agentEvent");
+            String sid = TLMsgUtils.getSystemParamNonEmpty(msg, AI_P_SESSIONID, null);
+            if (sid == null) sid = msg.getStringParam(AI_P_SESSIONID, "");
+            if (sid == null || sid.trim().isEmpty())
+                return createMsg().setParam(RESULT, false).setParam("error", "missing sessionId");
+            sid = sid.trim();
+            synchronized (agentEventLock) {
+                List<TLAgentEvent.Event> q = pendingAgentEvents.computeIfAbsent(sid, k -> new ArrayList<>());
+                if (q.size() >= AGENT_EVENT_QUEUE_MAX) {
+                    q.remove(0);
+                    putLog("异步事件队列超限，丢弃最旧一条: sessionId=" + sid, LogLevel.WARN);
+                }
+                q.add(evt);
+                agentEventLock.notifyAll();
+            }
+            putLog("Agent event queued: sessionId=" + sid + " handle=" + evt.handle
+                    + " kind=" + evt.kind + " terminal=" + evt.terminal, LogLevel.DEBUG);
+            return createMsg().setParam(RESULT, true).setParam("accepted", true);
+        } catch (Throwable t) {
+            try { putLog("handleAgentEvent failed: " + t, LogLevel.WARN); } catch (Throwable ignored) { }
+            return createMsg().setParam(RESULT, false).setParam("error", "agentEvent error");
+        }
+    }
+
+    /** 取走本会话当前排队的全部异步事件（非阻塞；无则空列表）。 */
+    List<TLAgentEvent.Event> drainAgentEvents(String sessionId) {
+        if (sessionId == null || sessionId.isEmpty()) return new ArrayList<>();
+        synchronized (agentEventLock) {
+            List<TLAgentEvent.Event> q = pendingAgentEvents.remove(sessionId);
+            return q == null ? new ArrayList<>() : q;
+        }
+    }
+
+    /**
+     * 等待本会话出现异步事件（带超时切片）。调用方交替检查取消/超时后再调用。
+     * @return true=队列已有事件
+     */
+    boolean awaitAgentEvent(String sessionId, long timeoutMs) throws InterruptedException {
+        if (sessionId == null || sessionId.isEmpty()) return false;
+        synchronized (agentEventLock) {
+            List<TLAgentEvent.Event> q = pendingAgentEvents.get(sessionId);
+            if (q != null && !q.isEmpty()) return true;
+            long waitMs = timeoutMs > 0 ? timeoutMs : 100L;
+            agentEventLock.wait(waitMs);
+            q = pendingAgentEvents.get(sessionId);
+            return q != null && !q.isEmpty();
+        }
+    }
+
+    /** 丢弃指定 handle 的排队异步事件（轮次终态/取消后清理，防旧轮事件泄漏到后续轮）。 */
+    void discardAgentEvents(String sessionId, Set<String> handles) {
+        if (sessionId == null || sessionId.isEmpty() || handles == null || handles.isEmpty()) return;
+        synchronized (agentEventLock) {
+            List<TLAgentEvent.Event> q = pendingAgentEvents.get(sessionId);
+            if (q == null) return;
+            q.removeIf(e -> e != null && handles.contains(e.handle));
+            if (q.isEmpty()) pendingAgentEvents.remove(sessionId, q);
+        }
+    }
+
+    private boolean clearAgentEvents(String sessionId) {
+        synchronized (agentEventLock) {
+            return pendingAgentEvents.remove(sessionId) != null;
+        }
     }
 
     // ======================== Session 管理 ========================
@@ -848,6 +937,12 @@ public class TLAiAgent extends TLBaseModule
                 try {
                     int v = Integer.parseInt(params.get("invalidArgsMax").trim());
                     if (v >= 0) invalidArgsMax = v;
+                } catch (NumberFormatException ignored) {}
+            }
+            if (params.get("asyncWaitTimeoutMs") != null) {
+                try {
+                    long v = Long.parseLong(params.get("asyncWaitTimeoutMs").trim());
+                    if (v >= 0) asyncWaitTimeoutMs = v;
                 } catch (NumberFormatException ignored) {}
             }
             defaultSkillPackageName = getParamNonEmpty("defaultSkillPackageName", defaultSkillPackageName);
@@ -1794,6 +1889,10 @@ public class TLAiAgent extends TLBaseModule
             case TLAgentReport.ACTION:
                 // 子 agent（或技能/工作流）上报的过程汇报：中间层转发上级，会话 agent 推界面/记工作态
                 returnMsg = handleAgentReport(fromWho, msg);
+                break;
+            case TLAgentEvent.ACTION:
+                // 异步工具（返回 asyncHandle 的工具）的进展/终态事件：入会话事件队列，轮内 ChatTurn 取走
+                returnMsg = handleAgentEvent(fromWho, msg);
                 break;
             case "getAgentReports":
                 returnMsg = getAgentReports(msg);
@@ -3124,6 +3223,7 @@ public class TLAiAgent extends TLBaseModule
             seed.continueOnLengthMax = continueOnLengthMax;
             seed.maxTurnTokens = maxTurnTokens;
             seed.invalidArgsMax = invalidArgsMax;
+            seed.asyncWaitTimeoutMs = asyncWaitTimeoutMs;
             // 过程汇报路由（TLAgentReport）：ChatTurn 发自家过程汇报/向下透传给子 agent 用
             seed.reportTo = ctx.reportTo;
             seed.reportPath = ctx.agentPath;
@@ -3133,7 +3233,7 @@ public class TLAiAgent extends TLBaseModule
             TurnDeps turnDeps = new TurnDeps(getFactory(), this, llmProvider,
                     toolManager, toolExecutor, roles, roles, roles,
                     attachments, toolResultAppender, roles, roles,
-                    buildSubmitResultController(ctx));
+                    buildSubmitResultController(ctx), roles);
             ChatTurn turn = new ChatTurn("turn:" + name + ":" + ctx.roundId,
                     getFactory(), seed, turnDeps);
             turn.setConvergenceConfig(convergenceGateEnabled,
@@ -3189,7 +3289,7 @@ public class TLAiAgent extends TLBaseModule
      * 只服务当前这一轮（持有 ChatRunContext，用于 fromWho 等上下文）。
      */
     private final class TurnRoles implements TurnCommitter, TurnObserver,
-            TurnViewBuilder, StreamHandleRegistry, TurnSteering {
+            TurnViewBuilder, StreamHandleRegistry, TurnSteering, TurnAsyncEvents {
 
         private final ChatRunContext ctx;
 
@@ -3249,6 +3349,22 @@ public class TLAiAgent extends TLBaseModule
         @Override
         public List<SteerMessage> drainSteering(String sessionId) {
             return TLAiAgent.this.drainSteering(sessionId);
+        }
+
+        // ===== TurnAsyncEvents =====
+        @Override
+        public List<TLAgentEvent.Event> drain(String sessionId) {
+            return TLAiAgent.this.drainAgentEvents(sessionId);
+        }
+
+        @Override
+        public boolean await(String sessionId, long timeoutMs) throws InterruptedException {
+            return TLAiAgent.this.awaitAgentEvent(sessionId, timeoutMs);
+        }
+
+        @Override
+        public void discard(String sessionId, Set<String> handles) {
+            TLAiAgent.this.discardAgentEvents(sessionId, handles);
         }
 
         // ===== StreamHandleRegistry =====
@@ -3999,6 +4115,7 @@ public class TLAiAgent extends TLBaseModule
                 .setParam("hasRoundLock", sessionRoundLocks.containsKey(runSid))
                 .setParam("hasPendingInjection", pendingTaskInjections.containsKey(runSid))
                 .setParam("hasPendingSteering", pendingSteering.containsKey(runSid))
+                .setParam("hasPendingAgentEvents", pendingAgentEvents.containsKey(runSid))
                 .setParam("hasStreamHandle", streamHandles.containsKey(runSid));
     }
 
@@ -4025,6 +4142,7 @@ public class TLAiAgent extends TLBaseModule
                 if (sessionTokenUsage.remove(sessionId) != null) cleared = true;
                 if (pendingTaskInjections.remove(sessionId) != null) cleared = true;
                 if (pendingSteering.remove(sessionId) != null) cleared = true;
+                if (clearAgentEvents(sessionId)) cleared = true;
                 if (streamHandles.remove(sessionId) != null) cleared = true;
                 // H-16：过程汇报队列同样属于运行态/用户数据——旧实现两处清理都漏了它
                 if (sessionReports.remove(sessionId) != null) cleared = true;
@@ -4069,7 +4187,8 @@ public class TLAiAgent extends TLBaseModule
         for (String sid : targets) {
             if (getSessionRunCount(sid) > 0 || chatThreads.containsKey(sid)
                     || cancelFlags.containsKey(sid) || sessionTokenUsage.containsKey(sid)
-                    || streamHandles.containsKey(sid) || pendingTaskInjections.containsKey(sid))
+                    || streamHandles.containsKey(sid) || pendingTaskInjections.containsKey(sid)
+                    || pendingAgentEvents.containsKey(sid))
                 local.add(sid);
         }
         int stopped = 0;
@@ -4118,6 +4237,7 @@ public class TLAiAgent extends TLBaseModule
                         if (sessionTokenUsage.remove(sid) != null) any = true;
                         if (pendingTaskInjections.remove(sid) != null) any = true;
                         if (pendingSteering.remove(sid) != null) any = true;
+                        if (clearAgentEvents(sid)) any = true;
                         if (streamHandles.remove(sid) != null) any = true;
                         // H-16：过程汇报队列（含 agent 路径/工具文案）彻底删除时一并清
                         if (sessionReports.remove(sid) != null) any = true;

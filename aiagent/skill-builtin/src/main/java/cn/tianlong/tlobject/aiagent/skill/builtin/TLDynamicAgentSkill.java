@@ -1,9 +1,12 @@
 package cn.tianlong.tlobject.aiagent.skill.builtin;
 
+import cn.tianlong.tlobject.aiagent.TLAgentEvent;
 import cn.tianlong.tlobject.aiagent.TLAgentResult;
 import cn.tianlong.tlobject.aiagent.TLAgentReport;
 import cn.tianlong.tlobject.aiagent.TLBaseSkill;
 import cn.tianlong.tlobject.aiagent.TLConversationHistory;
+import cn.tianlong.tlobject.aiagent.workflow.TLAgentWorkflow;
+import cn.tianlong.tlobject.aiagent.workflow.TLWorkflowEngine;
 import cn.tianlong.tlobject.base.IObject;
 import cn.tianlong.tlobject.base.TLBaseModule;
 import cn.tianlong.tlobject.base.TLMsg;
@@ -33,6 +36,12 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -109,6 +118,22 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
     private int maxTotalChars = 16000;
     private int decomposeMaxAttempts = 2;
 
+    // ======================== 异步投递（后台执行 + 事件回传） ========================
+    /** 异步取消动作名（通用契约默认值；ChatTurn 收尾/取消时发到本技能模块，参数 asyncHandle） */
+    public static final String ACTION_CANCEL_ASYNC = "cancelAsync";
+    /** 异步投递模式：off=不同步走后台、auto=按规模自动（默认）、on=总是异步；嵌套深度>0 始终同步 */
+    private String asyncMode = "auto";
+    /** auto 模式规模阈值：可执行叶子数 >= 该值转异步（默认 3） */
+    private int asyncMinTasks = 3;
+    /** 异步后台执行线程池大小（同技能并发后台计划数上限） */
+    private int asyncMaxConcurrent = 4;
+    /** 异步计划运行中的进展事件最小间隔（ms；0=不发进展事件，只在终态通知一次） */
+    private long asyncProgressIntervalMs = 15000L;
+    /** 后台执行线程池（懒创建；daemon 线程） */
+    private volatile ExecutorService asyncExecutor;
+    /** 运行中的异步计划：runKey（计划文件规范路径）→ 运行句柄 */
+    private final Map<String, AsyncPlanRun> asyncRuns = new ConcurrentHashMap<>();
+
     public TLDynamicAgentSkill() {
         super();
     }
@@ -171,6 +196,22 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             decomposeMaxAttempts = intParam(params.get("decomposeMaxAttempts"), decomposeMaxAttempts);
             if (decomposeMaxAttempts < 1) decomposeMaxAttempts = 1;
             if (decomposeMaxAttempts > 3) decomposeMaxAttempts = 3;
+            // 异步投递：off/auto/on；auto 阈值、后台线程池大小、进展事件最小间隔
+            if (params.get("asyncMode") != null) {
+                String m = params.get("asyncMode").trim().toLowerCase(java.util.Locale.ROOT);
+                if ("off".equals(m) || "auto".equals(m) || "on".equals(m)) asyncMode = m;
+            }
+            asyncMinTasks = intParam(params.get("asyncMinTasks"), asyncMinTasks);
+            if (asyncMinTasks < 1) asyncMinTasks = 1;
+            asyncMaxConcurrent = intParam(params.get("asyncMaxConcurrent"), asyncMaxConcurrent);
+            if (asyncMaxConcurrent < 1) asyncMaxConcurrent = 1;
+            if (asyncMaxConcurrent > 16) asyncMaxConcurrent = 16;
+            if (params.get("asyncProgressIntervalMs") != null) {
+                try {
+                    long v = Long.parseLong(params.get("asyncProgressIntervalMs").trim());
+                    if (v >= 0) asyncProgressIntervalMs = v;
+                } catch (NumberFormatException ignored) { }
+            }
         }
         if (skillDescription == null || skillDescription.isEmpty()) {
             skillDescription = "把复合任务动态拆解为带依赖的子任务，并调度子 Agent 按依赖并行执行；"
@@ -186,7 +227,11 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                     + "resume=true=继续当前会话未完成的计划（不用带 task/tasks）。"
                     + "按复杂度自适应层级（简单任务 1 级扁平即可；必要时用 subtasks 逐层展开，最多 3 级）；"
                     + "复杂子任务可由 worker 再递归调用 dynamic_agent（深度上限 maxNestedDepth）；"
-                    + "fromTodo=true=直接按当前会话未完成的 todo 清单执行（可选）。";
+                    + "fromTodo=true=直接按当前会话未完成的 todo 清单执行（可选）。"
+                    + "多子任务/带依赖的较大计划会自动以后台异步方式派发：调用立即返回『已异步派发』及 handle，"
+                    + "子任务在后台继续执行并通过【异步任务进展/完成/失败】事件通知——收到终态事件后再汇总结果，"
+                    + "不要重复调用或轮询；也可显式传 async=true/false 强制本次异步/同步（嵌套调用始终同步）；"
+                    + "cancelAsync=true 取消当前会话正在后台执行的计划。";
         }
         if (parameterSchema == null || parameterSchema.isEmpty()) {
             parameterSchema = new LinkedHashMap<>();
@@ -214,6 +259,17 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             fromTodoProp.put("description", "true=直接按当前会话未完成的 todo 清单执行（task/tasks 为空且清单存在时生效；"
                     + "清单未完成条目作为顶层任务，默认 worker 执行）");
             parameterSchema.put("fromTodo", fromTodoProp);
+
+            Map<String, Object> asyncProp = new LinkedHashMap<>();
+            asyncProp.put("type", "boolean");
+            asyncProp.put("description", "可选：true=强制本次后台异步派发（立即返回 handle，完成后通过异步事件通知）；"
+                    + "false=强制同步等待结果。不填按规模自动（少量子任务同步；叶子较多/带依赖/层级计划的较大任务异步）");
+            parameterSchema.put("async", asyncProp);
+
+            Map<String, Object> cancelAsyncProp = new LinkedHashMap<>();
+            cancelAsyncProp.put("type", "boolean");
+            cancelAsyncProp.put("description", "true=取消当前会话正在后台执行的异步动态计划（无需传 task/tasks）");
+            parameterSchema.put("cancelAsync", cancelAsyncProp);
         }
     }
 
@@ -304,6 +360,36 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
 
     // ======================== 执行入口 ========================
 
+    /** 通用异步取消动作：ChatTurn 收尾/取消时按 asyncHandle 发来（默认动作 cancelAsync）。 */
+    @Override
+    protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
+        if (msg != null && ACTION_CANCEL_ASYNC.equals(msg.getAction())) {
+            return guard(ACTION_CANCEL_ASYNC, () -> handleCancelAsync(msg));
+        }
+        return super.checkMsgAction(fromWho, msg);
+    }
+
+    /** 取消后台异步计划（按 handle=planId 找到运行中的计划并中断其后台线程）。 */
+    private TLMsg handleCancelAsync(TLMsg msg) {
+        String handle = asStr(msg.getParam("asyncHandle", msg.getParam("handle", "")), "").trim();
+        if (handle.isEmpty())
+            return createMsg().setParam(RESULT, false).setParam("error", "missing asyncHandle");
+        AsyncPlanRun target = null;
+        for (AsyncPlanRun run : asyncRuns.values()) {
+            if (run.active && handle.equals(run.planId)) {
+                target = run;
+                break;
+            }
+        }
+        if (target == null)
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "no active async plan: " + handle);
+        boolean ok = cancelAsyncRun(target);
+        return createMsg().setParam(RESULT, ok)
+                .setParam("planId", handle)
+                .setParam("error", ok ? "" : "plan already finished");
+    }
+
     @Override
     @SuppressWarnings("unchecked")
     protected TLMsg execute(Object fromWho, TLMsg msg) {
@@ -319,7 +405,13 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                 if (msg.containsParam("resume")) input.put("resume", msg.getParam("resume"));
                 if (msg.containsParam("retryFailed")) input.put("retryFailed", msg.getParam("retryFailed"));
                 if (msg.containsParam("fromTodo")) input.put("fromTodo", msg.getParam("fromTodo"));
+                if (msg.containsParam("async")) input.put("async", msg.getParam("async"));
+                if (msg.containsParam("cancelAsync")) input.put("cancelAsync", msg.getParam("cancelAsync"));
             }
+            // 异步控制（显式参数覆盖自动判定；嵌套深度>0 始终同步）
+            Boolean explicitAsync = input.containsKey("async") && input.get("async") != null
+                    ? parseBool(input.get("async"), false) : null;
+            boolean cancelAsyncReq = parseBool(input.get("cancelAsync"), false);
             // 递归分解深度上限（worker 配了 dynamic_agent 可继续分解；深度沿系统参数链透传，超限才拒绝）
             int callDepth = parseDepth(msg.getSystemParam(AI_P_DYNAMIC_DEPTH, null));
             if (callDepth >= maxNestedDepth) {
@@ -349,6 +441,23 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
 
             Path jsonFile = Paths.get(dataDir).resolve(ctx.userId).resolve("tasks").resolve(ctx.sessionId + ".json");
             Path mdFile = Paths.get(dataDir).resolve(ctx.userId).resolve("tasks").resolve(ctx.sessionId + ".md");
+
+            // 异步计划守卫：同会话（计划文件）同时只允许一个后台运行的异步计划——否则两个后台
+            // 线程会互相覆盖同一份计划文件；取消请求也按此定位。
+            String runKey = jsonFile.toAbsolutePath().normalize().toString();
+            AsyncPlanRun activeRun = asyncRuns.get(runKey);
+            if (cancelAsyncReq) {
+                if (activeRun == null || !activeRun.active)
+                    return fail("当前会话没有正在后台执行的动态任务计划");
+                boolean cancelled = cancelAsyncRun(activeRun);
+                return cancelled
+                        ? ok("已请求取消后台异步计划 " + activeRun.planId
+                                + "（进行中的子任务会尽快停止；未完成任务之后可用 dynamic_agent(resume=true) 续跑）。")
+                        : fail("异步计划 " + activeRun.planId + " 已结束，无需取消");
+            }
+            if (activeRun != null && activeRun.active)
+                return fail("当前会话已有动态任务计划正在后台异步执行（planId=" + activeRun.planId
+                        + "）。请等待其完成事件通知；如需中止请传 cancelAsync=true 取消后再派发新任务。");
 
             PlanState plan;
             boolean resumed;
@@ -414,7 +523,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                             + buildOutputText(plan));
                 }
             }
-            return executePlan(plan, ctx, catalog, defaultAlias, jsonFile, mdFile);
+            return executePlan(plan, ctx, catalog, defaultAlias, jsonFile, mdFile, explicitAsync);
         } catch (Exception | IOError e) {
             putLog("DynamicAgentSkill error: " + e, LogLevel.ERROR);
             return fail("执行异常: " + msgOf(e));
@@ -443,7 +552,8 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
     }
 
     private TLMsg executePlan(PlanState plan, Ctx ctx, Map<String, AgentType> catalog,
-                              String defaultAlias, Path jsonFile, Path mdFile) throws IOException {
+                              String defaultAlias, Path jsonFile, Path mdFile,
+                              Boolean explicitAsync) throws IOException {
         refreshDerived(plan);
         // 依赖的上游已失败/跳过的 pending 叶子直接标 skipped（续跑场景）
         propagateDependencyFailures(plan);
@@ -509,6 +619,46 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         plan.status = derivePlanStatus(plan);
         savePlan(plan, jsonFile, mdFile, ctx);
 
+        TLMsg wfMsg = buildWorkflowMsg(plan, ctx, nodes, edges);
+        // 拆解完成的任务说明：汇报给会话 agent/界面（模型过程说明之外的结构化计划概述）
+        publishPlanReport(plan, ctx);
+
+        // 异步投递判定：较大/串行/层级计划走后台（调用立即返回 handle，后台完成后发异步事件）
+        boolean hasSerialDeps = false;
+        for (TaskState t : runnable) {
+            for (String d : t.deps) {
+                if (runnableIds.contains(d)) { hasSerialDeps = true; break; }
+            }
+            if (hasSerialDeps) break;
+        }
+        if (shouldUseAsync(explicitAsync, plan, ctx, runnable.size(), hasSerialDeps)) {
+            return startAsyncPlan(jsonFile, mdFile, plan, ctx, runnable, nodeToTask, wfMsg);
+        }
+
+        lastWorkflowFamilyName = workflowModule;
+        TLMsg wfRet;
+        Exception invokeErr = null;
+        try {
+            wfRet = invokeWorkflow(wfMsg);
+        } catch (Exception e) {
+            putLog("dynamic workflow invoke failed: " + e, LogLevel.WARN);
+            wfRet = null;
+            invokeErr = e;
+        } finally {
+            // 动态节点 Agent 启动时会把自己及子模块（aiContext/toolManager 下本地技能等）注册进
+            // 控制中心全局注册表（TLModuleRegistry，familyName 形如 dynamicWorkflow:dpXXX_t1[:子模块]，
+            // planId 每计划唯一）——工作流结束后必须注销，否则注册表永久持有节点实例，随每次编排累积；
+            // 级联注销删节点家族下全部后代。
+            unregisterNodeInstances(nodeToTask.keySet());
+        }
+        return applyWorkflowResult(plan, runnable, nodeToTask, wfRet, invokeErr, false,
+                jsonFile, mdFile, ctx).result;
+    }
+
+    /** 组装工作流执行消息（节点/边 + 会话/身份/汇报路由/计划进度元数据）。 */
+    private TLMsg buildWorkflowMsg(PlanState plan, Ctx ctx,
+                                   Map<String, Map<String, String>> nodes,
+                                   List<Map<String, String>> edges) {
         // 不把 plan.goal（完整原始任务）作为工作流初始输入下发给节点：叶子只应拿到自己的
         // instruction（自包含）——否则每个源叶子都会看到全局任务，各自重复执行/核对全部子任务
         // （2027-01-01 真机：fileAgent 叶子据此把 6 个文件+汇总全写一遍并反复核验，撞 30 次
@@ -532,8 +682,6 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                 wfMsg.setSystemParam(TLAgentReport.P_REPORT_PATH, callerPath);
             wfMsg.setSystemParam(TLAgentReport.P_REPORT_DEPTH, String.valueOf(ctx.reportDepth));
         }
-        // 拆解完成的任务说明：汇报给会话 agent/界面（模型过程说明之外的结构化计划概述）
-        publishPlanReport(plan, ctx);
         // 计划/分组进度与嵌套关联：工作流 publisher 读取 input 的 plan 系统参数并写入 workflowProgress
         wfMsg.setSystemParam(AI_P_PLAN_ID, plan.planId);
         wfMsg.setSystemParam(AI_P_PLAN_REVISION, String.valueOf(plan.revision));
@@ -546,35 +694,38 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         wfMsg.setSystemParam(AI_P_DYNAMIC_DEPTH, String.valueOf(plan.depth + 1));
         // 嵌套调用创建的 workflow 并发钳制（顶层仍用 dynamicWorkflow_config 的 maxParallel）
         if (plan.depth >= 1) wfMsg.setParam("maxParallel", nestedMaxParallel);
+        return wfMsg;
+    }
 
-        lastWorkflowFamilyName = workflowModule;
-        TLMsg wfRet;
-        try {
-            wfRet = invokeWorkflow(wfMsg);
-        } catch (Exception e) {
-            putLog("dynamic workflow invoke failed: " + e, LogLevel.WARN);
-            wfRet = null;
-        } finally {
-            // 动态节点 Agent 启动时会把自己及子模块（aiContext/toolManager 下本地技能等）注册进
-            // 控制中心全局注册表（TLModuleRegistry，familyName 形如 dynamicWorkflow:dpXXX_t1[:子模块]，
-            // planId 每计划唯一）——工作流结束后必须注销，否则注册表永久持有节点实例，随每次编排累积；
-            // 级联注销删节点家族下全部后代。
-            unregisterNodeInstances(nodeToTask.keySet());
-        }
+    /** 同步/异步执行结果回写计划（状态映射、文件汇总、落盘）；返回结果消息+结构化文件集。 */
+    private PlanOutcome applyWorkflowResult(PlanState plan, List<TaskState> runnable,
+                                            Map<String, String> nodeToTask, TLMsg wfRet,
+                                            Exception invokeErr, boolean cancelled,
+                                            Path jsonFile, Path mdFile, Ctx ctx) throws IOException {
+        PlanOutcome out = new PlanOutcome();
+        out.cancelled = cancelled;
         if (wfRet == null) {
             resetRunningToPending(plan, runnable);
             plan.revision++;
             refreshDerived(plan);
             plan.status = derivePlanStatus(plan);
             savePlan(plan, jsonFile, mdFile, ctx);
-            return fail("工作流模块无响应（" + workflowModule + "），本轮未执行子任务。\n"
-                    + buildOutputText(plan));
+            if (cancelled) {
+                String text = "动态任务计划已取消。\n" + buildOutputText(plan);
+                out.result = createMsg().setParam(RESULT, false)
+                        .setParam(AI_P_ERRORCODE, "dynamic_task_cancelled")
+                        .setParam(AI_P_SKILLOUTPUT, text);
+            } else {
+                String detail = invokeErr != null ? ("（" + msgOf(invokeErr) + "）") : "";
+                out.result = fail("工作流模块无响应（" + workflowModule + "）" + detail
+                        + "，本轮未执行子任务。\n" + buildOutputText(plan));
+            }
+            out.ok = false;
+            return out;
         }
-
         Map<String, String> nodeStatus = toStringMap(wfRet.getParam("nodeStatus"));
         Map<String, TLMsg> nodeOutputs = toNodeOutputMap(wfRet.getParam("nodeOutputs"));
         if (nodeOutputs == null) nodeOutputs = toNodeOutputMap(wfRet.getParam(WORKFLOW_OUTPUT));
-
         if ((nodeStatus == null || nodeStatus.isEmpty()) && !wfRet.parseBoolean(RESULT, false)) {
             String err = wfRet.getStringParam("error", wfRet.getStringParam(AI_P_RESPONSE, "工作流执行失败"));
             resetRunningToPending(plan, runnable);
@@ -582,7 +733,16 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             refreshDerived(plan);
             plan.status = derivePlanStatus(plan);
             savePlan(plan, jsonFile, mdFile, ctx);
-            return fail("工作流执行失败：" + err + "\n" + buildOutputText(plan));
+            if (cancelled) {
+                String text = "动态任务计划已取消。\n" + buildOutputText(plan);
+                out.result = createMsg().setParam(RESULT, false)
+                        .setParam(AI_P_ERRORCODE, "dynamic_task_cancelled")
+                        .setParam(AI_P_SKILLOUTPUT, text);
+            } else {
+                out.result = fail("工作流执行失败：" + err + "\n" + buildOutputText(plan));
+            }
+            out.ok = false;
+            return out;
         }
 
         Set<String> files = new LinkedHashSet<>();
@@ -593,30 +753,30 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             TaskState t = plan.findTask(en.getValue());
             if (t == null) continue;
             String st = nodeStatus != null ? nodeStatus.get(nid) : null;
-            TLMsg out = nodeOutputs != null ? nodeOutputs.get(nid) : null;
-            if (out != null) {
-                addStrings(out.getParam(AI_P_TURN_FILES), files);
-                addStrings(out.getParam(AI_P_TURN_DELETED_FILES), deletedFiles);
+            TLMsg outNode = nodeOutputs != null ? nodeOutputs.get(nid) : null;
+            if (outNode != null) {
+                addStrings(outNode.getParam(AI_P_TURN_FILES), files);
+                addStrings(outNode.getParam(AI_P_TURN_DELETED_FILES), deletedFiles);
             }
             if ("DONE".equals(st)) {
-                String envIssue = nodeEnvelopeIssue(out);
+                String envIssue = nodeEnvelopeIssue(outNode);
                 if (envIssue != null) {
                     // 节点 Agent 信封非 completed（迭代上限截断/请求澄清/失败/输出截断等）：
                     // 工作流只看 RESULT 会把它当 DONE，编排层按失败处理，避免下游误以为已完成
                     t.status = "failed";
                     t.error = truncate(envIssue, 2000);
-                    t.result = truncate(extractNodeOutput(out), 4000);
+                    t.result = truncate(extractNodeOutput(outNode), 4000);
                     t.finishedAt = endTs;
                     annotatePartialOutput(t);
                 } else {
                     t.status = "done";
-                    t.result = truncate(extractNodeOutput(out), 4000);
+                    t.result = truncate(extractNodeOutput(outNode), 4000);
                     t.error = "";
                     t.finishedAt = endTs;
                 }
             } else if (st != null && st.startsWith("FAILED")) {
                 t.status = "failed";
-                String detail = extractNodeOutput(out);
+                String detail = extractNodeOutput(outNode);
                 t.error = !detail.isEmpty() ? truncate(detail, 2000) : ("节点执行失败（" + st + "）");
                 t.result = "";
                 t.finishedAt = endTs;
@@ -638,7 +798,277 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         refreshDerived(plan);
         plan.status = derivePlanStatus(plan);
         savePlan(plan, jsonFile, mdFile, ctx);
-        return buildPlanResult(plan, files, deletedFiles);
+        out.files = files;
+        out.deletedFiles = deletedFiles;
+        out.result = buildPlanResult(plan, files, deletedFiles);
+        out.ok = out.result.parseBoolean(RESULT, false);
+        return out;
+    }
+
+    /** 工作流结果回写产出（同步返回结果消息 / 异步终态事件数据都从这里取）。 */
+    private static final class PlanOutcome {
+        TLMsg result;
+        boolean ok;
+        boolean cancelled;
+        Set<String> files = new LinkedHashSet<>();
+        Set<String> deletedFiles = new LinkedHashSet<>();
+    }
+
+    // ======================== 异步投递 ========================
+
+    private boolean shouldUseAsync(Boolean explicitAsync, PlanState plan, Ctx ctx,
+                                   int leafCount, boolean hasSerialDeps) {
+        // 嵌套层（工作流节点内再调 dynamic_agent）始终同步：节点自身在等结果，且父计划已在外层异步
+        if (plan.depth > 0 || ctx.depth > 0) return false;
+        // 没有父级事件通道（非 ChatTurn 调用/端点已回收）：后台完成也没人收事件 → 同步
+        if (ctx.reportTo == null || ctx.reportTo.isEmpty()) return false;
+        if (TLAgentReport.resolveEndpoint(ctx.reportTo) == null) return false;
+        if (explicitAsync != null) return explicitAsync;
+        if ("off".equals(asyncMode)) return false;
+        if ("on".equals(asyncMode)) return true;
+        // auto：按规模——叶子数达阈值 / 存在串行依赖（多批次）/ 层级计划（有 subtasks）
+        if (leafCount >= asyncMinTasks || hasSerialDeps) return true;
+        for (TaskState t : plan.tasks) {
+            if (t != null && t.parentId != null && !t.parentId.isEmpty()) return true;
+        }
+        return false;
+    }
+
+    private TLMsg startAsyncPlan(Path jsonFile, Path mdFile, PlanState plan, Ctx ctx,
+                                 List<TaskState> runnable, Map<String, String> nodeToTask,
+                                 TLMsg wfMsg) {
+        String runKey = jsonFile.toAbsolutePath().normalize().toString();
+        AsyncPlanRun run = new AsyncPlanRun();
+        run.planId = plan.planId;
+        run.runKey = runKey;
+        run.active = true;
+        asyncRuns.put(runKey, run);
+        AsyncProgressTracker tracker = new AsyncProgressTracker(plan, nodeToTask, ctx, run);
+        wfMsg.setParam(TLAgentWorkflow.P_NODE_STATUS_HOOK, (TLWorkflowEngine.NodeProgressListener) tracker);
+        try {
+            getAsyncExecutor().submit(() -> runAsyncPlan(run, plan, ctx, jsonFile, mdFile,
+                    runnable, nodeToTask, wfMsg));
+        } catch (Throwable e) {
+            run.active = false;
+            asyncRuns.remove(runKey, run);
+            return fail("异步派发失败（后台线程池不可用）：" + msgOf(e) + "\n" + buildOutputText(plan));
+        }
+        int leaves = leavesOf(plan).size();
+        String text = "已异步派发动态任务计划 " + plan.planId + "（" + leaves + " 项子任务）。"
+                + "任务正在后台执行，进展/结果会通过【异步任务事件】通知；收到终态事件后再汇总结果，"
+                + "不要重复调用 dynamic_agent，也不需要轮询。\n"
+                + buildPlanBrief(plan)
+                + "\n（等待期间可继续处理其他独立工作；如需中止可调用 dynamic_agent(cancelAsync=true)。）";
+        TLMsg ret = createMsg().setParam(RESULT, true)
+                .setParam(AI_P_SKILLOUTPUT, truncate(text, maxTotalChars));
+        ret.setParam("asyncHandle", plan.planId);
+        ret.setParam("asyncCancelAction", ACTION_CANCEL_ASYNC);
+        return ret;
+    }
+
+    /** 后台线程：执行工作流（带节点状态钩子）→ 回写计划 → 发终态异步事件；异常也保证发终态事件。 */
+    private void runAsyncPlan(AsyncPlanRun run, PlanState plan, Ctx ctx, Path jsonFile, Path mdFile,
+                              List<TaskState> runnable, Map<String, String> nodeToTask, TLMsg wfMsg) {
+        run.thread = Thread.currentThread();
+        if (run.cancel.get()) Thread.currentThread().interrupt();
+        TLMsg wfRet = null;
+        Exception invokeErr = null;
+        try {
+            lastWorkflowFamilyName = workflowModule;
+            wfRet = invokeWorkflow(wfMsg);
+        } catch (Throwable t) {
+            putLog("dynamic async workflow invoke failed: " + t, LogLevel.WARN);
+            invokeErr = (t instanceof Exception) ? (Exception) t : new RuntimeException(t);
+        } finally {
+            unregisterNodeInstances(nodeToTask.keySet());
+        }
+        boolean interruptedFlag = Thread.interrupted();
+        boolean cancelled = run.cancel.get() || interruptedFlag;
+        PlanOutcome out = null;
+        try {
+            out = applyWorkflowResult(plan, runnable, nodeToTask, wfRet, invokeErr, cancelled,
+                    jsonFile, mdFile, ctx);
+        } catch (Throwable t) {
+            putLog("dynamic async plan write-back failed: " + t, LogLevel.ERROR);
+        }
+        // 先摘 active 再发事件：父 agent 收到终态事件后可立即派发新计划（不被同会话守卫挡住）
+        run.active = false;
+        run.thread = null;
+        asyncRuns.remove(run.runKey, run);
+        String kind;
+        String text;
+        boolean ok = out != null && out.ok;
+        if (cancelled) {
+            kind = TLAgentEvent.KIND_CANCELLED;
+            text = out != null ? out.result.getStringParam(AI_P_SKILLOUTPUT, buildOutputText(plan))
+                    : buildOutputText(plan);
+            if (!text.startsWith("动态任务计划已取消"))
+                text = "动态任务计划已取消（已完成的子任务结果保留，未完成任务可之后 resume=true 续跑）。\n" + text;
+        } else if (out == null) {
+            kind = TLAgentEvent.KIND_FAILED;
+            text = "动态任务计划 " + plan.planId + " 执行结果回写失败（详见日志）。\n" + buildOutputText(plan);
+        } else if (ok) {
+            kind = TLAgentEvent.KIND_DONE;
+            text = out.result.getStringParam(AI_P_SKILLOUTPUT, buildOutputText(plan));
+        } else {
+            kind = TLAgentEvent.KIND_FAILED;
+            text = out.result.getStringParam(AI_P_SKILLOUTPUT, buildOutputText(plan));
+        }
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("planId", plan.planId);
+        data.put("status", plan.status == null ? "" : plan.status);
+        data.put("ok", ok);
+        if (out != null && out.files != null && !out.files.isEmpty())
+            data.put("files", new ArrayList<>(out.files));
+        if (out != null && out.deletedFiles != null && !out.deletedFiles.isEmpty())
+            data.put("deletedFiles", new ArrayList<>(out.deletedFiles));
+        sendAsyncEvent(ctx, plan.planId, kind, text, true, data);
+        putLog("dynamic async plan finished: planId=" + plan.planId + " kind=" + kind
+                + " status=" + plan.status, LogLevel.INFO);
+    }
+
+    /** 异步事件发送到调用方 agent 端点（ctx.reportTo，经 TLAgentReport.resolveEndpoint 解析）。异常全吞。 */
+    private void sendAsyncEvent(Ctx ctx, String handle, String kind, String text,
+                                boolean terminal, Map<String, Object> data) {
+        if (ctx == null || ctx.reportTo == null || ctx.reportTo.isEmpty()) return;
+        try {
+            IObject target = TLAgentReport.resolveEndpoint(ctx.reportTo);
+            if (target == null) {
+                putLog("dynamic async event dropped: report endpoint not found handle=" + handle,
+                        LogLevel.WARN);
+                return;
+            }
+            String sid = !ctx.sysSid.isEmpty() ? ctx.sysSid : ctx.sessionId;
+            TLMsg evt = TLAgentEvent.build(handle, kind, text, terminal, data,
+                    sid, ctx.sysRoot, ctx.sysRoundId, ctx.sysUserId);
+            // 同步投递：进展/终态事件必须按顺序到达调用方 agent 的事件队列（异步线程投递会乱序）
+            evt.setWaitFlag(true);
+            putMsg(target, evt);
+        } catch (Throwable t) {
+            try { putLog("dynamic async event send failed: " + t, LogLevel.DEBUG); } catch (Throwable ignored) { }
+        }
+    }
+
+    /** 取消运行中的异步计划：置取消标记并中断后台线程（引擎收到中断→取消在跑节点→落 partial 结果）。 */
+    private boolean cancelAsyncRun(AsyncPlanRun run) {
+        if (run == null || !run.active) return false;
+        run.cancel.set(true);
+        Thread t = run.thread;
+        if (t != null) t.interrupt();
+        putLog("dynamic async plan cancel requested: planId=" + run.planId, LogLevel.INFO);
+        return true;
+    }
+
+    private ExecutorService getAsyncExecutor() {
+        ExecutorService ex = asyncExecutor;
+        if (ex != null) return ex;
+        synchronized (this) {
+            if (asyncExecutor == null) {
+                final AtomicInteger seq = new AtomicInteger(1);
+                ThreadFactory tf = r -> {
+                    Thread t = new Thread(r, "dynamic-async-" + seq.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                };
+                asyncExecutor = Executors.newFixedThreadPool(asyncMaxConcurrent, tf);
+            }
+            return asyncExecutor;
+        }
+    }
+
+    @Override
+    protected void shutdownScheduledServices() {
+        try {
+            for (AsyncPlanRun run : asyncRuns.values()) {
+                run.cancel.set(true);
+                Thread t = run.thread;
+                if (t != null) t.interrupt();
+            }
+        } catch (Throwable ignored) { }
+        ExecutorService ex = asyncExecutor;
+        if (ex != null) {
+            try { ex.shutdownNow(); } catch (Throwable ignored) { }
+            asyncExecutor = null;
+        }
+        super.shutdownScheduledServices();
+    }
+
+    /** 异步计划进度钩子：节点 DONE/FAILED/SKIPPED → 按最小间隔合并发进展事件（终态由 runAsyncPlan 发）。 */
+    private final class AsyncProgressTracker implements TLWorkflowEngine.NodeProgressListener {
+        private final PlanState plan;
+        private final Map<String, String> nodeToTask;
+        private final Ctx ctx;
+        private final AsyncPlanRun run;
+        private final int leafTotal;
+        private final List<String> recent = new ArrayList<>();
+        private long lastEmitTs = System.currentTimeMillis();
+        private int doneCount;
+        private int failedCount;
+
+        AsyncProgressTracker(PlanState plan, Map<String, String> nodeToTask, Ctx ctx, AsyncPlanRun run) {
+            this.plan = plan;
+            this.nodeToTask = nodeToTask;
+            this.ctx = ctx;
+            this.run = run;
+            this.leafTotal = leavesOf(plan).size();
+        }
+
+        @Override
+        public synchronized void onNodeStatus(String nodeId, String status, long durationMs, String detail) {
+            if (run.cancel.get() || nodeId == null || "_workflow".equals(nodeId)) return;
+            String taskId = nodeToTask != null ? nodeToTask.get(nodeId) : null;
+            if (taskId == null) return;
+            TaskState t = plan.findTask(taskId);
+            String title = t != null ? displayTitle(t) : taskId;
+            if ("DONE".equals(status)) {
+                doneCount++;
+                recent.add(taskId + " " + title + " 完成"
+                        + (durationMs > 0 ? "（" + (durationMs / 1000) + "s）" : ""));
+            } else if (status != null && status.startsWith("FAILED")) {
+                failedCount++;
+                recent.add(taskId + " " + title + " 失败"
+                        + (detail != null && !detail.isEmpty() ? "（" + detail + "）" : ""));
+            } else if ("SKIPPED".equals(status)) {
+                recent.add(taskId + " " + title + " 跳过");
+            } else {
+                return;
+            }
+            long now = System.currentTimeMillis();
+            if (asyncProgressIntervalMs > 0 && now - lastEmitTs >= asyncProgressIntervalMs
+                    && !recent.isEmpty()) {
+                emitProgress();
+            }
+        }
+
+        private void emitProgress() {
+            StringBuilder sb = new StringBuilder("动态任务计划 ").append(plan.planId)
+                    .append(" 进展：已完成 ").append(doneCount).append("/").append(leafTotal)
+                    .append("，失败 ").append(failedCount).append("。最近结束：");
+            int shown = 0;
+            for (String s : recent) {
+                if (shown >= 8) { sb.append("…"); break; }
+                if (shown > 0) sb.append("；");
+                sb.append(s);
+                shown++;
+            }
+            recent.clear();
+            lastEmitTs = System.currentTimeMillis();
+            Map<String, Object> data = new LinkedHashMap<>();
+            data.put("planId", plan.planId);
+            data.put("done", doneCount);
+            data.put("failed", failedCount);
+            data.put("total", leafTotal);
+            sendAsyncEvent(ctx, plan.planId, TLAgentEvent.KIND_PROGRESS, sb.toString(), false, data);
+        }
+    }
+
+    /** 运行中的异步计划句柄。 */
+    private static final class AsyncPlanRun {
+        String planId = "";
+        String runKey = "";
+        volatile boolean active = true;
+        final AtomicBoolean cancel = new AtomicBoolean(false);
+        volatile Thread thread;
     }
 
     /** 叶子节点 attrs 的分工/进度元数据（_ui. 前缀；runAgentNode 过滤不传给 worker，publisher 读取发事件）。 */

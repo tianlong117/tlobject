@@ -11,6 +11,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -116,6 +117,23 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
     /** 自动委托是否已注入（仅普通用户轮首轮一次） */
     private boolean autoDelegated;
 
+    /** 异步工具（返回 asyncHandle 的工具）：handle → 发起任务（轮内未完成时等待事件；终态/取消时发取消消息） */
+    private static final class AsyncPending {
+        final String handle;
+        final TLToolExecutor.ToolTask task;
+        final String cancelAction;
+
+        AsyncPending(String handle, TLToolExecutor.ToolTask task, String cancelAction) {
+            this.handle = handle;
+            this.task = task;
+            this.cancelAction = cancelAction;
+        }
+    }
+    private final Map<String, AsyncPending> pendingAsync = new LinkedHashMap<>();
+    /** 异步事件/等待带来的额外迭代预算：每注入一个事件批次 +1（封顶），不挤占原步数预算 */
+    private int asyncBonusIterations;
+    private static final int ASYNC_BONUS_MAX = 100;
+
     /** 生产构造器：带 factory（putLog 走日志模块）。 */
     ChatTurn(String name, TLObjectFactory factory, TurnSeed seed, TurnDeps deps) {
         super(name, factory);
@@ -175,9 +193,18 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
         if (phase != Phase.CREATED)
             throw new IllegalStateException("ChatTurn.run called twice: " + seed.roundId);
         phase = Phase.RUNNING;
+        try {
+            return runLoop();
+        } catch (RuntimeException | Error e) {
+            // 异常逃出主循环：不留孤儿后台异步任务
+            cancelPendingAsync();
+            throw e;
+        }
+    }
 
+    private TLMsg runLoop() {
         int maxIterations = seed.maxToolCallIterations > 0 ? seed.maxToolCallIterations : 10;
-        while (iteration < maxIterations) {
+        while (iteration < maxIterations + asyncBonusIterations) {
             ThreadTask.checkPauseHere();
             if (isCancelled() || ThreadTask.isCurrentCancelled()) {
                 boolean byUser = isCancelled();
@@ -226,7 +253,8 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             // 本安全点新到的插话/上一步新增但未落盘的消息；无条件写会让 iter2+ 顶部把工具
             // 批次后刚写的整轮原样再写一遍（同 roundId last-wins，纯浪费）。
             int drainedTop = drainSteeringIntoHistory();
-            if (drainedTop > 0 || historyDirty) {
+            int drainedAsyncTop = drainAsyncEventsIntoHistory();
+            if (drainedTop > 0 || drainedAsyncTop > 0 || historyDirty) {
                 deps.committer.checkpoint(record());
                 historyDirty = false;
             }
@@ -336,6 +364,26 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                         if (seal != null && !seal.isEmpty())
                             seed.sink.onNarration(seal, true, iteration);
                     }
+                    deps.committer.checkpoint(record());
+                    continue;
+                }
+                // 异步工具仍在后台执行：模型此刻的"终答"只是暂时没有其他可做——不落终答，
+                // 把文字当过程旁白，等待事件（进展/终态事件到达后注入历史并继续下一轮 LLM；
+                // 取消/等待超时则收口）。
+                if (!pendingAsync.isEmpty()) {
+                    if (drainAsyncEventsIntoHistory() > 0) {
+                        deps.committer.checkpoint(record());
+                        continue;
+                    }
+                    String interim = rawResponse == null ? "" : rawResponse.trim();
+                    if (!interim.isEmpty()) {
+                        if (seed.sink != null && !seed.sink.isNull())
+                            seed.sink.onNarration(interim, isStreaming(), iteration);
+                        else
+                            emitAgentReport(TLAgentReport.KIND_NARRATION, interim, false);
+                    }
+                    TurnOutcome waited = waitForAsyncCompletion();
+                    if (waited != null) return finish(waited);
                     deps.committer.checkpoint(record());
                     continue;
                 }
@@ -577,6 +625,9 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 return finish(new TurnOutcome.Completed(fail, iteration, tokens(),
                         reasoningOut(), finalAssistantIdx));
             }
+            // 异步工具契约：带 asyncHandle 的结果=后台仍在执行——立即登记（先于控制态分支/
+            // 终态判定，保证任何收尾路径都能发出取消消息，不留孤儿后台任务）
+            registerAsyncHandles(tasks, resultsOf(execResult));
 
             // 畸形工具调用预算：模型输出格式劣化（参数 JSON 被截断/混入 DSML 残片等）时反复回喂错误
             // 只会白耗步数——按「连续」计数达上限直接 NoProgress 收尾；中间有正常批次即清零
@@ -930,6 +981,13 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
         if (drainSteeringIntoHistory() > 0) {
             appendSubmitToolMessage(tc,
                     "已收到用户插话，请结合新指令确认/修正结果后再调用 submit_result。");
+            return null;
+        }
+        // 异步工具仍在执行：不能提前提交最终结果（后台结果尚未汇总）
+        if (!pendingAsync.isEmpty()) {
+            appendSubmitToolMessage(tc,
+                    "还有异步任务在后台执行（handle=" + pendingAsync.keySet()
+                            + "），暂不能提交最终结果；请等待【异步任务完成】/【异步任务失败】事件后再调用 submit_result 汇总提交。");
             return null;
         }
         submitPayload = v.payload;
@@ -1534,6 +1592,8 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
 
     private TLMsg finish(TurnOutcome outcome) {
         phase = Phase.COMMITTED;
+        // 兜底：任何终态都不留孤儿后台异步任务（正常完成时 pendingAsync 已为空，此调用无操作）
+        cancelPendingAsync();
         CommitResult cr = deps.committer.commit(record(), outcome);
         sendFinalFrame(outcome, cr);
         phase = Phase.CLOSED;
@@ -1766,6 +1826,195 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             putLog("[turn:" + seed.roundId + "] steering applied: " + s.steerId, LogLevel.INFO);
         }
         return n;
+    }
+
+    // ==================== 异步工具（asyncHandle 协议） ====================
+
+    /** 登记本批工具结果里的异步句柄（ToolResult.asyncHandle 非空=后台仍在执行）。 */
+    private void registerAsyncHandles(List<TLToolExecutor.ToolTask> tasks,
+                                      List<TLToolExecutor.ToolResult> results) {
+        if (results == null || results.isEmpty()) return;
+        for (TLToolExecutor.ToolResult r : results) {
+            if (r == null || r.asyncHandle == null || r.asyncHandle.isEmpty()) continue;
+            TLToolExecutor.ToolTask task = null;
+            if (tasks != null) {
+                for (TLToolExecutor.ToolTask t : tasks) {
+                    if (t != null && t.toolCallId != null && t.toolCallId.equals(r.toolCallId)) {
+                        task = t;
+                        break;
+                    }
+                }
+            }
+            pendingAsync.put(r.asyncHandle, new AsyncPending(r.asyncHandle, task, r.asyncCancelAction));
+            String tool = task == null ? "" : (task.functionName != null && !task.functionName.isEmpty()
+                    ? task.functionName : task.moduleName);
+            putLog("[turn:" + seed.roundId + "] async tool dispatched: handle=" + r.asyncHandle
+                    + " tool=" + tool, LogLevel.INFO);
+        }
+    }
+
+    /**
+     * 取走会话异步事件并把本轮的 pending handle 事件注入历史（user 消息：明确事件头/终态提示）；
+     * 终态事件解除 handle 并归集结构化文件报告（files/deletedFiles → 下载框）。未知/旧轮事件丢弃。
+     * 每次注入至少 1 条则给本轮追加 1 次迭代预算（事件驱动的 LLM 回复不挤占原步数预算）。
+     * @return 注入条数
+     */
+    private int drainAsyncEventsIntoHistory() {
+        if (deps.asyncEvents == null) return 0;
+        List<TLAgentEvent.Event> events;
+        try {
+            events = deps.asyncEvents.drain(seed.sessionId);
+        } catch (Exception e) {
+            putLog("[turn:" + seed.roundId + "] drain async events failed: " + e, LogLevel.WARN);
+            return 0;
+        }
+        if (events == null || events.isEmpty()) return 0;
+        if (pendingAsync.isEmpty()) return 0;   // 无 pending（旧轮/重复事件）：队列已取空，直接丢弃
+        int n = 0;
+        for (TLAgentEvent.Event e : events) {
+            if (e == null || e.handle == null) continue;
+            if (!pendingAsync.containsKey(e.handle)) continue;   // 未知/已终态 handle：丢弃
+            history.add(new TLConversationHistory(TLConversationHistory.Role.user,
+                    formatAsyncEvent(e)));
+            n++;
+            putLog("[turn:" + seed.roundId + "] async event applied: handle=" + e.handle
+                    + " kind=" + e.kind + " terminal=" + e.terminal, LogLevel.INFO);
+            if (e.terminal || TLAgentEvent.isTerminalKind(e.kind)) {
+                pendingAsync.remove(e.handle);
+                recordAsyncFiles(e);
+            }
+        }
+        if (n > 0) {
+            historyDirty = true;
+            if (asyncBonusIterations < ASYNC_BONUS_MAX) asyncBonusIterations++;
+        }
+        return n;
+    }
+
+    /** 异步事件 → 注入历史的消息文本（user 角色）：事件头 + handle + 终态/进展处理提示。 */
+    static String formatAsyncEvent(TLAgentEvent.Event e) {
+        String kind = e.kind == null ? "" : e.kind;
+        String head;
+        if (TLAgentEvent.KIND_DONE.equals(kind)) head = "【异步任务完成】";
+        else if (TLAgentEvent.KIND_FAILED.equals(kind)) head = "【异步任务失败】";
+        else if (TLAgentEvent.KIND_CANCELLED.equals(kind)) head = "【异步任务已取消】";
+        else head = "【异步任务进展】";
+        StringBuilder sb = new StringBuilder(head).append(" handle=").append(e.handle).append("\n");
+        if (e.text != null && !e.text.isEmpty()) sb.append(e.text);
+        if (e.terminal || TLAgentEvent.isTerminalKind(kind)) {
+            sb.append("\n（这是后台异步任务的终态事件，对应异步工具调用已结束。请基于以上结果继续：")
+                    .append("若还有其他待完成的工作先完成；全部完成后向用户汇总结果")
+                    .append("（如需 submit_result 提交则现在提交）。）");
+        } else {
+            sb.append("\n（这是后台异步任务的进展事件，任务尚未结束；可继续处理其他工作或等待后续事件，不要现在结束本轮。）");
+        }
+        return sb.toString();
+    }
+
+    /** 终态事件里的结构化文件报告（files/deletedFiles）计入本轮文件归集（下载框）。 */
+    private void recordAsyncFiles(TLAgentEvent.Event e) {
+        if (e.data == null || e.data.isEmpty()) return;
+        fileTracker.recordExternalFiles(asStringList(e.data.get("files")),
+                asStringList(e.data.get("deletedFiles")));
+    }
+
+    private static List<String> asStringList(Object v) {
+        if (!(v instanceof List)) return null;
+        List<String> out = new ArrayList<>();
+        for (Object o : (List<?>) v) if (o != null) out.add(String.valueOf(o));
+        return out;
+    }
+
+    /**
+     * 模型暂无工具可调（打算终答）但仍有 pending 异步 handle 时进入等待：
+     * 阻塞等事件/插话/取消/等待超时；事件注入历史后返回 null（主循环 continue，下一轮 LLM 处理）。
+     * @return 非 null=需要立即终态（取消/线程中断）
+     */
+    private TurnOutcome waitForAsyncCompletion() {
+        long waitStart = System.currentTimeMillis();
+        long maxWait = seed.asyncWaitTimeoutMs;
+        putLog("[turn:" + seed.roundId + "] waiting async events, pending=" + pendingAsync.keySet(),
+                LogLevel.INFO);
+        while (!pendingAsync.isEmpty()) {
+            if (isCancelled() || Thread.currentThread().isInterrupted()) {
+                Thread.interrupted();
+                boolean byUser = isCancelled();
+                return new TurnOutcome.Aborted(byUser ? "user" : "threadTaskCancelled",
+                        byUser, tokens(), iteration);
+            }
+            if (drainAsyncEventsIntoHistory() > 0) return null;
+            if (drainSteeringIntoHistory() > 0) return null;
+            if (deps.asyncEvents == null) {
+                // 无事件通道（旧测试/嵌入调用）：不能干等——取消并让模型基于已有结果收尾
+                cancelPendingAsync();
+                return null;
+            }
+            if (maxWait > 0 && System.currentTimeMillis() - waitStart >= maxWait) {
+                putLog("[turn:" + seed.roundId + "] async wait timeout after " + maxWait
+                        + "ms, pending=" + pendingAsync.keySet(), LogLevel.WARN);
+                Set<String> hs = new LinkedHashSet<>(pendingAsync.keySet());
+                cancelAsyncHandles(hs);
+                pendingAsync.clear();
+                try { deps.asyncEvents.discard(seed.sessionId, hs); } catch (Throwable ignored) {}
+                history.add(new TLConversationHistory(TLConversationHistory.Role.user,
+                        "（等待异步任务超时（" + (maxWait / 1000) + "s），已取消未完成的异步任务："
+                                + hs + "。请基于已有结果向用户说明当前状态。）"));
+                historyDirty = true;
+                return null;
+            }
+            try {
+                deps.asyncEvents.await(seed.sessionId, 200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                boolean byUser = isCancelled();
+                return new TurnOutcome.Aborted(byUser ? "user" : "threadTaskCancelled",
+                        byUser, tokens(), iteration);
+            }
+        }
+        return null;
+    }
+
+    /** 兜底：本轮任何终态都不留孤儿后台异步任务——发取消并丢弃其排队事件。 */
+    private void cancelPendingAsync() {
+        if (pendingAsync.isEmpty()) return;
+        Set<String> hs = new LinkedHashSet<>(pendingAsync.keySet());
+        cancelAsyncHandles(hs);
+        pendingAsync.clear();
+        if (deps.asyncEvents != null) {
+            try { deps.asyncEvents.discard(seed.sessionId, hs); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** 向异步工具模块发取消消息（默认动作 cancelAsync，参数 asyncHandle；结果可带 asyncCancelAction 覆盖）。 */
+    private void cancelAsyncHandles(Set<String> handles) {
+        if (handles == null || handles.isEmpty()) return;
+        boolean wasInterrupted = Thread.interrupted();   // 发送取消时暂清中断标志，发完恢复
+        try {
+            for (String h : handles) {
+                AsyncPending ap = pendingAsync.get(h);
+                if (ap == null || ap.task == null || ap.task.module == null) continue;
+                try {
+                    String action = ap.cancelAction != null && !ap.cancelAction.isEmpty()
+                            ? ap.cancelAction : "cancelAsync";
+                    TLMsg m = createMsg().setAction(action)
+                            .setParam("asyncHandle", h)
+                            .setParam(AI_P_TOOLID, ap.task.toolCallId == null ? "" : ap.task.toolCallId);
+                    m.setSystemParam(AI_P_SESSIONID, seed.sessionId);
+                    m.setSystemParam("rootSessionId", seed.rootSessionId);
+                    m.setSystemParam("userId", seed.userId);
+                    m.setSystemParam(AI_P_ROUNDID, seed.roundId);
+                    m.setSystemParam(AI_P_AGENTNAME, seed.agentName);
+                    putMsg(ap.task.module, m);
+                    putLog("[turn:" + seed.roundId + "] async cancel sent: handle=" + h
+                            + " action=" + action, LogLevel.INFO);
+                } catch (Throwable t) {
+                    putLog("[turn:" + seed.roundId + "] async cancel failed: handle=" + h
+                            + " err=" + t, LogLevel.WARN);
+                }
+            }
+        } finally {
+            if (wasInterrupted) Thread.currentThread().interrupt();
+        }
     }
 
     /** 插话包装：明确"不是新任务、不重做、先更新清单"；包级可见供自测。 */

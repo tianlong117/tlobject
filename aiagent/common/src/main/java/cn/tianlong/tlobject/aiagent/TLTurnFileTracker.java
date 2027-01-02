@@ -79,6 +79,23 @@ final class TLTurnFileTracker implements TLAiAgentParamString {
         }
     }
 
+    /**
+     * 记录异步工具终态事件带来的结构化文件报告（{@link TLAgentEvent} data 里的 files/deletedFiles）：
+     * 与子 agent 透传的 files/deletedFiles 同口径（路径规范化后直接入账，报告时统一做边界/噪音过滤）。
+     */
+    void recordExternalFiles(List<String> files, List<String> deletedFiles) {
+        if (files != null) {
+            for (String p : files) {
+                if (p != null && !p.trim().isEmpty()) addProduced(normAbs(p.trim()));
+            }
+        }
+        if (deletedFiles != null) {
+            for (String p : deletedFiles) {
+                if (p != null && !p.trim().isEmpty()) addDeleted(normAbs(p.trim()));
+            }
+        }
+    }
+
     private static boolean isSuccess(TLToolExecutor.ToolResult r) {
         if (r == null) return false;
         if (r.state != null && !"final".equals(r.state)) return false;
