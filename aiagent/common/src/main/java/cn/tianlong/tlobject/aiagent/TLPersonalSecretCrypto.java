@@ -26,7 +26,8 @@ final class TLPersonalSecretCrypto {
 
     static String encrypt(String plain, Path keyFile) {
         if (plain == null || plain.isEmpty()) return plain;
-        if (plain.startsWith(PREFIX)) return plain;
+        // P2-4/P3-16：不再对以 enc:v1: 开头的明文直接原样返回（会与密文前缀冲突、解密后变空串）；
+        // 一律加密，解密端按前缀识别密文自然得到原明文
         try {
             SecretKey key = loadKey(keyFile);
             byte[] iv = new byte[12];
@@ -60,6 +61,9 @@ final class TLPersonalSecretCrypto {
             c.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
             return new String(c.doFinal(ct), StandardCharsets.UTF_8);
         } catch (Exception e) {
+            // 解密失败保留空串返回（调用方按无凭据处理），但不再静默：打日志便于排障（不泄漏密文内容）
+            System.err.println("[TLPersonalSecretCrypto] 凭据解密失败（返回空串）: "
+                    + e.getClass().getSimpleName());
             return "";
         }
     }

@@ -548,9 +548,9 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
             }
             // operation 优先取显式消息参数：真实 word 参数用 action（如 create），
             // 而授权键应按 read/write/delete 粒度（由调用方归类后传入）
-            String explicitOp = msg.getStringParam("operation", "");
-            if (explicitOp != null && !explicitOp.isEmpty()) {
-                match.operation = explicitOp.toLowerCase();
+            String explicitOp = normOp(msg.getStringParam("operation", ""));
+            if (explicitOp != null) {
+                match.operation = explicitOp;
             } else {
                 String extracted = extractOperation(toolName, toolArgs);
                 match.operation = extracted != null ? extracted : "";
@@ -1568,6 +1568,17 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
     }
 
     /**
+     * 操作名归一化：toString → trim → 小写；null/空白归一为 null。
+     * 规则侧解析已 trim+小写，参数侧必须同口径——否则 {"operation":"delete "}
+     * 提取为 "delete " 匹配不到 {"delete"}，审批被静默绕过（R-01）。
+     */
+    private static String normOp(Object v) {
+        if (v == null) return null;
+        String s = v.toString().trim();
+        return s.isEmpty() ? null : s.toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /**
      * 从参数中提取"操作名"。不同工具的操作藏在不同参数中。
      */
     private String extractOperation(String toolName, Map<String, Object> args) {
@@ -1576,28 +1587,24 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
             case "file_operation":
             case "fileOperationSkill":
                 // file_operation 的 operation 参数：read/write/delete/list/exists
-                Object op = args.get("operation");
-                return op != null ? op.toString().toLowerCase() : null;
+                return normOp(args.get("operation"));
             case "http_request":
             case "httpRequestSkill":
-                // http_request 的 method 参数：GET/POST/PUT/DELETE。
-                // 规则侧统一转小写（见 parseRules），这里必须同样小写 —— 原来返回大写，
-                // 导致 <rule name="http_request" action="POST"/> 永远匹配不上、请求被静默放行
-                Object method = args.get("method");
-                return method != null ? method.toString().toLowerCase() : null;
+                // http_request 的 method 参数：GET/POST/PUT/DELETE（统一 trim+小写，与规则侧一致）
+                return normOp(args.get("method"));
             case "scriptExecutionSkill":
                 // 无细分操作：返回 null，由调用方按"提取不到就需审批"处理（安全侧）
                 return null;
             default:
-                // 其他工具：尝试通用 operation/method/action 参数（统一小写，与规则侧一致）。
+                // 其他工具：尝试通用 operation/method/action 参数（统一 trim+小写，与规则侧一致）。
                 // 值判空而非 containsKey：显式 JSON null（{"operation": null}）在 containsKey 下为 true，
                 // 直接 toString() 会 NPE，并被执行器 catch 成"绕开审批"（fail-open）——取安全侧
-                Object opVal = args.get("operation");
-                if (opVal != null) return opVal.toString().toLowerCase();
-                Object methodVal = args.get("method");
-                if (methodVal != null) return methodVal.toString().toLowerCase();
-                Object actionVal = args.get("action");
-                if (actionVal != null) return actionVal.toString().toLowerCase();
+                String opVal = normOp(args.get("operation"));
+                if (opVal != null) return opVal;
+                String methodVal = normOp(args.get("method"));
+                if (methodVal != null) return methodVal;
+                String actionVal = normOp(args.get("action"));
+                if (actionVal != null) return actionVal;
                 return null;
         }
     }

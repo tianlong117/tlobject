@@ -29,16 +29,16 @@ import java.util.*;
  * <ul>
  *   <li>userModule — 用户信息模块名（契约：action=getUserInfo, 入参 userId, 出参 userid/role/group）</li>
  *   <li>authModule  — 授权模块名，默认 "auth"</li>
- *   <li>failClosedOnError — 默认 false（保持既有语义：用户/授权模块不可用时跳过鉴权放行）；
- *       设 true 时用户模块或授权模块不可用/异常一律拒绝本批非内建工具（生产建议开启）</li>
+ *   <li>failClosedOnError — 默认 true（P2-5 安全默认：用户/授权模块不可用或异常时拒绝本批
+ *       非内建工具）；确需旧 fail-open 语义时显式配置 false</li>
  * </ul>
  */
 public class TLAppAuthModule extends TLBaseModule {
 
     private String userModule;
     private String authModule = "auth";
-    /** 用户/授权模块不可用时是否 fail-closed（默认 false 保持既有 fail-open 语义） */
-    private boolean failClosedOnError = false;
+    /** 用户/授权模块不可用时是否 fail-closed（P2-5：默认 true；显式 false 可回退旧 fail-open 语义） */
+    private boolean failClosedOnError = true;
 
     public TLAppAuthModule() { super(); }
     public TLAppAuthModule(String name) { super(name); }

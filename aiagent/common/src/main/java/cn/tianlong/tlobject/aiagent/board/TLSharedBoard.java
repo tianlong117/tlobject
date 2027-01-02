@@ -326,8 +326,8 @@ public class TLSharedBoard extends TLBaseModule implements TLAiAgentParamString 
         if (rootSessionId == null || rootSessionId.trim().isEmpty())
             rootSessionId = sessionId == null || sessionId.trim().isEmpty() ? "default" : sessionId;
         String key = "user".equals(scopeType)
-                ? "user " + userId
-                : "session " + userId + " " + rootSessionId;
+                ? "user\u0000" + userId
+                : "session\u0000" + userId + "\u0000" + rootSessionId;
         // 引用计数与 resolve 在同一 compute 内完成：LRU 淘汰与"取用"按 key 原子串行，
         // 避免调用方刚拿到 Scope 就被淘汰 → 同一 key 出现第二份 Scope 互相覆盖。
         Scope s = scopes.compute(key, (k, cur) -> {
@@ -433,7 +433,9 @@ public class TLSharedBoard extends TLBaseModule implements TLAiAgentParamString 
                         pe.version, pe.updatedAt, pe.producer != null ? pe.producer : ""));
             }
         } catch (Exception e) {
-            putLog("sharedBoard load failed: " + e, LogLevel.WARN);
+            // 读/解析失败：标记 loadFailed，后续禁止用内存空板覆写磁盘原文件（旧数据永久丢失）
+            s.loadFailed = true;
+            putLog("sharedBoard load failed（本作用域将拒绝覆写磁盘文件以防丢数据）: " + e, LogLevel.WARN);
         } finally {
             s.ioLock.unlock();
         }
@@ -443,6 +445,10 @@ public class TLSharedBoard extends TLBaseModule implements TLAiAgentParamString 
         if (!persist) return;
         Path f = scopeFile(s);
         if (f == null) return;
+        if (s.loadFailed) {
+            putLog("sharedBoard: 本作用域持久化加载曾失败，拒绝覆写原文件以防丢失旧数据: " + f, LogLevel.WARN);
+            return;
+        }
         try {
             Files.createDirectories(f.getParent());
             PersistedScope ps = new PersistedScope();
@@ -475,6 +481,10 @@ public class TLSharedBoard extends TLBaseModule implements TLAiAgentParamString 
         if (!persist) return;
         Path f = scopeFile(s);
         if (f == null) return;
+        if (s.loadFailed) {
+            putLog("sharedBoard: 本作用域持久化加载曾失败，拒绝删除磁盘文件以防丢失旧数据: " + f, LogLevel.WARN);
+            return;
+        }
         try { Files.deleteIfExists(f); }
         catch (Exception e) { putLog("sharedBoard delete file failed: " + f + " " + e, LogLevel.WARN); }
     }
@@ -529,6 +539,8 @@ public class TLSharedBoard extends TLBaseModule implements TLAiAgentParamString 
                 new java.util.concurrent.atomic.AtomicInteger();
         volatile long lastAccess = System.currentTimeMillis();
         volatile boolean loaded;
+        /** 持久化加载曾失败（读/解析异常）：本作用域禁止覆写/删除磁盘文件，防内存空板销毁旧数据 */
+        volatile boolean loadFailed;
 
         Scope(String key, String scopeType, String userId) {
             this.key = key;

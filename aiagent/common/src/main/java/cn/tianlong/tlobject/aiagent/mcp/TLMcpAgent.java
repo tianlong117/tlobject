@@ -65,7 +65,9 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
     private boolean lazyConnect = true;
 
     /** SSE transport 运行时 SSRF 守卫（个人 MCP 远程 URL 使用：禁重定向 + 连接时复查解析 IP） */
-    private boolean ssrfGuard = false;
+    // P2-1：SSE 远程 MCP 默认开启 SSRF 守卫（禁重定向 + 每次连接 DNS 复查）；访问内网/本机 MCP
+    // 需显式 ssrfAllowPrivate=true，确需关闭（仅限可信内网部署）可配 ssrfGuard=false
+    private boolean ssrfGuard = true;
     private boolean ssrfAllowPrivate = false;
 
     // ======================== 运行时字段 ========================

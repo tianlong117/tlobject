@@ -34,6 +34,8 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
      * 同一 roundId 的 last-wins 重写沿用原 seq（见 resolveRoundSeq）。
      */
     private final ConcurrentHashMap<String, Long> roundSeqCounters = new ConcurrentHashMap<>();
+    /** 每会话 round_seq 分配锁：把"查询 max + 递增"串行化，且 DB 查询在 CHM compute 之外（不持 bin 锁做 IO） */
+    private final ConcurrentHashMap<String, Object> roundSeqLocks = new ConcurrentHashMap<>();
 
     /**
      * 存量库 round_seq 重复（历史版本全部落 1）的修复只做一次。
@@ -472,7 +474,10 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
             }
             // 内存序号缓存同步清掉：删除后以同 id 重建会话时从 1 重新起算，
             // 否则 queryMaxRoundSeq=0 与缓存旧值不一致，seq 从旧 max+1 起跳
-            if (ok) roundSeqCounters.remove(target);
+            if (ok) {
+                roundSeqCounters.remove(target);
+                roundSeqLocks.remove(target);
+            }
         }
         return ok;
     }
@@ -545,7 +550,10 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
             ok = deleteRowsIn(st, batch) && ok;
             if (roundsTable != null) ok = deleteRowsIn(roundsTable, batch) && ok;
         }
-        for (String sid : sessionIds) roundSeqCounters.remove(sid);
+        for (String sid : sessionIds) {
+            roundSeqCounters.remove(sid);
+            roundSeqLocks.remove(sid);
+        }
         return createMsg().setParam(RESULT, ok)
                 .setParam("sessionsDeleted", sessions)
                 .setParam("roundsDeleted", rounds);
@@ -801,9 +809,29 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
         if (explicit instanceof Number) return ((Number) explicit).longValue();
         Long existing = queryExistingRoundSeq(sessionId, roundId);
         if (existing != null) return existing;
-        // H-32：computeIfAbsent + merge 两次原子操作合并为单次 compute（原子）；旧实现还有死变量 base
-        return roundSeqCounters.compute(sessionId,
-                (k, v) -> (v == null ? queryMaxRoundSeq(k) : v) + 1);
+        // R-02：每会话锁串行分配；DB 查询在锁内、CHM compute 之外（原实现把查询放进 compute
+        // lambda：既持 bin 锁做阻塞 IO，又把查询失败返回的 0 永久缓存导致 round_seq 与历史重复）。
+        Object lock = roundSeqLocks.computeIfAbsent(sessionId, k -> new Object());
+        synchronized (lock) {
+            Long cached = roundSeqCounters.get(sessionId);
+            long base;
+            if (cached == null) {
+                long queried = queryMaxRoundSeq(sessionId);   // 无行=0；查询失败=-1
+                if (queried < 0) {
+                    // 失败值绝不进缓存（下次重试查询）；本次用毫秒时间戳兜底，保证 > 历史小序号且唯一
+                    long fallback = System.currentTimeMillis();
+                    putLog("resolveRoundSeq: 查询历史 max round_seq 失败，本次用时间戳兜底 seq="
+                            + fallback + "（不缓存，下次重试） session=" + sessionId, LogLevel.WARN);
+                    return fallback;
+                }
+                base = queried;
+            } else {
+                base = cached;
+            }
+            long next = base + 1;
+            roundSeqCounters.put(sessionId, next);
+            return next;
+        }
     }
 
     /** 同一 roundId 已存在的序号；没有返回 null。 */
@@ -827,7 +855,7 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
         }
     }
 
-    /** 会话当前最大 round_seq；无行/失败返回 0。 */
+    /** 会话当前最大 round_seq；无行返回 0；查询失败（异常/无响应）返回 -1（调用方不得缓存失败值）。 */
     private long queryMaxRoundSeq(String sessionId) {
         try {
             LinkedHashMap<String, Object> p = new LinkedHashMap<>();
@@ -835,14 +863,16 @@ public class TLDatabaseSessionManager extends TLBaseSessionManager {
             TLMsg r = putMsg(roundsTable, createMsg().setAction(DB_QUERY)
                     .setParam(DB_P_SQL, "select max(round_seq) as max_seq from [table] where session_id=?")
                     .setParam(DB_P_PARAMS, p));
+            if (r == null) return -1L;
             java.util.List<java.util.Map<String, Object>> rows = getResultList(r);
-            if (rows == null || rows.isEmpty()) return 0L;
+            if (rows == null) return -1L;   // 无结果载荷（DB 不可用/错误响应）视为失败，不缓存
+            if (rows.isEmpty()) return 0L;
             java.util.Map<String, Object> row = rows.get(0);
             Object v = row.containsKey("max_seq") ? row.get("max_seq") : row.values().iterator().next();
             return objToLong(v);
         } catch (Exception e) {
             putLog("queryMaxRoundSeq failed: " + e, LogLevel.WARN);
-            return 0L;
+            return -1L;
         }
     }
 

@@ -645,6 +645,7 @@ public class TLClaudeProvider extends TLLlmProvider {
                     new InputStreamReader(response.body().byteStream(),
                             java.nio.charset.StandardCharsets.UTF_8))) {
                 String line;
+                int lastBlockIndex = 0;
                 while ((line = reader.readLine()) != null) {
                     if (line.isEmpty()) continue;
                     // Claude SSE格式: data: {...} 或 event: ...
@@ -653,6 +654,14 @@ public class TLClaudeProvider extends TLLlmProvider {
                         try {
                             JsonObject chunk = JsonParser.parseString(data).getAsJsonObject();
                             String eventType = chunk.has("type") ? chunk.get("type").getAsString() : "";
+                            // P3-34：所有 content block 事件统一取当前 index（缺失时沿用上一次出现的
+                            // block index；首事件缺失为 0）——旧实现缺省处 size() 与 0 混用，
+                            // 畸形流下并行工具的参数/思考块会串槽
+                            int eventIndex = lastBlockIndex;
+                            if (chunk.has("index") && !chunk.get("index").isJsonNull()) {
+                                eventIndex = chunk.get("index").getAsInt();
+                                lastBlockIndex = eventIndex;
+                            }
 
                             switch (eventType) {
                                 case "content_block_start":
@@ -665,8 +674,7 @@ public class TLClaudeProvider extends TLLlmProvider {
                                     if ("thinking".equals(blockType)) {
                                         // thinking 块开始，后续 thinking_delta 追加内容；
                                         // 原始块随 done 返回，ChatTurn 存 metadata 供下一轮回传
-                                        int idx = chunk.has("index")
-                                                ? chunk.get("index").getAsInt() : thinkingBlocksByIndex.size();
+                                        int idx = eventIndex;
                                         String initial = contentBlock.has("thinking")
                                                 && !contentBlock.get("thinking").isJsonNull()
                                                 ? contentBlock.get("thinking").getAsString() : "";
@@ -680,8 +688,7 @@ public class TLClaudeProvider extends TLLlmProvider {
                                         thinkingBlocksByIndex.put(idx, tb);
                                         if (!initial.isEmpty()) reasoningBuilder.append(initial);
                                     } else if ("redacted_thinking".equals(blockType)) {
-                                        int idx = chunk.has("index")
-                                                ? chunk.get("index").getAsInt() : thinkingBlocksByIndex.size();
+                                        int idx = eventIndex;
                                         Map<String, Object> tb = new LinkedHashMap<>();
                                         tb.put("type", "redacted_thinking");
                                         if (contentBlock.has("data") && !contentBlock.get("data").isJsonNull()) {
@@ -689,7 +696,7 @@ public class TLClaudeProvider extends TLLlmProvider {
                                         }
                                         thinkingBlocksByIndex.put(idx, tb);
                                     } else if ("tool_use".equals(blockType)) {
-                                        int index = chunk.has("index") ? chunk.get("index").getAsInt() : accumulatedToolCalls.size();
+                                        int index = eventIndex;
                                         TLToolCall tc = new TLToolCall();
                                         tc.setId(contentBlock.get("id").getAsString());
                                         tc.setFunctionName(contentBlock.get("name").getAsString());
@@ -744,7 +751,7 @@ public class TLClaudeProvider extends TLLlmProvider {
                                     if ("thinking_delta".equals(deltaType)) {
                                         String thinkingText = delta.get("thinking").getAsString();
                                         reasoningBuilder.append(thinkingText);
-                                        int idx = chunk.has("index") ? chunk.get("index").getAsInt() : 0;
+                                        int idx = eventIndex;
                                         Map<String, Object> tb = thinkingBlocksByIndex.computeIfAbsent(
                                                 idx, k -> {
                                                     Map<String, Object> m = new LinkedHashMap<>();
@@ -759,7 +766,7 @@ public class TLClaudeProvider extends TLLlmProvider {
                                     } else if ("signature_delta".equals(deltaType)) {
                                         // signature 是思考块的签名（base64），不是可读推理内容：
                                         // 不 append、不推送，但必须随原始块回传（工具回合 API 要求）
-                                        int idx = chunk.has("index") ? chunk.get("index").getAsInt() : 0;
+                                        int idx = eventIndex;
                                         Map<String, Object> tb = thinkingBlocksByIndex.computeIfAbsent(
                                                 idx, k -> {
                                                     Map<String, Object> m = new LinkedHashMap<>();
@@ -777,7 +784,7 @@ public class TLClaudeProvider extends TLLlmProvider {
                                                 .setParam(AI_P_CHUNK, text);
                                         putMsg(resultFor, chunkMsg);
                                     } else if ("input_json_delta".equals(deltaType)) {
-                                        int index = chunk.has("index") ? chunk.get("index").getAsInt() : 0;
+                                        int index = eventIndex;
                                         String partialJson = delta.get("partial_json").getAsString();
                                         toolUseInputBuilders.computeIfAbsent(index, k -> new StringBuilder())
                                                 .append(partialJson);
@@ -786,7 +793,7 @@ public class TLClaudeProvider extends TLLlmProvider {
 
                                 case "content_block_stop":
                                     // 检查tool use块完成
-                                    int stopIndex = chunk.has("index") ? chunk.get("index").getAsInt() : -1;
+                                    int stopIndex = eventIndex;
                                     if (stopIndex >= 0 && toolUseInputBuilders.containsKey(stopIndex)) {
                                         String fullInput = toolUseInputBuilders.get(stopIndex).toString();
                                         TLToolCall tc = accumulatedToolCalls.get(stopIndex);

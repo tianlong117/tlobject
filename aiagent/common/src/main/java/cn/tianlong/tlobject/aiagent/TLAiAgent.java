@@ -532,11 +532,38 @@ public class TLAiAgent extends TLBaseModule
             if (sid == null || sid.trim().isEmpty())
                 return createMsg().setParam(RESULT, false).setParam("error", "missing sessionId");
             sid = sid.trim();
+            // N-06：归属/活动校验——只接收"本会话正在运行中轮次"的事件（与过程汇报路由同样口径），
+            // 空闲/已结束会话（含暂停恢复后的迟到/泄漏事件）拒收并留痕，防任意模块向任意会话注入历史
+            String rootSid = TLMsgUtils.getSystemParamNonEmpty(msg, "rootSessionId", sid);
+            if (rootSid == null || rootSid.trim().isEmpty()) rootSid = sid;
+            String rid = TLMsgUtils.getSystemParamNonEmpty(msg, AI_P_ROUNDID, "");
+            boolean activeTurn = getSessionRunCount(sid) > 0
+                    || (rid != null && !rid.isEmpty()
+                        && reportRoutes.containsKey(reportRouteKey(rootSid.trim(), rid.trim())));
+            if (!activeTurn) {
+                putLog("异步事件被拒收（会话无运行中轮次）: sessionId=" + sid + " roundId=" + rid
+                        + " handle=" + evt.handle + " kind=" + evt.kind, LogLevel.WARN);
+                return createMsg().setParam(RESULT, false)
+                        .setParam("error", "session_not_running");
+            }
             synchronized (agentEventLock) {
                 List<TLAgentEvent.Event> q = pendingAgentEvents.computeIfAbsent(sid, k -> new ArrayList<>());
                 if (q.size() >= AGENT_EVENT_QUEUE_MAX) {
-                    q.remove(0);
-                    putLog("异步事件队列超限，丢弃最旧一条: sessionId=" + sid, LogLevel.WARN);
+                    // N-05：淘汰优先丢非终态进展事件，保留终态；全为终态才丢最旧并打 ERROR
+                    int victim = -1;
+                    for (int i = 0; i < q.size(); i++) {
+                        TLAgentEvent.Event old = q.get(i);
+                        if (old != null && !old.terminal) { victim = i; break; }
+                    }
+                    if (victim >= 0) {
+                        TLAgentEvent.Event dropped = q.remove(victim);
+                        putLog("异步事件队列超限，丢弃最旧进展事件: sessionId=" + sid
+                                + " handle=" + (dropped == null ? "" : dropped.handle), LogLevel.WARN);
+                    } else {
+                        TLAgentEvent.Event dropped = q.remove(0);
+                        putLog("异步事件队列超限且全为终态事件，被迫丢弃终态: sessionId=" + sid
+                                + " handle=" + (dropped == null ? "" : dropped.handle), LogLevel.ERROR);
+                    }
                 }
                 q.add(evt);
                 agentEventLock.notifyAll();
@@ -3130,6 +3157,7 @@ public class TLAiAgent extends TLBaseModule
         }
         while (Thread.interrupted()) { /* drain all pending interrupt flags */ }
         if (ctx.roundBegan) sessionRoundEnd(ctx.sessionId);
+        if (ctx.lockAcquired) clearAgentEvents(ctx.sessionId);   // N-11：轮末（计数归零后）清掉未消费的迟到事件
     }
 
     /**

@@ -35,6 +35,8 @@ public class TLPathSafetySelfTest {
         check("设备名大小写不敏感", "_com1".equals(safe("com1")));
         check("带扩展名设备名 CON.txt", "_CON.txt".equals(safe("CON.txt")));
         check("带扩展名设备名 COM1.log", "_COM1.log".equals(safe("COM1.log")));
+        check("设备名与点间带空格 CON .txt（P3-6）", "_CON .txt".equals(safe("CON .txt")));
+        check("设备名点后空格 CON. txt（P3-6）", "_CON. txt".equals(safe("CON. txt")));
         check("非设备名 CONSOLE 保留", "CONSOLE".equals(safe("CONSOLE")));
         String ctrl = "a" + (char) 1 + "b";
         check("控制字符替换", "a_b".equals(safe(ctrl)));

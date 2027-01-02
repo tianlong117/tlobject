@@ -252,7 +252,7 @@ public class TLUserModule extends TLBaseModule {
         return createMsg().setParam("found", true).setParam("status", u.status);
     }
 
-    private TLMsg updateProfile(TLMsg msg) {
+    private synchronized TLMsg updateProfile(TLMsg msg) {
         String userId = msg.getStringParam("userId", "");
         UserRecord u = findByIdFull(userId);
         if (u == null) return err("user_not_found", "用户不存在");
@@ -275,7 +275,9 @@ public class TLUserModule extends TLBaseModule {
         u.bio = bio;
         u.email = email;
         u.updatedAt = System.currentTimeMillis();
-        if (!updateRecord(u)) return err("storage_error", "保存失败，请稍后重试");
+        // R-04：资料更新只写资料列（不碰 status/roles/user_group），且与管理员写路径同 monitor 串行——
+        // 原实现非同步+全字段写回，会把并发禁用（status=0）/改角色覆盖回旧快照
+        if (!updateProfileRecord(u)) return err("storage_error", "保存失败，请稍后重试");
         return createMsg().setParam("success", true).setParam("user", sanitize(u, true));
     }
 
@@ -1047,6 +1049,26 @@ public class TLUserModule extends TLBaseModule {
         p.put("updated_at", r.updatedAt);
         StringBuilder sql = new StringBuilder("update [table] set nickname=?, roles=?, "
                 + "user_group=?, bio=?, email=?, status=?, updated_at=?");
+        if (r.avatarLoaded) {
+            sql.append(", avatar=?");
+            p.put("avatar", r.avatar);
+        }
+        sql.append(" where user_id=?");
+        p.put("user_id", r.userId);
+        TLMsg res = sendToTable(createMsg().setAction(DB_UPDATE)
+                .setParam(DB_P_SQL, sql.toString())
+                .setParam(DB_P_PARAMS, p));
+        return res != null && res.parseBoolean(RESULT, false);
+    }
+
+    /** 资料列级更新：只写 nickname/bio/email/updated_at（及 avatar 若加载过），不触碰 status/roles/user_group */
+    protected boolean updateProfileRecord(UserRecord r) {
+        LinkedHashMap<String, Object> p = new LinkedHashMap<>();
+        p.put("nickname", r.nickname);
+        p.put("bio", r.bio);
+        p.put("email", r.email);
+        p.put("updated_at", r.updatedAt);
+        StringBuilder sql = new StringBuilder("update [table] set nickname=?, bio=?, email=?, updated_at=?");
         if (r.avatarLoaded) {
             sql.append(", avatar=?");
             p.put("avatar", r.avatar);

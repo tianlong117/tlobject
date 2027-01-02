@@ -41,6 +41,7 @@ public class AgentCommonAudit20270101Batch4SelfTest implements TLAiAgentParamStr
         testTLAiAgentFixes();
         testAssembleSessionRoundIdNorm();
         testDbRoundSeqSingleAtomic();
+        testDbRoundSeqFailureNotCached();
         testSessionFileSuffixAmbiguity();
         testNarrationClipAndIdentity();
         System.out.println("[AgentCommonAudit20270101Batch4SelfTest] pass=" + pass + " fail=" + fail);
@@ -370,6 +371,7 @@ public class AgentCommonAudit20270101Batch4SelfTest implements TLAiAgentParamStr
     // ======================== H-32 roundSeq 单次原子 ========================
 
     static class SeqTable extends TLBaseModule {
+        boolean failMax;
         SeqTable() { super("seqTableB4"); ifLog = false; }
         @Override protected TLBaseModule init() { return this; }
         @Override
@@ -377,6 +379,7 @@ public class AgentCommonAudit20270101Batch4SelfTest implements TLAiAgentParamStr
             if (DB_QUERY.equals(msg.getAction())) {
                 String sql = msg.getStringParam(DB_P_SQL, "");
                 if (sql.contains("max(round_seq)")) {
+                    if (failMax) return createMsg().setParam(RESULT, false);
                     return createMsg().setParam(RESULT, true)
                             .setParam(DB_R_RESULT, listOf(row("max_seq", 5)));
                 }
@@ -384,6 +387,29 @@ public class AgentCommonAudit20270101Batch4SelfTest implements TLAiAgentParamStr
             }
             return createMsg().setParam(RESULT, true);
         }
+    }
+
+    /** R-02：查询历史 max 失败不得把 0 固化进缓存（本次时间戳兜底，下次重试按真实 max 续号）。 */
+    static void testDbRoundSeqFailureNotCached() throws Exception {
+        TLDatabaseSessionManager mgr = new TLDatabaseSessionManager("seqTestB4Fail");
+        Field f = findField(TLDatabaseSessionManager.class, "roundsTable");
+        f.setAccessible(true);
+        SeqTable table = new SeqTable();
+        table.failMax = true;
+        f.set(mgr, table);
+        Method m = TLDatabaseSessionManager.class.getDeclaredMethod("resolveRoundSeq",
+                String.class, String.class, Map.class);
+        m.setAccessible(true);
+        long fallback = (Long) m.invoke(mgr, "sF", "r1", new LinkedHashMap<String, Object>());
+        Field cf = findField(TLDatabaseSessionManager.class, "roundSeqCounters");
+        cf.setAccessible(true);
+        Map<?, ?> counters = (Map<?, ?>) cf.get(mgr);
+        check("R-02 查询失败：时间戳兜底且不写缓存",
+                fallback > 1_000_000_000_000L && !counters.containsKey("sF"));
+        table.failMax = false;
+        long next1 = (Long) m.invoke(mgr, "sF", "r2", new LinkedHashMap<String, Object>());
+        long next2 = (Long) m.invoke(mgr, "sF", "r3", new LinkedHashMap<String, Object>());
+        check("R-02 下次重试查询成功：从真实 max(5) 起接续 6、7", next1 == 6 && next2 == 7);
     }
 
     static void testDbRoundSeqSingleAtomic() throws Exception {

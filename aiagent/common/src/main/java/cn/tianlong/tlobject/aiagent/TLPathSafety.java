@@ -31,9 +31,13 @@ public final class TLPathSafety {
         if (s.isEmpty() || ".".equals(s) || "..".equals(s)) return fallback;
         // Windows 忽略尾部点/空格：避免 "user" 与 "user." 落到同一目录
         s = s.replaceAll("[. ]+$", "_");
-        // Windows 设备名（CON/NUL/COM1...）不能作为普通文件名；
-        // 带扩展名的 CON.txt / COM1.log 同样是保留名（matches 是全串匹配）
-        if (s.matches("(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\..*)?")) return "_" + s;
+        // Windows 设备名（CON/NUL/COM1...）不能作为普通文件名；带扩展名 CON.txt / COM1.log
+        // 以及 "CON .txt"/"CON. txt"（设备名与点之间有空格）同样按保留名处理（P3-6）。
+        String deviceBase = s;
+        int dotIdx = deviceBase.indexOf('.');
+        if (dotIdx >= 0) deviceBase = deviceBase.substring(0, dotIdx);
+        deviceBase = deviceBase.replaceAll("[ .]+$", "").toUpperCase(java.util.Locale.ROOT);
+        if (deviceBase.matches("CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]")) return "_" + s;
         return s;
     }
 

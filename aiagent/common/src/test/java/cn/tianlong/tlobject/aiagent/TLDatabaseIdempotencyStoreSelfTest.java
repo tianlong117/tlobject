@@ -184,6 +184,23 @@ public class TLDatabaseIdempotencyStoreSelfTest implements TLAiAgentParamString 
         st2.complete("s4", sd.token, null, "v");
         t2.rows.get(sha256Hex("s4")).put("expire_at", System.currentTimeMillis() - 10);
         check("24 size() 只计非墓碑且未过期的活动条目", st2.size() == 2);
+
+        // P3-12：TTL 清理（purge）不得删除超 TTL 的 RUNNING 行（与「TTL 不淘汰 RUNNING」契约一致）
+        FakeSqlTable t3 = new FakeSqlTable();
+        TLDatabaseIdempotencyStore st3 = newStore(t3, 2000);
+        TLToolIdempotencyStore.BeginResult run = st3.begin("longRun", "tool", 60000);
+        TLToolIdempotencyStore.BeginResult done = st3.begin("oldDone", "tool", 60000);
+        st3.complete("oldDone", done.token, null, "v");
+        long past = System.currentTimeMillis() - 10000;
+        t3.rows.get(sha256Hex("longRun")).put("expire_at", past);
+        t3.rows.get(sha256Hex("oldDone")).put("expire_at", past);
+        // 新 store 实例首次 begin 触发 maybePurge
+        TLDatabaseIdempotencyStore st3b = newStore(t3, 2000);
+        st3b.begin("trigger", "tool", 60000);
+        check("P3-12 TTL purge 删除过期 DONE 行", !t3.rows.containsKey(sha256Hex("oldDone")));
+        check("P3-12 TTL purge 保留过期 RUNNING 行（不丢在跑任务占位）",
+                t3.rows.containsKey(sha256Hex("longRun"))
+                        && "RUNNING".equals(String.valueOf(t3.rows.get(sha256Hex("longRun")).get("status"))));
     }
 
     // ======================== 4. 上限淘汰（不淘汰 RUNNING） ========================
@@ -539,9 +556,13 @@ public class TLDatabaseIdempotencyStoreSelfTest implements TLAiAgentParamString 
         private TLMsg handleDelete(String sql, List<Object> vals) {
             if (sql.contains("where expire_at < ?")) {
                 long now = ((Number) vals.get(0)).longValue();
+                boolean skipRunning = sql.contains("status<>'RUNNING'");
                 List<String> del = new ArrayList<>();
-                for (Map.Entry<String, Map<String, Object>> e : rows.entrySet())
+                for (Map.Entry<String, Map<String, Object>> e : rows.entrySet()) {
+                    if (skipRunning && "RUNNING".equals(String.valueOf(e.getValue().get("status"))))
+                        continue;
                     if (toLong(e.getValue().get("expire_at")) < now) del.add(e.getKey());
+                }
                 for (String k : del) rows.remove(k);
                 return new TLMsg().setParam(RESULT, true).setParam(DB_R_RESULT, del.size());
             }

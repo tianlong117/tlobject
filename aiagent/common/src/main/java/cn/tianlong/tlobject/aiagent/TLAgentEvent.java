@@ -93,7 +93,10 @@ public final class TLAgentEvent implements TLAiAgentParamString {
         if (text == null) return "";
         String s = text.trim();
         if (s.length() <= MAX_TEXT) return s;
-        return s.substring(0, MAX_TEXT - 1) + "…";
+        int cut = MAX_TEXT - 1;
+        // N-07：按字符截断时避免切断 UTF-16 代理对（孤立高代理项写入 checkpoint/UTF-8 会损坏）
+        if (cut > 0 && Character.isHighSurrogate(s.charAt(cut - 1))) cut--;
+        return s.substring(0, cut) + "…";
     }
 
     private static String clean(Object v) {

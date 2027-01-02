@@ -54,6 +54,8 @@ public class TLSharedBoardSelfTest implements TLAiAgentParamString {
         valueAndKeyLimits();
         deleteAndClear();
         persistenceReload();
+        loadFailureRefusesOverwrite();
+        scopeKeyNullSeparator();
         eventPublishedAndNoBus();
         pathSafety();
         optimisticVersion();
@@ -241,6 +243,67 @@ public class TLSharedBoardSelfTest implements TLAiAgentParamString {
         } finally {
             deleteRecursively(tmp);
         }
+    }
+
+    /** R-03：持久化读/解析失败后，本作用域拒绝覆写/删除磁盘原文件（原实现用空板整体覆盖，旧数据永久丢失）。 */
+    private static void loadFailureRefusesOverwrite() throws Exception {
+        Path tmp = Files.createTempDirectory("tlboardLoadFail");
+        try {
+            // 1) 先解析 scope 得到其持久化文件路径（persist=false 实例只做路径计算）
+            TestBoard helper = new TestBoard("boardLoadFailHelper");
+            set(helper, "persist", false);
+            set(helper, "dataDir", tmp.toString());
+            java.lang.reflect.Method resolve = TLSharedBoard.class.getDeclaredMethod(
+                    "resolveScope", TLMsg.class);
+            resolve.setAccessible(true);
+            Object scope = resolve.invoke(helper, new TLMsg()
+                    .setParam("userId", "alice").setParam("sessionId", "s1")
+                    .setParam("rootSessionId", "s1"));
+            Class<?> scopeCls = Class.forName(
+                    "cn.tianlong.tlobject.aiagent.board.TLSharedBoard$Scope");
+            java.lang.reflect.Method sf = TLSharedBoard.class.getDeclaredMethod("scopeFile", scopeCls);
+            sf.setAccessible(true);
+            Path f = (Path) sf.invoke(helper, scope);
+            check("得到 scope 持久化文件路径", f != null);
+
+            // 2) 写入损坏 JSON（模拟读/解析失败），再用 persist=true 新实例访问
+            Files.createDirectories(f.getParent());
+            byte[] corrupt = "{corrupt json".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            Files.write(f, corrupt);
+
+            TestBoard b = new TestBoard("boardLoadFail");
+            set(b, "persist", true);
+            set(b, "dataDir", tmp.toString());
+            call(b, "boardPut", "userId", "alice", "sessionId", "s1",
+                    "rootSessionId", "s1", "key", "k", "value", "new-value");
+            check("R-03 加载失败后 put 拒绝覆写原文件（原内容保留）",
+                    java.util.Arrays.equals(corrupt, Files.readAllBytes(f)));
+            call(b, "boardClearScope", "userId", "alice", "sessionId", "s1",
+                    "rootSessionId", "s1");
+            check("R-03 加载失败后 clear 拒绝删除原文件（原内容保留）",
+                    Files.exists(f) && java.util.Arrays.equals(corrupt, Files.readAllBytes(f)));
+        } finally {
+            deleteRecursively(tmp);
+        }
+    }
+
+    /** N-01：scope key 的分隔符是 NUL（源码用 \u0000 转义）——防 userId/sessionId 拼接歧义碰撞。 */
+    private static void scopeKeyNullSeparator() throws Exception {
+        TestBoard b = board();
+        java.lang.reflect.Method resolve = TLSharedBoard.class.getDeclaredMethod(
+                "resolveScope", TLMsg.class);
+        resolve.setAccessible(true);
+        Object s1 = resolve.invoke(b, new TLMsg().setParam("scopeType", "session")
+                .setParam("userId", "123").setParam("sessionId", "s1").setParam("rootSessionId", "s1"));
+        Object s2 = resolve.invoke(b, new TLMsg().setParam("scopeType", "session")
+                .setParam("userId", "123s").setParam("sessionId", "1").setParam("rootSessionId", "1"));
+        Field kf = s1.getClass().getDeclaredField("key");
+        kf.setAccessible(true);
+        String k1 = (String) kf.get(s1);
+        String k2 = (String) kf.get(s2);
+        check("N-01 scope key 含 NUL 分隔符且无拼接歧义",
+                k1 != null && k2 != null && k1.indexOf('\u0000') >= 0
+                        && k2.indexOf('\u0000') >= 0 && !k1.equals(k2));
     }
 
     private static void eventPublishedAndNoBus() throws Exception {

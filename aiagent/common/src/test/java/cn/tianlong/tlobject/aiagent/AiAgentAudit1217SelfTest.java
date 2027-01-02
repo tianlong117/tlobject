@@ -390,7 +390,7 @@ public class AiAgentAudit1217SelfTest implements TLAiAgentParamString {
         srv.start();
         final SseMcpTransport t = new SseMcpTransport(
                 "http://127.0.0.1:" + ss.getLocalPort() + "/mcp", 0L,
-                (message, level) -> { });
+                (message, level) -> { }, true, true);
         final AtomicBoolean senderDone = new AtomicBoolean(false);
         final Throwable[] err = new Throwable[1];
         Thread sender = new Thread(() -> {

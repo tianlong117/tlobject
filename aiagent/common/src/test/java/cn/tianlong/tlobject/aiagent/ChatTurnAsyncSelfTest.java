@@ -35,6 +35,9 @@ public class ChatTurnAsyncSelfTest implements TLAiAgentParamString {
         testCancelDuringWaitCancelsHandle();
         testWaitTimeoutCancelsAndContinues();
         testEventBonusIterationBeyondMax();
+        testPendingApprovalAnnotatesAsyncCancelled();
+        testClarifiedAnnotatesAsyncCancelled();
+        testProgressOnlyDoesNotInflateBonus();
         System.out.println("\n结果: " + passed + " 通过, " + failed + " 失败");
         if (failed > 0) System.exit(1);
     }
@@ -243,6 +246,103 @@ public class ChatTurnAsyncSelfTest implements TLAiAgentParamString {
         check("迭代预算：3 次 LLM 请求（基 2 + 事件驱动 1）", requests.size() == 3);
         check("迭代预算：终答=事件后回复", committer.lastOutcome != null
                 && "事件后终答".equals(committer.lastOutcome.response()));
+    }
+
+    /** ⑧ N-02：审批暂停收口会取消在飞异步计划，并在断点历史里写入明确取消说明（含 handle/resume 提示）。 */
+    static void testPendingApprovalAnnotatesAsyncCancelled() throws Exception {
+        FakeAsyncSkill skill = new FakeAsyncSkill();
+        List<TLMsg> requests = new ArrayList<>();
+        ChatTurnMixedBatchSelfTest.QueueProvider provider = new ChatTurnMixedBatchSelfTest.QueueProvider(
+                requests, ChatTurnMixedBatchSelfTest.toolCallResponse("dynamic_agent"));
+        ScriptedExecutor exec = new ScriptedExecutor(pendingWithAsyncDispatch("call_1", "planP"));
+        ChatTurnMixedBatchSelfTest.FakeCommitter committer = new ChatTurnMixedBatchSelfTest.FakeCommitter();
+        TurnSeed seed = seed(10, StreamSink.NullStreamSink.INSTANCE);
+        new ChatTurn("turn:test:asyncPendingAppr", seed,
+                deps(provider, committer, new FakeToolManager(skill), exec, new FakeAsyncEvents())).run();
+        check("N-02 待批暂停：终态 PendingApproval", committer.lastOutcome instanceof TurnOutcome.PendingApproval);
+        check("N-02 待批暂停：已向工具模块发取消（planP）", skill.cancels.size() == 1
+                && "planP".equals(skill.cancels.get(0).getStringParam("asyncHandle", "")));
+        check("N-02 待批暂停：断点历史含取消说明（handle + resume 提示）",
+                committer.pending != null && historyHas(committer.lastRecord.history,
+                        TLConversationHistory.Role.user, "【异步任务已取消】", "planP", "resume=true"));
+    }
+
+    /** ⑧b N-02：澄清收口同样写取消说明（终答前注入历史）。 */
+    static void testClarifiedAnnotatesAsyncCancelled() throws Exception {
+        FakeAsyncSkill skill = new FakeAsyncSkill();
+        List<TLMsg> requests = new ArrayList<>();
+        ChatTurnMixedBatchSelfTest.QueueProvider provider = new ChatTurnMixedBatchSelfTest.QueueProvider(
+                requests, ChatTurnMixedBatchSelfTest.toolCallResponse("dynamic_agent"));
+        ScriptedExecutor exec = new ScriptedExecutor(clarifiedWithAsyncDispatch("call_1", "planC"));
+        ChatTurnMixedBatchSelfTest.FakeCommitter committer = new ChatTurnMixedBatchSelfTest.FakeCommitter();
+        TurnSeed seed = seed(10, StreamSink.NullStreamSink.INSTANCE);
+        new ChatTurn("turn:test:asyncClarified", seed,
+                deps(provider, committer, new FakeToolManager(skill), exec, new FakeAsyncEvents())).run();
+        check("N-02 澄清收口：终态 Clarified", committer.lastOutcome instanceof TurnOutcome.Clarified);
+        check("N-02 澄清收口：已向工具模块发取消（planC）", skill.cancels.size() == 1
+                && "planC".equals(skill.cancels.get(0).getStringParam("asyncHandle", "")));
+        check("N-02 澄清收口：历史含取消说明（handle + resume 提示）",
+                committer.lastRecord != null && historyHas(committer.lastRecord.history,
+                        TLConversationHistory.Role.user, "【异步任务已取消】", "planC", "resume=true"));
+    }
+
+    /** ⑨ N-08：等待期纯进展批次静默注入不计迭代预算（仅终态事件 +1）。 */
+    static void testProgressOnlyDoesNotInflateBonus() throws Exception {
+        FakeAsyncSkill skill = new FakeAsyncSkill();
+        List<TLMsg> requests = new ArrayList<>();
+        ChatTurnMixedBatchSelfTest.QueueProvider provider = new ChatTurnMixedBatchSelfTest.QueueProvider(
+                requests,
+                ChatTurnMixedBatchSelfTest.toolCallResponse("dynamic_agent"),
+                ChatTurnMixedBatchSelfTest.ok("等"),
+                ChatTurnMixedBatchSelfTest.toolCallResponse("dynamic_agent"),
+                ChatTurnMixedBatchSelfTest.ok("不应到达（预算被进展事件虚增）"));
+        FakeAsyncEvents events = new FakeAsyncEvents();
+        ScriptedExecutor exec = new ScriptedExecutor(asyncDispatch("call_1", "planB"));
+        ChatTurnMixedBatchSelfTest.FakeCommitter committer = new ChatTurnMixedBatchSelfTest.FakeCommitter();
+        TurnSeed seed = seed(2, StreamSink.NullStreamSink.INSTANCE);
+        Thread t = new Thread(() -> {
+            sleepQuiet(100);
+            events.push(new TLAgentEvent.Event("planB", TLAgentEvent.KIND_PROGRESS, "1/2", false, null));
+            sleepQuiet(250);
+            events.push(new TLAgentEvent.Event("planB", TLAgentEvent.KIND_DONE, "完成", true, null));
+        });
+        t.start();
+        new ChatTurn("turn:test:asyncBonusNotInflated", seed,
+                deps(provider, committer, new FakeToolManager(skill), exec, events)).run();
+        t.join(2000);
+        check("N-08 进展事件不虚增预算：终态事件后仅多 1 轮（limit=2+1）→ Truncated",
+                committer.lastOutcome instanceof TurnOutcome.Truncated);
+        check("N-08 进展事件不虚增预算：共 3 次 LLM 请求（旧实现进展+终态各 +1 会是 4 次）",
+                requests.size() == 3);
+    }
+
+    static TLMsg pendingWithAsyncDispatch(String toolCallId, String handle) {
+        TLToolExecutor.ToolResult tr = new TLToolExecutor.ToolResult(toolCallId,
+                "已异步派发动态任务计划 " + handle);
+        tr.finalStatus = "done";
+        tr.asyncHandle = handle;
+        tr.asyncCancelAction = "cancelAsync";
+        List<TLToolExecutor.ToolResult> rs = new ArrayList<>();
+        rs.add(tr);
+        return new TLMsg().setParam(RESULT, true).setParam("results", rs)
+                .setParam("pendingApproval", true)
+                .setParam("approvalId", "appr1")
+                .setParam("pendingToolCallId", toolCallId)
+                .setParam("finalResponse", "需要审批");
+    }
+
+    static TLMsg clarifiedWithAsyncDispatch(String toolCallId, String handle) {
+        TLToolExecutor.ToolResult tr = new TLToolExecutor.ToolResult(toolCallId,
+                "已异步派发动态任务计划 " + handle);
+        tr.finalStatus = "done";
+        tr.asyncHandle = handle;
+        tr.asyncCancelAction = "cancelAsync";
+        List<TLToolExecutor.ToolResult> rs = new ArrayList<>();
+        rs.add(tr);
+        return new TLMsg().setParam(RESULT, true).setParam("results", rs)
+                .setParam("clarified", true)
+                .setParam("finalResponse", "需要确认：用哪版？")
+                .setParam("clarificationQuestion", "用哪版？");
     }
 
     // ==================== 夹具 ====================

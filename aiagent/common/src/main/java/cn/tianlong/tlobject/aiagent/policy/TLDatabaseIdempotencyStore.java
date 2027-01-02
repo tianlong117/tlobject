@@ -70,7 +70,9 @@ public class TLDatabaseIdempotencyStore implements TLToolIdempotencyStore, TLPar
     private static final String SQL_FAIL =
             "update [table] set status=?,expire_at=?,updated_at=? "
                     + "where key_hash=? and token=? and status=?";
-    private static final String SQL_PURGE = "delete from [table] where expire_at < ?";
+    // P3-12：TTL 清理不删 RUNNING 行（与内存实现「TTL 不淘汰 RUNNING」及类注释一致）——
+    // 超 TTL 仍在跑的长任务占位必须保留，否则同 key 重试会与在跑执行并发双跑副作用
+    private static final String SQL_PURGE = "delete from [table] where expire_at < ? and status<>'RUNNING'";
     private static final String SQL_COUNT_ACTIVE =
             "select count(*) as cnt from [table] where status<>? and expire_at>=?";
     private static final String SQL_COUNT_ALL = "select count(*) as cnt from [table]";

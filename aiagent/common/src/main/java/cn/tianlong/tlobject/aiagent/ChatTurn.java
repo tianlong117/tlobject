@@ -758,6 +758,9 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                     putLog("Pending approval without locatable toolCall: approvalId=" + approvalId,
                             LogLevel.ERROR);
                 }
+                // N-02：待批暂停会取消在飞异步计划（finish）——先写入历史说明，随断点持久化，
+                // 恢复后的模型才知道计划已取消、可用 resume=true 续跑（否则以为还在后台跑）
+                annotateAsyncCancelled("等待人工审批");
                 deps.committer.checkpointPending(record(),
                         new PendingInfo(approvalId, pendingTc));
                 String finalResponse = execResult.getStringParam("finalResponse", "");
@@ -768,6 +771,8 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             if (execClarified) {
                 String finalResponse = execResult.getStringParam("finalResponse", "");
                 if (finalResponse.isEmpty()) finalResponse = "（需要澄清，请回答上述问题）";
+                // N-02：澄清收口同样会取消在飞异步计划——在终答前写入取消说明
+                annotateAsyncCancelled("需要用户澄清");
                 history.add(new TLConversationHistory(TLConversationHistory.Role.assistant,
                         finalResponse));
                 finalAssistantIdx = history.size() - 1;
@@ -1869,11 +1874,23 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             return 0;
         }
         if (events == null || events.isEmpty()) return 0;
-        if (pendingAsync.isEmpty()) return 0;   // 无 pending（旧轮/重复事件）：队列已取空，直接丢弃
+        if (pendingAsync.isEmpty()) {
+            // N-02/N-11：无 pending 时不再静默吞掉——打 WARN 留痕（旧轮/暂停恢复后的迟到事件）
+            putLog("[turn:" + seed.roundId + "] async events dropped (no pending handles): count="
+                    + events.size() + " events=" + describeEvents(events), LogLevel.WARN);
+            return 0;
+        }
         int n = 0;
+        boolean anyTerminal = false;
+        StringBuilder unknown = null;
         for (TLAgentEvent.Event e : events) {
             if (e == null || e.handle == null) continue;
-            if (!pendingAsync.containsKey(e.handle)) continue;   // 未知/已终态 handle：丢弃
+            if (!pendingAsync.containsKey(e.handle)) {
+                if (unknown == null) unknown = new StringBuilder();
+                else unknown.append(",");
+                unknown.append(e.handle).append(":").append(e.kind);
+                continue;
+            }
             history.add(new TLConversationHistory(TLConversationHistory.Role.user,
                     formatAsyncEvent(e)));
             n++;
@@ -1882,13 +1899,32 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             if (e.terminal || TLAgentEvent.isTerminalKind(e.kind)) {
                 pendingAsync.remove(e.handle);
                 recordAsyncFiles(e);
+                anyTerminal = true;
             }
         }
+        if (unknown != null)
+            putLog("[turn:" + seed.roundId + "] async events dropped (unknown/already-terminal handle): "
+                    + unknown, LogLevel.WARN);
         if (n > 0) {
             historyDirty = true;
-            if (asyncBonusIterations < ASYNC_BONUS_MAX) asyncBonusIterations++;
+            // N-08：只有终态事件会触发下一轮 LLM 回复，才追加迭代预算；纯进展批次（等待期静默注入）
+            // 不对应 LLM 调用，不虚增预算
+            if (anyTerminal && asyncBonusIterations < ASYNC_BONUS_MAX) asyncBonusIterations++;
         }
         return n;
+    }
+
+    private static String describeEvents(List<TLAgentEvent.Event> events) {
+        StringBuilder sb = new StringBuilder();
+        int shown = 0;
+        for (TLAgentEvent.Event e : events) {
+            if (e == null) continue;
+            if (shown >= 8) { sb.append("..."); break; }
+            if (shown > 0) sb.append(",");
+            sb.append(e.handle).append(":").append(e.kind);
+            shown++;
+        }
+        return sb.toString();
     }
 
     /** 异步事件 → 注入历史的消息文本（user 角色）：事件头 + handle + 终态/进展处理提示。 */
@@ -1982,6 +2018,23 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             }
         }
         return null;
+    }
+
+    /**
+     * N-02：可恢复暂停（待批/澄清）收口会取消在飞异步计划（见 finish/cancelPendingAsync）。
+     * 在落断点/终答前向历史写入明确说明，使恢复后的模型知道计划已取消、可用 resume=true 续跑
+     * （否则恢复后的新轮次 pending 为空，取消事件会被当未知 handle 丢弃，模型以为任务仍在后台跑）。
+     */
+    private void annotateAsyncCancelled(String reason) {
+        if (pendingAsync.isEmpty()) return;
+        String hs = String.join(", ", new LinkedHashSet<>(pendingAsync.keySet()));
+        history.add(new TLConversationHistory(TLConversationHistory.Role.user,
+                "【异步任务已取消】本轮因" + reason + "暂停/收口，后台异步计划（" + hs
+                        + "）已取消（已完成子任务的结果保留在计划文件）。"
+                        + "后续如需继续，请调用 dynamic_agent(resume=true) 续跑未完成任务。"));
+        historyDirty = true;
+        putLog("[turn:" + seed.roundId + "] async plans cancelled for pause (" + reason + "): " + hs,
+                LogLevel.INFO);
     }
 
     /** 兜底：本轮任何终态都不留孤儿后台异步任务——发取消并丢弃其排队事件。 */

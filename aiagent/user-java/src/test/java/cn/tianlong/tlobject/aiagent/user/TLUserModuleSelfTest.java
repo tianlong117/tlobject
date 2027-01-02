@@ -28,6 +28,7 @@ public class TLUserModuleSelfTest {
         testSqlShapes();
         testAuthFlows();
         testProfileFlows();
+        testProfileUpdateRace();
         testAdminFlows();
         testRegisterSettings();
         testPurgeChecks();
@@ -193,6 +194,19 @@ public class TLUserModuleSelfTest {
             rows.put(r.userId, n);
             return true;
         }
+        @Override protected boolean updateProfileRecord(UserRecord r) {
+            UserRecord old = rows.get(r.userId);
+            if (old == null) return false;
+            old.nickname = r.nickname;
+            old.bio = r.bio;
+            old.email = r.email;
+            old.updatedAt = r.updatedAt;
+            if (r.avatarLoaded) {
+                old.avatar = r.avatar;
+                old.hasAvatar = r.hasAvatar;
+            }
+            return true;
+        }
         @Override protected boolean updateLogin(String userId, long at, String ip) {
             UserRecord r = rows.get(userId);
             if (r == null) return false;
@@ -249,6 +263,35 @@ public class TLUserModuleSelfTest {
         x.createdAt = r.createdAt; x.updatedAt = r.updatedAt; x.lastLoginAt = r.lastLoginAt;
         x.hasAvatar = r.hasAvatar; x.avatarLoaded = r.avatarLoaded;
         return x;
+    }
+
+    /** R-04：资料更新与管理员并发操作——资料保存前账号已被禁用时，不得把 status 写回旧快照的 1。 */
+    static class RaceProfileUserModule extends InMemoryUserModule {
+        boolean raceAdminDisableBeforeSave;
+        @Override protected boolean updateProfileRecord(UserRecord r) {
+            if (raceAdminDisableBeforeSave) {
+                raceAdminDisableBeforeSave = false;
+                UserRecord old = rows.get(r.userId);
+                if (old != null) old.status = 0;   // 模拟管理员已在同一窗口禁用（status=0 落库）
+            }
+            return super.updateProfileRecord(r);
+        }
+    }
+
+    static void testProfileUpdateRace() {
+        RaceProfileUserModule m = new RaceProfileUserModule();
+        Map<String, String> p = new HashMap<>();
+        p.put("pbkdf2Iterations", "1000");
+        p.put("bootstrapUsers", "admin:member,admin:pw123456;tianlong:member,guest:pw123456");
+        p.put("bootstrapGroups", "admin:0");
+        m.applyParams(p);
+        m.bootstrapIfEmpty();
+        m.raceAdminDisableBeforeSave = true;
+        TLMsg upd = call(m, "updateProfile", "userId", "tianlong", "nickname", "天龙并发", "bio", "b");
+        check("R-04 资料更新不覆盖并发禁用状态（status 仍 0）且资料已更新",
+                upd.parseBoolean("success", false)
+                        && m.rows.get("tianlong").status == 0
+                        && "天龙并发".equals(m.rows.get("tianlong").nickname));
     }
 
     static InMemoryUserModule seeded() {

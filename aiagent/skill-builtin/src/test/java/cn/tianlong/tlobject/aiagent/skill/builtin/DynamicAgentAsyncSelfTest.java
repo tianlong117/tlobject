@@ -305,7 +305,7 @@ public class DynamicAgentAsyncSelfTest extends TLDynamicAgentSkill {
     private static void testSameSessionGuardAndInputCancel() throws Exception {
         System.out.println("\n== 4. 同会话异步守卫 + 输入 cancelAsync=true");
         Path dir = Files.createTempDirectory("dynasync-4");
-        DynamicAgentAsyncSelfTest s = newSkillWith(dir);
+        DynamicAgentAsyncSelfTest s = newSkillWith(dir, "asyncMaxConcurrent", "1");
         FakeParent parent = new FakeParent("parent4");
         String ep = "ep-async-test-4";
         TLAgentReport.registerEndpoint(ep, parent);
@@ -339,11 +339,18 @@ public class DynamicAgentAsyncSelfTest extends TLDynamicAgentSkill {
             TLMsg term = awaitEvent(parent, handle, true, 5000);
             check("取消后收到 cancelled 终态事件", term != null
                     && TLAgentEvent.KIND_CANCELLED.equals(term.getStringParam(TLAgentEvent.F_KIND, "")));
-            // 终态后同会话可重新派发（1 叶子 auto 自动同步）
+            // N-03 回归：取消 A 后同一池线程（asyncMaxConcurrent=1）立即派发 B → 必须正常 DONE，
+            // 不得因 stale interrupt 标志把 B 误报为「已取消」
             s.workflowHandler = null;
-            TLMsg r3 = call(s, "webchat_u1_4", "webchat_u1_4", "u1", oneTaskInput(), ep);
-            check("取消结束后同会话可再派发", r3.parseBoolean(RESULT, false)
-                    && r3.getStringParam(AI_P_SKILLOUTPUT, "").contains("完成 1"));
+            TLMsg r3 = call(s, "webchat_u1_4", "webchat_u1_4", "u1", threeParallelInput(), ep);
+            String handleB = r3.getStringParam("asyncHandle", "");
+            check("取消结束后同会话可再派发（异步 B）", !handleB.isEmpty()
+                    && r3.getStringParam(AI_P_SKILLOUTPUT, "").contains("已异步派发"));
+            TLMsg termB = awaitEvent(parent, handleB, true, 5000);
+            check("N-03 取消后同池复用：新计划 B 正常完成（DONE，非 CANCELLED）",
+                    termB != null
+                            && TLAgentEvent.KIND_DONE.equals(termB.getStringParam(TLAgentEvent.F_KIND, ""))
+                            && termB.getStringParam(TLAgentEvent.F_TEXT, "").contains("完成 3"));
             Map<String, Object> cancelNoRun = new LinkedHashMap<>();
             cancelNoRun.put("cancelAsync", true);
             TLMsg rNo = call(s, "webchat_u1_4", "webchat_u1_4", "u1", cancelNoRun, ep);

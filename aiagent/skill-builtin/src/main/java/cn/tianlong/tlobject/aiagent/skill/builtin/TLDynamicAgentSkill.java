@@ -42,6 +42,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -112,8 +113,13 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
     private String agentCatalog = "";
     /** 节点 Agent 工具管理器类（节点参数注入；默认 userToolManager——子任务也能用用户个人工具/公共工具偏好；空=不注入用配置自带） */
     private String nodeToolManagerClass = "userToolManager";
-    /** 本次调用解析到的 workflow 模块 familyName（节点注册键前缀；注销时用） */
-    protected String lastWorkflowFamilyName;
+    /**
+     * 本次调用解析到的 workflow 模块 familyName（节点注册键前缀；注销时用）。
+     * N-09：原为实例字段——同步调用与异步后台线程并发读写会互相覆盖，按错误家族注销导致
+     * 注册表实例泄漏；改为 per-call ThreadLocal（调用线程内 invokeWorkflow 写入，finally 读取后移除），
+     * 测试/未解析到则回退 workflowModule。
+     */
+    private final ThreadLocal<String> wfFamilyHolder = new ThreadLocal<>();
     private int maxResultChars = 3000;
     private int maxTotalChars = 16000;
     private int decomposeMaxAttempts = 2;
@@ -629,7 +635,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             return startAsyncPlan(jsonFile, mdFile, plan, ctx, runnable, nodeToTask, wfMsg);
         }
 
-        lastWorkflowFamilyName = workflowModule;
+        wfFamilyHolder.remove();
         TLMsg wfRet;
         Exception invokeErr = null;
         try {
@@ -643,7 +649,9 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             // 控制中心全局注册表（TLModuleRegistry，familyName 形如 dynamicWorkflow:dpXXX_t1[:子模块]，
             // planId 每计划唯一）——工作流结束后必须注销，否则注册表永久持有节点实例，随每次编排累积；
             // 级联注销删节点家族下全部后代。
-            unregisterNodeInstances(nodeToTask.keySet());
+            String wfFamily = wfFamilyHolder.get();
+            wfFamilyHolder.remove();
+            unregisterNodeInstances(nodeToTask.keySet(), wfFamily);
         }
         return applyWorkflowResult(plan, runnable, nodeToTask, wfRet, invokeErr, false,
                 jsonFile, mdFile, ctx).result;
@@ -836,7 +844,16 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         run.planId = plan.planId;
         run.runKey = runKey;
         run.active = true;
-        asyncRuns.put(runKey, run);
+        synchronized (asyncRuns) {
+            AsyncPlanRun cur = asyncRuns.get(runKey);
+            if (cur != null && cur.active) {
+                // N-04：与 execute() 的快速检查+登记非原子——并发越过首个检查时这里原子拒绝后到者，
+                // 防后一个 put 覆盖前一个 run 条目（前者失踪无法取消、两线程互写同一计划文件）
+                return fail("当前会话已有动态任务计划正在后台异步执行（planId=" + cur.planId
+                        + "）。请等待其完成事件通知；如需中止请传 cancelAsync=true 取消后再派发新任务。");
+            }
+            asyncRuns.put(runKey, run);
+        }
         AsyncProgressTracker tracker = new AsyncProgressTracker(plan, nodeToTask, ctx, run);
         wfMsg.setParam(TLAgentWorkflow.P_NODE_STATUS_HOOK, (TLWorkflowEngine.NodeProgressListener) tracker);
         try {
@@ -844,7 +861,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                     runnable, nodeToTask, wfMsg));
         } catch (Throwable e) {
             run.active = false;
-            asyncRuns.remove(runKey, run);
+            synchronized (asyncRuns) { asyncRuns.remove(runKey, run); }
             return fail("异步派发失败（后台线程池不可用）：" + msgOf(e) + "\n" + buildOutputText(plan));
         }
         int leaves = leavesOf(plan).size();
@@ -864,17 +881,22 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
     private void runAsyncPlan(AsyncPlanRun run, PlanState plan, Ctx ctx, Path jsonFile, Path mdFile,
                               List<TaskState> runnable, Map<String, String> nodeToTask, TLMsg wfMsg) {
         run.thread = Thread.currentThread();
+        // N-03：先清池线程可能残留的 stale 中断标志（上一任务取消的 interrupt 若落在其收尾窗口，
+        // 标志会随线程回池）——否则本任务在 invokeWorkflow 后读到 interruptedFlag=true 被误报「已取消」
+        Thread.interrupted();
         if (run.cancel.get()) Thread.currentThread().interrupt();
+        wfFamilyHolder.remove();
         TLMsg wfRet = null;
         Exception invokeErr = null;
         try {
-            lastWorkflowFamilyName = workflowModule;
             wfRet = invokeWorkflow(wfMsg);
         } catch (Throwable t) {
             putLog("dynamic async workflow invoke failed: " + t, LogLevel.WARN);
             invokeErr = (t instanceof Exception) ? (Exception) t : new RuntimeException(t);
         } finally {
-            unregisterNodeInstances(nodeToTask.keySet());
+            String wfFamily = wfFamilyHolder.get();
+            wfFamilyHolder.remove();
+            unregisterNodeInstances(nodeToTask.keySet(), wfFamily);
         }
         boolean interruptedFlag = Thread.interrupted();
         boolean cancelled = run.cancel.get() || interruptedFlag;
@@ -888,7 +910,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         // 先摘 active 再发事件：父 agent 收到终态事件后可立即派发新计划（不被同会话守卫挡住）
         run.active = false;
         run.thread = null;
-        asyncRuns.remove(run.runKey, run);
+        synchronized (asyncRuns) { asyncRuns.remove(run.runKey, run); }
         String kind;
         String text;
         boolean ok = out != null && out.ok;
@@ -2482,7 +2504,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         if (!(wf instanceof IObject)) return null;
         if (wf instanceof TLBaseModule) {
             String fn = ((TLBaseModule) wf).getFamilyName();
-            if (fn != null && !fn.isEmpty()) lastWorkflowFamilyName = fn;
+            if (fn != null && !fn.isEmpty()) wfFamilyHolder.set(fn);
         }
         return putMsg((IObject) wf, wfMsg);
     }
@@ -2490,13 +2512,14 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
     /**
      * 注销本次 run 创建并注册进控制中心全局注册表的动态节点实例（级联删除其子模块）。
      * 仅当配置了 controlCenterName（skill 从工厂 commonParams 继承）时节点才会注册，未配置直接跳过。
+     * @param resolvedFamily 本次调用解析到的 workflow familyName（per-call；空则回退 workflowModule）
      */
-    private void unregisterNodeInstances(Collection<String> nodeIds) {
+    private void unregisterNodeInstances(Collection<String> nodeIds, String resolvedFamily) {
         if (nodeIds == null || nodeIds.isEmpty()) return;
         String cc = getParamNonEmpty(CONTROLCENTER_NAME);
         if (cc == null || cc.isEmpty()) return;
-        String wfFamily = (lastWorkflowFamilyName == null || lastWorkflowFamilyName.isEmpty())
-                ? workflowModule : lastWorkflowFamilyName;
+        String wfFamily = (resolvedFamily == null || resolvedFamily.isEmpty())
+                ? workflowModule : resolvedFamily;
         if (wfFamily == null || wfFamily.isEmpty()) return;
         for (String nid : nodeIds) {
             try {
@@ -2546,12 +2569,13 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
         return catalog.keySet().iterator().next();
     }
 
+    /** 进程内单调序号（N-10：planId 兼作异步 handle，随机段仅 1296 种，同毫秒派发理论可撞） */
+    private static final AtomicLong PLAN_SEQ = new AtomicLong();
+
     private static String newPlanId() {
         long now = System.currentTimeMillis();
-        int r = (int) (Math.random() * 1296);
-        String b = Integer.toString(r, 36);
-        if (b.length() < 2) b = "0" + b;
-        return "dp" + Long.toString(now, 36) + b;
+        long seq = PLAN_SEQ.incrementAndGet();
+        return "dp" + Long.toString(now, 36) + Long.toString(seq, 36);
     }
 
     private static Map<String, String> toStringMap(Object raw) {

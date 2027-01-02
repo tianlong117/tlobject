@@ -63,7 +63,10 @@ public class SseMcpTransport implements McpTransport, TLAiAgentParamString {
      *                      0 时完全交给工具自身的执行超时控制（连接断开不会自动感知）
      */
     public SseMcpTransport(String url, long readTimeoutMs, McpTransport.LogCallback logCallback) {
-        this(url, readTimeoutMs, logCallback, false, false);
+        // P2-1：默认开启 SSRF 运行时守卫（禁重定向 + DNS 复查；私有地址默认不允许）——
+        // 需要访问内网/本机 MCP 时显式用 5 参构造 allowPrivate=true，或由 TLMcpAgent 配置
+        // ssrfGuard=false（仅限可信内网部署）
+        this(url, readTimeoutMs, logCallback, true, false);
     }
 
     /**

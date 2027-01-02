@@ -135,7 +135,7 @@ public class McpRpcIdSelfTest {
         server.start();
         try {
             SseMcpTransport t = new SseMcpTransport("http://127.0.0.1:"
-                    + server.getAddress().getPort() + "/mcp", 2000, (m, l) -> { });
+                    + server.getAddress().getPort() + "/mcp", 2000, (m, l) -> { }, true, true);
             boolean failed = false;
             try { t.connect("selftest", "1.0"); }
             catch (Exception e) { failed = true; }

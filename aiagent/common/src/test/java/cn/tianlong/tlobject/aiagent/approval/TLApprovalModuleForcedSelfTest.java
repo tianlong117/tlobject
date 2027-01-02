@@ -46,11 +46,16 @@ public class TLApprovalModuleForcedSelfTest implements TLAiAgentParamString {
 
         /** 按生产配置的等价参数启动（不读 XML） */
         TestGate boot() {
+            return boot(null);
+        }
+
+        TestGate boot(String approvalRules) {
             params = new HashMap<>();
             params.put("reviewerClass", TLTestApprovalReviewer.class.getName());
             params.put("reviewerStrategy", "sync");
             params.put("approvalTimeoutMs", "0");
             params.put("approvalPendingTtlMs", "0");   // 断点 TTL 不排期：测试不依赖定时器
+            if (approvalRules != null) params.put("approvalRules", approvalRules);
             setModuleParams();
             init();
             return this;
@@ -192,9 +197,29 @@ public class TLApprovalModuleForcedSelfTest implements TLAiAgentParamString {
 
         testPurgeNormalizesDerivedSession();
         testEvictedDecisionStillQueryable();
+        testOperationTrimMatchesRule();
 
         System.out.println("TLApprovalModuleForcedSelfTest: " + passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);
+    }
+
+    /** R-01（P0）：操作名带首尾空白/大小写必须仍命中审批规则（原实现参数侧不 trim → 静默绕过审批）。 */
+    private static void testOperationTrimMatchesRule() {
+        TestGate gate = new TestGate().boot("file_operation:delete, http_request:POST, generic_tool:delete");
+        check("R-01 file_operation operation='delete' 需审批",
+                gate.isApprovalRequired("file_operation", args("operation", "delete")));
+        check("R-01 operation='delete '（尾空格）仍需审批",
+                gate.isApprovalRequired("file_operation", args("operation", "delete ")));
+        check("R-01 operation='  DELETE '（空格+大写）仍需审批",
+                gate.isApprovalRequired("file_operation", args("operation", "  DELETE ")));
+        check("R-01 operation='read' 不需审批",
+                !gate.isApprovalRequired("file_operation", args("operation", "read")));
+        check("R-01 http_request method=' POST ' 仍需审批",
+                gate.isApprovalRequired("http_request", args("method", " POST ")));
+        check("R-01 通用工具 action='delete ' 仍需审批",
+                gate.isApprovalRequired("generic_tool", args("action", "delete ")));
+        check("R-01 operation 全空白视为未提取 → 安全侧需审批",
+                gate.isApprovalRequired("file_operation", args("operation", "   ")));
     }
 
     /** P1-21：purge 只传派生会话 id（成员:根）时，按根会话存的授权/拒绝记忆也必须清掉。 */
