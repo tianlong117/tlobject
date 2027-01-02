@@ -42,6 +42,8 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
 
     /** ai_workflow_runs.version 列是否已就绪（老库幂等迁移；2026-12-28） */
     private volatile boolean versionColumnReady = false;
+    /** ai_workflow_runs.message 列是否已就绪（M-W8：状态迁移原因落库；老库幂等迁移） */
+    private volatile boolean messageColumnReady = false;
 
     public TLWorkflowCheckpointer(TLBaseModule caller, IObject runsTable, IObject checkpointsTable) {
         if (caller == null || runsTable == null || checkpointsTable == null) {
@@ -232,9 +234,14 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
                                           String... fromStatuses) {
         if (threadId == null || toStatus == null) return false;
         boolean hasVer = versionColumnReady || ensureVersionColumn();
+        boolean hasMsg = messageColumnReady || ensureMessageColumn();
         StringBuilder sql = new StringBuilder("update [table] set status=?");
         LinkedHashMap<String, Object> p = new LinkedHashMap<>();
         p.put("status", toStatus);
+        if (hasMsg) {
+            sql.append(",message=?");
+            p.put("message", message == null ? "" : message);
+        }
         if (hasVer) sql.append(",version=version+1");
         sql.append(",updated_at=?");
         p.put("updated_at", System.currentTimeMillis());
@@ -309,6 +316,37 @@ public class TLWorkflowCheckpointer implements TLParamString, WorkflowCheckpoint
                 if (!ok(r)) return false;
             }
             versionColumnReady = true;
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** M-W8：确保 message 列存在（状态迁移原因落库；老库幂等迁移，SQLite/MySQL 均支持 add column）。 */
+    private boolean ensureMessageColumn() {
+        try {
+            boolean has = false;
+            TLMsg probe = caller.putMsg(runsTable, caller.createMsg().setAction(DB_QUERY)
+                    .setParam(DB_P_SQL, "pragma table_info([table])")
+                    .setParam(DB_P_RESULTTYPE, cn.tianlong.tlobject.db.TLDatabase.RESULT_TYPE.MAPLIST));
+            List<Map<String, Object>> cols = rowsOf(probe);
+            if (cols == null) {
+                TLMsg p2 = caller.putMsg(runsTable, caller.createMsg().setAction(DB_QUERY)
+                        .setParam(DB_P_SQL, "select message from [table] limit 1")
+                        .setParam(DB_P_RESULTTYPE, cn.tianlong.tlobject.db.TLDatabase.RESULT_TYPE.MAPLIST));
+                has = rowsOf(p2) != null;
+            } else {
+                for (Map<String, Object> c : cols) {
+                    Object n = c.get("name");
+                    if (n != null && "message".equalsIgnoreCase(String.valueOf(n))) { has = true; break; }
+                }
+            }
+            if (!has) {
+                TLMsg r = caller.putMsg(runsTable, caller.createMsg().setAction(DB_UPDATE)
+                        .setParam(DB_P_SQL, "alter table [table] add column message varchar(1024) default ''"));
+                if (!ok(r)) return false;
+            }
+            messageColumnReady = true;
             return true;
         } catch (Exception e) {
             return false;

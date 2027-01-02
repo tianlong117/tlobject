@@ -120,8 +120,17 @@ public class TLUserDataPurger extends TLBaseModule implements TLAiAgentParamStri
             // 2) 审批：放弃 pending + 唤醒等待线程
             TLMsg ap = call(approvalModule, "approvalPurgeUser",
                     map("userId", userId, "sessionIds", sids));
-            if (ap == null) warnings.add("approval_module_unavailable");
-            else if (!ap.parseBoolean(RESULT, false)) {
+            // M-UB8：区分「未配置」（模块名空 / 框架回 IGNOREMODULEISNULL=false 标记）与
+            // 「配置了但调用失败」（null：putMsg 异常/超时）——后者 fail-closed 中止，保留用户行待重试
+            if (ap == null) {
+                if (approvalModule != null && !approvalModule.isEmpty()) {
+                    failures.add("approval_purge_failed");
+                    return partial(operator, userId, counts, warnings, failures, "approval_failed");
+                }
+                warnings.add("approval_module_unavailable");
+            } else if (Boolean.FALSE.equals(ap.getParam(IGNOREMODULEISNULL))) {
+                warnings.add("approval_module_unavailable");
+            } else if (!ap.parseBoolean(RESULT, false)) {
                 failures.add("approval_purge_failed");
                 return partial(operator, userId, counts, warnings, failures, "approval_failed");
             } else {
@@ -154,8 +163,15 @@ public class TLUserDataPurger extends TLBaseModule implements TLAiAgentParamStri
             // 5) 监控/Token 统计（必须在运行结束后：防 unregister 重插）
             TLMsg mon = call(agentMonitor, "purgeUser",
                     map("userId", userId, "sessionIds", sids, "waitMs", purgeWaitMs));
-            if (mon == null) warnings.add("agent_monitor_unavailable");
-            else if (!mon.parseBoolean(RESULT, false)) {
+            if (mon == null) {
+                if (agentMonitor != null && !agentMonitor.isEmpty()) {
+                    failures.add("monitor_purge_failed");
+                    return partial(operator, userId, counts, warnings, failures, "monitor_failed");
+                }
+                warnings.add("agent_monitor_unavailable");
+            } else if (Boolean.FALSE.equals(mon.getParam(IGNOREMODULEISNULL))) {
+                warnings.add("agent_monitor_unavailable");
+            } else if (!mon.parseBoolean(RESULT, false)) {
                 failures.add("monitor_purge_failed");
                 return partial(operator, userId, counts, warnings, failures, "monitor_failed");
             } else {

@@ -150,6 +150,16 @@ public class TLEvalsModule extends TLBaseModule implements TLAiAgentParamString 
      * ../ 越界；返回解析后的 File（不存在/越界返回 null）。内部可信调用（systemArgs
      * trustedInternal=true，如 TLEvalCaseGenerator 传绝对路径）跳过此校验。
      */
+    /**
+     * M-A4：trustedInternal 只对内部生成器（TLEvalCaseGenerator）发送方生效——外部消息即使伪造
+     * systemArgs.trustedInternal=true 也不得跳过用例路径越界校验（其余调用方走 H-23 目录内相对路径）。
+     */
+    private boolean isTrustedInternal(Object fromWho, TLMsg msg) {
+        if (msg == null) return false;
+        if (!"true".equalsIgnoreCase(String.valueOf(msg.getSystemParam("trustedInternal", "")))) return false;
+        return fromWho instanceof TLEvalCaseGenerator;
+    }
+
     private File resolveCaseFileInBase(String caseFile) {
         if (caseFile == null) return null;
         String s = caseFile.trim();
@@ -197,8 +207,7 @@ public class TLEvalsModule extends TLBaseModule implements TLAiAgentParamString 
         if (caseFile.isEmpty()) {
             return createMsg().setParam(RESULT, false).setParam("error", "caseFile 参数必填");
         }
-        boolean trusted = "true".equalsIgnoreCase(String.valueOf(
-                msg.getSystemParam("trustedInternal", "")));
+        boolean trusted = isTrustedInternal(fromWho, msg);
 
         try {
             List<TLEvalCase> cases = null;
@@ -256,8 +265,7 @@ public class TLEvalsModule extends TLBaseModule implements TLAiAgentParamString 
 
     protected TLMsg runEvalSuite(Object fromWho, TLMsg msg) {
         String suiteDir = msg.getStringParam("suiteDir", evalCaseDir);
-        boolean trusted = "true".equalsIgnoreCase(String.valueOf(
-                msg.getSystemParam("trustedInternal", "")));
+        boolean trusted = isTrustedInternal(fromWho, msg);
         // H-24：suiteDir 限制在用例基目录内（绝对路径/../ 越界拒绝），防任意目录遍历
         File suiteRoot = resolveSuiteDirInBase(suiteDir, trusted);
         if (suiteRoot == null) {

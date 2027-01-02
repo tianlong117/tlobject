@@ -97,10 +97,10 @@ public class HttpSkillSsrfSelfTest extends TLHttpRequestSkill {
             check("严格模式拒绝云元数据 169.254.169.254",
                     !isOk(meta) && out(meta).contains("SSRF"), out(meta));
 
-            // 默认（未配置）：内网/环回放行，但链路本地/云元数据始终拒绝
+            // H-9：默认（未配置）= 严格模式——私网/环回拒绝；内网需显式 allowPrivateNetwork=true
             TLMsg defLoop = call(skillDefault(), "http://127.0.0.1:" + port + "/ok");
-            check("默认放行内网/环回（内网应用开箱即用）",
-                    isOk(defLoop) && out(defLoop).contains("ok"), out(defLoop));
+            check("默认严格拒绝内网/环回（H-9 安全默认）",
+                    !isOk(defLoop) && out(defLoop).contains("SSRF"), out(defLoop));
             TLMsg defMeta = call(skillDefault(), "http://169.254.169.254/latest/meta-data/");
             check("默认仍拒绝云元数据 169.254.169.254",
                     !isOk(defMeta) && out(defMeta).contains("SSRF"), out(defMeta));

@@ -105,15 +105,19 @@ public class TLSharedBoard extends TLBaseModule implements TLAiAgentParamString 
 
     @Override
     protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
-        switch (msg.getAction()) {
-            case ACTION_PUT:    return doPut(msg);
-            case ACTION_APPEND: return doAppend(msg);
-            case ACTION_GET:    return doGet(msg);
-            case ACTION_LIST:   return doList(msg);
-            case ACTION_DELETE: return doDelete(msg);
-            case ACTION_CLEAR:  return doClear(msg);
-            case ACTION_STATS:  return doStats();
-            default:            return null;
+        try {
+            switch (msg.getAction()) {
+                case ACTION_PUT:    return doPut(msg);
+                case ACTION_APPEND: return doAppend(msg);
+                case ACTION_GET:    return doGet(msg);
+                case ACTION_LIST:   return doList(msg);
+                case ACTION_DELETE: return doDelete(msg);
+                case ACTION_CLEAR:  return doClear(msg);
+                case ACTION_STATS:  return doStats();
+                default:            return null;
+            }
+        } catch (IllegalArgumentException e) {
+            return error(e.getMessage());
         }
     }
 
@@ -315,14 +319,38 @@ public class TLSharedBoard extends TLBaseModule implements TLAiAgentParamString 
 
     // ======================== 作用域与存储 ========================
 
+    private static String sysText(TLMsg msg, String key) {
+        Object v = msg.getSystemParam(key, null);
+        if (v == null) return "";
+        String s = String.valueOf(v).trim();
+        return "null".equals(s) ? "" : s;
+    }
+
+    private static void checkArgMatchesSys(TLMsg msg, String key, String sys) {
+        if (sys == null || sys.isEmpty()) return;
+        Object argObj = msg.getParam(key);
+        if (argObj == null) return;
+        String a = String.valueOf(argObj).trim();
+        if (!a.isEmpty() && !"null".equals(a) && !sys.equals(a))
+            throw new IllegalArgumentException(key + " 与调用方身份不一致（拒绝跨用户访问共享黑板）");
+    }
+
     private Scope resolveScope(TLMsg msg) {
         String scopeTypeRaw = msg.getStringParam("scopeType", "session");
         final String scopeType = "user".equalsIgnoreCase(scopeTypeRaw) ? "user" : "session";
-        String userIdRaw = msg.getStringParam("userId", "default");
+        // M-W6：身份以 systemArgs 为准（不可被普通 args 伪造）；args 与 systemArgs 不一致直接拒绝。
+        // 直接内部调用（无 systemArgs，如单测）才回退到 args 值。
+        String sysUid = sysText(msg, "userId");
+        String sysRoot = sysText(msg, "rootSessionId");
+        String sysSid = sysText(msg, "sessionId");
+        checkArgMatchesSys(msg, "userId", sysUid);
+        checkArgMatchesSys(msg, "rootSessionId", sysRoot);
+        checkArgMatchesSys(msg, "sessionId", sysSid);
+        String userIdRaw = !sysUid.isEmpty() ? sysUid : msg.getStringParam("userId", "default");
         final String userId = userIdRaw == null || userIdRaw.trim().isEmpty()
                 ? "default" : userIdRaw;
-        String rootSessionId = msg.getStringParam("rootSessionId", "");
-        String sessionId = msg.getStringParam("sessionId", "");
+        String rootSessionId = !sysRoot.isEmpty() ? sysRoot : msg.getStringParam("rootSessionId", "");
+        String sessionId = !sysSid.isEmpty() ? sysSid : msg.getStringParam("sessionId", "");
         if (rootSessionId == null || rootSessionId.trim().isEmpty())
             rootSessionId = sessionId == null || sessionId.trim().isEmpty() ? "default" : sessionId;
         String key = "user".equals(scopeType)

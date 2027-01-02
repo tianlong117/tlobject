@@ -87,6 +87,8 @@ public class TLDatabaseIdempotencyStore implements TLToolIdempotencyStore, TLPar
     private final Class<?> payloadClass;
     /** 行数上限（<=0 不限）；超限时淘汰最旧的 DONE 行，RUNNING/墓碑不淘汰 */
     private final int maxEntries;
+    /** M-A6：DB 故障策略——false=默认 fail-open（按首次执行放行）；true=fail-closed（拒绝执行） */
+    private final boolean failClosed;
 
     private long lastPurgeAt = 0L;
     private long lastWarnAt = 0L;
@@ -97,12 +99,27 @@ public class TLDatabaseIdempotencyStore implements TLToolIdempotencyStore, TLPar
 
     public TLDatabaseIdempotencyStore(TLBaseModule caller, IObject table,
                                       Class<?> payloadClass, int maxEntries) {
+        this(caller, table, payloadClass, maxEntries, false);
+    }
+
+    public TLDatabaseIdempotencyStore(TLBaseModule caller, IObject table,
+                                      Class<?> payloadClass, int maxEntries, boolean failClosed) {
         if (caller == null || table == null)
             throw new IllegalArgumentException("idempotency db store 依赖 caller/table");
         this.caller = caller;
         this.table = table;
         this.payloadClass = payloadClass;
         this.maxEntries = Math.max(0, maxEntries);
+        this.failClosed = failClosed;
+    }
+
+    /** DB 故障时的统一出口：fail-open 放行（带新 token 保证本次执行完成可收口），fail-closed 拒绝执行 */
+    private BeginResult dbFailure(String msg, String key) {
+        warnDb(msg);
+        if (failClosed)
+            return new BeginResult(BeginStatus.IN_PROGRESS,
+                    "幂等存储不可用，按 fail-closed 拒绝执行（idempotencyDbFailClosed=true）");
+        return new BeginResult(BeginStatus.NEW, null, UUID.randomUUID().toString(), null);
     }
 
     // ======================== TLToolIdempotencyStore ========================
@@ -120,8 +137,7 @@ public class TLDatabaseIdempotencyStore implements TLToolIdempotencyStore, TLPar
             for (int attempt = 0; attempt < 2; attempt++) {
                 List<Map<String, Object>> rows = queryRows(SQL_SELECT_ROW, params("key_hash", keyHash));
                 if (rows == null) {
-                    warnDb("begin 查询失败，按首次执行放行（本次不受幂等保护）: key=" + shortKey(key));
-                    return new BeginResult(BeginStatus.NEW, null, UUID.randomUUID().toString(), null);
+                    return dbFailure("begin 查询失败（本次不受幂等保护）: key=" + shortKey(key), key);
                 }
                 if (rows.isEmpty()) {
                     String token = UUID.randomUUID().toString();
@@ -155,12 +171,10 @@ public class TLDatabaseIdempotencyStore implements TLToolIdempotencyStore, TLPar
                 }
                 // aff==0：被并发实例抢先；或回读不确定 → 再评估一轮
             }
-            // 两轮仍未能确定（极端并发或 DB 抖动）：fail-open 按首次执行放行
-            warnDb("begin 未能确认状态，按首次执行放行（本次不受幂等保护）: key=" + shortKey(key));
-            return new BeginResult(BeginStatus.NEW, null, UUID.randomUUID().toString(), null);
+            // 两轮仍未能确定（极端并发或 DB 抖动）
+            return dbFailure("begin 未能确认状态（本次不受幂等保护）: key=" + shortKey(key), key);
         } catch (Throwable t) {
-            warnDb("begin 异常，按首次执行放行（本次不受幂等保护）: " + t);
-            return new BeginResult(BeginStatus.NEW, null, UUID.randomUUID().toString(), null);
+            return dbFailure("begin 异常（本次不受幂等保护）: " + t, key);
         }
     }
 

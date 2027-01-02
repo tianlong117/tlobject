@@ -111,8 +111,11 @@ public final class WordTextExtractor {
         if (s == null || s.isEmpty()) {
             // 部分文档不写 pStyle，靠 outlineLvl 表示标题
             try {
-                if (p.getCTP().getPPr() != null && p.getCTP().getPPr().getOutlineLvl() != null)
-                    return "Heading" + (p.getCTP().getPPr().getOutlineLvl().getVal().intValue() + 1);
+                if (p.getCTP().getPPr() != null && p.getCTP().getPPr().getOutlineLvl() != null) {
+                    int lvl = p.getCTP().getPPr().getOutlineLvl().getVal().intValue();
+                    // M-U9：outlineLvl=9 是 Word 的「正文文本」标记（仅 0..8 映射 Heading1..9）
+                    if (lvl >= 0 && lvl <= 8) return "Heading" + (lvl + 1);
+                }
             } catch (Exception ignored) {}
             return "Normal";
         }

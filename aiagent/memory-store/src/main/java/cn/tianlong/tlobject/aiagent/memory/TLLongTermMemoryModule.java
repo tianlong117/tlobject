@@ -50,6 +50,64 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
     /** 存储文件名——JSONL格式（每行一个JSON entry） */
     private static final String STORE_FILE = "memory_store.jsonl";
 
+    /**
+     * H-5：统一 userId 规范形式——普通 userId（字母数字开头、仅 [A-Za-z0-9._-] 且 safeSegment 不变）
+     * 原样保留（兼容存量数据）；含冒号/斜杠/特殊字符的编码为 "u_" + UTF-8 hex（无碰撞、可逆），
+     * 过长用 SHA-256。全链路（key 前缀、目录名、clearAll/purgeUser 匹配）只用此规范值，消除
+     * 「目录用 safeSegment、key 用 extractUserId 原始子串」两套映射导致的覆写丢数据/purge 失效。
+     */
+    static String canonicalUserId(String userId) {
+        if (userId == null) return "default";
+        String u = userId.trim();
+        if (u.isEmpty() || ".".equals(u) || "..".equals(u)) return "default";
+        if (u.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+                && TLPathSafety.safeSegment(u, "default").equals(u)) return u;
+        byte[] bytes = u.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > 40) return "u_h" + sha256Hex(bytes);
+        StringBuilder sb = new StringBuilder("u_");
+        for (byte b : bytes) sb.append(String.format("%02x", b));
+        return sb.toString();
+    }
+
+    private static String sha256Hex(byte[] data) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(data);
+            StringBuilder sb = new StringBuilder(d.length * 2);
+            for (byte b : d) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(new String(data, StandardCharsets.UTF_8).hashCode());
+        }
+    }
+
+    /** M-M9：把写队列/调度器在途任务冲刷完再关闭（destroy / JVM shutdown hook 调用） */
+    public synchronized void shutdownWriterResources() {
+        ExecutorService we = writeExecutor;
+        if (we != null && !we.isShutdown()) {
+            try {
+                java.util.concurrent.Future<?> barrier = we.submit(() -> { });
+                barrier.get(5, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                putLog("Memory flush barrier failed: " + e, LogLevel.WARN);
+            }
+            we.shutdown();
+            try { we.awaitTermination(5, TimeUnit.SECONDS); } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        java.util.concurrent.ScheduledExecutorService sc = compactRetryScheduler;
+        if (sc != null && !sc.isShutdown()) {
+            sc.shutdownNow();
+        }
+    }
+
+    @Override
+    protected TLMsg destroy(Object fromWho, TLMsg msg) {
+        shutdownWriterResources();
+        return super.destroy(fromWho, msg);
+    }
+
     /** 获取 userId 专属的存储文件路径（userId 是用户可控值，必须净化后再拼路径） */
     private Path getUserStorePath(String userId) {
         String uid = TLPathSafety.safeSegment(userId, "default");
@@ -80,9 +138,14 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
 
     /** 2026-12-31 审计：存在"已标删但尚未成功落盘"的删除（compact 失败遗留）——
      *  persistPending 见到它也会补做 compact，delete 重试时据此重新落盘 */
-    private boolean pendingDeleteCompact = false;
+    private volatile boolean pendingDeleteCompact = false;
     /** 失败自动重试计数（5s/10s/15s 最多 3 次；成功清零） */
-    private int compactRetryAttempts = 0;
+    private volatile int compactRetryAttempts = 0;
+    /** M-M6：重试用单线程调度器（不再每次 new 裸线程） */
+    private java.util.concurrent.ScheduledExecutorService compactRetryScheduler;
+    /** M-M9：JVM shutdown hook 只注册一次 */
+    private volatile boolean shutdownHookRegistered = false;
+    /** M-M9：最近一次 flush 失败/丢数据的窗口说明（注释可见） */
 
     /** 是否已加载 */
     private boolean loaded = false;
@@ -130,11 +193,25 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         cache = new ConcurrentHashMap<>();
         pendingWrites = new ConcurrentLinkedQueue<>();
         deletedKeys = ConcurrentHashMap.newKeySet();
+        // M-M9：重复 init 先收口旧写线程与调度器（防线程/在途任务泄漏）
+        shutdownWriterResources();
         writeExecutor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "longterm-memory-writer");
             t.setDaemon(true);
             return t;
         });
+        compactRetryScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "longterm-memory-compact-retry");
+            t.setDaemon(true);
+            return t;
+        });
+        if (!shutdownHookRegistered) {
+            shutdownHookRegistered = true;
+            try {
+                Runtime.getRuntime().addShutdownHook(new Thread(this::shutdownWriterResources,
+                        "longterm-memory-shutdown"));
+            } catch (IllegalStateException ignored) { }
+        }
         loadFromDisk();
         return this;
     }
@@ -144,7 +221,7 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
     @Override
     @SuppressWarnings("unchecked")
     protected TLMsg store(Object fromWho, TLMsg msg) {
-        String userId = msg.getStringParam("userId", msg.getStringParam(AI_P_SESSIONID, "global"));
+        String userId = canonicalUserId(msg.getStringParam("userId", msg.getStringParam(AI_P_SESSIONID, "global")));
         String sessionId = msg.getStringParam(AI_P_SESSIONID, "global");
         TLMemoryEntry entry = (TLMemoryEntry) msg.getParam("entry", TLMemoryEntry.class);
         if (entry == null) {
@@ -265,6 +342,7 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
     /** 补批收集：该 userId 未被摘要覆盖的历史碎片（createdAt > fromTs，时间序） */
     @Override
     protected List<String> seedSummaryBuffer(String userId, long fromTs) {
+        userId = canonicalUserId(userId);
         // 必须经 buildScopedKey 拼前缀：配了 agentNamespace 时 key 是 "ns:userId:..."，
         // 裸前缀匹配不到（与 search/clearAll 同口径）
         String chatHistoryPrefix = buildScopedKey(userId + ":" + TAG_CHAT_HISTORY + ":");
@@ -280,7 +358,7 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
     @Override
     protected TLMsg retrieve(Object fromWho, TLMsg msg) {
         String key = msg.getStringParam(AI_P_MEMORYKEY, "");
-        String userId = msg.getStringParam("userId", msg.getStringParam(AI_P_SESSIONID, "global"));
+        String userId = canonicalUserId(msg.getStringParam("userId", msg.getStringParam(AI_P_SESSIONID, "global")));
         String tag = msg.getStringParam(AI_P_MEMORYTAG, null);
 
         // 构建完整key（用 userId）
@@ -320,7 +398,11 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
     @Override
     protected TLMsg search(Object fromWho, TLMsg msg) {
         String query = msg.getStringParam(AI_P_MEMORYQUERY, "");
-        String userId = msg.getStringParam("userId", msg.getStringParam(AI_P_SESSIONID, "global"));
+        String userId = canonicalUserId(msg.getStringParam("userId", msg.getStringParam(AI_P_SESSIONID, "global")));
+        // M-M7：全局搜索必须显式 systemArgs.globalScope=true（内部编排器专用）；否则 userId="global"
+        // 只按字面用户 "global" 过滤，不能借此跨用户读取全部长期记忆
+        final boolean unscoped = "true".equalsIgnoreCase(
+                String.valueOf(msg.getSystemParam("globalScope", ""))) && "global".equals(userId);
         String tag = msg.getStringParam(AI_P_MEMORYTAG, null);
         int topK = msg.getIntParam(AI_P_TOPK, 5);
         // 摘要模式路由：碎片仅当"已被该用户摘要覆盖"（createdAt <= 最新摘要时间）时才排除；
@@ -333,7 +415,7 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         if (excludeChatHistory) {
             for (TLMemoryEntry e : cache.values()) {
                 if (e.isExpired()) continue;
-                if (!"global".equals(userId) && !e.getKey().startsWith(scopePrefix)) continue;
+                if (!unscoped && !e.getKey().startsWith(scopePrefix)) continue;
                 if (e.getKey().contains(":" + TAG_SESSION_SUMMARY + ":")) {
                     if (e.getCreatedAt() > maxSummaryTs) maxSummaryTs = e.getCreatedAt();
                 } else if (TAG_CHAT_HISTORY.equals(e.getTag())) {
@@ -358,7 +440,7 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
                     List<Map.Entry<TLMemoryEntry, Double>> scored = new ArrayList<>();
                     for (TLMemoryEntry e : cache.values()) {
                         if (e.isExpired()) continue;
-                        if (!"global".equals(userId) && !e.getKey().startsWith(scopePrefix)) continue;
+                        if (!unscoped && !e.getKey().startsWith(scopePrefix)) continue;
                         if (tag != null && !tag.equals(e.getTag())) continue;
                         if (excludeChatHistory && TAG_CHAT_HISTORY.equals(e.getTag())
                                 && e.getCreatedAt() <= maxSummaryTs) continue;
@@ -387,7 +469,7 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         List<TLMemoryEntry> results = cache.values().stream()
                 .filter(e -> !e.isExpired())
                 .filter(e -> {
-                    if (!"global".equals(userId) && !e.getKey().startsWith(scopePrefix)) {
+                    if (!unscoped && !e.getKey().startsWith(scopePrefix)) {
                         return false;
                     }
                     if (tag != null && !tag.equals(e.getTag())) {
@@ -488,7 +570,7 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
     @Override
     protected synchronized TLMsg delete(Object fromWho, TLMsg msg) {
         String key = msg.getStringParam(AI_P_MEMORYKEY, "");
-        String userId = msg.getStringParam("userId", msg.getStringParam(AI_P_SESSIONID, "global"));
+        String userId = canonicalUserId(msg.getStringParam("userId", msg.getStringParam(AI_P_SESSIONID, "global")));
         String tag = msg.getStringParam(AI_P_MEMORYTAG, null);
 
         String scopedKey = buildScopedKey(userId + ":" + (tag != null ? tag + ":" : "") + key);
@@ -518,7 +600,7 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
                 // 但旧 JSONL 记录还在磁盘 → 重启 loadFromDisk 会把已删记忆读回。如实失败，
                 // deletedKeys 保留待下次 compact 重试（内存侧 retrieve 已不可见）。
                 pendingDeleteCompact = true;
-                scheduleCompactRetry();
+                // M-M6：compact() 失败时已调度重试（旧实现在这里再调一次 → 重复计数/并发重试）
                 putLog("Memory delete: compact failed, deletion not durable (key=" + scopedKey + ")",
                         LogLevel.WARN);
                 return createMsg().setParam(RESULT, false).setParam("removed", true)
@@ -531,7 +613,8 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
 
     @Override
     protected synchronized TLMsg clearAll(Object fromWho, TLMsg msg) {
-        String userId = msg.getStringParam("userId", msg.getStringParam(AI_P_SESSIONID, ""));
+        String rawUid = msg.getStringParam("userId", msg.getStringParam(AI_P_SESSIONID, ""));
+        String userId = rawUid.isEmpty() ? "" : canonicalUserId(rawUid);
         if (userId.isEmpty()) {
             int size = cache.size();
             // compact 以磁盘为基准合并：清空必须把缓存里与磁盘上的全部 key 标为已删除，
@@ -542,8 +625,13 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
             // 未写盘的条目同样要清，否则清空后异步 append 会把旧记忆写回
             if (pendingWrites != null) pendingWrites.clear();
             clearAllSummaryState();   // 摘要缓冲同样清空，避免清空后残留碎片再生成摘要写回
-            // deletedKeys 由 compact 写盘成功后统一清（失败时留待下次重试）
-            scheduleCompact();
+            // M-M5：清空与 delete 同口径同步 compact——异步排队时"清空后立刻重启"会把旧记忆全读回
+            boolean compactOk = compact();
+            if (!compactOk) {
+                putLog("Memory clearAll: compact failed, clear not durable", LogLevel.WARN);
+                return createMsg().setParam(RESULT, false).setParam("error", "compact_failed")
+                        .setParam("message", "记忆已从内存清空，但落盘失败（重启后可能恢复）；请稍后重试");
+            }
             putLog("All long-term memory cleared: " + size + " entries", LogLevel.DEBUG);
             return createMsg().setParam(RESULT, true).setParam("cleared", size);
         } else {
@@ -565,7 +653,12 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
                 pendingWrites.removeIf(e -> userId.equals(extractUserId(e.getKey())));
             }
             clearSummaryStateForUser(userId);   // 清该用户的摘要缓冲（按 collect 时记录的 session 归属）
-            scheduleCompact();
+            boolean compactOk = compact();
+            if (!compactOk) {
+                putLog("Memory clearAll(user): compact failed, clear not durable for " + userId, LogLevel.WARN);
+                return createMsg().setParam(RESULT, false).setParam("error", "compact_failed")
+                        .setParam("message", "记忆已从内存移除，但落盘失败（重启后可能恢复）；请稍后重试");
+            }
             putLog("Long-term memory cleared for user: " + userId + " (" + toRemove.size() + " entries)", LogLevel.DEBUG);
             return createMsg().setParam(RESULT, true).setParam("cleared", toRemove.size());
         }
@@ -622,19 +715,20 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
     protected TLMsg purgeUser(String userId, List<String> sessionIds) {
         if (userId == null || userId.isEmpty())
             return createMsg().setParam(RESULT, false).setParam("error", "invalid_user_id");
+        final String cu = canonicalUserId(userId);   // H-5：与 store/clearAll 同一规范值，删对目录
         int cacheCleared = 0, pendingRemoved = 0;
         synchronized (this) {
             if (cache != null) {
                 int before = cache.size();
                 java.util.Iterator<Map.Entry<String, TLMemoryEntry>> it = cache.entrySet().iterator();
                 while (it.hasNext()) {
-                    if (userId.equals(extractUserId(it.next().getKey()))) it.remove();
+                    if (cu.equals(extractUserId(it.next().getKey()))) it.remove();
                 }
                 cacheCleared = before - cache.size();
             }
             if (pendingWrites != null) {
                 for (TLMemoryEntry e : new ArrayList<>(pendingWrites)) {
-                    if (userId.equals(extractUserId(e.getKey())) && pendingWrites.remove(e))
+                    if (cu.equals(extractUserId(e.getKey())) && pendingWrites.remove(e))
                         pendingRemoved++;
                 }
             }
@@ -642,7 +736,7 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
             // 被下一次 compact 当存活条目写回（彻底删除的用户复活）
         }
         clearSummaryState(sessionIds);
-        clearSummaryStateForUser(userId);   // 会话列表缺省/不全时按 collect 记录的归属兜底
+        clearSummaryStateForUser(cu);   // 会话列表缺省/不全时按 collect 记录的归属兜底
         // 等在途 append/compact 结束（单线程 executor 的 barrier），再删文件，避免被写回
         try {
             if (writeExecutor != null && !writeExecutor.isShutdown()) {
@@ -655,7 +749,7 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         boolean fileRemoved = false;
         synchronized (this) {
             try {
-                Path file = getUserStorePath(userId);
+                Path file = getUserStorePath(cu);
                 fileRemoved = Files.deleteIfExists(file);
                 Path ltDir = file.getParent();
                 if (ltDir != null) {
@@ -672,9 +766,9 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
                         .setParam("pendingRemoved", pendingRemoved);
             }
             // 文件删除成功后再清 deletedKeys，并把窗口期内并发 store 进 cache/pending 的该用户条目再清一次
-            if (cache != null) cache.keySet().removeIf(k -> userId.equals(extractUserId(k)));
-            if (pendingWrites != null) pendingWrites.removeIf(e -> e != null && userId.equals(extractUserId(e.getKey())));
-            if (deletedKeys != null) deletedKeys.removeIf(k -> userId.equals(extractUserId(k)));
+            if (cache != null) cache.keySet().removeIf(k -> cu.equals(extractUserId(k)));
+            if (pendingWrites != null) pendingWrites.removeIf(e -> e != null && cu.equals(extractUserId(e.getKey())));
+            if (deletedKeys != null) deletedKeys.removeIf(k -> cu.equals(extractUserId(k)));
         }
         return createMsg().setParam(RESULT, true)
                 .setParam("cacheCleared", cacheCleared)
@@ -764,23 +858,24 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
         }
     }
 
-    /** 删除落盘失败后的延迟重试（独立守护线程，不阻塞单线程写队列）：5s/10s/15s 最多 3 次 */
-    private void scheduleCompactRetry() {
+    /** M-M6：删除/清空落盘失败后的延迟重试（单线程调度器）：5s/10s/15s 最多 3 次 */
+    private synchronized void scheduleCompactRetry() {
         if (compactRetryAttempts >= 3) return;
+        java.util.concurrent.ScheduledExecutorService sc = compactRetryScheduler;
+        if (sc == null || sc.isShutdown()) return;
         int attempt = ++compactRetryAttempts;
         long delayMs = 5000L * attempt;
-        Thread t = new Thread(() -> {
-            try {
-                Thread.sleep(delayMs);
-                if (pendingDeleteCompact) compact();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            } catch (Exception e) {
-                putLog("Memory compact retry failed: " + e, LogLevel.WARN);
-            }
-        }, "longterm-memory-compact-retry");
-        t.setDaemon(true);
-        t.start();
+        try {
+            sc.schedule(() -> {
+                try {
+                    if (pendingDeleteCompact) compact();
+                } catch (Exception e) {
+                    putLog("Memory compact retry failed: " + e, LogLevel.WARN);
+                }
+            }, delayMs, TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            compactRetryAttempts--;
+        }
     }
 
     /**
@@ -842,10 +937,17 @@ public class TLLongTermMemoryModule extends TLBaseMemory {
                 }
             }
 
-            // 4) 写回
+            // 4) 写回（H-5：同一目标文件路径只允许出现一次——不同 uid 若净化后撞路径，宁可跳过并告警也不互相覆盖）
+            java.util.Set<Path> writtenPaths = new java.util.HashSet<>();
             for (Map.Entry<String, Map<String, TLMemoryEntry>> ue : perUser.entrySet()) {
                 if (unreadableUsers.contains(ue.getKey())) continue;
-                Path filePath = getUserStorePath(ue.getKey());
+                Path filePath = getUserStorePath(ue.getKey()).toAbsolutePath().normalize();
+                if (!writtenPaths.add(filePath)) {
+                    allOk = false;
+                    putLog("compact: 多个 uid 归一化后指向同一存储文件，跳过覆盖: "
+                            + ue.getKey() + " -> " + filePath, LogLevel.ERROR);
+                    continue;
+                }
                 try {
                     List<TLMemoryEntry> sorted = new ArrayList<>(ue.getValue().values());
                     if (sorted.isEmpty()) {

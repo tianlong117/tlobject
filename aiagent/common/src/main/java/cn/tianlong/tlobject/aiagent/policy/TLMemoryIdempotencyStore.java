@@ -154,7 +154,17 @@ public class TLMemoryIdempotencyStore implements TLToolIdempotencyStore {
         Iterator<Map.Entry<String, Entry>> it = entries.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<String, Entry> e = it.next();
-            if (e.getValue().expireAt > 0 && e.getValue().expireAt < now) it.remove();
+            Entry v = e.getValue();
+            if (v == null || v.expireAt <= 0 || v.expireAt >= now) continue;
+            if ("RUNNING".equals(v.status)) {
+                // H-4：RUNNING（活动执行占位）不按 TTL 清——旧实现只按 expireAt 删，长任务占位被清后
+                // 并发/重试 begin 判 NEW → 副作用重复执行（与 evictIfNeeded / DB SQL_PURGE 口径对齐）。
+                // 僵死占位（远超 10 倍 TTL 仍 RUNNING）才清理，防永久泄漏。
+                long hardLimit = Math.max(1000L, v.ttlMs) * 10L;
+                if (now - v.expireAt > hardLimit) it.remove();
+                continue;
+            }
+            it.remove();
         }
         purgeExpiredTombstones();
     }

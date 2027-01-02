@@ -189,12 +189,11 @@ public class TLToolExecutorPathGuardSelfTest implements TLAiAgentParamString {
             check("审批不可用 fail-closed 不执行", !skill.called);
             check("审批不可用状态 unavailable", TLApprovalRequest.UNAVAILABLE.equals(r.resultState));
 
-            // 11) 未配置审批模块：NEED_APPROVAL 放行（跨用户仍硬拒绝，不 fail-closed），
-            // 且只打一次 WARN（executor 内部 pathGuardWarned，本测试主要锁行为）
+            // 11) M-C3：未配置审批模块时 NEED_APPROVAL fail-closed 拒绝越界（跨用户仍硬拒绝）
             skill = new StubSkill();
             r = run(null, null, skill, false, "file_operation",
                     argsMap("operation", "write", "path", outside.toString()));
-            check("未配置审批模块放行越界（跨用户仍拒绝）", skill.called);
+            check("M-C3 未配置审批模块越界 fail-closed 拒绝", !skill.called);
 
             // 12) word 多个越界路径：合并为一次强制审批，description 含全部路径
             approval = new ApprovalStub();

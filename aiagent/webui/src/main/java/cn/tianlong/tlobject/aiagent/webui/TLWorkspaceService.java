@@ -153,6 +153,12 @@ public final class TLWorkspaceService {
         if (n.isEmpty() || ".".equals(n) || "..".equals(n)
                 || n.indexOf('/') >= 0 || n.indexOf('\\') >= 0 || n.indexOf('\0') >= 0)
             return null;
+        // M-U6：Windows 非法文件名字符与保留尾点/空格在进 resolve 前直接拒绝（旧实现在
+        // parent.resolve(n) 抛 InvalidPathException 穿成 500，契约应返回 null）
+        if (n.indexOf('<') >= 0 || n.indexOf('>') >= 0 || n.indexOf(':') >= 0
+                || n.indexOf('"') >= 0 || n.indexOf('|') >= 0 || n.indexOf('?') >= 0
+                || n.indexOf('*') >= 0 || n.endsWith("."))
+            return null;
         Path parent = ensureDir(userId, rawDir);
         if (parent == null) return null;
         Path target = parent.resolve(n).normalize();
@@ -233,8 +239,8 @@ public final class TLWorkspaceService {
                 Path real = candidate.toRealPath();
                 if (real.startsWith(realRoot) && !real.equals(realRoot)) return real;
             }
-        } catch (Exception ignored) {
-            // 非法路径 / toRealPath 失败 / 无盘符工作目录：一律不可删
+        } catch (Exception | java.io.IOError ignored) {
+            // 非法路径 / toRealPath 失败 / 盘符相对路径（Error 族）：一律不可删
         }
         return null;
     }

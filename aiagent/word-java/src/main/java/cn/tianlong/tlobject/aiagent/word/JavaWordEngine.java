@@ -103,11 +103,14 @@ public class JavaWordEngine {
         if (raw == null || raw.trim().isEmpty()) throw new IOException("path is required");
         String s = raw.trim();
         boolean bare = s.indexOf('/') < 0 && s.indexOf('\\') < 0;
+        boolean absoluteInput = java.nio.file.Paths.get(s).isAbsolute();
         // Path.resolve(绝对路径) 原样返回绝对路径，故绝对路径不需要单独分支
         Path p = bare ? cfg.workDir.resolve(s) : cfg.allowedRoot.resolve(s);
         p = p.normalize().toAbsolutePath();
-        if (!cfg.allowOutsideRoot
-                && !p.startsWith(cfg.allowedRoot.toAbsolutePath().normalize()))
+        Path rootAbs = cfg.allowedRoot.toAbsolutePath().normalize();
+        // M-U10：相对路径即使 allowOutsideRoot=true（workspaceMode）也必须在 allowedRoot 内——
+        // 只有绝对路径才放行给外部路径守卫/审批（旧实现 workspaceMode 下 ../ 相对越界完全不校验）
+        if ((!cfg.allowOutsideRoot || !absoluteInput) && !p.startsWith(rootAbs))
             throw new IOException("path outside allowed root (" + cfg.allowedRoot + "): " + raw);
         String lower = p.getFileName().toString().toLowerCase();
         if (!lower.endsWith(".docx"))
@@ -463,10 +466,11 @@ public class JavaWordEngine {
         Path dst = od(in, "output") == null ? src : resolve(od(in, "output"), false);
         Map<String, String> data = new LinkedHashMap<>();
         Object raw = in.get("data");
-        if (raw instanceof Map) {
-            for (Map.Entry<String, Object> e : ((Map<String, Object>) raw).entrySet())
-                data.put(e.getKey(), toDocString(e.getValue()));
-        }
+        // M-U11：data 缺失/类型错误必须明确报错，不能静默按空数据重写文件返回假阳性 ok=true
+        if (raw == null) throw new IOException("data is required (key-value map for placeholders)");
+        if (!(raw instanceof Map)) throw new IOException("data must be a JSON object (key-value map)");
+        for (Map.Entry<String, Object> e : ((Map<String, Object>) raw).entrySet())
+            data.put(e.getKey(), toDocString(e.getValue()));
         try (XWPFDocument doc = open(src)) {
             WordTextEditor.ReplaceReport rep = WordTextEditor.fillTemplate(doc, data);
             save(doc, dst);

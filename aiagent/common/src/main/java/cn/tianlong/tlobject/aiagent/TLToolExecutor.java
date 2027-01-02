@@ -81,6 +81,10 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
     /** db 模式下使用的数据库表配置名（database_config.xml 的 <table name=...>） */
     private String idempotencyTableName = TLDatabaseIdempotencyStore.TABLE_DEFAULT;
     private int idempotencyMaxEntries = 2000;
+    /** M-A6：idempotencyStore=db 时 DB 故障是否 fail-closed（默认 false=fail-open 放行） */
+    private boolean idempotencyDbFailClosed = false;
+    /** M-C4：enforce 网络守卫 DNS 解析后是否允许私网/环回（默认 false=严格，仅公网；显式配置可放宽） */
+    private boolean toolPolicyAllowPrivateNetwork = false;
     /** 生效的幂等存储（懒初始化：db 模式首次使用时解析数据库表；不可用回落内存） */
     private volatile TLToolIdempotencyStore idempotencyStore;
 
@@ -329,6 +333,12 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                 else putLog("invalid idempotencyStore: " + params.get("idempotencyStore")
                         + "（可用 memory|db，保持 memory）", LogLevel.WARN);
             }
+            if (params.get("toolPolicyAllowPrivateNetwork") != null)
+                toolPolicyAllowPrivateNetwork = Boolean.parseBoolean(
+                        String.valueOf(params.get("toolPolicyAllowPrivateNetwork")));
+            if (params.get("idempotencyDbFailClosed") != null)
+                idempotencyDbFailClosed = Boolean.parseBoolean(
+                        String.valueOf(params.get("idempotencyDbFailClosed")));
             if (params.get("idempotencyTable") != null) {
                 String t = params.get("idempotencyTable").trim();
                 if (!t.isEmpty()) idempotencyTableName = t;
@@ -398,7 +408,7 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                                         + "，回落内存幂等存储", LogLevel.WARN);
                             } else {
                                 created = new TLDatabaseIdempotencyStore(this, table,
-                                        ToolResult.class, idempotencyMaxEntries);
+                                        ToolResult.class, idempotencyMaxEntries, idempotencyDbFailClosed);
                             }
                         }
                     }
@@ -1131,14 +1141,22 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             return !("GET".equals(m) || "HEAD".equals(m) || "OPTIONS".equals(m));
         }
         if ("mcp".equals(task.type)) {
-            String nat = task.nativeName == null ? "" : task.nativeName.toLowerCase(Locale.ROOT);
-            return nat.contains("write") || nat.contains("edit") || nat.contains("delete")
-                    || nat.contains("create") || nat.contains("move") || nat.contains("remove")
-                    || nat.contains("update") || nat.contains("append") || nat.contains("insert")
-                    || nat.contains("mkdir") || nat.contains("rename")
-                    || nat.contains("copy") || nat.contains("set") || nat.contains("post")
-                    || nat.contains("upload") || nat.contains("save") || nat.contains("patch")
-                    || nat.contains("put") || nat.contains("export");
+            // M-C2：按词元判断写动作（旧子串匹配让 reset/offset/settings 误中 "set"，
+            // truncate/purge/drop/destroy 漏判）。驼峰拆开、非字母数字作分隔符后逐 token 精确匹配。
+            String nat = task.nativeName == null ? "" : task.nativeName;
+            String tokens = nat.replaceAll("([a-z0-9])([A-Z])", "$1_$2")
+                    .toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", " ").trim();
+            if (tokens.isEmpty()) return false;
+            java.util.Set<String> writeVerbs = java.util.Set.of(
+                    "write", "edit", "delete", "create", "move", "remove", "update", "append",
+                    "insert", "mkdir", "rename", "copy", "set", "post", "upload", "save",
+                    "patch", "put", "export", "truncate", "purge", "drop", "destroy", "clear",
+                    "clean", "unlink", "rm", "mv", "cp", "del", "modify", "replace", "reset",
+                    "mkdir", "rmdir", "chmod", "chown", "touch", "store");
+            for (String tk : tokens.split(" ")) {
+                if (writeVerbs.contains(tk)) return true;
+            }
+            return false;
         }
         if ("agent".equals(task.type)) return false;
         return true;
@@ -1395,8 +1413,8 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                 if (pathGuard && !pathGuardWarned && approvalModule == null
                         && (approvalModuleName == null || approvalModuleName.isEmpty())) {
                     pathGuardWarned = true;
-                    putLog("pathGuard 已启用但未配置 approvalModule：越界路径的 NEED_APPROVAL 将放行"
-                            + "（跨用户仍硬拒绝；未配置审批 = 功能未启用）", LogLevel.WARN);
+                    putLog("pathGuard 已启用但未配置 approvalModule：越界路径 NEED_APPROVAL 将 fail-closed 拒绝"
+                            + "（请配置 approvalModule 或关闭 pathGuard）", LogLevel.ERROR);
                 }
                 TLUserWorkspace.Decision pd =
                         TLUserWorkspace.evaluatePaths(policyPathArgs, task.args, msg);
@@ -1416,6 +1434,19 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                             + approvalToolName + " toolCallId=" + task.toolCallId, LogLevel.INFO);
                 }
                 if (pd.kind == TLUserWorkspace.Decision.Kind.NEED_APPROVAL && !preApprovedPath) {
+                    // M-C3：审批门禁未配置（approvalModule 与名字都空）= 无法走审批，按 fail-closed 拒绝
+                    // 越界路径（旧实现直接放行）；跨用户仍由上方 DENY 硬拒绝
+                    if ((approvalModule == null)
+                            && (approvalModuleName == null || approvalModuleName.isEmpty())) {
+                        putLog("Path guard DENY (no approvalModule): tool=" + approvalToolName
+                                + " paths=" + pd.outsidePaths, LogLevel.ERROR);
+                        finishTask(state, task, idx,
+                                new ToolResult(task.toolCallId,
+                                        "⚠️ 路径访问被拒绝：访问工作目录之外需要审批，但未配置审批模块",
+                                        "error", "路径越权"),
+                                TOOL_STATUS_ERROR, 0L, "路径越权");
+                        return null;
+                    }
                     state.approvalWaiters.incrementAndGet();
                     try {
                         String op = pathOperation(task);
@@ -1449,15 +1480,15 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
             }
 
             // ==== 网络守卫（enforce 模式）：声明了 networkArgs 的工具按统一 SSRF 策略兜底 ====
-            // 不做 DNS 解析（各工具自身 Dns 守卫负责解析后检查）；这里拦非 http(s)、缺主机、字面 IP
-            // 落在始终拒绝段（云元数据/链路本地/保留段）——任何配置都不该放行的地址。
+            // M-C4：框架层统一做字面 + DNS 解析后检查（不再依赖各工具自觉做 Dns 守卫）；默认严格模式
+            // （私网/环回也拒绝），内网工具可配 toolPolicyAllowPrivateNetwork=true 放宽私网仍拒元数据段。
             if (policyEnforce && policy.classified && !policy.networkArgs.isEmpty()) {
                 for (String netKey : policy.networkArgs) {
                     Object nv = task.args == null ? null : task.args.get(netKey);
                     if (!(nv instanceof String)) continue;
                     String nvRaw = ((String) nv).trim();
                     if (nvRaw.isEmpty()) continue;
-                    String netErr = TLSsrfPolicy.checkUrlLiteral(nvRaw);
+                    String netErr = TLSsrfPolicy.checkUrlResolved(nvRaw, toolPolicyAllowPrivateNetwork);
                     if (netErr != null) {
                         putLog("Tool policy network DENY: tool=" + approvalToolName + " " + netErr, LogLevel.INFO);
                         finishTask(state, task, idx,
@@ -1568,11 +1599,13 @@ public class TLToolExecutor extends TLBaseModule implements TLAiAgentParamString
                         return null;
                     }
                     if (ib.status == TLToolIdempotencyStore.BeginStatus.IN_PROGRESS) {
+                        String detail = ib.output != null && !ib.output.isEmpty()
+                                ? ib.output : "相同操作正在执行中，已拒绝重复执行: " + approvalToolName;
                         putLog("<<< [Function] " + approvalToolName
                                 + " 幂等冲突（相同调用正在执行，拒绝重复执行）", LogLevel.WARN);
                         finishTask(state, task, idx,
                                 new ToolResult(task.toolCallId,
-                                        "[重复调用] 相同操作正在执行中，已拒绝重复执行: " + approvalToolName,
+                                        "[重复调用] " + detail,
                                         "error", "幂等冲突"),
                                 TOOL_STATUS_ERROR, 0L, "幂等冲突");
                         return null;

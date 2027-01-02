@@ -210,8 +210,9 @@ public class AiAgentAudit1225SelfTest implements TLAiAgentParamString {
         TLMsg legacyRootReq = gate2.getMsg(null, requestNoRoot(true, "path_access",
                 args("operation", "write", "path", "/tmp/lg2.txt"),
                 "path_access", "write", "root-legacy", ""));
-        check("旧调用方（无 rootSessionId）冒号兜底仍归到根会话",
-                TLApprovalRequest.APPROVED.equals(legacyRootReq.getStringParam(AI_P_APPROVAL_STATE, "")));
+        // M-A1：去掉冒号截断兜底——未登记派生会话不再归并到冒号后根会话（防跨租户串台）
+        check("M-A1 未登记派生会话不作冒号截断归并（不再命中 root-legacy 授权）",
+                !TLApprovalRequest.APPROVED.equals(legacyRootReq.getStringParam(AI_P_APPROVAL_STATE, "")));
     }
 
     // ==================== 夹具 ====================

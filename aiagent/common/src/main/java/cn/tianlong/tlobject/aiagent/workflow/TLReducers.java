@@ -73,18 +73,29 @@ public final class TLReducers {
     public static final TLStateReducer OR_BOOL = (existing, incoming) ->
             toBool(existing) || toBool(incoming);
 
-    /** 布尔与：任一为 false 即 false */
-    public static final TLStateReducer AND_BOOL = (existing, incoming) ->
-            toBool(existing) && toBool(incoming);
+    /** 布尔与：任一为 false 即 false；首次合并（existing=null）取 incoming（AND 单位元是 true，不是 false） */
+    public static final TLStateReducer AND_BOOL = (existing, incoming) -> {
+        if (existing == null) return incoming == null ? null : toBool(incoming);
+        if (incoming == null) return toBool(existing);
+        return toBool(existing) && toBool(incoming);
+    };
 
-    /** Map 浅合并：后到值覆盖同 key。返回新 Map，不改动入参。 */
+    /**
+     * Map 浅合并：后到值覆盖同 key。返回新 Map，不改动入参。
+     * M-W4：非 Map 输入不再静默变空 Map 丢数据——标量对 Map 时保留 Map 侧/取 incoming；
+     * 标量对标量按 LAST_WRITE_WINS 取 incoming。
+     */
     public static final TLStateReducer MAP_MERGE = (existing, incoming) -> {
         if (incoming == null) return existing;
-        Map<Object, Object> result = new LinkedHashMap<>();
-        if (existing instanceof Map) result.putAll((Map<?, ?>) existing);
-        if (incoming instanceof Map) result.putAll((Map<?, ?>) incoming);
-        else if (existing == null) return incoming;
-        return result;
+        if (incoming instanceof Map) {
+            Map<Object, Object> result = new LinkedHashMap<>();
+            if (existing instanceof Map) result.putAll((Map<?, ?>) existing);
+            result.putAll((Map<?, ?>) incoming);
+            return result;
+        }
+        // incoming 非 Map：existing 是 Map 时保留 existing（不把好端端的 Map 覆盖/清空），否则覆盖
+        if (existing instanceof Map) return existing;
+        return incoming;
     };
 
     /** Set 并集：去重合并（如多个上游各自报出的标签）。返回新 Set。 */

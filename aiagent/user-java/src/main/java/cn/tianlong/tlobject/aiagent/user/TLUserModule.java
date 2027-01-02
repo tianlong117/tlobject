@@ -109,6 +109,15 @@ public class TLUserModule extends TLBaseModule {
     @Override
     protected TLMsg checkMsgAction(Object fromWho, TLMsg msg) {
         try {
+            // M-UB3：operatorId 可由认证层经 systemArgs 注入；普通 args 与 systemArgs 冲突拒绝（防客户端篡改）
+            Object sysOp = msg.getSystemParam("operatorId", null);
+            if (sysOp != null && !String.valueOf(sysOp).isEmpty() && !"null".equals(String.valueOf(sysOp))) {
+                String so = String.valueOf(sysOp);
+                Object argOp = msg.getParam("operatorId");
+                if (argOp != null && !so.equals(String.valueOf(argOp)))
+                    return err("forbidden", "操作者身份不一致");
+                msg.setParam("operatorId", so);
+            }
             switch (msg.getAction()) {
                 case "login": return login(msg);
                 case "register": return register(msg);
@@ -152,18 +161,21 @@ public class TLUserModule extends TLBaseModule {
         if (userId.isEmpty()) return err("invalid_input", "请输入用户ID");
         UserRecord u = findByIdFull(userId);
         if (u == null) {
-            verifyPassword(password, DUMMY_HASH);   // 等时，避免用耗时判断账号是否存在
-            return err("user_not_found", "用户ID或密码错误");
+            dummyVerify(password);   // 等时，避免用耗时判断账号是否存在
+            return err("invalid_credentials", "用户ID或密码错误");
         }
-        // 先校验密码、再判断状态：否则未认证攻击者可按错误码区分
-        // 「账号不存在 / 已禁用 / 待审核 / 密码错」枚举账号。密码正确时仍返回
-        // pending_approval / disabled（前端需据此提示待审核/禁用）。
-        if (u.passwordHash == null || u.passwordHash.isEmpty())
-            return err("empty_password", "用户ID或密码错误");
-        if (password != null && password.length() > 256)
-            return err("wrong_password", "用户ID或密码错误");
+        // 先校验密码、再判断状态：未认证前失败一律同一 errorCode（invalid_credentials）+
+        // 等时（空哈希/超长密码分支也跑一次哑哈希），不能按错误码或响应时间枚举账号是否存在。
+        if (u.passwordHash == null || u.passwordHash.isEmpty()) {
+            dummyVerify(password);
+            return err("invalid_credentials", "用户ID或密码错误");
+        }
+        if (password != null && password.length() > 256) {
+            dummyVerify("x");   // 截断后跑哑哈希保持耗时（防用超长密码探测账号存在）
+            return err("invalid_credentials", "用户ID或密码错误");
+        }
         if (!verifyPassword(password, u.passwordHash))
-            return err("wrong_password", "用户ID或密码错误");
+            return err("invalid_credentials", "用户ID或密码错误");
         if (u.status == 2) return err("pending_approval", "账号正在等待管理员审核");
         if (u.status != 1) return err("disabled", "账号已被禁用，请联系管理员");
         // 存量保留目录名账号（修复前注册的 documents/traces 等）：仍能登录会访问共享 data 目录，
@@ -178,6 +190,13 @@ public class TLUserModule extends TLBaseModule {
         u.lastLoginIp = ip;
         u.updatedAt = now;
         return okUser(u);
+    }
+
+    /** M-UB1：等时哑哈希（密码过长截断，防用超长输入放大 PBKDF2 消耗） */
+    private void dummyVerify(String password) {
+        String p = password == null ? "" : password;
+        if (p.length() > 256) p = p.substring(0, 256);
+        verifyPassword(p, DUMMY_HASH);
     }
 
     private synchronized TLMsg register(TLMsg msg) {
@@ -239,6 +258,10 @@ public class TLUserModule extends TLBaseModule {
 
     private TLMsg getUserDetail(TLMsg msg) {
         String userId = msg.getStringParam("userId", "");
+        // M-UB2：模块内纵深防御——带 operatorId 时必须本人或管理员；无 operatorId 保持内部可信调用兼容
+        String operator = msg.getStringParam("operatorId", "");
+        if (!operator.isEmpty() && !operator.equals(userId) && !isAdmin(operator))
+            return err("forbidden", "无权查看其他用户资料");
         UserRecord u = findByIdFull(userId);
         if (u == null) return createMsg().setParam("found", false);
         return createMsg().setParam("found", true).setParam("user", sanitize(u, true));
@@ -254,6 +277,10 @@ public class TLUserModule extends TLBaseModule {
 
     private synchronized TLMsg updateProfile(TLMsg msg) {
         String userId = msg.getStringParam("userId", "");
+        // M-UB2：模块内纵深防御——带 operatorId 时必须本人或管理员
+        String operator = msg.getStringParam("operatorId", "");
+        if (!operator.isEmpty() && !operator.equals(userId) && !isAdmin(operator))
+            return err("forbidden", "无权修改其他用户资料");
         UserRecord u = findByIdFull(userId);
         if (u == null) return err("user_not_found", "用户不存在");
         if (u.status != 1) return err("disabled", "账号已被禁用");

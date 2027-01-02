@@ -115,14 +115,21 @@ public class TLBoardSkill extends TLBaseSkill {
             return fail("共享黑板模块未配置（" + boardModule + "），请联系管理员");
         }
 
+        String uid = sys(msg, AI_P_USERID, "default");
+        String sid = sys(msg, AI_P_SESSIONID, "default");
+        String rsid = sys(msg, "rootSessionId", "");
         TLMsg req = createMsg().setAction(action)
                 .setParam("key", key)
                 .setParam("scopeType", scope)
                 // 身份只认 systemArgs；LLM 在 SKILLINPUT 里伪造 userId/scope 不生效
-                .setParam("userId", sys(msg, AI_P_USERID, "default"))
-                .setParam("sessionId", sys(msg, AI_P_SESSIONID, "default"))
-                .setParam("rootSessionId", sys(msg, "rootSessionId", ""))
+                .setParam("userId", uid)
+                .setParam("sessionId", sid)
+                .setParam("rootSessionId", rsid)
                 .setParam("producer", sys(msg, AI_P_AGENTNAME, sys(msg, AI_P_TOOLNAME, "board")));
+        // M-W6：身份同时写入消息 systemArgs，黑板模块据此校验普通 args 是否被篡改
+        req.setSystemParam("userId", uid);
+        req.setSystemParam("sessionId", sid);
+        if (rsid != null && !rsid.isEmpty()) req.setSystemParam("rootSessionId", rsid);
         if ("put".equals(op) || "append".equals(op)) req.setParam("value", value);
 
         TLMsg resp;

@@ -156,25 +156,29 @@ public final class TLMsgCodec {
         if (json.has("action") && !json.get("action").isJsonNull()) {
             msg.setAction(json.get("action").getAsString());
         }
-        Map<String, Object> args = decodeMap(json.get("args"));
+        int[] nodes = new int[]{0};
+        Map<String, Object> args = decodeMap(json.get("args"), 1, nodes);
         if (!args.isEmpty()) msg.addArgs(args);
-        Map<String, Object> sys = decodeMap(json.get("systemArgs"));
+        Map<String, Object> sys = decodeMap(json.get("systemArgs"), 1, nodes);
         if (!sys.isEmpty()) msg.addSystemArgs(sys);
         return msg;
     }
 
-    private static Map<String, Object> decodeMap(JsonElement el) {
+    private static Map<String, Object> decodeMap(JsonElement el, int depth, int[] nodes) {
         Map<String, Object> out = new LinkedHashMap<>();
         if (el == null || el.isJsonNull() || !el.isJsonObject()) return out;
+        if (depth > MAX_DEPTH) return out;
         for (Map.Entry<String, JsonElement> e : el.getAsJsonObject().entrySet()) {
-            out.put(e.getKey(), decodeValue(e.getValue()));
+            if (++nodes[0] > MAX_NODES) break;   // M-W5：decode 侧与 encode 同限（防恶意深/大 payload）
+            out.put(e.getKey(), decodeValue(e.getValue(), depth + 1, nodes));
         }
         return out;
     }
 
-    private static Object decodeValue(JsonElement el) {
+    private static Object decodeValue(JsonElement el, int depth, int[] nodes) {
         if (el == null || el.isJsonNull()) return null;
         if (!el.isJsonObject()) return null;
+        if (depth > MAX_DEPTH || ++nodes[0] > MAX_NODES) return null;
         JsonObject o = el.getAsJsonObject();
         JsonElement t = o.get("t");
         if (t == null || t.isJsonNull()) return null;
@@ -192,11 +196,14 @@ public final class TLMsgCodec {
                 List<Object> list = new ArrayList<>();
                 JsonElement v = o.get("v");
                 if (v != null && v.isJsonArray()) {
-                    for (JsonElement item : v.getAsJsonArray()) list.add(decodeValue(item));
+                    for (JsonElement item : v.getAsJsonArray()) {
+                        if (++nodes[0] > MAX_NODES) break;
+                        list.add(decodeValue(item, depth + 1, nodes));
+                    }
                 }
                 return list;
             }
-            case "map": return decodeMap(o.get("v"));
+            case "map": return decodeMap(o.get("v"), depth + 1, nodes);
             default: return null;
         }
     }

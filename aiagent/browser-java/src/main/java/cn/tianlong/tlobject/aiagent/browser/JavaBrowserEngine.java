@@ -88,6 +88,10 @@ public class JavaBrowserEngine {
         public int maxTextChars = 30000;
         /** 空闲回收秒数，默认 300；0 = 不回收 */
         public int idleTimeoutSeconds = 300;
+        /** M-UB4：SSRF 严格模式（默认 true）——私网/环回也拒绝；内网自动化显式 false 放宽 */
+        public boolean ssrfStrictPrivate = true;
+        /** M-UB5：cdp 形态是否使用独立新 context（默认 false=复用用户主上下文；true=隔离） */
+        public boolean cdpIsolateContext = false;
     }
 
     private static final Set<String> ACTIONS =
@@ -121,12 +125,64 @@ public class JavaBrowserEngine {
 
     private final Config cfg;
     private final String mode;              // ephemeral | persistent | cdp
-    /** 所有 Playwright 操作（含关闭/回收）都在这个单线程上排队；守护线程不阻止 JVM 退出 */
-    private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "java-browser-engine");
-        t.setDaemon(true);
-        return t;
-    });
+    /** 所有 Playwright 操作（含关闭/回收）都在这个单线程上排队；守护线程不阻止 JVM 退出。
+     *  M-UB9：卡死看门狗可强制更换 worker（volatile 非 final）。 */
+    private volatile ExecutorService worker = newWorker();
+    /** worker 当前是否有任务在跑（看门狗判死依据） */
+    private volatile boolean workerRunning = false;
+    /** 看门狗已预约标记（防每次超时都起线程） */
+    private final java.util.concurrent.atomic.AtomicBoolean hardResetScheduled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private static ExecutorService newWorker() {
+        return Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "java-browser-engine");
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    /** M-UB9：超时任务经宽限期仍占着 worker → 强制换新 worker 接手（旧线程/驱动尽力回收） */
+    private void scheduleHardReset(long timeoutMs) {
+        if (!hardResetScheduled.compareAndSet(false, true)) return;
+        long grace = Math.min(Math.max(timeoutMs, 5000L), 30000L);
+        Thread watchdog = new Thread(() -> {
+            try {
+                Thread.sleep(grace);
+                if (workerRunning) hardResetWorker();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                hardResetScheduled.set(false);
+            }
+        }, "java-browser-watchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
+    }
+
+    private void hardResetWorker() {
+        synchronized (lock) {
+            if (!workerRunning) return;
+            System.out.println("[java-browser] worker 卡死超时，强制更换 worker（旧线程/驱动尽力回收）");
+            Playwright pw = playwright;
+            playwright = null;
+            browser = null;
+            ctx = null;
+            page = null;
+            stale = true;
+            ExecutorService old = worker;
+            worker = newWorker();
+            workerRunning = false;
+            try { old.shutdownNow(); } catch (Exception ignored) { }
+            if (pw != null) {
+                Thread closer = new Thread(() -> {
+                    try { pw.close(); } catch (Throwable ignored) { }
+                }, "java-browser-pw-close");
+                closer.setDaemon(true);
+                closer.start();
+            }
+        }
+    }
     private final Object lock = new Object();
 
     // ---- Playwright 句柄：只在 worker 线程创建/使用；仅做跨线程 null 读，声明 volatile 保证可见 ----
@@ -174,13 +230,16 @@ public class JavaBrowserEngine {
         AtomicBoolean started = new AtomicBoolean(false);
         Future<Map<String, Object>> f = null;
         try {
-            f = worker.submit(() -> {
+            final ExecutorService w = worker;
+            f = w.submit(() -> {
                 started.set(true);
+                workerRunning = true;
                 try {
                     return doExecute(input, false);
                 } finally {
                     // 任务结束再盖章：动作耗时超过 idleTimeout 时，完成瞬间不被误判空闲而回收
                     lastUsed = System.currentTimeMillis();
+                    workerRunning = false;
                 }
             });
             return f.get(timeoutMs, TimeUnit.MILLISECONDS);
@@ -189,13 +248,16 @@ public class JavaBrowserEngine {
             // 后续所有调用和清理都排在它后面
             if (f != null) f.cancel(true);
             // 只有真跑起来的任务才需要清理；纯排队超时（还没开始）不能毒化引擎
-            if (started.get()) forceCloseQuietly();
+            if (started.get()) {
+                forceCloseQuietly();
+                scheduleHardReset(timeoutMs);   // M-UB9：宽限期后仍卡死则换 worker，防引擎永久死亡
+            }
             return err("browser action timeout (" + timeoutMs + "ms): " + action);
         } catch (InterruptedException e) {
             // 与超时分支同口径：取消 worker 中的动作并失效当前实例。只返回错误的话
             // 已排队的点击/输入/导航会在 worker 线程继续执行
             if (f != null) f.cancel(true);
-            if (started.get()) forceCloseQuietly();
+            if (started.get()) { forceCloseQuietly(); scheduleHardReset(timeoutMs); }
             Thread.currentThread().interrupt();
             return err("browser action interrupted: " + action);
         } catch (ExecutionException e) {
@@ -307,9 +369,13 @@ public class JavaBrowserEngine {
     private static final int SSRF_HOST_CACHE_MAX = 1024;
     private static final long SSRF_HOST_CACHE_TTL_MS = 10_000L;
 
-    /** navigate 运行时 SSRF 复核（字面 IP + DNS 解析后地址）：包级可见供自测 */
+    /** navigate 运行时 SSRF 复核（字面 IP + DNS 解析后地址）：包级可见供自测；默认严格 */
     static String checkNavigateSsrf(String url) {
-        return TLSsrfPolicy.checkUrlResolved(url);
+        return checkNavigateSsrf(url, true);
+    }
+
+    static String checkNavigateSsrf(String url, boolean strictPrivate) {
+        return TLSsrfPolicy.checkUrlResolved(url, !strictPrivate);
     }
 
     /** 安装上下文级 SSRF 路由；失败 fail-closed（关浏览器并抛出，不带着无保护的页面继续） */
@@ -386,12 +452,17 @@ public class JavaBrowserEngine {
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) return null;
         String litErr = TLSsrfPolicy.checkUrlLiteral(url);
         if (litErr != null) return litErr;
+        // M-UB4：严格私网模式（默认）在字面量/解析后都走 isBlocked 严格判定
+        if (cfg.ssrfStrictPrivate) {
+            String strictErr = TLSsrfPolicy.checkUrlResolved(url, false);
+            if (strictErr != null) return strictErr;
+        }
         String host = null;
         try { host = new URI(url).getHost(); }
         catch (Exception e) {
             try { host = new java.net.URL(url).getHost(); } catch (Exception ignored) { }
         }
-        if (host == null || host.isEmpty()) return TLSsrfPolicy.checkUrlResolved(url);
+        if (host == null || host.isEmpty()) return TLSsrfPolicy.checkUrlResolved(url, !cfg.ssrfStrictPrivate);
         String key = host.toLowerCase(Locale.ROOT);
         long now = System.currentTimeMillis();
         if (!nav) {
@@ -403,7 +474,7 @@ public class JavaBrowserEngine {
         // IPv6 字面量重建 URL 需要方括号（URI.getHost 可能返回不带括号的 ::1）
         String hostForUrl = host.indexOf(':') >= 0 && !host.startsWith("[")
                 ? "[" + host + "]" : host;
-        String reason = TLSsrfPolicy.checkUrlResolved("http://" + hostForUrl + "/");
+        String reason = TLSsrfPolicy.checkUrlResolved("http://" + hostForUrl + "/", !cfg.ssrfStrictPrivate);
         // 2026-12-31 审计：DNS 解析失败时 checkUrlResolved 返回 null（放行交给工具报错），
         // 这种"未知"结果不能缓存（否则域名解析恢复前 10s 内持续放行，且 DNS 故障被当允许）。
         // 只缓存明确的拒绝或"解析成功且全部通过"的结果。
@@ -448,6 +519,9 @@ public class JavaBrowserEngine {
                 // 目录交给浏览器自己创建；失败原因必须随"端口未就绪"错误暴露给调用方
                 profileDirError = "创建 cdpProfileDir 失败（" + cfg.cdpProfileDir + "）: " + e.getMessage();
             }
+            // M-UB6：调试端口无认证 + 共用 profile 等效接管用户登录态——明确告警
+            System.out.println("[java-browser] 警告：cdpAutoLaunch 在 cdpProfileDir（" + cfg.cdpProfileDir
+                    + "）上开启无认证远程调试端口 " + ep + "；请勿在该 profile 登录敏感站点，本机任意进程可接管该浏览器");
             LaunchResult launch = launchSystemBrowser();
             long deadline = System.currentTimeMillis() + CDP_LAUNCH_POLL_MS;
             while (System.currentTimeMillis() < deadline && !probe(ep)) sleep(CDP_POLL_INTERVAL_MS);
@@ -463,7 +537,14 @@ public class JavaBrowserEngine {
         // 显式握手超时：/json/version 已应答但 WebSocket 握手卡住时不吃满默认 30s
         browser = playwright.chromium().connectOverCDP(ep,
                 new BrowserType.ConnectOverCDPOptions().setTimeout(CDP_HANDSHAKE_TIMEOUT_MS));
-        ctx = browser.contexts().isEmpty() ? browser.newContext() : browser.contexts().get(0);
+        if (cfg.cdpIsolateContext) {
+            // M-UB5：独立 context 承载 agent 页面——SSRF 路由只作用于 agent 流量，不拦用户本人请求
+            ctx = browser.newContext();
+        } else {
+            ctx = browser.contexts().isEmpty() ? browser.newContext() : browser.contexts().get(0);
+            System.out.println("[java-browser] 提示：cdp 复用用户主上下文安装 SSRF 路由（被拒请求用户侧只看到页面打不开）；"
+                    + "需隔离请配置 cdpIsolateContext=true");
+        }
         installSsrfRouteOrClose(ctx);
         page = adoptOrCreatePage();
     }
@@ -718,7 +799,7 @@ public class JavaBrowserEngine {
         if (urlErr != null) return err(urlErr);
         // 运行时 SSRF 复核：字面元数据/保留段 + 域名解析后地址（旧实现只查 scheme/host 字面量，
         // 域名解析到内网元数据或 302 跳转都能绕过）
-        String ssrfErr = checkNavigateSsrf(url.trim());
+        String ssrfErr = checkNavigateSsrf(url.trim(), cfg.ssrfStrictPrivate);
         if (ssrfErr != null) return err("navigate 被拒绝：" + ssrfErr);
         lastBlockedUrl = null;
         String beforeUrl = page.url();
@@ -738,7 +819,7 @@ public class JavaBrowserEngine {
         if (blockedNav != null)
             return err("navigate 被拒绝：跳转/请求到禁止访问的地址 " + blockedNav);
         String afterUrl = page.url();
-        String finalSsrfErr = checkNavigateSsrf(afterUrl);
+        String finalSsrfErr = checkNavigateSsrf(afterUrl, cfg.ssrfStrictPrivate);
         if (finalSsrfErr != null) return err("navigate 被拒绝：最终地址 " + finalSsrfErr);
         String afterText = getText();
         Map<String, Object> m = ok();
@@ -831,7 +912,7 @@ public class JavaBrowserEngine {
         if (plower.startsWith("http://") || plower.startsWith("https://")
                 || plower.startsWith("ws://") || plower.startsWith("wss://")) {
             String sErr = checkRouteUrl(purl, true);
-            if (sErr == null) sErr = checkNavigateSsrf(purl);
+            if (sErr == null) sErr = checkNavigateSsrf(purl, cfg.ssrfStrictPrivate);
             if (sErr != null) {
                 if (lastBlockedUrl == null) lastBlockedUrl = purl;
                 try { target.close(); } catch (Exception ignored) { }

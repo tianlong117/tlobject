@@ -733,6 +733,7 @@ public class AgentCommonAudit20270101Batch1SelfTest implements TLAiAgentParamStr
     static class TestEvals extends TLEvalsModule {
         TestEvals(String name) { super(name); }
         TLMsg runEvalForTest(TLMsg msg) { return runEval(null, msg); }
+        TLMsg runEvalForTest(Object fromWho, TLMsg msg) { return runEval(fromWho, msg); }
         TLMsg runEvalSuiteForTest(TLMsg msg) { return runEvalSuite(null, msg); }
     }
 
@@ -766,10 +767,15 @@ public class AgentCommonAudit20270101Batch1SelfTest implements TLAiAgentParamStr
             TLMsg tm = new TLMsg().setAction("runEval")
                     .setParam("caseFile", tmp.resolve("absent.json").toString());
             tm.setSystemParam("trustedInternal", true);
+            // M-A4：trustedInternal 只认内部生成器发送方；外部（null/其他模块）伪造标记不再放行
             TLMsg r4 = evals.runEvalForTest(tm);
-            check("H-23 trustedInternal 绝对路径不被路径校验拦截",
+            check("M-A4 伪造 trustedInternal（非生成器发送方）被拒",
                     !r4.parseBoolean(RESULT, true)
-                            && String.valueOf(r4.getParam("error")).contains("未能加载用例"));
+                            && String.valueOf(r4.getParam("error")).contains("非法"));
+            TLMsg r4b = evals.runEvalForTest(new cn.tianlong.tlobject.aiagent.evals.TLEvalCaseGenerator("evalsGenTest"), tm);
+            check("H-23 trustedInternal 绝对路径不被路径校验拦截",
+                    !r4b.parseBoolean(RESULT, true)
+                            && String.valueOf(r4b.getParam("error")).contains("未能加载用例"));
 
             // H-24：suiteDir 绝对路径/越界拒绝
             TLMsg r5 = evals.runEvalSuiteForTest(new TLMsg().setAction("runEvalSuite")

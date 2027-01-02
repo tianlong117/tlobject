@@ -173,13 +173,17 @@ public final class TLGroupResumeInjector {
     }
 
     /** 头 3/4 + 尾 1/4 截断（长产出不撑爆上下文/DB；完整内容在快照里）。 */
+    private static final String TRUNCATE_MARKER = "\n……（已截断，完整产出见组快照 threadId=）\n";
+
     static String truncate(String s, int max) {
-        if (s == null || s.length() <= max) return s == null ? "" : s;
-        int head = max * 3 / 4;
-        int tail = max - head;
-        return s.substring(0, head)
-                + "\n……（已截断，完整产出见组快照 threadId=）\n"
-                + s.substring(s.length() - tail);
+        if (s == null || s.length() <= max || max <= 0) return s == null ? "" : s;
+        // M-W7：按标记实际长度扣预算（与 approvalNode 同口径）——旧实现直接 head+tail=max
+        // 再加标记长度，结果恒超上限
+        int budget = max - TRUNCATE_MARKER.length();
+        if (budget <= 2) return s.substring(0, max);
+        int head = budget * 3 / 4;
+        int tail = budget - head;
+        return s.substring(0, head) + TRUNCATE_MARKER + s.substring(s.length() - tail);
     }
 
     public static boolean isResumable(String status) {

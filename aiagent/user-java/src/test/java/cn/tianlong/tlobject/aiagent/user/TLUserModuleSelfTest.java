@@ -323,11 +323,11 @@ public class TLUserModuleSelfTest {
 
         TLMsg bad = call(m, "login", "userId", "admin", "password", "wrong");
         check("29 错误密码拒绝", !bad.parseBoolean("success", true)
-                && "wrong_password".equals(bad.getStringParam("errorCode", "")));
+                && "invalid_credentials".equals(bad.getStringParam("errorCode", "")));
         TLMsg missing = call(m, "login", "userId", "nobody", "password", "x");
-        check("30 未知用户拒绝", "user_not_found".equals(missing.getStringParam("errorCode", "")));
+        check("30 未知用户拒绝", "invalid_credentials".equals(missing.getStringParam("errorCode", "")));
         TLMsg nopwd = call(m, "login", "userId", "console_user", "password", "x");
-        check("31 无密码账号拒绝", "empty_password".equals(nopwd.getStringParam("errorCode", "")));
+        check("31 无密码账号拒绝", "invalid_credentials".equals(nopwd.getStringParam("errorCode", "")));
 
         TLMsg info = call(m, "getUserInfo", "userId", "admin");
         check("32 getUserInfo 契约 userid", "admin".equals(info.getParam("userid")));
@@ -555,7 +555,7 @@ public class TLUserModuleSelfTest {
         // 2026-12-28：先验密码再判状态——错误密码不能暴露账号存在/待审/禁用（防枚举）
         TLMsg pendingWrongPwd = call(m, "login", "userId", "pendinguser", "password", "wrongpw1");
         check("87b 待审核账号错误密码返回 wrong_password（不泄露状态）",
-                "wrong_password".equals(pendingWrongPwd.getStringParam("errorCode", "")));
+                "invalid_credentials".equals(pendingWrongPwd.getStringParam("errorCode", "")));
         TLMsg reservedReg = call(m, "register", "userId", "traces", "password", "pw123456");
         check("87c 保留目录名不可注册",
                 "invalid_user_id".equals(reservedReg.getStringParam("errorCode", "")));
@@ -581,7 +581,7 @@ public class TLUserModuleSelfTest {
                 && "disabled".equals(rejectedLogin.getStringParam("errorCode", "")));
         TLMsg rejectedWrongPwd = call(m, "login", "userId", "directuser", "password", "wrongpw9");
         check("89b 禁用账号错误密码返回 wrong_password（不泄露状态）",
-                "wrong_password".equals(rejectedWrongPwd.getStringParam("errorCode", "")));
+                "invalid_credentials".equals(rejectedWrongPwd.getStringParam("errorCode", "")));
 
         call(m, "register", "userId", "keepuser", "password", "pw123456");
         TLMsg keepPending = call(m, "updateUser", "operatorId", "admin", "userId", "keepuser",

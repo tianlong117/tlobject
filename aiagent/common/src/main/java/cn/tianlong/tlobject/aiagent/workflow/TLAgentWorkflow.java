@@ -491,7 +491,7 @@ public class TLAgentWorkflow extends TLBaseModule
      */
     private TLStateReducer loadCustomReducer(String className) {
         try {
-            Class<?> cls = Class.forName(className, true, getClass().getClassLoader());
+            Class<?> cls = Class.forName(className, false, getClass().getClassLoader());   // H-8：先类型检查再实例化
             if (!TLStateReducer.class.isAssignableFrom(cls)) {
                 putLog("Workflow [" + name + "] 自定义 Reducer " + className
                         + " 未实现 TLStateReducer 接口", LogLevel.WARN);
@@ -931,11 +931,13 @@ public class TLAgentWorkflow extends TLBaseModule
             }
             applyControlModules(workflowNodes, java.util.Collections.emptySet(), false);
         } else if (xmlExprNodes != null) {
-            workflowNodes = xmlExprNodes;
-            workflowEdges = xmlExprEdges;
+            // M-W1：每次运行用独立节点/边副本——applyControlModules 会就地 setType/putAll，
+            // 并发运行共享同一批节点对象会竞态（CME/丢更新）
+            workflowNodes = copyNodesForRun(xmlExprNodes);
+            workflowEdges = copyEdgesForRun(xmlExprEdges);
         } else if (!configuredNodes.isEmpty()) {
-            workflowNodes = new LinkedHashMap<>(configuredNodes);
-            workflowEdges = new ArrayList<>(configuredEdges);
+            workflowNodes = copyNodesForRun(configuredNodes);
+            workflowEdges = copyEdgesForRun(configuredEdges);
         } else {
             String code = legacyConfigDetected ? "workflow_config_legacy"
                     : expressionCompileFailed ? "workflow_config_invalid"
@@ -1193,6 +1195,16 @@ public class TLAgentWorkflow extends TLBaseModule
             if (!workflowNodes.containsKey(edge.getTo())) {
                 return createMsg().setParam(RESULT, false)
                         .setParam("error", "Edge references unknown node: " + edge.getTo());
+            }
+        }
+        // H-3：fallbackNodeId 必须指向图中存在的节点（配置笔误直接拒绝，不得运行期造幻影节点 NPE）
+        for (TLWorkflowNode n : workflowNodes.values()) {
+            String fb = n == null ? null : n.getFallbackNodeId();
+            if (fb != null && !fb.isEmpty() && !workflowNodes.containsKey(fb)) {
+                String msgText = "fallbackNodeId references unknown node: " + fb
+                        + "（节点 " + n.getId() + "）";
+                return createMsg().setParam(RESULT, false).setParam("error", msgText)
+                        .setParam(AI_P_RESPONSE, msgText).setParam("errorCode", "workflow_config_invalid");
             }
         }
 
@@ -2323,6 +2335,40 @@ public class TLAgentWorkflow extends TLBaseModule
     }
 
     /** 从 Map 解析动态节点 */
+    /** M-W1：运行级节点深拷贝（params/fieldReducers 新 Map），防并发运行共享可变节点对象。 */
+    private static Map<String, TLWorkflowNode> copyNodesForRun(Map<String, TLWorkflowNode> src) {
+        Map<String, TLWorkflowNode> out = new LinkedHashMap<>();
+        if (src == null) return out;
+        for (Map.Entry<String, TLWorkflowNode> e : src.entrySet())
+            out.put(e.getKey(), copyNodeForRun(e.getValue()));
+        return out;
+    }
+
+    private static TLWorkflowNode copyNodeForRun(TLWorkflowNode n) {
+        if (n == null) return null;
+        TLWorkflowNode c = new TLWorkflowNode(n.getId(), n.getType());
+        c.setModule(n.getModule());
+        c.setSameClassAs(n.getSameClassAs());
+        c.setClassfile(n.getClassfile());
+        c.setAction(n.getAction());
+        c.setParams(n.getParams() == null ? new HashMap<>() : new HashMap<>(n.getParams()));
+        c.setFieldReducers(n.getFieldReducers() == null ? new HashMap<>() : new HashMap<>(n.getFieldReducers()));
+        c.setTimeout(n.getTimeout());
+        c.setOnFailure(n.getOnFailure());
+        c.setMaxRetries(n.getMaxRetries());
+        c.setOnTimeout(n.getOnTimeout());
+        c.setFallbackNodeId(n.getFallbackNodeId());
+        return c;
+    }
+
+    private static List<TLWorkflowEdge> copyEdgesForRun(List<TLWorkflowEdge> src) {
+        List<TLWorkflowEdge> out = new ArrayList<>();
+        if (src == null) return out;
+        for (TLWorkflowEdge e : src)
+            if (e != null) out.add(new TLWorkflowEdge(e.getFrom(), e.getTo(), e.getCondition()));
+        return out;
+    }
+
     private Map<String, TLWorkflowNode> parseDynamicNodes(Map<String, Map<String, String>> nodeMaps) {
         Map<String, TLWorkflowNode> result = new LinkedHashMap<>();
         for (Map.Entry<String, Map<String, String>> e : nodeMaps.entrySet()) {

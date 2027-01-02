@@ -53,10 +53,10 @@ public class TLHttpRequestSkill extends TLBaseSkill {
     /** 返回给模型的 body 字符上限（params 可配）。此前硬编码 5000：配 maxResponseKB>5KB 也没用 */
     private int maxBodyChars = 5000;
 
-    /** SSRF 防护分级：true（默认）= 允许私有/环回（内网业务系统开箱即用），
-     *  但仍始终拒绝链路本地/云元数据（169.254/16、fe80::/10）与保留段；
-     *  false = 严格模式（云/多用户部署），私有/环回一并拒绝。 */
-    private boolean allowPrivateNetwork = true;
+    /** SSRF 防护分级：false（默认，H-9 安全默认）= 严格模式，私有/环回一并拒绝，仅放行公网；
+     *  内网业务系统需显式配置 allowPrivateNetwork=true（或 allowedHosts 精确白名单），此时仍始终
+     *  拒绝链路本地/云元数据（169.254/16、fe80::/10）与保留段。 */
+    private boolean allowPrivateNetwork = false;
     /** 额外放行主机白名单（逗号分隔、精确匹配、大小写不敏感）；用于只放行个别内网域名 */
     private Set<String> allowedHosts = Set.of();
     /** 整次调用上限（秒）：防慢速 drip 长期占用线程（connect/read 超时管不到总时长） */

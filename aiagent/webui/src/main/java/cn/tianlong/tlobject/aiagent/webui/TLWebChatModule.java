@@ -89,6 +89,19 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
     private boolean subscribeWorkflowProgress = true;
     /** 验证码有效期（秒），范围 30-1800，默认 300；开关本身在用户模块 ai_settings（管理页可改） */
     private int captchaTtlSeconds = 300;
+    /** H-1：userModule 与 passwords 都未配置时默认拒绝登录（fail-closed）；显式 true 才允许匿名登录 */
+    private boolean allowAnonymousLogin = false;
+    /** M-U8：登录失败节流（userId|ip → 最近失败时间窗口）与 currentSession 更新时间（M-U5 TTL） */
+    private final Map<String, java.util.ArrayDeque<Long>> loginFailures = new ConcurrentHashMap<>();
+    private final Map<String, Long> currentSessionAt = new ConcurrentHashMap<>();
+    /** M-U7：仅限 webui 专用接口（/api/chat 等）调用的动作，不允许经 /api/command 透传 */
+    private static final java.util.Set<String> UI_ONLY_COMMAND_ACTIONS = java.util.Set.of(
+            "chat", "chatStream", "steerChat", "stopChat");
+    /** M-U4：这些动作以模块名直连时可能来自后端技能（无 HttpServletRequest），仅当是 web 请求时要求登录 */
+    private static final java.util.Set<String> WEB_AUTH_ACTIONS = java.util.Set.of(
+            "setCurrentSession", "getCurrentSession", "getUserStatus",
+            "inboxAdd", "inboxList", "inboxRead", "inboxDelete");
+    private long currentSessionTtlMs = 30L * 60 * 1000;
 
     /**
      * 进度写 SSE 的专用单线程 writer：
@@ -210,6 +223,12 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             subscribeWorkflowProgress = "true".equals(params.get("subscribeWorkflowProgress"));
         if (params.get("serviceModule") != null) serviceModule = params.get("serviceModule");
         if (params.get("userModule") != null) userModule = params.get("userModule");
+        if (params.get("allowAnonymousLogin") != null)
+            allowAnonymousLogin = "true".equalsIgnoreCase(String.valueOf(params.get("allowAnonymousLogin")).trim());
+        if (params.get("currentSessionTtlMs") != null) {
+            try { currentSessionTtlMs = Math.max(60_000L, Long.parseLong(String.valueOf(params.get("currentSessionTtlMs")).trim())); }
+            catch (NumberFormatException ignored) { }
+        }
         if (params.get("userDataPurger") != null) userDataPurger = params.get("userDataPurger");
         if (params.get("uploadSizeMaxMB") != null) {
             try { uploadSizeMaxMB = Integer.parseInt(params.get("uploadSizeMaxMB")); } catch (NumberFormatException ignored) {}
@@ -244,6 +263,13 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         String action = msg.getAction();
         if (CSRF_PROTECTED_ACTIONS.contains(action) && !isValidStateRequest())
             return outJson(failMap("非法请求来源（CSRF 校验失败）"), 403);
+        // M-U4：WEB_AUTH_ACTIONS 在 web 请求上下文下同样要求已登录且启用（后端技能直连无 request 时不拦）
+        if (getRequest() != null && !REQUIRES_ACTIVE_USER.contains(action)
+                && WEB_AUTH_ACTIONS.contains(action)) {
+            String uid = currentUserId();
+            if (uid == null) return notLogin();
+            if (!isUserActive(uid)) return outJson(failMap("账号已被禁用或不存在，请重新登录"), 401);
+        }
         if (REQUIRES_ACTIVE_USER.contains(action)) {
             String uid = currentUserId();
             if (uid == null) return notLogin();
@@ -448,16 +474,28 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         }
         if (!passwords.isEmpty()) {
             String pwd = passwords.get(userId);
-            if (pwd == null) {
+            String input = password == null ? "" : password;
+            // M-U8：统一错误文案 + 常量时间比较（不暴露账号是否存在/密码长度差异）
+            if (pwd == null || !java.security.MessageDigest.isEqual(
+                    pwd.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    input.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
                 out.put("success", false);
-                out.put("error", "你不是注册用户");
+                out.put("error", "用户名或密码错误");
+                out.put("errorCode", "login_failed");
                 return out;
             }
-            if (password == null || !pwd.equals(password)) {
-                out.put("success", false);
-                out.put("error", "密码错误");
-                return out;
-            }
+            out.put("success", true);
+            out.put("userId", userId);
+            return out;
+        }
+        // H-1：userModule 与 passwords 均未配置——默认拒绝（fail-closed）；仅显式 allowAnonymousLogin=true 放行
+        if (!allowAnonymousLogin) {
+            putLog("登录被拒绝：userModule/passwords 均未配置（如需匿名登录请显式配置 allowAnonymousLogin=true）",
+                    LogLevel.ERROR, "login");
+            out.put("success", false);
+            out.put("error", "服务器未配置登录校验方式，已拒绝登录");
+            out.put("errorCode", "login_not_configured");
+            return out;
         }
         out.put("success", true);
         out.put("userId", userId);
@@ -474,6 +512,17 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         if (action == null || action.isEmpty()) return failMap("缺少 action");
         // 内部管理 action 不许经普通命令通道转发（防越权清用户数据）
         if (INTERNAL_ADMIN_ACTIONS.contains(action)) return failMap("不支持的命令");
+        // M-U7：聊天/流式等只能走专用接口（带待批拦截、登录互斥、属主校验）；不得经 /api/command 绕过
+        if (UI_ONLY_COMMAND_ACTIONS.contains(action))
+            return failMap("该命令请通过专用接口调用");
+        if (params != null) {
+            // 过滤 webui/流式内部控制参数，防客户端透传内部字段
+            Map<String, Object> clean = new LinkedHashMap<>(params);
+            clean.remove("streamTarget");
+            clean.remove("streamAction");
+            clean.remove("streamResult");
+            params = clean;
+        }
         // 全局安装/卸载/参数修改/个性化管理动作：仅管理员可调用
         if (GLOBAL_ADMIN_ACTIONS.contains(action)) {
             if (userId == null || userId.isEmpty()) return failMap("未登录");
@@ -540,7 +589,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             if (userId == null) return failMap("未登录");
             String sessionId = params != null && params.get("sessionId") != null
                     ? String.valueOf(params.get("sessionId")) : "";
-            onSetCurrentSession(createMsg().setParam("userId", userId).setParam("sessionId", sessionId));
+            TLMsg r = onSetCurrentSession(createMsg().setParam("userId", userId).setParam("sessionId", sessionId));
+            if (!r.parseBoolean(RESULT, false)) return failMap(r.getStringParam("error", "会话归属校验失败"));
             return okMap("ok");
         }
         // 离线消息箱（webui 自身逻辑，不转发 agentService）；
@@ -700,7 +750,11 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
                 ? normalizeAttachments(attachments, userId) : null;
         TLWebStreamHub hub = new TLWebStreamHub(userId, sessionId, "", resume, message, norm,
                 streamReplayMaxBytes, streamAttachMaxClients,
-                h -> { streamHubs.remove(key, h); sessionOwner.remove(sessionId, userId); });
+                h -> {
+                    streamHubs.remove(key, h);
+                    // M-U2：仅当该会话没有新的活跃 hub 时才清属主（防误清下一轮属主）
+                    if (!streamHubs.containsKey(key)) sessionOwner.remove(sessionId, userId);
+                });
         TLWebStreamHub existing = registerStreamHub(key, hub);
         if (existing != null) {
             channel.close();
@@ -709,6 +763,13 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         if (!hub.setPrimary(channel)) {
             channel.close();
             streamHubs.remove(key, hub);
+            return failMap("该会话已有进行中的对话，请先停止");
+        }
+        // M-U2：注册/挂通道期间另一线程可能 stop/closeAll 已关闭 hub——关闭后不得继续写属主/提交
+        if (hub.isClosed()) {
+            channel.close();
+            streamHubs.remove(key, hub);
+            if (!streamHubs.containsKey(key)) sessionOwner.remove(sessionId, userId);
             return failMap("该会话已有进行中的对话，请先停止");
         }
         sessionOwner.put(sessionId, userId);
@@ -863,6 +924,9 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         if (params != null) {
             for (Map.Entry<String, Object> e : params.entrySet()) m.setParam(e.getKey(), e.getValue());
         }
+        // M-UB3：调用方身份经 systemArgs 注入（与 args 冲突由用户模块拒绝；客户端 params 无法伪造 systemArgs）
+        if (params != null && params.containsKey("operatorId"))
+            m.setSystemParam("operatorId", params.get("operatorId"));
         try {
             TLMsg r = putMsg(userModule, m);
             if (r != null && r.containsParam(IGNOREMODULEISNULL)
@@ -996,7 +1060,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         if (userId != null) {
             out.put("userId", userId);
             out.put("csrfToken", ensureCsrfToken(getRequest().getSession(true)));
-            TLMsg d = callUserModule("getUserDetail", Map.of("userId", userId));
+            TLMsg d = callUserModule("getUserDetail", Map.of("userId", userId, "operatorId", userId));
             if (d != null && d.parseBoolean("found", false)) {
                 out.put("user", toJsonable(d.getMapParam("user", null)));
                 out.put("isAdmin", isAdmin(userId));
@@ -1067,10 +1131,52 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         return outJson(out, 400);
     }
 
+    /** M-U8：登录失败节流（同 userId+IP 5 分钟内 5 次失败 → 429，成功清零） */
+    private boolean loginThrottled(String userId, String ip) {
+        String key = (userId == null ? "" : userId.trim()) + "|" + (ip == null ? "" : ip);
+        java.util.ArrayDeque<Long> q = loginFailures.get(key);
+        if (q == null) return false;
+        long cutoff = System.currentTimeMillis() - 5 * 60 * 1000L;
+        synchronized (q) {
+            while (!q.isEmpty() && q.peekFirst() < cutoff) q.pollFirst();
+            if (q.size() < 5) return false;
+            return true;
+        }
+    }
+
+    private void recordLoginFailure(String userId, String ip) {
+        String key = (userId == null ? "" : userId.trim()) + "|" + (ip == null ? "" : ip);
+        java.util.ArrayDeque<Long> q = loginFailures.computeIfAbsent(key, k -> new java.util.ArrayDeque<>());
+        synchronized (q) {
+            q.addLast(System.currentTimeMillis());
+            while (q.size() > 50) q.pollFirst();
+        }
+        if (loginFailures.size() > 10000) {   // 防 key 空间无界增长
+            long cutoff = System.currentTimeMillis() - 5 * 60 * 1000L;
+            loginFailures.entrySet().removeIf(e -> {
+                java.util.ArrayDeque<Long> d = e.getValue();
+                synchronized (d) { return d.isEmpty() || d.peekLast() < cutoff; }
+            });
+        }
+    }
+
+    private void clearLoginFailures(String userId, String ip) {
+        loginFailures.remove((userId == null ? "" : userId.trim()) + "|" + (ip == null ? "" : ip));
+    }
+
     private TLMsg doLogin(TLMsg msg) {
+        String ip = clientIP();
+        String rawUid = msg.getParam("userId") != null ? String.valueOf(msg.getParam("userId")) : null;
+        if (loginThrottled(rawUid, ip)) {
+            Map<String, Object> e = new LinkedHashMap<>();
+            e.put("success", false);
+            e.put("error", "登录失败次数过多，请 5 分钟后再试");
+            e.put("errorCode", "too_many_attempts");
+            return outJson(e, 429);
+        }
         TLCaptcha.Check captcha = checkLoginCaptcha(msg);
         if (captcha != null) return captchaFail(captcha);
-        String userId = msg.getParam("userId") != null ? String.valueOf(msg.getParam("userId")) : null;
+        String userId = rawUid;
         String password = msg.getParam("password") != null ? String.valueOf(msg.getParam("password")) : null;
         if (userId != null && purgingUsers.contains(userId.trim())) {
             Map<String, Object> e = new LinkedHashMap<>();
@@ -1079,8 +1185,9 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             e.put("errorCode", "purge_in_progress");
             return outJson(e, 409);
         }
-        Map<String, Object> r = login(userId, password, clientIP());
+        Map<String, Object> r = login(userId, password, ip);
         if (Boolean.TRUE.equals(r.get("success"))) {
+            clearLoginFailures(userId, ip);
             try { getRequest().changeSessionId(); } catch (Exception ignored) { }
             HttpSession session = getRequest().getSession(true);
             session.removeAttribute("csrfToken");
@@ -1089,6 +1196,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
             r.put("csrfToken", csrfToken);
             return outJson(r, null);
         }
+        recordLoginFailure(userId, ip);
         // 存储故障是服务端问题（503），其余登录失败统一 401
         return outJson(r, "storage_error".equals(String.valueOf(r.get("errorCode"))) ? 503 : 401);
     }
@@ -1100,6 +1208,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         // 清除在线标记：离线判定（getUserStatus）依据 currentSessionByUser，
         // 不清则退出后任务仍判"在线"，离线消息箱永远收不到东西
         currentSessionByUser.remove(userId);
+        currentSessionAt.remove(userId);
         deferPendingApprovals(userId);    // 退出转断点：待批审批保持待批，等重登后处理（取代"退出即拒"）
         clearTodoCacheOf(userId);         // 任务清单缓存同理：换用户/重登不串上一用户的清单
         // 刻意不清 taskSessions / sessionOwner：退出后后台任务仍在运行——
@@ -1164,7 +1273,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
     private TLMsg doProfile() {
         String uid = currentUserId();
         if (uid == null) return notLogin();
-        TLMsg d = callUserModule("getUserDetail", Map.of("userId", uid));
+        TLMsg d = callUserModule("getUserDetail", Map.of("userId", uid, "operatorId", uid));
         Map<String, Object> out = new LinkedHashMap<>();
         if (d == null) return outJson(failMap("用户模块未启用"), null);
         if ("storage_error".equals(d.getStringParam("errorCode", "")))
@@ -1185,6 +1294,7 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         if (uid == null) return notLogin();
         Map<String, Object> p = new LinkedHashMap<>();
         p.put("userId", uid);
+        p.put("operatorId", uid);
         for (String k : new String[]{"nickname", "bio", "email"}) {
             if (msg.containsParam(k)) p.put(k, msg.getParam(k));
         }
@@ -1932,7 +2042,10 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         final String streamSid = sessionId;   // lambda 捕获：sessionId 前面被 ensureSessionOwner 重赋过，不是 effectively final
         TLWebStreamHub hub = new TLWebStreamHub(userId, streamSid, loginId, resume, message, norm,
                 streamReplayMaxBytes, streamAttachMaxClients,
-                h -> { streamHubs.remove(key, h); sessionOwner.remove(streamSid, userId); });
+                h -> {
+                    streamHubs.remove(key, h);
+                    if (!streamHubs.containsKey(key)) sessionOwner.remove(streamSid, userId);
+                });
         TLWebStreamHub existing = registerStreamHub(key, hub);
         if (existing != null) {
             return outJson(failMap("该会话已有进行中的对话，请先停止"), null);
@@ -1945,6 +2058,13 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         }
         // primary 已由 onRegisterSseChannel 回调挂到 hub（openSseChannel 同步完成），此处不要再挂一次
         TLWebChannel channel = (TLWebChannel) reg.getParam("channel");
+        // M-U2：openSseChannel 期间 hub 可能已被 stop/closeAll 关闭——不得继续提交（否则输出全丢且属主残留）
+        if (hub.isClosed()) {
+            if (channel != null) try { channel.close(); } catch (Exception ignored) {}
+            streamHubs.remove(key, hub);
+            if (!streamHubs.containsKey(key)) sessionOwner.remove(streamSid, userId);
+            return outJson(failMap("该会话已有进行中的对话，请先停止"), null);
+        }
         sessionOwner.put(sessionId, userId);
         try {
             TLMsg submit = createMsg().setAction("chatStream")
@@ -2266,6 +2386,8 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
                     .setParam("destination", TOOL_PROGRESS_TOPIC).setParam("object", this));
             putMsg("msgBus", createMsg().setAction("unRegistBus")
                     .setParam("destination", WORKFLOW_PROGRESS_TOPIC).setParam("object", this));
+            putMsg("msgBus", createMsg().setAction("unRegistBus")
+                    .setParam("destination", WORKFLOW_APPROVAL_TOPIC).setParam("object", this));
         } catch (Exception e) {
             putLog("msgBus 注销事件订阅失败: " + e, LogLevel.DEBUG);
         }
@@ -2369,10 +2491,13 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
 
     /** 事件通道入表：先清理死通道再 add（正常由 doEvents finally 注销，此处兜底） */
     private void addEventChannel(String userId, TLWebChannel channel) {
-        java.util.concurrent.CopyOnWriteArrayList<TLWebChannel> list =
-                eventChannels.computeIfAbsent(userId, k -> new java.util.concurrent.CopyOnWriteArrayList<>());
-        list.removeIf(c -> c == null || !c.isOpen());
-        list.add(channel);
+        // M-U12：入表与清理/移除在同一个 compute 内原子完成（防"删列表覆盖新列表"丢通道）
+        eventChannels.compute(userId, (k, list) -> {
+            if (list == null) list = new java.util.concurrent.CopyOnWriteArrayList<>();
+            list.removeIf(c -> c == null || !c.isOpen());
+            list.add(channel);
+            return list;
+        });
     }
 
     /** 注册 /api/events 通道（userId 级，多标签页并存） */
@@ -2381,8 +2506,18 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
     }
 
     public void unregisterEventsChannel(String userId, TLWebChannel channel) {
+        eventChannels.computeIfPresent(userId, (k, list) -> {
+            list.remove(channel);
+            return list.isEmpty() ? null : list;
+        });
+    }
+
+    /** 该用户当前是否有打开的 SSE 事件通道（M-U5 在线判定） */
+    private boolean hasOpenEventChannel(String userId) {
         java.util.concurrent.CopyOnWriteArrayList<TLWebChannel> list = eventChannels.get(userId);
-        if (list != null) { list.remove(channel); if (list.isEmpty()) eventChannels.remove(userId); }
+        if (list == null) return false;
+        for (TLWebChannel c : list) if (c != null && c.isOpen()) return true;
+        return false;
     }
 
     /**
@@ -2406,9 +2541,12 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
                 try { c.close(); } catch (Exception ignored) {}
             }
         }
-        // COW 的 removeIf 是单次重建（不是遍历中逐个 remove）
-        list.removeIf(c -> c == null || !c.isOpen());
-        if (list.isEmpty()) eventChannels.remove(userId);
+        // COW 的 removeIf 是单次重建（不是遍历中逐个 remove）；map 移除用 compute 原子防并发丢新通道
+        eventChannels.computeIfPresent(userId, (k, cur) -> {
+            if (cur != list) return cur;
+            cur.removeIf(c -> c == null || !c.isOpen());
+            return cur.isEmpty() ? null : cur;
+        });
         return sent;
     }
 
@@ -2784,15 +2922,36 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
     private TLMsg onSetCurrentSession(TLMsg msg) {
         String userId = msg.getStringParam("userId", "");
         String sid = msg.getStringParam("sessionId", "");
-        if (!userId.isEmpty() && !sid.isEmpty()) currentSessionByUser.put(userId, sid);
+        if (userId.isEmpty() || sid.isEmpty()) return createMsg().setParam(RESULT, true);
+        // M-U4：sessionId 必须属于该用户（webchat_ 前缀/内存属主/持久属主）；他人会话不得设为当前会话
+        if (sid.startsWith("webchat_") && !sid.startsWith("webchat_" + userId + "_"))
+            return createMsg().setParam(RESULT, false).setParam("error", "无权设置该会话");
+        String deny = denyForeignSession(sid, userId);
+        if (deny != null)
+            return createMsg().setParam(RESULT, false).setParam("error", deny);
+        currentSessionByUser.put(userId, sid);
+        currentSessionAt.put(userId, System.currentTimeMillis());
         return createMsg().setParam(RESULT, true);
     }
 
-    /** 查询用户当前活动会话（定时任务执行期解析目标会话用）；未知返回空串 */
+    /** 查询用户当前活动会话（定时任务执行期解析目标会话用）；未知/过期返回空串 */
     private TLMsg onGetCurrentSession(TLMsg msg) {
         String userId = msg.getStringParam("userId", "");
         return createMsg().setParam(RESULT, true)
-                .setParam("sessionId", currentSessionByUser.getOrDefault(userId, ""));
+                .setParam("sessionId", activeSessionOf(userId));
+    }
+
+    /** M-U5：当前会话带 TTL（防永久不失效） */
+    private String activeSessionOf(String userId) {
+        String sid = currentSessionByUser.getOrDefault(userId, "");
+        if (sid.isEmpty()) return "";
+        Long at = currentSessionAt.get(userId);
+        if (at != null && System.currentTimeMillis() - at > currentSessionTtlMs) {
+            currentSessionByUser.remove(userId);
+            currentSessionAt.remove(userId);
+            return "";
+        }
+        return sid;
     }
 
     // ======================== 离线消息箱 ========================
@@ -2803,10 +2962,13 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
      */
     private TLMsg onGetUserStatus(TLMsg msg) {
         String userId = msg.getStringParam("userId", "");
-        String sid = currentSessionByUser.getOrDefault(userId, "");
+        String sid = activeSessionOf(userId);
+        // M-U5：在线必须同时满足"当前会话未过期 + 存在打开的事件通道"（关页面/断网 SSE finally 会注销
+        // 通道，旧实现只看永不失效的 currentSessionByUser → 任务结果投给已不在的会话而非离线消息箱）
+        boolean online = !sid.isEmpty() && hasOpenEventChannel(userId);
         return createMsg().setParam(RESULT, true)
-                .setParam("online", !sid.isEmpty())
-                .setParam("sessionId", sid);
+                .setParam("online", online)
+                .setParam("sessionId", online ? sid : "");
     }
 
     /**
@@ -3149,15 +3311,16 @@ public class TLWebChatModule extends TLWServModule implements TLAiAgentParamStri
         evt.put("roundId", msg.getStringParam("roundId", ""));
         evt.put("userId", userId);
         String json = GSON.toJson(evt);
+        // M-U3：无打开通道不 ack（旧实现无条件 true，发布方误判已送达）；有通道时异步入有界
+        // writer（保持引擎线程不被慢 SSE 阻塞——进度/审批都很频繁），ack 表示已接收投递
+        if (!hasOpenEventChannel(userId)) return null;
         try {
             workflowProgressWriter.execute(() -> writeToEventChannels(userId, json));
+            return createMsg().setParam(RESULT, true);
         } catch (java.util.concurrent.RejectedExecutionException e) {
-            try {
-                writeToEventChannels(userId, json);
-            } catch (Throwable ignored) {
-            }
+            boolean sent = broadcastToUser(userId, json);
+            return sent ? createMsg().setParam(RESULT, true) : null;
         }
-        return createMsg().setParam(RESULT, true);
     }
 
     private void subscribeWorkflowApprovalBus() {

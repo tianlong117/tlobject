@@ -173,7 +173,8 @@ public class TLOpenAiProvider extends TLLlmProvider {
             body.add("tools", ts);
         }
 
-        // parameters: 带tools时DeepSeek不接受temperature/max_tokens
+        // M-M2：带 tools 时 DeepSeek 不接受 temperature（仅此一项互斥）；max_tokens 可正常发送
+        // （真机带 tools + max_tokens 长任务已长期验证）。旧注释写成 temperature/max_tokens 有误导。
         if (!hasTools) {
             body.addProperty("temperature", getEffectiveTemperature(msg));
         }
@@ -340,7 +341,7 @@ public class TLOpenAiProvider extends TLLlmProvider {
                 result.setParam("totalTokens", usage.has("total_tokens")
                         ? usage.get("total_tokens").getAsInt() : 0);
                 // 推理 token：推理模型下它会和正文抢 max_tokens，是"content 为空"的第一现场证据
-                // 注意: 部分网关（如某些 OpenAI 兼容网关）会显式返回 "completion_tokens_details": null，直接 getAsJsonObject 会 ClassCastException
+                // 注意: 部分网关（如联通云 aigw）会显式返回 "completion_tokens_details": null，直接 getAsJsonObject 会 ClassCastException
                 if (usage.has("completion_tokens_details") && !usage.get("completion_tokens_details").isJsonNull()) {
                     JsonObject details = usage.getAsJsonObject("completion_tokens_details");
                     if (details != null && details.has("reasoning_tokens")) {
@@ -689,8 +690,37 @@ public class TLOpenAiProvider extends TLLlmProvider {
                         JsonArray tcArray = delta.getAsJsonArray("tool_calls");
                         for (JsonElement tcEl : tcArray) {
                             JsonObject tcObj = tcEl.getAsJsonObject();
-                            int index = tcObj.has("index") ? tcObj.get("index").getAsInt() : 0;
-
+                            // M-M1：index 范围校验 + 缺省 index 时按新 id 判定新槽位
+                            // 旧实现缺省 index 恒 0（并行工具调用全并进 0 号槽、id 互相覆盖），
+                            // 超大 index 无界追加可 OOM
+                            int index;
+                            String tcId = tcObj.has("id") && !tcObj.get("id").isJsonNull()
+                                    ? tcObj.get("id").getAsString() : null;
+                            if (tcObj.has("index") && !tcObj.get("index").isJsonNull()) {
+                                index = tcObj.get("index").getAsInt();
+                            } else {
+                                index = 0;
+                                int last = accumulatedToolCalls.size() - 1;
+                                if (last >= 0) {
+                                    TLToolCall cur = accumulatedToolCalls.get(last);
+                                    boolean newId = tcId != null && !tcId.isEmpty()
+                                            && cur.getId() != null && !tcId.equals(cur.getId());
+                                    boolean hasName = tcObj.has("function") && !tcObj.get("function").isJsonNull()
+                                            && tcObj.getAsJsonObject("function").has("name");
+                                    if (newId || (hasName && cur.getFunctionName() != null
+                                            && !cur.getFunctionName().isEmpty()
+                                            && (cur.getId() == null || cur.getId().isEmpty()))) {
+                                        index = last + 1;
+                                    } else {
+                                        index = last;
+                                    }
+                                }
+                            }
+                            if (index < 0 || index >= 64) {
+                                putLog("SSE tool_calls index 越界（已丢弃）: index=" + index
+                                        + " tcId=" + tcId, LogLevel.WARN);
+                                continue;
+                            }
                             // 确保list足够长
                             while (accumulatedToolCalls.size() <= index) {
                                 accumulatedToolCalls.add(new TLToolCall());

@@ -27,9 +27,9 @@ import java.util.concurrent.ThreadLocalRandom;
  */
 public final class TLCaptcha {
 
-    public static final int WIDTH = 120;
+    public static final int WIDTH = 140;
     public static final int HEIGHT = 40;
-    public static final int CODE_LENGTH = 4;
+    public static final int CODE_LENGTH = 6;
 
     /** session 属性：当前验证码 / 过期时间戳 / 注册后一次性登录通行证到期时间戳 */
     public static final String SES_CODE = "tlweb_captcha_code";
@@ -41,7 +41,7 @@ public final class TLCaptcha {
 
     private TLCaptcha() { }
 
-    /** 4 位数字验证码。 */
+    /** 6 位数字验证码（M-U8：10^6 空间，旧 4 位仅 10^4）。 */
     public static String randomCode() {
         StringBuilder sb = new StringBuilder(CODE_LENGTH);
         for (int i = 0; i < CODE_LENGTH; i++) sb.append(RANDOM.nextInt(10));

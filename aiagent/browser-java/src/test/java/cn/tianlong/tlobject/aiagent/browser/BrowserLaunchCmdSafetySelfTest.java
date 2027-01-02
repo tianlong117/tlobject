@@ -54,8 +54,10 @@ public class BrowserLaunchCmdSafetySelfTest {
                         && JavaBrowserEngine.checkNavigateSsrf("http://100.100.100.200/latest") != null);
         check("navigate SSRF 拒绝非 http(s)",
                 JavaBrowserEngine.checkNavigateSsrf("file:///etc/passwd") != null);
-        check("navigate SSRF 允许本机测试地址（宽松模式）",
-                JavaBrowserEngine.checkNavigateSsrf("http://127.0.0.1:8080/x") == null);
+        check("navigate SSRF 默认严格拒绝本机/私网（M-UB4）",
+                JavaBrowserEngine.checkNavigateSsrf("http://127.0.0.1:8080/x") != null);
+        check("navigate SSRF 显式宽松模式允许本机测试地址",
+                JavaBrowserEngine.checkNavigateSsrf("http://127.0.0.1:8080/x", false) == null);
 
         // 2026-12-30 审计 H1：Chromium 按 WHATWG 把非标准 IPv4 写法归一化成 169.254.169.254
         check("navigate SSRF 拒绝 WHATWG 非标准 IP 字面量（hex/八进制/单整数/省略段）",

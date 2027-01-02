@@ -102,7 +102,7 @@ public class ToolIdempotencySelfTest implements TLAiAgentParamString {
             Object ent = entries.get("k2");
             Field xf = ent.getClass().getDeclaredField("expireAt");
             xf.setAccessible(true);
-            xf.setLong(ent, System.currentTimeMillis() - 10);
+            xf.setLong(ent, System.currentTimeMillis() - 120_000);
             check("5 TTL 过期后 begin=NEW", st2.begin("k2", "tool", 60000).status
                     == TLToolIdempotencyStore.BeginStatus.NEW);
         } catch (Exception e) {
@@ -250,7 +250,8 @@ public class ToolIdempotencySelfTest implements TLAiAgentParamString {
     /** 2026-12-29 审计：代次 token / 墓碑迟到成功 / LRU 不淘汰 RUNNING */
     static void testStoreGenerationAndTombstone() throws Exception {
         TLMemoryIdempotencyStore st = new TLMemoryIdempotencyStore(64);
-        TLToolIdempotencyStore.BeginResult t1 = st.begin("g", "tool", 60000);
+        // H-4：RUNNING 占位不再按 TTL 清；仅僵死远超 10 倍 TTL 才淘汰（这里用短 TTL 构造僵死）
+        TLToolIdempotencyStore.BeginResult t1 = st.begin("g", "tool", 1000);
         expireEntry(st, "g");
         TLToolIdempotencyStore.BeginResult t2 = st.begin("g", "tool", 60000);
         check("26 过期后新执行 NEW 且代次 token 不同",
@@ -264,7 +265,7 @@ public class ToolIdempotencySelfTest implements TLAiAgentParamString {
         check("30 重放返回新结果", rp.status == TLToolIdempotencyStore.BeginStatus.REPLAY
                 && "new".equals(rp.output));
 
-        TLToolIdempotencyStore.BeginResult x1 = st.begin("h", "tool", 60000);
+        TLToolIdempotencyStore.BeginResult x1 = st.begin("h", "tool", 1000);
         expireEntry(st, "h");
         TLToolIdempotencyStore.BeginResult x2 = st.begin("h", "tool", 60000);
         check("31 旧代次 fail 不删除新执行占位",
@@ -286,6 +287,16 @@ public class ToolIdempotencySelfTest implements TLAiAgentParamString {
                         && st.begin("tomb2", "tool", 60000).status == TLToolIdempotencyStore.BeginStatus.IN_PROGRESS
                         && nt2.status == TLToolIdempotencyStore.BeginStatus.NEW);
 
+        // H-4：活动 RUNNING 占位即使超过 TTL 也不被清除（防长任务占位被清后重复执行）
+        TLToolIdempotencyStore.BeginResult live = st.begin("liveRun", "tool", 1000);
+        expireEntry(st, "liveRun");   // 仅过期 120s（ttl=1s 的 10 倍硬上限内）
+        // 注：expireEntry 固定 -120s，超过 ttl=1s*10 会被当成僵死清理；另用 60s TTL 才在硬上限内
+        TLToolIdempotencyStore.BeginResult live2 = st.begin("liveRun2", "tool", 60000);
+        expireEntry(st, "liveRun2");
+        check("H-4 RUNNING 占位 TTL 过期但未僵死（<10×TTL）不被清除",
+                st.begin("liveRun2", "tool", 60000).status == TLToolIdempotencyStore.BeginStatus.IN_PROGRESS);
+        check("H-4 僵死 RUNNING（>10×TTL）允许接管 NEW",
+                st.begin("liveRun", "tool", 1000).status == TLToolIdempotencyStore.BeginStatus.NEW);
         // LRU 淘汰跳过 RUNNING
         TLMemoryIdempotencyStore small = new TLMemoryIdempotencyStore(16);
         TLToolIdempotencyStore.BeginResult running = small.begin("running", "tool", 3600000);
@@ -329,7 +340,7 @@ public class ToolIdempotencySelfTest implements TLAiAgentParamString {
         Object ent = entries.get(key);
         Field xf = ent.getClass().getDeclaredField("expireAt");
         xf.setAccessible(true);
-        xf.setLong(ent, System.currentTimeMillis() - 10);
+        xf.setLong(ent, System.currentTimeMillis() - 120_000);
     }
 
     // ======================== helpers ========================

@@ -70,6 +70,8 @@ public class TLBrowserJavaSkill extends TLBaseSkill {
     private String cdpEndpoint = "";
     /** ③端点不通时自动拉起系统浏览器（只对专用 profile） */
     private boolean cdpAutoLaunch = false;
+    private boolean ssrfStrictPrivate = true;
+    private boolean cdpIsolateContext = false;
     /** ③专用 profile 目录（自动拉起与人工启动共用；兼标签页状态文件宿主） */
     private String cdpProfileDir = "data/browser_agent_profile";
     /** ③系统浏览器路径（空 = 探测 Chrome → Edge）（仅 cdpAutoLaunch 自动拉起时生效） */
@@ -156,6 +158,10 @@ public class TLBrowserJavaSkill extends TLBaseSkill {
                 cdpEndpoint = params.get("cdpEndpoint").trim();
             if (params.get("cdpAutoLaunch") != null)
                 cdpAutoLaunch = Boolean.parseBoolean(params.get("cdpAutoLaunch").trim());
+            if (params.get("ssrfStrictPrivate") != null)
+                ssrfStrictPrivate = Boolean.parseBoolean(params.get("ssrfStrictPrivate").trim());
+            if (params.get("cdpIsolateContext") != null)
+                cdpIsolateContext = Boolean.parseBoolean(params.get("cdpIsolateContext").trim());
             if (params.get("cdpProfileDir") != null)
                 cdpProfileDir = params.get("cdpProfileDir").trim();
             if (params.get("browserExe") != null)
@@ -293,6 +299,8 @@ public class TLBrowserJavaSkill extends TLBaseSkill {
             }
             cfg.cdpEndpoint = cdpEndpoint;
             cfg.cdpAutoLaunch = cdpAutoLaunch;
+            cfg.ssrfStrictPrivate = ssrfStrictPrivate;
+            cfg.cdpIsolateContext = cdpIsolateContext;
             cfg.cdpProfileDir = resolvedCdpProfileDir;
             cfg.browserExe = resolvedBrowserExe;
             cfg.maxTextChars = maxTextChars;

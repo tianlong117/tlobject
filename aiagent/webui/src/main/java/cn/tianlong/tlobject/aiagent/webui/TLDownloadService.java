@@ -41,8 +41,8 @@ public final class TLDownloadService {
             // 2) 用户 workspace 相对（只写文件名）
             Path wsRel = TLUserWorkspace.userRoot(userId).resolve(text).normalize().toAbsolutePath();
             if (Files.isRegularFile(wsRel) && isInWorkspace(wsRel, userId)) return wsRel.toFile();
-        } catch (Exception ignored) {
-            // InvalidPath（非法字符）/ IOError（无盘符工作目录）/ toRealPath 失败：一律不可下载
+        } catch (Exception | java.io.IOError ignored) {
+            // InvalidPath（非法字符）/ IOError（盘符相对路径 a:b 在 Windows 抛 Error 族）/ toRealPath 失败
         }
         return null;
     }
@@ -53,7 +53,7 @@ public final class TLDownloadService {
             Path root = TLUserWorkspace.userRoot(userId);
             if (!Files.exists(root)) return false;
             return p.toRealPath().startsWith(root.toRealPath());
-        } catch (Exception e) {
+        } catch (Exception | java.io.IOError e) {
             return false;
         }
     }

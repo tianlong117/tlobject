@@ -277,12 +277,19 @@ public class TLClaudeProvider extends TLLlmProvider {
             JsonObject thinking = new JsonObject();
             thinking.addProperty("type", "enabled");
             int budget = msg.getIntParam(AI_P_THINKING_BUDGET, 4000);
+            // M-M4：Anthropic 硬约束 budget_tokens >= 1024 且 < max_tokens；旧实现只在
+            // maxTokens 很小时压到 511 等 <1024 值 → 请求必 400。不足时自动抬升 max_tokens。
+            if (budget < 1024) budget = 1024;
             if (!"native".equals(reasoningMode) && !"auto".equals(reasoningMode)) {
                 // 模型硬约束：off/prompt 模式下也发最小 budget
                 budget = Math.min(budget, 1024);
             }
-            // Anthropic 硬约束：budget_tokens 必须小于 max_tokens（否则 400）
-            budget = Math.min(budget, Math.max(1, getEffectiveMaxTokens(msg) - 1));
+            int effMax = getEffectiveMaxTokens(msg);
+            if (effMax < budget + 1) {
+                effMax = budget + 1;
+                body.addProperty("max_tokens", effMax);
+            }
+            budget = Math.min(budget, Math.max(1024, effMax - 1));
             thinking.addProperty("budget_tokens", budget);
             body.add("thinking", thinking);
             // Claude thinking 与 temperature/top_p 冲突，移除
@@ -598,10 +605,40 @@ public class TLClaudeProvider extends TLLlmProvider {
                 doneMsg.setParam(AI_P_TOTALTOKENS, (int) (inputTokens + outputTokens));
             }
 
+            // M-M3：流在 tool_use 块中途终止（finishStream 前没收到 content_block_stop）——
+            // 残留 toolUseInputBuilders 必须在此解析/判截断（旧实现直接忽略 → 半截 JSON 以
+            // arguments=null 发出且无 argumentsInvalid，绕过"截断参数不得当空参数执行"守卫）
+            for (Map.Entry<Integer, StringBuilder> be : new ArrayList<>(toolUseInputBuilders.entrySet())) {
+                Integer bidx = be.getKey();
+                String raw = be.getValue() == null ? "" : be.getValue().toString();
+                if (bidx != null && bidx >= 0 && bidx < accumulatedToolCalls.size()) {
+                    TLToolCall tc = accumulatedToolCalls.get(bidx);
+                    if (tc != null && tc.getArguments() == null) {
+                        if (raw.isEmpty()) {
+                            tc.setArguments(new LinkedHashMap<>());
+                        } else {
+                            try {
+                                @SuppressWarnings("unchecked")
+                                Map<String, Object> args = gson.fromJson(raw, Map.class);
+                                tc.setArguments(args != null ? args : new LinkedHashMap<>());
+                            } catch (Exception e) {
+                                tc.setArguments(new LinkedHashMap<>());
+                                tc.setArgumentsInvalid(true);
+                                putLog("Claude streamed tool input 解析失败（流中断，"
+                                        + classifyToolArgsFailure(stopReason, e) + "): function="
+                                        + tc.getFunctionName() + ", len=" + raw.length(), LogLevel.WARN);
+                            }
+                        }
+                    }
+                }
+            }
+            toolUseInputBuilders.clear();
             // 过滤掉null的tool call
             List<TLToolCall> validToolCalls = new ArrayList<>();
             for (TLToolCall tc : accumulatedToolCalls) {
-                if (tc != null) validToolCalls.add(tc);
+                if (tc == null) continue;
+                if (tc.getArguments() == null) tc.setArguments(new LinkedHashMap<>());
+                validToolCalls.add(tc);
             }
             if (!validToolCalls.isEmpty()) {
                 doneMsg.setParam(AI_P_TOOLCALLS, validToolCalls);
@@ -661,6 +698,12 @@ public class TLClaudeProvider extends TLLlmProvider {
                             if (chunk.has("index") && !chunk.get("index").isJsonNull()) {
                                 eventIndex = chunk.get("index").getAsInt();
                                 lastBlockIndex = eventIndex;
+                            }
+                            // M-M1：block index 范围校验（负值/超大 index 丢弃并 WARN，防 Map/List 膨胀）
+                            if (eventIndex < 0 || eventIndex >= 64) {
+                                putLog("Claude SSE index 越界（事件已丢弃）: index=" + eventIndex
+                                        + " event=" + eventType, LogLevel.WARN);
+                                continue;
                             }
 
                             switch (eventType) {
@@ -794,24 +837,31 @@ public class TLClaudeProvider extends TLLlmProvider {
                                 case "content_block_stop":
                                     // 检查tool use块完成
                                     int stopIndex = eventIndex;
-                                    if (stopIndex >= 0 && toolUseInputBuilders.containsKey(stopIndex)) {
-                                        String fullInput = toolUseInputBuilders.get(stopIndex).toString();
+                                    if (stopIndex >= 0 && stopIndex < accumulatedToolCalls.size()
+                                            && toolUseInputBuilders.containsKey(stopIndex)) {
+                                        String fullInput = toolUseInputBuilders.remove(stopIndex).toString();
                                         TLToolCall tc = accumulatedToolCalls.get(stopIndex);
-                                        if (tc != null && !fullInput.isEmpty()) {
-                                            try {
-                                                @SuppressWarnings("unchecked")
-                                                Map<String, Object> args = gson.fromJson(fullInput, Map.class);
-                                                tc.setArguments(args);
-                                            } catch (Exception e) {
-                                                // 与非流式/OpenAI 流式同一守卫：参数 JSON 不完整
-                                                //（典型 max_tokens 截断）不能当空参数执行
+                                        if (tc != null) {
+                                            if (fullInput.isEmpty()) {
+                                                // M-M3：无参工具（无 input_json_delta）显式空 Map（非 null），
+                                                // 与非流式/OpenAI 口径一致，下游 getArguments().get() 不再 NPE
                                                 tc.setArguments(new LinkedHashMap<>());
-                                                tc.setArgumentsInvalid(true);
-                                                putLog("Claude streamed tool input 解析失败（"
-                                                        + classifyToolArgsFailure(stopReason, e) + "）: function="
-                                                        + tc.getFunctionName() + ", len=" + fullInput.length()
-                                                        + ", stop_reason=" + stopReason + ", error=" + e,
-                                                        LogLevel.WARN);
+                                            } else {
+                                                try {
+                                                    @SuppressWarnings("unchecked")
+                                                    Map<String, Object> args = gson.fromJson(fullInput, Map.class);
+                                                    tc.setArguments(args != null ? args : new LinkedHashMap<>());
+                                                } catch (Exception e) {
+                                                    // 与非流式/OpenAI 流式同一守卫：参数 JSON 不完整
+                                                    //（典型 max_tokens 截断）不能当空参数执行
+                                                    tc.setArguments(new LinkedHashMap<>());
+                                                    tc.setArgumentsInvalid(true);
+                                                    putLog("Claude streamed tool input 解析失败（"
+                                                            + classifyToolArgsFailure(stopReason, e) + "): function="
+                                                            + tc.getFunctionName() + ", len=" + fullInput.length()
+                                                            + ", stop_reason=" + stopReason + ", error=" + e,
+                                                            LogLevel.WARN);
+                                                }
                                             }
                                         }
                                     }

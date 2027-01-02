@@ -237,7 +237,7 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         // 创建审查人实例
         if (reviewerClass != null && !reviewerClass.isEmpty()) {
             try {
-                Class<?> clazz = Class.forName(reviewerClass);
+                Class<?> clazz = Class.forName(reviewerClass, false, getClass().getClassLoader());   // H-8：先类型检查再实例化
                 Object instance = instantiateReviewer(clazz);
                 if (instance instanceof IApprovalReviewer) {
                     this.reviewer = (IApprovalReviewer) instance;
@@ -1243,10 +1243,24 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         g.ruleId = ruleId;
         g.operation = operation;
         g.toolName = "";   // toMap 的占位约定：空串（预授权没有"授予时命中的工具名"）
-        // 预授权归属用户：调用方带 userId 时限定只对该用户的请求生效（空 = 兼容旧调用，不限用户）
-        Object grantUid = msg.getSystemParam(AI_P_USERID, null);
-        if (grantUid == null) grantUid = msg.getStringParam(AI_P_USERID, null);
-        g.userId = grantUid == null ? "" : String.valueOf(grantUid);
+        // H-7：预授权必须带调用方身份（审计/管理动作）——不再允许创建无属主通配授权（会命中会话内所有用户
+        // 并自动批准已排队请求）；显式 args userId 与系统身份不一致时拒绝
+        String actor = approvalActorOf(msg);
+        if (actor.isEmpty()) {
+            return createMsg().setParam(RESULT, false)
+                    .setParam("error", "预授权缺少调用方身份 userId，拒绝创建无属主授权")
+                    .setParam("errorCode", "approval_actor_required");
+        }
+        Object argUid = msg.getParam(AI_P_USERID);
+        if (argUid != null) {
+            String sArg = String.valueOf(argUid);
+            if (!sArg.isEmpty() && !"null".equals(sArg) && !actor.equals(sArg)) {
+                return createMsg().setParam(RESULT, false)
+                        .setParam("error", "预授权调用方身份不一致")
+                        .setParam("errorCode", "approval_forbidden");
+            }
+        }
+        g.userId = actor;
         g.grantedAt = System.currentTimeMillis();
         putGrant(g);
         // 预授权（/auto、/permissions grant）同样回收已排队的 pending：否则用户点了"自动运行"，
@@ -1295,11 +1309,9 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
         // 已确认的根会话（请求显式携带过 rootSessionId）：原样返回，不做冒号截取
         if (knownRootSessions.contains(sessionId))
             return sessionId;
-        // 兜底（未登记过的历史调用方）：派生会话统一归到用户可见的根会话：
-        // 组/工作流成员用 "组成员:根会话"，授权若按派生会话存取，主会话里点的"本会话免审"对子 agent 永远不命中
-        int idx = sessionId.lastIndexOf(':');
-        if (idx >= 0 && idx < sessionId.length() - 1)
-            return sessionId.substring(idx + 1);
+        // M-A1：未登记会话不再按 lastIndexOf(':') 截断兜底——tenantA:userA:sess 与 tenantB:userB:sess
+        // 会截成同一 "sess" 共用授权/拒绝记忆（跨租户串台）。派生会话必须显式登记（derivedSessionParents /
+        // taskSessionParents）才会归到根会话；未登记一律按完整 sessionId 作键（宁可不命中重新弹框）。
         return sessionId;
     }
 
@@ -1343,13 +1355,14 @@ public class TLApprovalModule extends TLBaseModule implements TLAiAgentParamStri
     }
 
     /**
-     * 授权归属用户校验：授权带 userId 且请求带 userId 时必须一致；
-     * 任一方为空保持兼容（无属主历史授权/内部调用）。
+     * 授权归属用户校验（H-7 fail-closed）：只有双方都无属主（历史无属主授权 + 无身份内部调用）才匹配；
+     * 带属主授权只作用于同用户，无属主授权不再命中任何带身份的用户请求。
      */
     private static boolean grantMatchesUser(ApprovalGrant g, String userId) {
         if (g == null) return false;
-        if (g.userId == null || g.userId.isEmpty()) return true;
-        if (userId == null || userId.isEmpty()) return true;
+        boolean grantEmpty = g.userId == null || g.userId.isEmpty();
+        boolean userEmpty = userId == null || userId.isEmpty();
+        if (grantEmpty || userEmpty) return grantEmpty && userEmpty;
         return g.userId.equals(userId);
     }
 

@@ -98,9 +98,13 @@ public class TLWorkflowSnapshot {
 
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
 
+    /** 快照 JSON 格式版本（M-W2：旧快照缺 v 按 v0 兼容读取，未来不兼容变更递增并迁移/拒绝）。 */
+    public static final int FORMAT_VERSION = 1;
+
     /** 编码为完整快照 JSON（nodeOutputs 走 TLMsgCodec 类型保真）。 */
     public String toJson(List<String> degraded) {
         JsonObject root = new JsonObject();
+        root.addProperty("v", FORMAT_VERSION);   // M-W2：格式版本号
         root.addProperty("seq", seq);
         if (reason != null) root.addProperty("reason", reason);
         if (nodeId != null) root.addProperty("nodeId", nodeId);
@@ -159,6 +163,24 @@ public class TLWorkflowSnapshot {
         } catch (RuntimeException e) {
             throw new IllegalArgumentException("snapshot payload 非法 JSON: " + e.getMessage(), e);
         }
+        if (root.has("v") && !root.get("v").isJsonNull()) {
+            int v;
+            try { v = root.get("v").getAsInt(); }
+            catch (RuntimeException e) { throw new IllegalArgumentException("snapshot 版本号非法", e); }
+            if (v != FORMAT_VERSION)
+                throw new IllegalArgumentException("不支持的 snapshot 格式版本: " + v
+                        + "（当前支持 " + FORMAT_VERSION + "）");
+        }
+        try {
+            return parseSnapshot(root);
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new IllegalArgumentException("snapshot 解码失败: " + e.getMessage(), e);
+        }
+    }
+
+    private static TLWorkflowSnapshot parseSnapshot(JsonObject root) {
         TLWorkflowSnapshot s = new TLWorkflowSnapshot();
         if (root.has("seq") && !root.get("seq").isJsonNull()) s.seq = root.get("seq").getAsInt();
         if (root.has("reason") && !root.get("reason").isJsonNull()) s.reason = root.get("reason").getAsString();

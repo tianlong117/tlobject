@@ -139,6 +139,17 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
     private volatile ExecutorService asyncExecutor;
     /** 运行中的异步计划：runKey（计划文件规范路径）→ 运行句柄 */
     private final Map<String, AsyncPlanRun> asyncRuns = new ConcurrentHashMap<>();
+    /** M-S4：同会话计划文件互斥锁（64 条纹；包住「活动计划检查→归档→落盘→executePlan/异步登记」整段） */
+    private final Object[] planLocks = createPlanLocks();
+    private static Object[] createPlanLocks() {
+        Object[] a = new Object[64];
+        for (int i = 0; i < a.length; i++) a[i] = new Object();
+        return a;
+    }
+    private Object planLockFor(String runKey) {
+        int h = runKey == null ? 0 : runKey.hashCode() & 0x7fffffff;
+        return planLocks[h % planLocks.length];
+    }
 
     public TLDynamicAgentSkill() {
         super();
@@ -446,6 +457,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             // 异步计划守卫：同会话（计划文件）同时只允许一个后台运行的异步计划——否则两个后台
             // 线程会互相覆盖同一份计划文件；取消请求也按此定位。
             String runKey = jsonFile.toAbsolutePath().normalize().toString();
+            synchronized (planLockFor(runKey)) {
             AsyncPlanRun activeRun = asyncRuns.get(runKey);
             if (cancelAsyncReq) {
                 if (activeRun == null || !activeRun.active)
@@ -525,6 +537,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                 }
             }
             return executePlan(plan, ctx, catalog, defaultAlias, jsonFile, mdFile);
+            }
         } catch (Exception | IOError e) {
             putLog("DynamicAgentSkill error: " + e, LogLevel.ERROR);
             return fail("执行异常: " + msgOf(e));

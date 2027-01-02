@@ -185,7 +185,10 @@ public class TLWorkflowEngine implements TLParamString {
         }
     }
 
-    public void setMaxParallel(int maxParallel) { this.maxParallel = maxParallel; }
+    public void setMaxParallel(int maxParallel) {
+        // M-W8：<=0 会让 slots 恒 <=0 空转（配 workflowTimeout=0 时永久挂起）——钳到至少 1
+        this.maxParallel = maxParallel > 0 ? maxParallel : 1;
+    }
     public void setWorkflowTimeout(long timeout) { this.workflowTimeout = timeout; }
     public void setProgressListener(NodeProgressListener listener) { this.progressListener = listener; }
 
@@ -482,6 +485,7 @@ public class TLWorkflowEngine implements TLParamString {
         List<String> ready = new ArrayList<>();
         for (Map.Entry<String, Integer> e : inDegree.entrySet()) {
             String nid = e.getKey();
+            if (!nodes.containsKey(nid)) continue;   // H-3：幻影条目（配置笔误的 fallback 目标等）不得当就绪节点
             if (e.getValue() == 0
                     && !completed.contains(nid) && !skipped.contains(nid)
                     && !failed.contains(nid) && !running.containsKey(nid)
@@ -1057,8 +1061,10 @@ public class TLWorkflowEngine implements TLParamString {
         setStatus(nid, "FAILED:" + strategy, 0L, isTimeout ? "timeout" : "");
         boolean fallbackFired = false;
         String fb = node.getFallbackNodeId();
+        // H-3：降级目标必须真实存在于图中——配置笔误不得激活幻影节点（旧实现 inDegree.put(fb,0)
+        // 凭空造出就绪条目，collectReady 取 nodes.get 得 null 后 NPE 炸掉整条工作流）
         boolean wantFallback = !"skip".equals(strategy) && !"timeout(skip)".equals(strategy)
-                && fb != null && !fb.isEmpty() && !fb.equals(nid);
+                && fb != null && !fb.isEmpty() && !fb.equals(nid) && nodes.containsKey(fb);
         // 降级激活必须在死边传播**之前**：cascadeSkip 的 fallbackActivated 粘性守卫会拦住
         // 对 fb 及其下游的跳过。反过来的话 fb 先被进 skipped、下游也被级联跳过，激活只把
         // fb 自己移出 skipped —— fb 执行完下游仍永远不被选中。

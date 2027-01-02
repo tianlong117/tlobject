@@ -88,6 +88,31 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
             if (msg.containsParam("metadata")) {
                 entry.setMetadata((Map<String, Object>) msg.getMapParam("metadata", new HashMap<>()));
             }
+        } else {
+            // H-6：与文件版对齐——外部 entry 的 key 必须带 userId 作用域前缀，缺失则用副本重挂
+            // （旧实现原样入库产生"裸 key"孤儿：retrieve 查不到、purgeUser 前缀删不掉、彻底删用户后残留）
+            String k = entry.getKey();
+            String scopedPrefix = buildScopedKey(userId + ":");
+            if (k == null || k.isEmpty()) {
+                k = "mem_" + UUID.randomUUID().toString().substring(0, 8);
+                String scopedKey = buildScopedKey(userId + ":" + k);
+                TLMemoryEntry scoped = new TLMemoryEntry(scopedKey, entry.getValue(), entry.getType());
+                scoped.setTag(entry.getTag());
+                scoped.setCreatedAt(entry.getCreatedAt());
+                scoped.setExpiresAt(entry.getExpiresAt());
+                scoped.setMetadata(entry.getMetadata() == null ? null : new HashMap<>(entry.getMetadata()));
+                entry = scoped;
+            } else if (!k.startsWith(scopedPrefix)) {
+                String scopedKey = buildScopedKey(userId + ":" + k);
+                putLog("DB memory: 外部 entry 的 key 未带 userId 前缀，已按 userId 重挂: "
+                        + k + " -> " + scopedKey, LogLevel.WARN);
+                TLMemoryEntry scoped = new TLMemoryEntry(scopedKey, entry.getValue(), entry.getType());
+                scoped.setTag(entry.getTag());
+                scoped.setCreatedAt(entry.getCreatedAt());
+                scoped.setExpiresAt(entry.getExpiresAt());
+                scoped.setMetadata(entry.getMetadata() == null ? null : new HashMap<>(entry.getMetadata()));
+                entry = scoped;
+            }
         }
         ensureSession(sessionId, userId);   // 自建条目与外部传入 entry 两条路径都要登记会话
 
@@ -271,7 +296,12 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
         String tag = msg.getStringParam(AI_P_MEMORYTAG, null);
         int topK = msg.getIntParam(AI_P_TOPK, 5);
         String userId = msg.getStringParam("userId", sessionId);
-        // 过滤口径：userId=="global" 且 sessionId=="global" 时不分用户/会话（历史行为：global=不限）
+        // M-M7：只有显式 systemArgs.globalScope=true（内部编排器专用）才允许 userId=global 不限用户；
+        // 普通调用 userId="global" 按字面用户过滤，不能跨用户读全部记忆
+        boolean globalScope = "true".equalsIgnoreCase(
+                String.valueOf(msg.getSystemParam("globalScope", "")));
+        final boolean unscopedUser = globalScope && "global".equals(userId);
+        // 过滤口径：unscopedUser 时不分用户（sessionId 仍可按会话过滤）
         // 摘要模式路由：碎片仅当"已被该用户摘要覆盖"（created_at <= 最新摘要时间）时才排除；
         // 未被覆盖的碎片（开启前的历史碎片、补批残余）照常召回——不丢记忆。
         // 存在未覆盖碎片时触发后台增量补批（一次性）。
@@ -311,7 +341,7 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
                     // 从 DB 拉取当前用户的所有有效记忆（带 embedding metadata）
                     StringBuilder sql = new StringBuilder("select * from [table] where 1=1");
                     LinkedHashMap<String, Object> sqlparams = new LinkedHashMap<>();
-                    if (!"global".equals(userId) && !userId.equals(sessionId)) {
+                    if (!unscopedUser && !userId.equals(sessionId)) {
                         sql.append(" and mem_key like ? escape '!'"); sqlparams.put("mem_key", userKeyLikePrefix(userId));
                     } else if (!"global".equals(sessionId)) {
                         sql.append(" and session_id = ?"); sqlparams.put("session_id", sessionId);
@@ -365,7 +395,7 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
         // 回落 LIKE 匹配
         StringBuilder sql = new StringBuilder("select * from [table] where 1=1");
         LinkedHashMap<String, Object> sqlparams = new LinkedHashMap<>();
-        if (!"global".equals(userId) && !userId.equals(sessionId)) {
+        if (!unscopedUser && !userId.equals(sessionId)) {
             sql.append(" and mem_key like ? escape '!'"); sqlparams.put("mem_key", userKeyLikePrefix(userId));
         } else if (!"global".equals(sessionId)) {
             sql.append(" and session_id = ?"); sqlparams.put("session_id", sessionId);
@@ -574,7 +604,20 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
 
     // ======================== Session管理 ========================
 
-    private void ensureSession(String sessionId, String userId) {
+    /** M-M8：synchronized 串行化 select+insert/update（防并发首写重复插行）；已知会话走缓存少一次查询 */
+    private final java.util.Set<String> knownSessions = ConcurrentHashMap.newKeySet();
+
+    private synchronized void ensureSession(String sessionId, String userId) {
+        long now = System.currentTimeMillis();
+        if (knownSessions.contains(sessionId)) {
+            LinkedHashMap<String, Object> updateParams = new LinkedHashMap<>();
+            updateParams.put("last_active", now);
+            updateParams.put("session_id", sessionId);
+            sendToTable(sessTable, createMsg().setAction(DB_UPDATE)
+                    .setParam(DB_P_SQL, "update [table] set last_active = ? where session_id = ?")
+                    .setParam(DB_P_PARAMS, updateParams));
+            return;
+        }
         LinkedHashMap<String, Object> sqlparams = new LinkedHashMap<>();
         sqlparams.put("session_id", sessionId);
         TLMsg result = sendToTable(sessTable, createMsg().setAction(DB_QUERY)
@@ -586,18 +629,29 @@ public class TLDatabaseMemoryModule extends TLBaseMemory {
             LinkedHashMap<String, Object> params = new LinkedHashMap<>();
             params.put("session_id", sessionId);
             params.put("user_id", userId != null ? userId : sessionId);
-            params.put("created_at", System.currentTimeMillis());
-            params.put("last_active", System.currentTimeMillis());
-            sendToTable(sessTable, createMsg().setAction(DB_INSERT).setParam(DB_P_PARAMS, params));
-            putLog("Session created: " + sessionId, LogLevel.DEBUG);
+            params.put("created_at", now);
+            params.put("last_active", now);
+            TLMsg ins = sendToTable(sessTable, createMsg().setAction(DB_INSERT).setParam(DB_P_PARAMS, params));
+            if (ins == null || !ins.parseBoolean(RESULT, true)) {
+                // 并发/唯一键冲突：退化为更新（不重复插行、不抛错）
+                LinkedHashMap<String, Object> updateParams = new LinkedHashMap<>();
+                updateParams.put("last_active", now);
+                updateParams.put("session_id", sessionId);
+                sendToTable(sessTable, createMsg().setAction(DB_UPDATE)
+                        .setParam(DB_P_SQL, "update [table] set last_active = ? where session_id = ?")
+                        .setParam(DB_P_PARAMS, updateParams));
+            } else {
+                putLog("Session created: " + sessionId, LogLevel.DEBUG);
+            }
         } else {
             LinkedHashMap<String, Object> updateParams = new LinkedHashMap<>();
-            updateParams.put("last_active", System.currentTimeMillis());
+            updateParams.put("last_active", now);
             updateParams.put("session_id", sessionId);
             sendToTable(sessTable, createMsg().setAction(DB_UPDATE)
                     .setParam(DB_P_SQL, "update [table] set last_active = ? where session_id = ?")
                     .setParam(DB_P_PARAMS, updateParams));
         }
+        knownSessions.add(sessionId);
     }
 
     @SuppressWarnings("unchecked")

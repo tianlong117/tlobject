@@ -36,8 +36,8 @@ public class TLFileOperationSkill extends TLBaseSkill {
     }
 
 
-    /** 允许操作的根目录（安全限制） */
-    private String allowedRootPath = ".";
+    /** 允许操作的根目录（安全限制；M-S1：未显式配置且 workspaceMode=false 时拒绝执行，不再默认进程 CWD "."） */
+    private String allowedRootPath = "";
     /** workspaceMode=true：相对路径与 search/glob 根解析到 workspace/{userId}，绝对路径原样使用 */
     private boolean workspaceMode = false;
     /** 最大文件读取大小 */
@@ -198,6 +198,13 @@ public class TLFileOperationSkill extends TLBaseSkill {
                 // 执行器路径守卫（evaluate）看到的一致，否则审批展示与实际操作脱节。
                 resolvedPath = TLUserWorkspace.resolveInputReal(msg, path);
             } else {
+                // M-S1：未配置 allowedRootPath 且未开 workspaceMode——旧默认 "." 会把进程启动目录
+                // （源码/.env/配置/其他用户数据）整个暴露给 LLM file_operation；改为显式拒绝
+                if (allowedRootPath == null || allowedRootPath.trim().isEmpty()) {
+                    return createMsg().setParam(RESULT, false)
+                            .setParam(AI_P_SKILLOUTPUT, "Error: file_operation 未配置 allowedRootPath 且 workspaceMode=false，"
+                                    + "已拒绝访问（安全默认）。请配置 allowedRootPath 或启用 workspaceMode=true。");
+                }
                 allowedRoot = Paths.get(allowedRootPath).toAbsolutePath().normalize();
                 Path realRoot = TLUserWorkspace.realPath(allowedRoot);
                 resolvedPath = TLUserWorkspace.realPath(
@@ -232,11 +239,11 @@ public class TLFileOperationSkill extends TLBaseSkill {
                     return doSearch(searchRoot,
                             asString(input.getOrDefault("pattern", ""), ""),
                             asString(input.getOrDefault("glob", "*"), "*"),
-                            toInt(input.get("max_results"), 50), explicitSearchRoot);
+                            Math.min(Math.max(1, toInt(input.get("max_results"), 50)), 200), explicitSearchRoot);
                 case "glob":
                     return doGlob(searchRoot,
                             asString(input.getOrDefault("pattern", ""), ""),
-                            toInt(input.get("max_results"), 200), explicitSearchRoot);
+                            Math.min(Math.max(1, toInt(input.get("max_results"), 200)), 500), explicitSearchRoot);
                 case "read": {
                     // 区分"没传"与"传了但非法"——非法值显式报错，不静默回落整文件读
                     Integer off = parseIntParam(input.get("offset"));
@@ -537,73 +544,127 @@ public class TLFileOperationSkill extends TLBaseSkill {
     }
 
     private TLMsg doSearch(Path rootDir, String pattern, String globFilter, int maxResults, boolean absoluteOut) {
+        if (pattern.length() > 512) return err("pattern too long (max 512 chars)");
+        final int cap = Math.min(Math.max(1, maxResults), 200);
+        final List<String> excludes = excludeSet();
+        final PathMatcher pm;
+        final Pattern re;
         try {
             if (pattern.isEmpty()) return err("pattern is required for search");
-            Path realRoot = TLUserWorkspace.realPath(rootDir);
-            Pattern re = Pattern.compile(pattern);
+            re = Pattern.compile(pattern);
             String gf = (globFilter == null || globFilter.isEmpty()) ? "*" : globFilter;
-            PathMatcher pm = FileSystems.getDefault().getPathMatcher("glob:" + gf);
-            List<String> excludes = excludeSet();
-            StringBuilder sb = new StringBuilder();
-            int hits = 0;
-            boolean skipped = false;   // 病态正则（StackOverflowError 是 Error）逐行消化的标记
-            try (java.util.stream.Stream<Path> walk = Files.walk(rootDir)) {   // try-with-resources：不关会泄漏目录句柄
-                java.util.Iterator<Path> it = walk.iterator();
-                outer:
-                while (it.hasNext()) {
-                    Path p = it.next();
-                    if (!Files.isRegularFile(p)) continue;
-                    if (p.getFileName().toString().endsWith(".bak")) continue;
-                    // walk 默认不跟随目录链接，但会把链接文件当普通文件；读取前必须
-                    // 解析真实路径并确认仍在根内，否则根内 symlink 可把外部文件内容读给模型
-                    Path realP;
-                    try { realP = TLUserWorkspace.realPath(p); }
-                    catch (Exception e) { continue; }
-                    if (!realP.startsWith(realRoot)) continue;
-                    for (Path seg : rootDir.relativize(p))
-                        if (excludes.contains(seg.toString())) continue outer;
-                    if (!pm.matches(p.getFileName())) continue;
-                    try {
-                        if (Files.size(p) > maxRangedReadSize) continue;   // 巨文件跳过（防整文件读）；IOException 同样走"单文件跳过"不中断整次搜索
-                        if (!looksText(p)) continue;
-                        List<String> lines = Files.readAllLines(p, StandardCharsets.UTF_8);
-                        for (int i = 0; i < lines.size(); i++) {
-                            String lineText = lines.get(i);
-                            boolean matched;
-                            try {
-                                matched = re.matcher(lineText).find();
-                            } catch (StackOverflowError ignored) {
-                                // 病态正则（如 (x|x)*y 遇长行）爆栈是 StackOverflowError（Error 族），
-                                // catch(Exception) 接不住会逃出 execute；这里逐行消化：该行跳过，后续行/文件继续。
-                                // 只接 SOE 不接 Throwable：Throwable 会顺带吞掉 OOM——"继续循环申请内存"
-                                // 把资源耗尽静默降级成"正常外观"的搜索结果
-                                skipped = true;
-                                continue;
-                            }
-                            if (matched) {
-                                String line = lineText.trim();
-                                if (line.length() > 120) line = line.substring(0, 120) + "…";
-                                sb.append(outputPath(rootDir, p, absoluteOut))
-                                  .append(':').append(i + 1).append(": ").append(line).append('\n');
-                                if (++hits >= maxResults) {
-                                    sb.append("…(已达上限 ").append(maxResults).append(" 条；缩小 pattern/glob 或调大 max_results)");
-                                    break outer;
-                                }
-                            }
-                        }
-                    } catch (Exception ignored) { }        // 单文件读失败不中断整次搜索
-                }
-            }
-            if (hits == 0)
-                return ok("(无命中) pattern=" + pattern + (skipped ? "\n" + REGEX_SKIP_NOTE : ""));
-            if (skipped) {
-                if (sb.length() > 0 && sb.charAt(sb.length() - 1) != '\n') sb.append('\n');
-                sb.append(REGEX_SKIP_NOTE).append('\n');
-            }
-            return ok(sb.toString());
+            pm = FileSystems.getDefault().getPathMatcher("glob:" + gf);
         } catch (Exception e) {
             return err("Search error: " + e.getMessage());
         }
+        final Path realRoot;
+        try { realRoot = TLUserWorkspace.realPath(rootDir); }
+        catch (Exception e) { return err("Search error: " + e.getMessage()); }
+        final StringBuilder sb = new StringBuilder();
+        final int[] hits = new int[]{0};
+        final boolean[] skipped = new boolean[]{false};
+        final boolean[] budgetHit = new boolean[]{false};
+        final long[] regexTimeout = new long[]{0};
+        // M-S2：单线程正则匹配器 + 逐行超时（防 (a+)+$ 类指数回溯把工具线程卡死到执行器超时）
+        final java.util.concurrent.ExecutorService regexExec =
+                java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "file-search-regex");
+                    t.setDaemon(true);
+                    return t;
+                });
+        try {
+            Files.walkFileTree(rootDir, new java.nio.file.SimpleFileVisitor<Path>() {
+                @Override
+                public java.nio.file.FileVisitResult preVisitDirectory(Path dir, java.nio.file.attribute.BasicFileAttributes attrs) {
+                    // M-S2：排除目录剪枝（旧实现只跳过命中文件、仍完整遍历 node_modules/target 子树）
+                    if (!dir.equals(rootDir)) {
+                        Path fn = dir.getFileName();
+                        if (fn != null && excludes.contains(fn.toString()))
+                            return java.nio.file.FileVisitResult.SKIP_SUBTREE;
+                    }
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public java.nio.file.FileVisitResult visitFile(Path p, java.nio.file.attribute.BasicFileAttributes attrs) {
+                    if (hits[0] >= cap || budgetHit[0] || regexTimeout[0] > 0)
+                        return java.nio.file.FileVisitResult.TERMINATE;
+                    if (!attrs.isRegularFile()) return java.nio.file.FileVisitResult.CONTINUE;
+                    if (p.getFileName().toString().endsWith(".bak")) return java.nio.file.FileVisitResult.CONTINUE;
+                    Path realP;
+                    try { realP = TLUserWorkspace.realPath(p); }
+                    catch (Exception e) { return java.nio.file.FileVisitResult.CONTINUE; }
+                    if (!realP.startsWith(realRoot)) return java.nio.file.FileVisitResult.CONTINUE;
+                    for (Path seg : rootDir.relativize(p))
+                        if (excludes.contains(seg.toString())) return java.nio.file.FileVisitResult.CONTINUE;
+                    if (!pm.matches(p.getFileName())) return java.nio.file.FileVisitResult.CONTINUE;
+                    try {
+                        if (Files.size(p) > maxRangedReadSize) return java.nio.file.FileVisitResult.CONTINUE;
+                        if (!looksText(p)) return java.nio.file.FileVisitResult.CONTINUE;
+                        List<String> lines = Files.readAllLines(p, StandardCharsets.UTF_8);
+                        for (int i = 0; i < lines.size(); i++) {
+                            String lineText = lines.get(i);
+                            final String scanText = lineText.length() > 4000
+                                    ? lineText.substring(0, 4000) : lineText;
+                            boolean matched;
+                            try {
+                                java.util.concurrent.Future<Boolean> fut = regexExec.submit(
+                                        () -> re.matcher(scanText).find());
+                                try {
+                                    matched = Boolean.TRUE.equals(fut.get(300, java.util.concurrent.TimeUnit.MILLISECONDS));
+                                } catch (java.util.concurrent.TimeoutException te) {
+                                    fut.cancel(true);
+                                    regexTimeout[0] = 500;
+                                    skipped[0] = true;
+                                    return java.nio.file.FileVisitResult.TERMINATE;
+                                }
+                            } catch (StackOverflowError ignored) {
+                                skipped[0] = true;
+                                continue;
+                            } catch (Exception ex) {
+                                skipped[0] = true;
+                                continue;
+                            }
+                            if (matched) {
+                                String line = scanText.trim();
+                                if (line.length() > 120) line = line.substring(0, 120) + "…";
+                                String outLine = outputPath(rootDir, p, absoluteOut)
+                                        + ":" + (i + 1) + ": " + line + "\n";
+                                if (sb.length() + outLine.length() > maxRangeOutputChars) {
+                                    budgetHit[0] = true;
+                                    return java.nio.file.FileVisitResult.TERMINATE;
+                                }
+                                sb.append(outLine);
+                                if (++hits[0] >= cap) {
+                                    sb.append("…(已达上限 ").append(cap)
+                                            .append(" 条；缩小 pattern/glob 或调大 max_results)");
+                                    return java.nio.file.FileVisitResult.TERMINATE;
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) { }
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public java.nio.file.FileVisitResult visitFileFailed(Path file, IOException exc) {
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (Exception e) {
+            return err("Search error: " + e.getMessage());
+        } finally {
+            regexExec.shutdownNow();
+        }
+        if (budgetHit[0]) sb.append("…(输出达长度上限，缩小 pattern 或调大 maxRangeOutputChars)\n");
+        if (regexTimeout[0] > 0) sb.append("…(正则匹配超时，搜索已中止；请简化 pattern)\n");
+        if (hits[0] == 0)
+            return ok("(无命中) pattern=" + pattern + (skipped[0] ? "\n" + REGEX_SKIP_NOTE : ""));
+        if (skipped[0]) {
+            if (sb.length() > 0 && sb.charAt(sb.length() - 1) != '\n') sb.append('\n');
+            sb.append(REGEX_SKIP_NOTE).append('\n');
+        }
+        return ok(sb.toString());
     }
 
     private TLMsg doGlob(Path rootDir, String pattern, int maxResults, boolean absoluteOut) {

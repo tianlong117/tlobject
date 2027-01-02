@@ -480,12 +480,27 @@ public class JavaDesktopEngine {
         if (dpiMismatch()) return dpiReject();
         String combo = strOf(in, "key", "");
         if (combo.isEmpty()) return err("key requires key（如 enter / ctrl+c）");
-        String[] parts = combo.toLowerCase().split("\\+");
-        int[] codes = new int[parts.length];
-        for (int i = 0; i < parts.length; i++) {
-            Integer code = keyCode(parts[i].trim());
-            if (code == null) return err("unknown key name: " + parts[i]);
-            codes[i] = code;
+        // M-UB7：按 "+" 拆组合键，保留单字符片段大小写（旧实现先 toLowerCase 导致大写字母失去 Shift）；
+        // 解析成键序列（单字符符号/大写展开为 Shift+基础键）；空/非法片段返回明确错误（旧实现 combo="+"
+        // 拆出空数组 codes[-1] 抛 ArrayIndexOutOfBoundsException）
+        String trimmedCombo = combo.trim();
+        if (trimmedCombo.equals("+") || trimmedCombo.startsWith("+") || trimmedCombo.endsWith("+"))
+            return err("invalid_key: " + combo + "（+ 需连接两个以上键名，如 ctrl+c）");
+        String[] parts = trimmedCombo.split("\\+");
+        java.util.List<Integer> seq = new java.util.ArrayList<>();
+        for (String rawPart : parts) {
+            String part = rawPart.trim();
+            if (part.isEmpty()) return err("invalid_key: " + combo);
+            java.util.List<Integer> sub = keySequence(part);
+            if (sub == null || sub.isEmpty()) return err("unknown key name: " + rawPart);
+            seq.addAll(sub);
+        }
+        if (seq.isEmpty()) return err("invalid_key: " + combo);
+        int[] codes = new int[seq.size()];
+        for (int i = 0; i < seq.size(); i++) {
+            if (seq.get(i) == null || seq.get(i) == KeyEvent.VK_UNDEFINED)
+                return err("unknown key name: " + combo);
+            codes[i] = seq.get(i);
         }
         // 按键间隔：按下与释放之间留 30ms。零间隔（按下与抬起落在同一毫秒）会被部分控件忽略
         // ——典型受害场景：Win+R 运行框的"回车提交"（系统对话框对合成按键更敏感）。
@@ -565,6 +580,67 @@ public class JavaDesktopEngine {
 
     // ======================== 工具方法 ========================
 
+    /**
+     * M-UB7：键名/单字符 → 实际键码序列。单字符 Shift 符号（!@#…）与大写字母展开为
+     * [VK_SHIFT, 基础键]；无映射字符（如非 ASCII / VK_UNDEFINED）返回 null。
+     */
+    static java.util.List<Integer> keySequence(String name) {
+        if (name == null || name.isEmpty()) return null;
+        if (name.length() == 1) {
+            char c = name.charAt(0);
+            char base = shiftBase(c);
+            if (base != 0) {
+                int bc = KeyEvent.getExtendedKeyCodeForChar(base);
+                if (bc == KeyEvent.VK_UNDEFINED) return null;
+                return java.util.Arrays.asList(KeyEvent.VK_SHIFT, bc);
+            }
+            boolean upper = Character.isUpperCase(c);
+            char key = upper ? Character.toLowerCase(c) : c;
+            int code = KeyEvent.getExtendedKeyCodeForChar(key);
+            if (code == KeyEvent.VK_UNDEFINED) return null;
+            if (upper) return java.util.Arrays.asList(KeyEvent.VK_SHIFT, code);
+            return java.util.Collections.singletonList(code);
+        }
+        Integer named = keyCodeByName(name.toLowerCase(java.util.Locale.ROOT));
+        return named == null ? null : java.util.Collections.singletonList(named);
+    }
+
+    private static Integer keyCodeByName(String name) {
+        switch (name) {
+            case "enter": case "return": return KeyEvent.VK_ENTER;
+            case "tab": return KeyEvent.VK_TAB;
+            case "esc": case "escape": return KeyEvent.VK_ESCAPE;
+            case "space": return KeyEvent.VK_SPACE;
+            case "backspace": return KeyEvent.VK_BACK_SPACE;
+            case "delete": case "del": return KeyEvent.VK_DELETE;
+            case "home": return KeyEvent.VK_HOME;
+            case "end": return KeyEvent.VK_END;
+            case "pageup": return KeyEvent.VK_PAGE_UP;
+            case "pagedown": return KeyEvent.VK_PAGE_DOWN;
+            case "up": return KeyEvent.VK_UP;
+            case "down": return KeyEvent.VK_DOWN;
+            case "left": return KeyEvent.VK_LEFT;
+            case "right": return KeyEvent.VK_RIGHT;
+            case "ctrl": case "control": return KeyEvent.VK_CONTROL;
+            case "alt": return KeyEvent.VK_ALT;
+            case "shift": return KeyEvent.VK_SHIFT;
+            case "win": case "meta": return KeyEvent.VK_WINDOWS;
+            case "f1": return KeyEvent.VK_F1;
+            case "f2": return KeyEvent.VK_F2;
+            case "f3": return KeyEvent.VK_F3;
+            case "f4": return KeyEvent.VK_F4;
+            case "f5": return KeyEvent.VK_F5;
+            case "f6": return KeyEvent.VK_F6;
+            case "f7": return KeyEvent.VK_F7;
+            case "f8": return KeyEvent.VK_F8;
+            case "f9": return KeyEvent.VK_F9;
+            case "f10": return KeyEvent.VK_F10;
+            case "f11": return KeyEvent.VK_F11;
+            case "f12": return KeyEvent.VK_F12;
+            default: return null;
+        }
+    }
+
     private Integer keyCode(String name) {
         switch (name) {
             case "enter": case "return": return KeyEvent.VK_ENTER;
@@ -598,7 +674,11 @@ public class JavaDesktopEngine {
             case "f11": return KeyEvent.VK_F11;
             case "f12": return KeyEvent.VK_F12;
             default:
-                if (name.length() == 1) return KeyEvent.getExtendedKeyCodeForChar(name.charAt(0));
+                if (name.length() == 1) {
+                    int code = KeyEvent.getExtendedKeyCodeForChar(name.charAt(0));
+                    // M-UB7：VK_UNDEFINED(0) 非 null，必须按未知键处理（旧实现 key("!") 静默按 0 键返回 ok）
+                    return code == KeyEvent.VK_UNDEFINED ? null : code;
+                }
                 return null;
         }
     }

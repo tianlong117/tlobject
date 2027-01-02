@@ -28,6 +28,7 @@ public class WorkflowRunCasSelfTest implements TLParamString {
         final Map<String, Map<String, Object>> rows = new LinkedHashMap<>();
         final FakeCheckpointsTable checkpoints;
         boolean versionColumn = true;
+        boolean messageColumn = true;
         int alterCount = 0;
 
         FakeRunsTable(FakeCheckpointsTable cp) { this.checkpoints = cp; }
@@ -54,6 +55,11 @@ public class WorkflowRunCasSelfTest implements TLParamString {
                     cv.put("name", "version");
                     cols.add(cv);
                 }
+                if (messageColumn) {
+                    Map<String, Object> cm = new LinkedHashMap<>();
+                    cm.put("name", "message");
+                    cols.add(cm);
+                }
                 return new TLMsg().setParam(RESULT, true)
                         .setParam(DB_R_RESULT, cols);
             }
@@ -68,7 +74,8 @@ public class WorkflowRunCasSelfTest implements TLParamString {
             }
             if (sql.startsWith("alter table")) {
                 alterCount++;
-                versionColumn = true;
+                if (sql.contains("message")) messageColumn = true;
+                else versionColumn = true;
                 return create(true, 0);
             }
             if (sql.startsWith("update")) {
@@ -85,6 +92,7 @@ public class WorkflowRunCasSelfTest implements TLParamString {
                     }
                     if (!match) return create(true, 0);
                     r.put("status", p.get("status"));
+                    if (sql.contains("message=?")) r.put("message", p.get("message"));
                     if (versionColumn && sql.contains("version=version+1"))
                         r.put("version", num(r.get("version")) + 1);
                     return create(true, 1);
@@ -153,6 +161,8 @@ public class WorkflowRunCasSelfTest implements TLParamString {
         check("7 终态后 finish（FAILED from RUNNING）不再命中",
                 !ck.casStatus("wf1", "FAILED", "late", "RUNNING"));
         check("8 终态保持 COMPLETED", "COMPLETED".equals(ck.loadRun("wf1").status));
+        check("8b casStatus message 落库（M-W8）",
+                "done".equals(String.valueOf(runs.rows.get("wf1").get("message"))));
         check("9 终态 abort 被拒", !ck.abort("wf1"));
 
         // 4) abort 从 INTERRUPTED 允许

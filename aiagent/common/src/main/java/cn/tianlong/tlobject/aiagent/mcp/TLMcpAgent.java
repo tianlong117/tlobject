@@ -609,14 +609,28 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
         String seg = cn.tianlong.tlobject.aiagent.TLPathSafety.safeSegment(userId, "default");
         Path own = root.resolve(seg).normalize();
         Map<String, Object> out = new LinkedHashMap<>(args);
-        // 已知 filesystem MCP 的路径参数键（move_file 用 source/destination）；
-        // 新工具若引入别的路径键，必须加到这里，否则其路径会绕过作用域约束。
-        for (String key : new String[]{"path", "paths", "source", "destination"}) {
-            Object v = out.get(key);
+        // M-A2：不再只认 path/paths/source/destination 四个键——第三方 filesystem MCP 常用的
+        // file/filename/directory/target 等键名原样放行会让工作目录隔离失效。
+        // 规则：① 已知路径键/名字含 path|file|dir|folder 的键 → 一律 scopeOne；
+        //       ② 其他键若字符串值看起来像路径（绝对/.. /含分隔符且无空白）→ scopeOne；
+        //       ③ content/text/body/data/pattern 等非路径键即使值像路径也不改写（防破坏文件内容）。
+        for (Map.Entry<String, Object> en : out.entrySet()) {
+            String key = en.getKey();
+            if (key == null || isNonPathKey(key)) continue;
+            Object v = en.getValue();
+            boolean pathKey = isPathKeyName(key);
             if (v instanceof String) {
-                out.put(key, scopeOne((String) v, seg, own, root));
+                String sv = (String) v;
+                if (pathKey || looksLikePath(sv)) out.put(key, scopeOne(sv, seg, own, root));
             } else if (v instanceof List) {
-                List<String> rewritten = new ArrayList<>();
+                if (!pathKey) {
+                    boolean anyPath = false;
+                    for (Object item : (List<?>) v) {
+                        if (item instanceof String && looksLikePath((String) item)) { anyPath = true; break; }
+                    }
+                    if (!anyPath) continue;
+                }
+                List<Object> rewritten = new ArrayList<>();
                 for (Object item : (List<?>) v) {
                     // 保持列表等长：非 String 元素（Gson 数字→Double 等）字符串化后走同一路径转换，
                     // 旧实现静默丢弃 → 文件列表变短、模型以为传了 N 个实际只处理 M 个
@@ -627,6 +641,44 @@ public class TLMcpAgent extends TLBaseModule implements TLAiAgentParamString, IA
             }
         }
         return out;
+    }
+
+    private static final java.util.Set<String> PATH_KEYS = java.util.Set.of(
+            "path", "paths", "source", "destination", "file", "files", "filename", "filepath",
+            "file_path", "dir", "directory", "folder", "target", "root", "cwd", "workdir",
+            "working_directory", "input", "output", "inputpath", "outputpath", "input_path",
+            "output_path", "src", "dst", "sourcepath", "targetpath", "source_path", "target_path");
+    private static final java.util.Set<String> NON_PATH_KEYS = java.util.Set.of(
+            "content", "text", "body", "data", "pattern", "regex", "query", "prompt", "message",
+            "description", "name", "title", "command", "url", "uri");
+
+    private static boolean isPathKeyName(String key) {
+        String k = key.toLowerCase(java.util.Locale.ROOT);
+        if (PATH_KEYS.contains(k)) return true;
+        return k.contains("path") || k.contains("file") || k.contains("dir") || k.contains("folder");
+    }
+
+    private static boolean isNonPathKey(String key) {
+        String k = key.toLowerCase(java.util.Locale.ROOT);
+        if (NON_PATH_KEYS.contains(k)) return true;
+        return k.contains("content") || k.contains("text") || k.contains("body") || k.endsWith("data")
+                || k.contains("pattern") || k.contains("regex");
+    }
+
+    /** 值看起来像文件系统路径（绝对 / 盘符 / ./ ../ / 含分隔符且无空白） */
+    private static boolean looksLikePath(String s) {
+        if (s == null) return false;
+        String v = s.trim();
+        if (v.isEmpty() || v.length() > 1024) return false;
+        if (v.startsWith("/") || v.startsWith("\\") || v.startsWith("./") || v.startsWith(".\\")
+                || v.startsWith("../") || v.startsWith("..\\") || v.equals("..") || v.equals("."))
+            return true;
+        if (v.matches("^[A-Za-z]:[\\/].*")) return true;
+        if (v.contains("..\\") || v.contains("../") || v.endsWith("/..") || v.endsWith("\\..")
+                || v.contains("/../") || v.contains("\\..\\")) return true;
+        // 相对路径：含分隔符且不含空白（避免把带空格的自然语言 content 当路径）
+        return (v.indexOf('/') >= 0 || v.indexOf('\\') >= 0)
+                && !v.chars().anyMatch(Character::isWhitespace);
     }
 
     private static String scopeOne(String raw, String seg, Path own, Path root) throws Exception {

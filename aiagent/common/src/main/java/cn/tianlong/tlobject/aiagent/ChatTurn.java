@@ -639,12 +639,20 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
             if (invalidArgsNow > 0) {
                 invalidArgsCount += invalidArgsNow;
                 if (seed.invalidArgsMax > 0 && invalidArgsCount >= seed.invalidArgsMax) {
-                    appendToolResults(tasks, resultsOf(execResult));
-                    String stopMsg = "（工具调用参数非法连续 " + invalidArgsCount
-                            + " 次（JSON 不完整/格式损坏），已提前停止本轮；请重试或换一种工具调用方式）";
-                    putLog("[turn:" + seed.roundId + "] invalid tool args stop at "
-                            + invalidArgsCount + "/" + seed.invalidArgsMax, LogLevel.WARN);
-                    return finish(new TurnOutcome.NoProgress(stopMsg, iteration, tokens()));
+                    // M-C1：与 schemaStop 同口径——同批有 pending/rejected/clarified 控制态时先走
+                    // 下方控制态门禁收口（pending 必须 checkpointPending 落审批断点，否则审批记录孤儿化）；
+                    // invalidArgs 预算已计数，留待后续继续生效
+                    boolean hasControlState = execResult.parseBoolean("pendingApproval", false)
+                            || execResult.parseBoolean("rejected", false)
+                            || execResult.parseBoolean("clarified", false);
+                    if (!hasControlState) {
+                        appendToolResults(tasks, resultsOf(execResult));
+                        String stopMsg = "（工具调用参数非法连续 " + invalidArgsCount
+                                + " 次（JSON 不完整/格式损坏），已提前停止本轮；请重试或换一种工具调用方式）";
+                        putLog("[turn:" + seed.roundId + "] invalid tool args stop at "
+                                + invalidArgsCount + "/" + seed.invalidArgsMax, LogLevel.WARN);
+                        return finish(new TurnOutcome.NoProgress(stopMsg, iteration, tokens()));
+                    }
                 }
             } else if (invalidArgsCount > 0) {
                 invalidArgsCount = 0;

@@ -112,7 +112,10 @@ public class TLClaudeThinkingBlocksSelfTest implements TLAiAgentParamString {
                 new TLConversationHistory(TLConversationHistory.Role.user, "hi")), null, false);
         JsonObject b = JsonParser.parseString(body).getAsJsonObject();
         int budget = b.getAsJsonObject("thinking").get("budget_tokens").getAsInt();
-        check("budget_tokens 夹取到 max_tokens-1（实际 " + budget + "）", budget == 1023);
+        int maxTokens = b.get("max_tokens").getAsInt();
+        // M-M4：Anthropic 硬约束 budget_tokens >= 1024 且 < max_tokens——max_tokens 过小时自动抬升
+        check("M-M4 budget_tokens 保持 >=1024 且 < max_tokens（budget=" + budget + " max_tokens=" + maxTokens + "）",
+                budget >= 1024 && maxTokens >= budget + 1);
     }
 
     static TLMsg msg(boolean stream) {

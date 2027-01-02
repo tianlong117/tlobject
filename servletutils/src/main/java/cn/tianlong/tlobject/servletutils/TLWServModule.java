@@ -295,6 +295,8 @@ public abstract class TLWServModule extends TLBaseModule {
         }
         if (length > 0)
             response.setContentLengthLong(length);
+        // M-U1：所有经 putStream 输出的文件都禁 MIME 嗅探（防 .js/.css 被浏览器当同源脚本执行）
+        response.setHeader("X-Content-Type-Options", "nosniff");
         if(filetype.equals("jpg")||filetype.equals("gif")||filetype.equals("jpeg")||filetype.equals("tif")
                 ||filetype.equals("tiff")||filetype.equals("png")||filetype.equals("bmp")){
             // image/jpg、image/tif 不是标准 MIME（标准为 image/jpeg、image/tiff），部分浏览器会改成下载
@@ -308,18 +310,10 @@ public abstract class TLWServModule extends TLBaseModule {
             response.setContentType(mime.concat(";charset=UTF-8"));
             response.setHeader("Content-Disposition", contentDisposition("inline", fileName));
         }
-        else if(filetype.equals("js"))
-        {
-            response.setContentType("application/javascript");
-            response.setHeader("Content-Disposition", contentDisposition("inline", fileName));
-        }
-        else if( filetype.equals("css"))
-        {
-            response.setContentType("text/css");
-            response.setHeader("Content-Disposition", contentDisposition("inline", fileName));
-        }
         else
         {
+            // M-U1：只对白名单图片扩展名 inline；js/css 等一律 octet-stream + attachment
+            // （旧实现 .js/.css 以 inline 同源返回：workspace 里模型生成的文件可被当脚本执行 → 存储型 XSS）
             response.setContentType("application/octet-stream");
             response.setHeader("Content-Disposition", contentDisposition("attachment", fileName));
         }

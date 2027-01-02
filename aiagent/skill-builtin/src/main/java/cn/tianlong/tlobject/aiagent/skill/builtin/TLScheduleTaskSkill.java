@@ -1660,16 +1660,26 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
      * 只删文件不停调度是不成立的（message 型任务仍会执行），必须先 stop + unregister。
      * 返回 execSessions 供编排器并入运行态/会话清理。
      */
-    private synchronized TLMsg purgeUserTasks(String userId, long waitMs) {
+    private TLMsg purgeUserTasks(String userId, long waitMs) {
         if (userId == null || userId.isEmpty())
             return createMsg().setParam(RESULT, false).setParam("error", "invalid_user_id");
-        Map<String, TaskRecord> mine = recordsOf(userId);
+        // M-S3：锁只包记录读取/删除；stopTaskRun / 等待运行态归零 / 引擎 IPC 全部放锁外——
+        // 旧实现在 synchronized 方法里 sleep 等任务结束，而任务线程 finishTask→persistRec 也要抢同一把锁，
+        // 必然互相阻塞到 waitMs 超时
+        Map<String, TaskRecord> mine;
+        synchronized (this) {
+            mine = recordsOf(userId);
+        }
         java.util.List<String> execSessions = new java.util.ArrayList<>();
         int stopped = 0;
+        java.util.List<TaskRecord> toStop = new java.util.ArrayList<>();
         for (TaskRecord rec : mine.values()) {
             String fullId = rec.owner + "/" + rec.taskId;
             if (!runningTasks.containsKey(fullId)) continue;
             if (rec.execSession != null && !rec.execSession.isEmpty()) execSessions.add(rec.execSession);
+            toStop.add(rec);
+        }
+        for (TaskRecord rec : toStop) {
             stopTaskRun(rec);
             stopped++;
         }
@@ -1690,7 +1700,7 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
                     .setParam("execSessions", execSessions)
                     .setParam("stopped", stopped);
         }
-        // 注销引擎内存任务（失败即中止：不删文件、不删用户行，保留现场可重试）
+        // 注销引擎内存任务（锁外 IPC；失败即中止：不删文件、不删用户行，保留现场可重试）
         java.util.List<String> failed = new java.util.ArrayList<>();
         for (String fullId : mine.keySet()) {
             TLMsg r = sendToEngine(createMsg().setAction("unRegistTask").setParam("taskid", fullId));
@@ -1706,13 +1716,16 @@ public class TLScheduleTaskSkill extends TLBaseSkill implements IUserDataPurgeab
         // 清运行态索引残留（正常情况下 finishTask 已清；等待超时分支不会走到这里）
         for (String sid : execSessions) runningBySession.remove(sid);
         // 删持久化文件；失败则返回错误（下次重试幂等）
-        boolean fileDeleted = true;
-        File f = storageFile(userId);
-        if (f.exists() && !f.delete()) fileDeleted = false;
-        try {
-            File dir = f.getParentFile();
-            if (dir != null) dir.delete();   // 仅空目录
-        } catch (Exception ignored) { }
+        boolean fileDeleted;
+        synchronized (this) {
+            fileDeleted = true;
+            File f = storageFile(userId);
+            if (f.exists() && !f.delete()) fileDeleted = false;
+            try {
+                File dir = f.getParentFile();
+                if (dir != null) dir.delete();   // 仅空目录
+            } catch (Exception ignored) { }
+        }
         if (!fileDeleted) {
             return createMsg().setParam(RESULT, false)
                     .setParam("error", "task_file_delete_failed")

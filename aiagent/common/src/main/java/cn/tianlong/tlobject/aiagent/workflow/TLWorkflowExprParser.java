@@ -87,6 +87,10 @@ public class TLWorkflowExprParser {
 
     private final String src;
     private int pos;
+    /** M-W3：解析深度守卫（递归下降无深度限制时深层括号可 StackOverflowError 炸穿 checkMsgAction） */
+    private int parseDepth;
+    static final int MAX_EXPR_LEN = 4096;
+    static final int MAX_PARSE_DEPTH = 64;
 
     // ======================== 图构建状态 ========================
 
@@ -112,6 +116,10 @@ public class TLWorkflowExprParser {
     public static Compiled compile(String expr) {
         if (expr == null || expr.trim().isEmpty()) {
             throw new ExprParseException("expression is empty", 0);
+        }
+        if (expr.length() > MAX_EXPR_LEN) {
+            throw new ExprParseException("expression too long (max " + MAX_EXPR_LEN
+                    + " chars): " + expr.length(), 0);
         }
         TLWorkflowExprParser p = new TLWorkflowExprParser(expr);
         p.parseExpr();
@@ -233,14 +241,22 @@ public class TLWorkflowExprParser {
 
     /** expr := orExpr ( "->" orExpr )* */
     private Shape parseExpr() {
-        Shape left = parseOr();
-        skipWs();
-        while (tryConsumeWs("->")) {
-            Shape right = parseOr();
-            link(left.exit, right.entries);
-            left = new Shape(left.entries, right.exit);
+        if (++parseDepth > MAX_PARSE_DEPTH) {
+            parseDepth--;
+            throw new ExprParseException("expression nesting too deep (max " + MAX_PARSE_DEPTH + ")", pos);
         }
-        return left;
+        try {
+            Shape left = parseOr();
+            skipWs();
+            while (tryConsumeWs("->")) {
+                Shape right = parseOr();
+                link(left.exit, right.entries);
+                left = new Shape(left.entries, right.exit);
+            }
+            return left;
+        } finally {
+            parseDepth--;
+        }
     }
 
     /** orExpr := andExpr ( "||" andExpr )* —— 回退：左失败才跑右 */

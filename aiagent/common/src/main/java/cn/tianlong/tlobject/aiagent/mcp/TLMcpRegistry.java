@@ -364,8 +364,9 @@ public class TLMcpRegistry {
                             continue;
                         }
 
-                        // 用 autoDetect 生成配置
+                        // 用 autoDetect 生成配置（非法包名返回 null 跳过）
                         TLMcpRegistryEntry entry = autoDetect(name);
+                        if (entry == null) continue;
                         // 用 npm 的描述覆盖默认描述
                         if (description != null && !description.isEmpty()) {
                             entry.setDescription(description);
@@ -474,12 +475,28 @@ public class TLMcpRegistry {
      *   - Default: try npx
      */
     private TLMcpRegistryEntry autoDetect(String packageName, String... extraArgs) {
-        String pkg = packageName.trim();
+        String pkg = packageName == null ? "" : packageName.trim();
+        // M-A3：包名/镜像名严格校验（禁参数注入 - 开头、禁空白/元字符/..），不合法返回 null
+        boolean oci = pkg.startsWith("ghcr.io/") || pkg.startsWith("docker.io/")
+                || pkg.matches("^[a-z0-9][a-z0-9.-]*\\.[a-z]{2,}/[A-Za-z0-9._/-]+(:[A-Za-z0-9._-]+)?$");
+        if (oci) {
+            if (!pkg.matches("^[a-z0-9][a-z0-9.-]*(?::[0-9]+)?/[a-z0-9]+(?:[._-][a-z0-9]+)*"
+                    + "(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+(:[A-Za-z0-9._-]+)?(?:@sha256:[a-f0-9]{64})?$")) {
+                log("autoDetect: 非法 OCI 镜像引用被拒绝: " + packageName, LogLevel.WARN);
+                return null;
+            }
+        } else {
+            if (pkg.isEmpty() || pkg.startsWith("-") || pkg.contains("..") || pkg.contains(" ")
+                    || !pkg.matches("^(@[A-Za-z0-9][A-Za-z0-9._-]*/)?[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9._-]+)?$")) {
+                log("autoDetect: 非法包名被拒绝: " + packageName, LogLevel.WARN);
+                return null;
+            }
+        }
         String command;
         String runtime;
         List<String> args = new ArrayList<>();
 
-        if (pkg.contains("ghcr.io") || pkg.toLowerCase().startsWith("docker")) {
+        if (oci) {
             command = "docker";
             runtime = "docker";
             args.add("run");
@@ -506,7 +523,8 @@ public class TLMcpRegistry {
         if (extraArgs != null && extraArgs.length > 0) {
             args.addAll(Arrays.asList(extraArgs));
         }
-
+        log("MCP auto-detect: pkg=" + pkg + " runtime=" + runtime + " command=" + command
+                + " args=" + args, LogLevel.INFO);   // 注册表探测/首次解析审计
         return TLMcpRegistryEntry.detected(pkg, command, args, "stdio");
     }
 }

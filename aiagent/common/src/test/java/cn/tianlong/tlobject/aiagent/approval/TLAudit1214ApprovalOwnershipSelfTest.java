@@ -133,9 +133,15 @@ public class TLAudit1214ApprovalOwnershipSelfTest implements TLAiAgentParamStrin
                 .setParam("sessionId", "sess-grant")
                 .setParam("ruleId", "policy_unclassified:bad tool name"));
         check("policy_unclassified 伪后缀预授权被拒", !badPregrant.parseBoolean(RESULT, true));
-        TLMsg goodPregrant = gate.getMsg(null, new TLMsg().setAction(APPROVAL_GRANT)
+        // H-7：预授权必须带调用方身份（不再允许创建无属主通配授权）
+        TLMsg noOwnerPregrant = gate.getMsg(null, new TLMsg().setAction(APPROVAL_GRANT)
                 .setParam("sessionId", "sess-grant")
                 .setParam("ruleId", "policy_unclassified:my_tool"));
+        check("H-7 无属主预授权被拒", !noOwnerPregrant.parseBoolean(RESULT, true));
+        TLMsg goodPregrant = gate.getMsg(null, new TLMsg().setAction(APPROVAL_GRANT)
+                .setParam("sessionId", "sess-grant")
+                .setParam("ruleId", "policy_unclassified:my_tool")
+                .setSystemParam(AI_P_USERID, "alice"));
         check("policy_unclassified 合法后缀预授权通过", goodPregrant.parseBoolean(RESULT, false));
 
         // 2026-12-31 审计1231-4 A1：带改参的非 once 批准被拒后，残留 modifiedArguments 不得在被

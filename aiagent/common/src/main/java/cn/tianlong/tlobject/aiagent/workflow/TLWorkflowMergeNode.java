@@ -76,7 +76,7 @@ public class TLWorkflowMergeNode extends TLBaseModule {
         if (builtin != null) return builtin;
         if (strategy.indexOf('.') <= 0) return null;
         try {
-            Class<?> cls = Class.forName(strategy, true, getClass().getClassLoader());
+            Class<?> cls = Class.forName(strategy, false, getClass().getClassLoader());   // H-8：先类型检查再实例化
             if (!TLStateReducer.class.isAssignableFrom(cls)) return null;
             return (TLStateReducer) cls.getDeclaredConstructor().newInstance();
         } catch (ReflectiveOperationException | LinkageError e) {

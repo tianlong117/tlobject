@@ -43,6 +43,9 @@ public final class TLWorkflowGraphCodec {
             "mapMerge", "setUnion", "vote", "bestOf", "adaptive"
     };
 
+    /** 图 JSON 格式版本（M-W2：缺省 v 视为旧版兼容读取）。 */
+    public static final int FORMAT_VERSION = 1;
+
     private TLWorkflowGraphCodec() {}
 
     /** 解码结果：图定义 */
@@ -61,6 +64,7 @@ public final class TLWorkflowGraphCodec {
     /** 规范化编码节点与边（节点/边/字段全部排序）。 */
     public static String encode(Map<String, TLWorkflowNode> nodes, List<TLWorkflowEdge> edges) {
         JsonObject root = new JsonObject();
+        root.addProperty("v", FORMAT_VERSION);   // M-W2：图 JSON 格式版本
 
         JsonArray ns = new JsonArray();
         List<String> ids = new ArrayList<>(nodes.keySet());
@@ -144,22 +148,37 @@ public final class TLWorkflowGraphCodec {
             throw new IllegalArgumentException("graphSnapshot 非法 JSON: " + e.getMessage(), e);
         }
 
-        Map<String, TLWorkflowNode> nodes = new LinkedHashMap<>();
-        if (root.has("nodes") && root.get("nodes").isJsonArray()) {
-            for (JsonElement el : root.getAsJsonArray("nodes")) {
-                TLWorkflowNode node = decodeNode(el.getAsJsonObject());
-                nodes.put(node.getId(), node);
-            }
+        if (root.has("v") && !root.get("v").isJsonNull()) {
+            int v;
+            try { v = root.get("v").getAsInt(); }
+            catch (RuntimeException e) { throw new IllegalArgumentException("graphSnapshot 版本号非法", e); }
+            if (v != FORMAT_VERSION)
+                throw new IllegalArgumentException("不支持的 graphSnapshot 格式版本: " + v
+                        + "（当前支持 " + FORMAT_VERSION + "）");
         }
+        try {
+            Map<String, TLWorkflowNode> nodes = new LinkedHashMap<>();
+            if (root.has("nodes") && root.get("nodes").isJsonArray()) {
+                for (JsonElement el : root.getAsJsonArray("nodes")) {
+                    TLWorkflowNode node = decodeNode(el.getAsJsonObject());
+                    nodes.put(node.getId(), node);
+                }
+            }
 
-        List<TLWorkflowEdge> edges = new ArrayList<>();
-        if (root.has("edges") && root.get("edges").isJsonArray()) {
-            for (JsonElement el : root.getAsJsonArray("edges")) {
-                JsonObject o = el.getAsJsonObject();
-                edges.add(new TLWorkflowEdge(str(o, "from"), str(o, "to"), str(o, "condition")));
+            List<TLWorkflowEdge> edges = new ArrayList<>();
+            if (root.has("edges") && root.get("edges").isJsonArray()) {
+                for (JsonElement el : root.getAsJsonArray("edges")) {
+                    JsonObject o = el.getAsJsonObject();
+                    edges.add(new TLWorkflowEdge(str(o, "from"), str(o, "to"), str(o, "condition")));
+                }
             }
+            return new Graph(nodes, edges);
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            // M-W5：codec 契约声明抛 IllegalArgumentException——把 NumberFormat/Unsupported 等统一归一
+            throw new IllegalArgumentException("graphSnapshot 解码失败: " + e.getMessage(), e);
         }
-        return new Graph(nodes, edges);
     }
 
     private static TLWorkflowNode decodeNode(JsonObject o) {
