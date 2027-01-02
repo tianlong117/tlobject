@@ -26,11 +26,12 @@ import java.util.concurrent.TimeUnit;
 /**
  * dynamic_agent 异步投递自测（runnable main，无 JUnit）。
  *
- * <p>覆盖：auto 按规模转异步（叶子 ≥3）/ 显式 async=true|false 覆盖 / asyncMode=off / 嵌套深度>0
- * 强制同步 / 无事件端点回落同步；立即返回 asyncHandle+派发文案；后台工作流完成后回写计划、
- * 发进展（合并）与终态【异步任务完成/失败/已取消】事件（含 files/deletedFiles 结构化数据）；
- * 取消（通用动作 cancelAsync 与输入 cancelAsync=true）→ 后台中断、计划保持 pending、终态
- * 取消事件、可 resume 续跑；同会话运行中守卫（新 dispatch 被拒）；失败计划发 failed 终态事件。</p>
+ * <p>覆盖：异步/同步完全由技能内部决定（asyncMode=off|auto|on + 规模/嵌套/端点守卫；
+ * LLM 调用参数里的 async 被忽略——schema 不暴露，传 async=false 也无法绕过自动异步）；
+ * 立即返回 asyncHandle+派发文案；后台工作流完成后回写计划、发进展（合并）与终态
+ * 【异步任务完成/失败/已取消】事件（含 files/deletedFiles 结构化数据）；取消（通用动作
+ * cancelAsync 与输入 cancelAsync=true）→ 后台中断、计划保持 pending、终态取消事件、可 resume
+ * 续跑；同会话运行中守卫（新 dispatch 被拒）；失败计划发 failed 终态事件。</p>
  */
 public class DynamicAgentAsyncSelfTest extends TLDynamicAgentSkill {
 
@@ -177,54 +178,58 @@ public class DynamicAgentAsyncSelfTest extends TLDynamicAgentSkill {
         TLAgentReport.unregisterEndpoint(ep);
     }
 
-    /** ② 同步回落：显式 async=false / asyncMode=off / 嵌套深度>0 / 无可用事件端点。 */
+    /** ② 内部决策 + 同步回落：调用参数 async 被忽略 / asyncMode=off / on / 嵌套深度>0 / 无可用事件端点。 */
     private static void testSyncFallbacks() throws Exception {
-        System.out.println("\n== 2. 同步回落（显式 false / off / 嵌套 / 无端点）");
+        System.out.println("\n== 2. 内部 asyncMode 决策 + 调用参数 async 被忽略 + 同步回落");
         Path dir = Files.createTempDirectory("dynasync-2");
         FakeParent parent = new FakeParent("parent2");
         String ep = "ep-async-test-2";
         TLAgentReport.registerEndpoint(ep, parent);
         try {
-            // a) 显式 async=false：有端点且 3 叶子（auto 本会异步）→ 仍同步
+            // a) 回归：模型自传 async=false 被忽略——默认 auto + 3 叶子 + 端点 → 仍异步派发
             DynamicAgentAsyncSelfTest s = newSkillWith(dir);
             Map<String, Object> in = threeParallelInput();
             in.put("async", false);
             TLMsg r = call(s, "webchat_u1_2a", "webchat_u1_2a", "u1", in, ep);
-            check("显式 async=false：同步返回完成 3、无 asyncHandle",
-                    r.parseBoolean(RESULT, false)
-                            && r.getStringParam(AI_P_SKILLOUTPUT, "").contains("完成 3")
-                            && r.getStringParam("asyncHandle", "").isEmpty());
-            check("显式 async=false：无异步事件", awaitEvent(parent, null, true, 0) == null
-                    && countAgentEvents(parent) == 0);
-
-            // b) asyncMode=off：3 叶子自动不异步；显式 async=true 仍可异步（1 叶子）
-            DynamicAgentAsyncSelfTest sOff = newSkillWith(dir, "asyncMode", "off");
-            TLMsg rOff = call(sOff, "webchat_u1_2b", "webchat_u1_2b", "u1", threeParallelInput(), ep);
-            check("asyncMode=off：自动同步", rOff.parseBoolean(RESULT, false)
-                    && rOff.getStringParam(AI_P_SKILLOUTPUT, "").contains("完成 3")
-                    && rOff.getStringParam("asyncHandle", "").isEmpty());
-            Map<String, Object> inOne = oneTaskInput();
-            inOne.put("async", true);
-            TLMsg rOn = call(sOff, "webchat_u1_2c", "webchat_u1_2c", "u1", inOne, ep);
-            String handle = rOn.getStringParam("asyncHandle", "");
-            check("asyncMode=off + 显式 async=true：仍异步派发", !handle.isEmpty()
-                    && rOn.getStringParam(AI_P_SKILLOUTPUT, "").contains("已异步派发"));
+            String handle = r.getStringParam("asyncHandle", "");
+            check("调用参数 async=false 被忽略：仍异步派发（asyncHandle + 已异步派发）",
+                    !handle.isEmpty()
+                            && r.getStringParam(AI_P_SKILLOUTPUT, "").contains("已异步派发"));
             TLMsg term = awaitEvent(parent, handle, true, 5000);
-            check("显式 async=true：收到终态事件", term != null
-                    && term.getStringParam(TLAgentEvent.F_TEXT, "").contains("完成 1"));
+            check("调用参数 async=false 被忽略：后台完成后收到终态事件",
+                    term != null && term.getStringParam(TLAgentEvent.F_TEXT, "").contains("完成 3"));
 
-            // c) 嵌套深度>0：显式 async=true 也强制同步（工作流节点内不能挂起等事件）
-            DynamicAgentAsyncSelfTest sNested = newSkillWith(dir, "maxNestedDepth", "2");
-            TLMsg rNested = callWithDepth(sNested, "webchat_u1_2d", "u1", inOne, ep, "1");
+            // b) asyncMode=off：即使 3 叶子 + 端点也同步；调用参数 async=true 也被忽略
+            DynamicAgentAsyncSelfTest sOff = newSkillWith(dir, "asyncMode", "off");
+            Map<String, Object> inOff = threeParallelInput();
+            inOff.put("async", true);
+            TLMsg rOff = call(sOff, "webchat_u1_2b", "webchat_u1_2b", "u1", inOff, ep);
+            check("asyncMode=off：同步返回完成 3、无 asyncHandle（调用参数 async=true 被忽略）",
+                    rOff.parseBoolean(RESULT, false)
+                            && rOff.getStringParam(AI_P_SKILLOUTPUT, "").contains("完成 3")
+                            && rOff.getStringParam("asyncHandle", "").isEmpty());
+
+            // c) asyncMode=on：1 叶子（auto 本会同步）也异步
+            DynamicAgentAsyncSelfTest sOn = newSkillWith(dir, "asyncMode", "on");
+            TLMsg rOn = call(sOn, "webchat_u1_2c", "webchat_u1_2c", "u1", oneTaskInput(), ep);
+            String handleOn = rOn.getStringParam("asyncHandle", "");
+            check("asyncMode=on：单叶子也异步派发", !handleOn.isEmpty()
+                    && rOn.getStringParam(AI_P_SKILLOUTPUT, "").contains("已异步派发"));
+            TLMsg termOn = awaitEvent(parent, handleOn, true, 5000);
+            check("asyncMode=on：收到终态事件（完成 1）", termOn != null
+                    && termOn.getStringParam(TLAgentEvent.F_TEXT, "").contains("完成 1"));
+
+            // d) 嵌套深度>0：asyncMode=on 也强制同步（工作流节点内不能挂起等事件）
+            DynamicAgentAsyncSelfTest sNested = newSkillWith(dir, "asyncMode", "on", "maxNestedDepth", "2");
+            TLMsg rNested = callWithDepth(sNested, "webchat_u1_2d", "u1", oneTaskInput(), ep, "1");
             check("嵌套深度>0：强制同步（完成 1、无 asyncHandle）",
                     rNested.parseBoolean(RESULT, false)
                             && rNested.getStringParam(AI_P_SKILLOUTPUT, "").contains("完成 1")
                             && rNested.getStringParam("asyncHandle", "").isEmpty());
 
-            // d) 端点不存在（reportTo 指向未注册 id）：异步无事件通道 → 同步回落
+            // e) 端点不存在（reportTo 指向未注册 id）：异步无事件通道 → 同步回落
             DynamicAgentAsyncSelfTest sNoEp = newSkillWith(dir);
-            Map<String, Object> inAuto = threeParallelInput();
-            TLMsg rNoEp = call(sNoEp, "webchat_u1_2e", "webchat_u1_2e", "u1", inAuto,
+            TLMsg rNoEp = call(sNoEp, "webchat_u1_2e", "webchat_u1_2e", "u1", threeParallelInput(),
                     "ep-not-registered-xyz");
             check("无事件端点：同步回落（完成 3、无 asyncHandle）",
                     rNoEp.parseBoolean(RESULT, false)
@@ -281,12 +286,12 @@ public class DynamicAgentAsyncSelfTest extends TLDynamicAgentSkill {
                     .setParam("asyncHandle", handle));
             check("已结束 handle 再取消返回 RESULT=false",
                     cancelAgain != null && !cancelAgain.parseBoolean(RESULT, true));
-            // 续跑（同步模式避免再次异步）：默认处理器全成功
-            s.workflowHandler = null;
+            // 续跑：用 asyncMode=off 的技能配置走同步（同 dataDir/会话计划文件）
+            DynamicAgentAsyncSelfTest sResume = newSkillWith(dir, "asyncMode", "off");
+            sResume.workflowHandler = null;
             Map<String, Object> resumeIn = new LinkedHashMap<>();
             resumeIn.put("resume", true);
-            resumeIn.put("async", false);
-            TLMsg resumed = call(s, "webchat_u1_3", "webchat_u1_3", "u1", resumeIn, ep);
+            TLMsg resumed = call(sResume, "webchat_u1_3", "webchat_u1_3", "u1", resumeIn, ep);
             check("取消后 resume 续跑成功（完成 3）", resumed.parseBoolean(RESULT, false)
                     && resumed.getStringParam(AI_P_SKILLOUTPUT, "").contains("完成 3"));
             JsonObject pj2 = readPlan(dir, "u1", "webchat_u1_3");
@@ -334,11 +339,9 @@ public class DynamicAgentAsyncSelfTest extends TLDynamicAgentSkill {
             TLMsg term = awaitEvent(parent, handle, true, 5000);
             check("取消后收到 cancelled 终态事件", term != null
                     && TLAgentEvent.KIND_CANCELLED.equals(term.getStringParam(TLAgentEvent.F_KIND, "")));
-            // 终态后同会话可重新派发（同步）
+            // 终态后同会话可重新派发（1 叶子 auto 自动同步）
             s.workflowHandler = null;
-            Map<String, Object> next = oneTaskInput();
-            next.put("async", false);
-            TLMsg r3 = call(s, "webchat_u1_4", "webchat_u1_4", "u1", next, ep);
+            TLMsg r3 = call(s, "webchat_u1_4", "webchat_u1_4", "u1", oneTaskInput(), ep);
             check("取消结束后同会话可再派发", r3.parseBoolean(RESULT, false)
                     && r3.getStringParam(AI_P_SKILLOUTPUT, "").contains("完成 1"));
             Map<String, Object> cancelNoRun = new LinkedHashMap<>();
@@ -354,7 +357,7 @@ public class DynamicAgentAsyncSelfTest extends TLDynamicAgentSkill {
     private static void testFailedPlanEvent() throws Exception {
         System.out.println("\n== 5. 失败计划 → failed 终态事件");
         Path dir = Files.createTempDirectory("dynasync-5");
-        DynamicAgentAsyncSelfTest s = newSkillWith(dir);
+        DynamicAgentAsyncSelfTest s = newSkillWith(dir, "asyncMode", "on");
         FakeParent parent = new FakeParent("parent5");
         String ep = "ep-async-test-5";
         TLAgentReport.registerEndpoint(ep, parent);
@@ -372,9 +375,7 @@ public class DynamicAgentAsyncSelfTest extends TLDynamicAgentSkill {
                 return new TLMsg().setParam(RESULT, false)
                         .setParam("nodeStatus", status).setParam("nodeOutputs", outputs);
             };
-            Map<String, Object> in = oneTaskInput();
-            in.put("async", true);
-            TLMsg r = call(s, "webchat_u1_5", "webchat_u1_5", "u1", in, ep);
+            TLMsg r = call(s, "webchat_u1_5", "webchat_u1_5", "u1", oneTaskInput(), ep);
             String handle = r.getStringParam("asyncHandle", "");
             check("异步派发", !handle.isEmpty());
             TLMsg term = awaitEvent(parent, handle, true, 5000);

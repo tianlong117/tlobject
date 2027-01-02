@@ -230,8 +230,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                     + "fromTodo=true=直接按当前会话未完成的 todo 清单执行（可选）。"
                     + "多子任务/带依赖的较大计划会自动以后台异步方式派发：调用立即返回『已异步派发』及 handle，"
                     + "子任务在后台继续执行并通过【异步任务进展/完成/失败】事件通知——收到终态事件后再汇总结果，"
-                    + "不要重复调用或轮询；通常不传 async 由工具按规模自动决定（不要自行传 async=false 跳过异步），"
-                    + "也可显式传 async=true/false 强制本次异步/同步（嵌套调用始终同步）；"
+                    + "不要重复调用或轮询；是否异步由工具内部按配置与计划规模自动决定（无需也不能通过调用参数控制；嵌套调用始终同步）；"
                     + "cancelAsync=true 取消当前会话正在后台执行的计划。";
         }
         if (parameterSchema == null || parameterSchema.isEmpty()) {
@@ -261,12 +260,8 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                     + "清单未完成条目作为顶层任务，默认 worker 执行）");
             parameterSchema.put("fromTodo", fromTodoProp);
 
-            Map<String, Object> asyncProp = new LinkedHashMap<>();
-            asyncProp.put("type", "boolean");
-            asyncProp.put("description", "通常不要填写（留空由工具按规模自动决定：多子任务/带依赖的较大计划自动后台异步派发，完成后事件通知）。"
-                    + "仅在用户明确要求「同步等待结果」时才传 false（强制同步阻塞）；用户明确要求立即返回/后台执行时可传 true（强制异步，立即返回 handle）。"
-                    + "不要自行传 async=false 来跳过异步派发");
-            parameterSchema.put("async", asyncProp);
+            // 注意：不再暴露 async 调用参数——异步/同步决策完全由技能内部 asyncMode 配置 + 计划规模
+            // （叶子数/串行依赖/层级）+ 嵌套深度/事件端点守卫决定；模型即使自行编造 async 参数也会被忽略。
 
             Map<String, Object> cancelAsyncProp = new LinkedHashMap<>();
             cancelAsyncProp.put("type", "boolean");
@@ -407,12 +402,10 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                 if (msg.containsParam("resume")) input.put("resume", msg.getParam("resume"));
                 if (msg.containsParam("retryFailed")) input.put("retryFailed", msg.getParam("retryFailed"));
                 if (msg.containsParam("fromTodo")) input.put("fromTodo", msg.getParam("fromTodo"));
-                if (msg.containsParam("async")) input.put("async", msg.getParam("async"));
                 if (msg.containsParam("cancelAsync")) input.put("cancelAsync", msg.getParam("cancelAsync"));
             }
-            // 异步控制（显式参数覆盖自动判定；嵌套深度>0 始终同步）
-            Boolean explicitAsync = input.containsKey("async") && input.get("async") != null
-                    ? parseBool(input.get("async"), false) : null;
+            // 异步/同步策略完全由技能内部 asyncMode 配置 + 计划规模判定（executePlan.shouldUseAsync）。
+            // 调用参数里的 async 不再读取/生效：LLM 自行编造的 async:true/false 一律忽略（不暴露在 schema）。
             boolean cancelAsyncReq = parseBool(input.get("cancelAsync"), false);
             // 递归分解深度上限（worker 配了 dynamic_agent 可继续分解；深度沿系统参数链透传，超限才拒绝）
             int callDepth = parseDepth(msg.getSystemParam(AI_P_DYNAMIC_DEPTH, null));
@@ -525,7 +518,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
                             + buildOutputText(plan));
                 }
             }
-            return executePlan(plan, ctx, catalog, defaultAlias, jsonFile, mdFile, explicitAsync);
+            return executePlan(plan, ctx, catalog, defaultAlias, jsonFile, mdFile);
         } catch (Exception | IOError e) {
             putLog("DynamicAgentSkill error: " + e, LogLevel.ERROR);
             return fail("执行异常: " + msgOf(e));
@@ -554,8 +547,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
     }
 
     private TLMsg executePlan(PlanState plan, Ctx ctx, Map<String, AgentType> catalog,
-                              String defaultAlias, Path jsonFile, Path mdFile,
-                              Boolean explicitAsync) throws IOException {
+                              String defaultAlias, Path jsonFile, Path mdFile) throws IOException {
         refreshDerived(plan);
         // 依赖的上游已失败/跳过的 pending 叶子直接标 skipped（续跑场景）
         propagateDependencyFailures(plan);
@@ -633,7 +625,7 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
             }
             if (hasSerialDeps) break;
         }
-        if (shouldUseAsync(explicitAsync, plan, ctx, runnable.size(), hasSerialDeps)) {
+        if (shouldUseAsync(plan, ctx, runnable.size(), hasSerialDeps)) {
             return startAsyncPlan(jsonFile, mdFile, plan, ctx, runnable, nodeToTask, wfMsg);
         }
 
@@ -818,14 +810,14 @@ public class TLDynamicAgentSkill extends TLBaseSkill {
 
     // ======================== 异步投递 ========================
 
-    private boolean shouldUseAsync(Boolean explicitAsync, PlanState plan, Ctx ctx,
+    private boolean shouldUseAsync(PlanState plan, Ctx ctx,
                                    int leafCount, boolean hasSerialDeps) {
         // 嵌套层（工作流节点内再调 dynamic_agent）始终同步：节点自身在等结果，且父计划已在外层异步
         if (plan.depth > 0 || ctx.depth > 0) return false;
         // 没有父级事件通道（非 ChatTurn 调用/端点已回收）：后台完成也没人收事件 → 同步
         if (ctx.reportTo == null || ctx.reportTo.isEmpty()) return false;
         if (TLAgentReport.resolveEndpoint(ctx.reportTo) == null) return false;
-        if (explicitAsync != null) return explicitAsync;
+        // 异步/同步只由技能内部配置 asyncMode（off/auto/on）与计划规模决定；调用参数无法覆盖
         if ("off".equals(asyncMode)) return false;
         if ("on".equals(asyncMode)) return true;
         // auto：按规模——叶子数达阈值 / 存在串行依赖（多批次）/ 层级计划（有 subtasks）
