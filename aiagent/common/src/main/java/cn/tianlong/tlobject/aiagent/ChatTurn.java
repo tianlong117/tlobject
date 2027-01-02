@@ -1906,7 +1906,7 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                     .append("若还有其他待完成的工作先完成；全部完成后向用户汇总结果")
                     .append("（如需 submit_result 提交则现在提交）。）");
         } else {
-            sb.append("\n（这是后台异步任务的进展事件，任务尚未结束；可继续处理其他工作或等待后续事件，不要现在结束本轮。）");
+            sb.append("\n（这是后台异步任务的进展事件，任务尚未结束，仅作进度记录：不要为它轮询或检查产物文件，也不需调用工具；系统会继续等待后续终态事件。）");
         }
         return sb.toString();
     }
@@ -1942,7 +1942,17 @@ final class ChatTurn extends TLBaseModule implements TLAiAgentParamString {
                 return new TurnOutcome.Aborted(byUser ? "user" : "threadTaskCancelled",
                         byUser, tokens(), iteration);
             }
-            if (drainAsyncEventsIntoHistory() > 0) return null;
+            int pendingBefore = pendingAsync.size();
+            if (drainAsyncEventsIntoHistory() > 0) {
+                // 只注入了进展事件（没有 handle 结束）：记入历史后继续等待，不唤醒 LLM——
+                // 否则模型会把进展当行动信号，在没有其他工作时反复轮询/检查产物文件（真机实测
+                // 一次进展唤醒后连续 15 次工具调用查总报告是否已生成）；只有终态事件（pending 变少）
+                // 或用户插话/取消/超时才返回主循环。
+                if (pendingAsync.size() < pendingBefore) return null;
+                deps.committer.checkpoint(record());
+                historyDirty = false;
+                continue;
+            }
             if (drainSteeringIntoHistory() > 0) return null;
             if (deps.asyncEvents == null) {
                 // 无事件通道（旧测试/嵌入调用）：不能干等——取消并让模型基于已有结果收尾

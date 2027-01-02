@@ -81,7 +81,7 @@ public class ChatTurnAsyncSelfTest implements TLAiAgentParamString {
                         .replace('\\', '/').contains("workspace/u1/report.md"));
     }
 
-    /** ② 进展事件注入后 pending 仍在 → 再次等待；终态到达才汇总收尾。 */
+    /** ② 进展事件只记入历史、不唤醒 LLM（继续等待）；终态到达才唤醒并汇总收尾。 */
     static void testProgressEventWaitsAgainThenTerminal() throws Exception {
         FakeAsyncSkill skill = new FakeAsyncSkill();
         List<TLMsg> requests = new ArrayList<>();
@@ -89,7 +89,6 @@ public class ChatTurnAsyncSelfTest implements TLAiAgentParamString {
                 requests,
                 ChatTurnMixedBatchSelfTest.toolCallResponse("dynamic_agent"),
                 ChatTurnMixedBatchSelfTest.ok("等"),
-                ChatTurnMixedBatchSelfTest.ok("还是等"),
                 ChatTurnMixedBatchSelfTest.ok("最终汇总"));
         FakeAsyncEvents events = new FakeAsyncEvents();
         ScriptedExecutor exec = new ScriptedExecutor(asyncDispatch("call_1", "plan2"));
@@ -109,12 +108,13 @@ public class ChatTurnAsyncSelfTest implements TLAiAgentParamString {
         t.join(2000);
         check("进展事件：终态 Completed 且终答正确", committer.lastOutcome instanceof TurnOutcome.Completed
                 && "最终汇总".equals(committer.lastOutcome.response()));
-        check("进展事件：共 4 次 LLM 请求（进展一轮 + 终态一轮）", requests.size() == 4);
-        check("进展事件：第 3 次请求历史带【异步任务进展】",
+        check("进展事件：不唤醒模型（共 3 次 LLM 请求：派发 + 等待文本 + 终态后汇总；旧行为会是 4 次）",
+                requests.size() == 3);
+        check("进展事件：记录保留在终态后的请求历史（【异步任务进展】）",
                 requests.size() >= 3 && historyHas(requests.get(2), TLConversationHistory.Role.user,
                         "【异步任务进展】", "已完成 1/3"));
-        check("进展事件：第 4 次请求历史带【异步任务完成】",
-                requests.size() >= 4 && historyHas(requests.get(3), TLConversationHistory.Role.user,
+        check("进展事件：同次请求历史带【异步任务完成】",
+                requests.size() >= 3 && historyHas(requests.get(2), TLConversationHistory.Role.user,
                         "【异步任务完成】", "全部结果"));
         check("进展事件：未发取消", skill.cancels.isEmpty());
     }
